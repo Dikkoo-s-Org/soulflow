@@ -120,6 +120,16 @@ function createPersonalDevices(node) {
       .find(button => button.dataset.device === focusedDevice)?.focus({ preventScroll: true });
   }
 
+  function clearDeviceAccess() {
+    invalidateActions();
+    read?.abort();
+    read = undefined;
+    form.hidden = confirm.hidden = true;
+    form.reset();
+    renderDevices([]);
+    clearEnrollment(result);
+  }
+
   async function refresh() {
     const epoch = generation;
     if (!isCurrent(epoch) || read) return;
@@ -134,10 +144,7 @@ function createPersonalDevices(node) {
         renderDevices(data.devices);
       } else if (response.ok || [401, 403, 404].includes(response.status)) {
         // 设备接口可能先于主页发现身份失效，此时迟到的确认回执也必须作废。
-        invalidateActions();
-        form.hidden = confirm.hidden = true;
-        renderDevices([]);
-        clearEnrollment(result);
+        clearDeviceAccess();
         feedback.textContent = "";
       }
     } catch { /* 保留最近一次读取的设备状态，下一轮重新请求。 */ }
@@ -155,6 +162,13 @@ function createPersonalDevices(node) {
     try {
       const response = await fetch(`${path}/${route}`, { method: "POST", headers: { "Content-Type": "application/json" },
         body: JSON.stringify(body), signal: AbortSignal.any([request.signal, AbortSignal.timeout(10_000)]) });
+      if (response.status === 401) {
+        if (isCurrent(epoch) && action === current) {
+          clearDeviceAccess();
+          feedback.textContent = "成员登录已失效，请重新登录。";
+        }
+        return;
+      }
       const data = await response.json();
       if (!isCurrent(epoch) || action !== current) return;
       if (!response.ok) throw Error(data.error);

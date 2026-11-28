@@ -392,10 +392,11 @@ test("AC-3 首次设备写入失败后，同一所有者可用原配对码重试
   assert.deepEqual(devices.load(), saved);
 });
 
-test("AC-3 个人设备列表拒绝访问或成员不符后，迟到的确认回执无法生成凭据下载链接", async t => {
+test("AC-3 个人设备页在身份失效时清理配对和下载凭据", async t => {
   for (const [label, invalidResponse] of [
-    ["列表返回 403", () => Response.json({}, { status: 403 })],
-    ["列表返回其他成员", () => Response.json({ identity: "Bob", devices: [] })],
+    ["列表返回 403 后，迟到的确认回执无法生成下载链接", () => Response.json({}, { status: 403 })],
+    ["列表返回其他成员后，迟到的确认回执无法生成下载链接", () => Response.json({ identity: "Bob", devices: [] })],
+    ["操作返回 401 时立即撤销已有下载链接，即使列表请求仍在等待", undefined],
   ] as const) {
     await t.test(label, async t => {
       class DeviceElement extends EventTarget {
@@ -441,35 +442,78 @@ test("AC-3 个人设备列表拒绝访问或成员不符后，迟到的确认回
       }
       t.mock.timers.enable({ apis: ["setInterval"] });
       const createDownload = t.mock.method(URL, "createObjectURL", () => "blob:device-test");
-      let listResponse = () => Response.json({ identity: "Alice", devices: [] });
+      const revokeDownload = t.mock.method(URL, "revokeObjectURL", (_url: string) => {});
+      let listResponse: () => Response | Promise<Response> = () => Response.json({ identity: "Alice", devices: [] });
+      let listSignal: AbortSignal | null | undefined;
       let confirmSignal: AbortSignal | null | undefined;
       let finishConfirmation!: (response: Response) => void;
       const confirmation = new Promise<Response>(resolve => { finishConfirmation = resolve; });
+      let confirmResponse: () => Response | Promise<Response> = () => confirmation;
       const path = "/api/remote/personal-devices";
       t.mock.method(globalThis, "fetch", async (input: unknown, options?: RequestInit) => {
-        if (input === path) return listResponse();
+        if (input === path) {
+          listSignal = options?.signal;
+          return listResponse();
+        }
         if (input === `${path}/pair`) return Response.json({ code: "pairing-fixture" }, { status: 201 });
         assert.equal(input, `${path}/confirm`);
         confirmSignal = options?.signal;
         // 模拟取消请求后，已经在途的成功回执仍被交付。
-        return confirmation;
+        return confirmResponse();
       });
       const flush = () => new Promise<void>(resolve => setImmediate(resolve));
       const { createRemoteWorkers } = await import(new URL("../src/workbench/public/remote-workers.mjs", import.meta.url).href);
       createRemoteWorkers((tag: string, _className?: string, text?: string) => new DeviceElement(tag, text));
       await flush();
 
-      const [form, confirm, , result] = section.children;
-      assert.ok(form instanceof DeviceElement && confirm instanceof DeviceElement && result instanceof DeviceElement);
+      const [form, confirm, feedback, result] = section.children;
+      assert.ok(form instanceof DeviceElement && confirm instanceof DeviceElement && feedback instanceof DeviceElement
+        && result instanceof DeviceElement);
       const [nameLabel] = form.children;
       assert.ok(nameLabel instanceof DeviceElement);
       const name = nameLabel.querySelector("input");
       assert.ok(name instanceof DeviceElement);
       assert.equal(form.hidden, false);
-      name.value = "新人 Mac";
-      form.dispatchEvent(new Event("submit", { cancelable: true }));
-      await flush();
-      assert.equal(confirm.hidden, false);
+      const pair = async (deviceName: string) => {
+        name.value = deviceName;
+        form.dispatchEvent(new Event("submit", { cancelable: true }));
+        await flush();
+        assert.equal(confirm.hidden, false);
+      };
+      await pair("新人 Mac");
+
+      if (!invalidResponse) {
+        let finishList!: (response: Response) => void;
+        const pendingList = new Promise<Response>(resolve => { finishList = resolve; });
+        listResponse = () => pendingList;
+        confirm.dispatchEvent(new Event("click"));
+        finishConfirmation(Response.json({ id: randomUUID(), key: "a".repeat(64), endpoint: "https://127.0.0.1:4717" }, { status: 201 }));
+        await flush();
+        assert.ok(result.querySelector("a"));
+        assert.equal(createDownload.mock.callCount(), 1);
+        const pendingListSignal = listSignal;
+        assert.ok(pendingListSignal);
+        assert.equal(pendingListSignal.aborted, false);
+
+        await pair("备用 Mac");
+        confirmResponse = () => new Response(null, { status: 401 });
+        confirm.dispatchEvent(new Event("click"));
+        await flush();
+        assert.equal(identity.textContent, "Alice");
+        assert.equal(form.hidden, true);
+        assert.equal(confirm.hidden, true);
+        assert.equal(feedback.textContent, "成员登录已失效，请重新登录。");
+        assert.equal(result.querySelector("a"), undefined);
+        assert.deepEqual(revokeDownload.mock.calls.map(call => call.arguments), [["blob:device-test"]]);
+        assert.equal(pendingListSignal.aborted, true);
+
+        finishList(Response.json({ identity: "Alice", devices: [] }));
+        await flush();
+        assert.equal(form.hidden, true);
+        assert.equal(result.querySelector("a"), undefined);
+        return;
+      }
+
       confirm.dispatchEvent(new Event("click"));
       assert.ok(confirmSignal);
 
