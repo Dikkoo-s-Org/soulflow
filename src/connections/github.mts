@@ -90,6 +90,25 @@ export function createGitHubIssues(workspace: string, repo: string, login?: stri
   }
   return {
     repo, read, readPlanningReferences, delivery: createGitHubDelivery(repo, gh, credentialEnv),
+    repairIssues: {
+      async comment(number, body, account) {
+        await gh(["--method", "POST", `repos/${repo}/issues/${number}/comments`, "-f", `body=${body}`, "--silent"], account);
+      },
+      async commentsWithMarker(number, marker, account) {
+        const pages = JSON.parse(await gh([`repos/${repo}/issues/${number}/comments?per_page=100`, "--paginate", "--slurp"], account)) as
+          { body: string | null; user: { login: string } | null }[][];
+        return pages.flat().filter(row => row.user?.login.toLowerCase() === account.toLowerCase()
+          && row.body?.split("\n").includes(marker)).flatMap(row => row.body ? [row.body] : []);
+      },
+      async close(number, account) {
+        await gh(["--method", "PATCH", `repos/${repo}/issues/${number}`, "-f", "state=closed", "-f", "state_reason=completed", "--silent"], account);
+      },
+      async containsCommit(head, ancestor) {
+        if (!/^[a-f0-9]{40}$/.test(head) || !/^[a-f0-9]{40}$/.test(ancestor)) return false;
+        const status = (await gh([`repos/${repo}/compare/${ancestor}...${head}`, "--jq", ".status"])).trim();
+        return status === "ahead" || status === "identical";
+      },
+    },
     creation: {
       async create({ title, body }, account = login) {
         if (login && account?.toLowerCase() !== login.toLowerCase()) throw Error("建单账号与连接的账号不符。");

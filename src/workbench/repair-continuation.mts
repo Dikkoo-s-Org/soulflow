@@ -8,7 +8,8 @@ import { issueRevision, type DeliveryTracker } from "../connections/issue-tracke
 import type { ApprovedReviewFix } from "./approved-review-fix.mts";
 import type { Claim } from "./issue-dispatch.mts";
 import type { ReviewRepair } from "./delivery-review-repair.mts";
-import { PublishedRepairChanged, readPublishedRepair } from "./planned-issue-publication.mts";
+import { PublishedRepairChanged } from "./planned-issue-publication.mts";
+import { readLinkedRepair } from "./repair-issue-lifecycle.mts";
 
 export type RepairContinuation = { repairId: string; head: string; rounds: { failure: string; diagnostics: string[]; candidate: string }[];
   stopped?: string; integrationRevision?: string; integrationPreflightRetried?: true };
@@ -77,7 +78,7 @@ export function createRepairContinuation(options: {
               || pull?.state !== "OPEN" || pull.head !== bound.repair.fix.head || pull.baseName !== bound.repair.fix.base) {
               throw new RepairInspectionBlocked("原工单或 PR 已变化。");
             }
-            await readPublishedRepair(bound.repair.batch, connection, bound.issue);
+            await readLinkedRepair(claim, bound.repair, connection, bound.issue);
             signal.throwIfAborted();
             const current = options.current(claim.number);
             if (!current || failureFingerprint(current) !== fingerprint || !isDeepStrictEqual(current.reviewFix, claim.reviewFix)

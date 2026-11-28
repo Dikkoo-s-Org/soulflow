@@ -317,7 +317,9 @@ function renderConversation(flow, pending) {
   const proposal = issuePlans.find(item => item.flowId === flow?.id);
   renderQualityDetails(conversationQuality, node, flow?.status === "ready" ? proposal?.quality : undefined,
     proposal?.batchAcceptance, proposal?.sourceFindings);
-  renderDeliveryReviews(conversationDeliveryReviews, node, flow?.id, deliveryReviews.find(entry => entry.flowId === flow?.id)?.reviews ?? []);
+  renderDeliveryReviews(conversationDeliveryReviews, node, flow?.id,
+    deliveryReviews.find(entry => entry.flowId === flow?.id)?.reviews ?? [], (issue, target) =>
+      post(`/api/github/issues/${issue}/accept-repairs`, target));
   if (!flow) return;
   const action = workflowAction(flow, proposal);
   resumeWorkflow.hidden = !live || member?.id === "reviewer" || !action;

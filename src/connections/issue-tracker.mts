@@ -22,6 +22,12 @@ export type IssueCreator = {
   create(input: IssueCreation, account?: string): Promise<number>;
   findCreated(marker: string, creator: string, since: string): Promise<number[]>;
 };
+export type RepairIssueTracker = {
+  comment(number: number, body: string, account: string): Promise<void>;
+  commentsWithMarker(number: number, marker: string, account: string): Promise<string[]>;
+  close(number: number, account: string): Promise<void>;
+  containsCommit(head: string, ancestor: string): Promise<boolean>;
+};
 export type IssueTracker = {
   repo: string;
   candidates(exclude?: ReadonlySet<number>, allowed?: ReadonlySet<number>): Promise<IssueSummary[]>;
@@ -30,6 +36,7 @@ export type IssueTracker = {
   account(): Promise<string>;
   assign(number: number, login: string): Promise<void>;
   creation?: IssueCreator;
+  repairIssues?: RepairIssueTracker;
 };
 
 export type IssuePublisher = {

@@ -11,6 +11,7 @@ import { createIssueDispatch, type Claim } from "../src/workbench/issue-dispatch
 import { repairFromReceipt } from "../src/workbench/delivery-review-repair.mts";
 import { createPlannedIssuePublication } from "../src/workbench/planned-issue-publication.mts";
 import { createRepairContinuation } from "../src/workbench/repair-continuation.mts";
+import { managedRepairRound, repairRoundComment, type RepairRound } from "../src/workbench/repair-issue-lifecycle.mts";
 
 const head = "a".repeat(40), next = "b".repeat(40), hash = "c".repeat(64);
 const paths = ["src/main.mts", "tests/main.test.mts", "tests/other.test.mts"];
@@ -52,6 +53,7 @@ test("正常派发入口从原批准修复单自动检查候选，有限修正�
   t.after(() => { if (oldLimit === undefined) delete process.env.SOULFLOW_GITHUB_REPAIR_MAX_ROUNDS;
     else process.env.SOULFLOW_GITHUB_REPAIR_MAX_ROUNDS = oldLimit; });
   for (const scenario of ["different", "repeat", "prior-repeat", "budget", "configured-budget", "transient", "revoked", "changed-link", "changed-head", "outside", "info", "incomplete",
+    "managed-root", "managed-reused", "managed-changed-comment",
     "restart-started", "restart-preflight", "concurrent", "save-failed", "integrated", "integrated-base-moved", "integrated-bad-repair",
     "integrated-restart", "integrated-checkout-interrupted", "integrated-early", "integrated-early-model-ready", "integrated-early-outside"] as const) await t.test(scenario, async () => {
     const integrated = scenario.startsWith("integrated");
@@ -100,11 +102,37 @@ test("正常派发入口从原批准修复单自动检查候选，有限修正�
           assert.equal(input.integrationRevision, integrated ? baseRevision : undefined);
           pushes++;
           remotePull = { ...pull, head: next }; return remotePull; } } };
-    await createPlannedIssuePublication({ load: () => [], save: () => true })(repair.batch, tracker, new AbortController().signal, "member");
+    const round: RepairRound = { id: repair.id, head, decision: "approved", at: 1, issue: 9 };
+    const rounds = [round];
+    let linkedBatch = repair.batch;
+    if (scenario === "managed-root") {
+      round.publication = managedRepairRound(repair);
+      linkedBatch = round.publication.batch;
+    } else if (scenario === "managed-reused" || scenario === "managed-changed-comment") {
+      const originalId = "0".repeat(64), originalHead = "e".repeat(40);
+      const originalRepair = { ...repair, id: originalId,
+        fix: { ...repair.fix, head: originalHead, instructions: "首次修复保存失败" },
+        batch: { ...repair.batch, id: originalId,
+          drafts: [{ id: "REPAIR", title: "首次修复", body: `首次修复 · ${originalHead}`, dependsOn: [] }] } };
+      const publication = managedRepairRound(originalRepair);
+      const root: RepairRound = { id: originalId, head: originalHead, issue: 9, completedHead: head, decision: "approved", at: 0, publication };
+      rounds.unshift(root);
+      round.publication = managedRepairRound(repair, root);
+      linkedBatch = publication.batch;
+      tracker.repairIssues = {
+        comment: async () => assert.fail("预检不发送评论"), close: async () => assert.fail(), containsCommit: async () => false,
+        async commentsWithMarker(number, marker, account) {
+          const expected = repairRoundComment(round);
+          assert.deepEqual([number, marker, account], [9, expected.marker, "member"]);
+          return [scenario === "managed-changed-comment" ? "已修改的评论" : expected.comment];
+        },
+      };
+    }
+    await createPlannedIssuePublication({ load: () => [], save: () => true })(linkedBatch, tracker, new AbortController().signal, "member");
     published = true;
     assert.ok(tracker.creation);
     tracker.creation.create = async () => assert.fail("不能重新建单");
-    stored.reviewRepairs = [{ id: repair.id, head, decision: "approved", at: 1, issue: 9 }];
+    stored.reviewRepairs = rounds;
     stored.reviewFix = { from: head, repairId: repair.id, state: "failed", testCheckFailed: true, retriedTests: true,
       replayedDraft: { artifact: "issue-7-old", sha256: hash },
       ...(scenario === "prior-repeat" ? { testFailureNote: "隔离质量检查 · 命令失败 · 退出码 2 · tests/main.test.mts:1:1 TS1345" } : {}) };
@@ -189,15 +217,15 @@ test("正常派发入口从原批准修复单自动检查候选，有限修正�
       } finally { await dispatch.close(); }
     }
     const expected = ["different", "configured-budget"].includes(scenario) ? 2 : scenario === "budget" ? 3
-      : ["repeat", "transient", "restart-started", "restart-preflight", "concurrent", "save-failed", "integrated", "integrated-restart",
+      : ["repeat", "transient", "restart-started", "restart-preflight", "concurrent", "save-failed", "managed-root", "managed-reused", "integrated", "integrated-restart",
         "integrated-checkout-interrupted", "integrated-early"].includes(scenario) ? 1 : 0;
     assert.equal(starts, expected, JSON.stringify(events.map(event => (event as { details?: { action?: string } }).details?.action)));
-    assert.equal(pushes, ["different", "transient", "restart-preflight", "concurrent", "save-failed", "integrated",
+    assert.equal(pushes, ["different", "transient", "restart-preflight", "concurrent", "save-failed", "managed-root", "managed-reused", "integrated",
       "integrated-checkout-interrupted", "integrated-early"].includes(scenario) ? 1 : 0);
     assert.equal(stored.reviewRepairs?.[0]?.issue, 9);
     assert.deepEqual(stored.approval, approval);
     assert.ok(!JSON.stringify(events).includes("PRIVATE PATCH"));
-    if (["repeat", "prior-repeat", "budget", "configured-budget", "restart-started", "outside", "info", "incomplete", "changed-link", "revoked"].includes(scenario)) {
+    if (["repeat", "prior-repeat", "budget", "configured-budget", "restart-started", "outside", "info", "incomplete", "changed-link", "managed-changed-comment", "revoked"].includes(scenario)) {
       assert.ok(stored.repairContinuation?.stopped);
     }
   });

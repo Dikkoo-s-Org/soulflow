@@ -27,7 +27,9 @@ import { queueWorkerRecovery } from "./worker-recovery.mts";
 import { canWaitForDevice, deviceWaitBinding, restoreDeviceWait, type DeviceWait, type LegacyDeviceWait } from "./device-wait.mts";
 import { approvedRepairFiles, readRepairDecision, repairDecisionCard, repairFromApproval, repairFromReceipt } from "./delivery-review-repair.mts";
 import type { ReviewIssueDelivery } from "./github-delivery-review.mts";
-import { type createPlannedIssuePublication, hasPublicationMarker, readPublishedRepair } from "./planned-issue-publication.mts";
+import { type createPlannedIssuePublication, hasPublicationMarker } from "./planned-issue-publication.mts";
+import { acceptRepairDelivery, canManageRepairIssues, closeAcceptedRepairIssues, linkRepairRound, managedRepairRound,
+  readLinkedRepair, repairAcceptanceTarget, reusableRepair, sameAcceptedPull, type RepairAcceptance, type RepairRound } from "./repair-issue-lifecycle.mts";
 
 export type IssueDeliveryOptions = { specs: ReadonlyMap<number, DeliverySpec>; prepare: PrepareIssue; pollMs: number; conversation?: boolean;
   inspectRepairCandidate?: InspectRepairCandidate;
@@ -59,7 +61,6 @@ function publisher(tracker: IssueTracker) {
 }
 
 type Remote = IssueSummary & Pick<IssueDetail, "pulls"> & { syncedAt: number };
-type ReviewRepairDecision = { id: string; head: string; decision: "approved" | "declined"; at: number; issue?: number; completedHead?: string };
 export type Claim = Remote & {
   requestId: string; claimedBy: string; account: string; phase: keyof typeof phases;
   sessionId?: string; report?: string;
@@ -80,7 +81,8 @@ export type Claim = Remote & {
     testFiles?: string[]; retriedTests?: boolean; testFailureNote?: string; testCheckFailed?: boolean; replayedDraft?: FailedReviewDraft;
     replayedCandidate?: { sha256: string; digest: string; files: import("../execution/code-worker-protocol.mts").CandidateFile[] } };
   reviewTestFiles?: string[];
-  reviewRepairs?: ReviewRepairDecision[];
+  reviewRepairs?: RepairRound[];
+  repairAcceptance?: RepairAcceptance;
   sourceHandoff?: { proof: SourceHandoff; finding: TicketSourceFinding };
   sourceRefresh?: { revision: string; state: "reviewing" | "blocked" | "passed"; woken?: true; amendmentId?: string };
   prePrAmendments?: ApprovedPrePrAmendment[];
@@ -144,6 +146,7 @@ export function createIssueDispatch(tracker: IssueTracker, store: Checkpoint<Cla
       ...(c.repairContinuation ? { repairContinuation: c.repairContinuation } : {}),
       ...(c.deviceWait ? { deviceWait: c.deviceWait } : {}),
       ...(event?.startsWith("review-repair-") ? { repair: c.reviewRepairs?.at(-1) } : {}),
+      ...(event?.startsWith("repair-acceptance-") ? { acceptance: c.repairAcceptance } : {}),
       ...(event === "account-assigned" ? { codexAccount: c.accountAssignment } : {}),
       ...(event === "worker-retry-queued" || event === "worker-test-recovery-queued" ? { workerAttempt: c.pendingWorkerAttempt ?? c.retriedWorkerAttempt } : {}),
       ...(event === "worker-redispatched" ? { recoveredAttempt: c.retriedWorkerAttempt, workerAttempt: c.recoveryDispatchAttempt } : {}),
@@ -163,6 +166,8 @@ export function createIssueDispatch(tracker: IssueTracker, store: Checkpoint<Cla
   const lastReview = (c: Claim, observed: string) => [...(c.deliveryReviews ?? [])].reverse().find(row => row.observed === observed);
   const activeReviewScope = (c: Claim) => c.observedIssueRevision === c.approval?.issueRevision && c.observedReviewLink === true
     && (delivery?.reviewScopeCurrent?.(c) ?? true);
+  const repairTarget = (c: Claim) => activeReviewScope(c) && canManageRepairIssues(c, memberTrackers.get(c.claimedBy) ?? tracker)
+    ? repairAcceptanceTarget(c, lastReview(c, reviewVersion(c))?.receipt) : undefined;
   function repairProposal(c: Claim) {
     if (!delivery?.publishRepair || !activeReviewScope(c) || !permits(c.claimedBy)) return;
     const connection = memberTrackers.get(c.claimedBy) ?? tracker;
@@ -186,8 +191,17 @@ export function createIssueDispatch(tracker: IssueTracker, store: Checkpoint<Cla
       if (c.claimedBy !== actor || c.reviewFix?.from === c.pull?.head) return [];
       const repair = currentRepair(c);
       if (!repair || c.reviewRepairs?.some(entry => entry.head === repair.fix.head)) return [];
-      return [{ repair, claim: c }];
+      const managed = canManageRepairIssues(c, memberTrackers.get(c.claimedBy) ?? tracker);
+      return [{ repair, claim: c, managed, existing: managed ? reusableRepair(c, repair) : undefined }];
     });
+  }
+  function markRepairClosed(claim: Claim, number: number) {
+    const latest = claims.get(claim.number);
+    const acceptance = latest?.repairAcceptance;
+    if (!latest?.pull || !acceptance || acceptance.packetId !== claim.repairAcceptance?.packetId
+      || !sameAcceptedPull(acceptance, latest.pull) || acceptance.closedIssues.includes(number)) return;
+    const next = { ...acceptance, closedIssues: [...acceptance.closedIssues, number] };
+    save({ ...latest, repairAcceptance: next }, "repair-acceptance-closed-issue");
   }
   function queueReview(c: Claim, connection: IssueTracker, remote: NonNullable<ReturnType<typeof publisher>>, retry: boolean) {
     const review = delivery?.review;
@@ -254,7 +268,8 @@ export function createIssueDispatch(tracker: IssueTracker, store: Checkpoint<Cla
   function snapshot(canClaim: boolean) {
     return { repo: tracker.repo, canClaim: canClaim && !delivery?.conversation, ...(delivery ? { deliveryEnabled: true, conversationEnabled: delivery.conversation === true } : {}), items: [
       ...[...claims.values()].reverse().map(({ requestId: _id, account: _account, phase, delivery, pull, approval, failure,
-        checked: _checked, deliveryReviews: _reviews, reviewRepairs: _repairs, sourceHandoff: _sourceHandoff, sourceRefresh: _sourceRefresh,
+        checked: _checked, deliveryReviews: _reviews, reviewRepairs: _repairs, repairAcceptance: _repairAcceptance,
+        sourceHandoff: _sourceHandoff, sourceRefresh: _sourceRefresh,
         observedIssueRevision: _issueRevision, observedReviewLink: _reviewLink, retriedWorkerAttempt: _retriedWorkerAttempt,
         pendingWorkerAttempt: _pendingWorkerAttempt, recoveryDispatchAttempt: _recoveryDispatchAttempt,
         recoveredWorkerAttempts: _recoveredWorkerAttempts,
@@ -460,7 +475,8 @@ export function createIssueDispatch(tracker: IssueTracker, store: Checkpoint<Cla
       ...(replay ? { replayedCandidate: { sha256: replay.candidate.sha256, digest: replay.candidate.digest, files: replay.candidate.files } } : {}),
       ...(replayDraft ? { replayedDraft: replayDraft } : {}) };
     if (supplemental && !recorded) save({ ...c, reviewRepairs: [...(c.reviewRepairs ?? []),
-      { id: supplemental.id, head: fix.head, decision: "approved", at: Date.now() }] }, "review-repair-maintainer-approved");
+      { id: supplemental.id, head: fix.head, decision: "approved", at: Date.now(),
+        ...(canManageRepairIssues(c, connection) ? { publication: managedRepairRound(supplemental) } : {}) }] }, "review-repair-maintainer-approved");
     const markStarted = () => save({ ...(claims.get(c.number) ?? c), reviewFix: state,
       ...(integration?.checkoutFailure ? { failure: integration.checkoutFailure } : {}),
       ...(integration ? { repairContinuation: { repairId: integration.repair.id, head: fix.head, rounds: [],
@@ -488,11 +504,11 @@ export function createIssueDispatch(tracker: IssueTracker, store: Checkpoint<Cla
       if (replay) {
         const decision = current().reviewRepairs?.find(row => row.id === replay.repair.id && row.decision === "approved");
         if (decision?.head !== fix.head || decision.issue !== replay.issue || decision.completedHead) throw Error("原修复授权已变化。");
-        await readPublishedRepair(replay.repair.batch, connection, replay.issue);
+        await readLinkedRepair(current(), replay.repair, connection, replay.issue);
       }
       if (integration) {
         if (await remote.currentRevision?.() !== integration.revision) throw Error("目标分支提交已变化。");
-        await readPublishedRepair(integration.repair.batch, connection, integration.linkedIssue);
+        await readLinkedRepair(current(), integration.repair, connection, integration.linkedIssue);
       }
       return pull.baseName;
     };
@@ -522,12 +538,7 @@ export function createIssueDispatch(tracker: IssueTracker, store: Checkpoint<Cla
           markStarted();
         }
         if (repair && !replay && !integration) {
-          const issued = await delivery.publishRepair?.(repair.batch, connection, abort.signal, c.account);
-          const issue = issued?.get("REPAIR");
-          if (issue?.state !== "OPEN") throw Error("关联修复 Issue 未确认或已关闭。");
-          const latest = current();
-          const reviewRepairs = latest.reviewRepairs?.map(item => item.id === repair.id ? { ...item, issue: issue.number } : item) ?? [];
-          save({ ...latest, reviewRepairs }, "review-repair-linked");
+          await linkRepairRound(repair, connection, abort.signal, current, save, delivery.publishRepair);
           await verify();
         }
         const prepared = await delivery.prepare({
@@ -860,7 +871,11 @@ export function createIssueDispatch(tracker: IssueTracker, store: Checkpoint<Cla
           changed ? "pull-sync" : undefined);
       }
       const latest = claims.get(c.number);
-      if (latest?.phase === "submitted" && issue) queueReview(latest, connection, remote, retryReviews);
+      if (latest?.phase === "submitted" && issue) {
+        queueReview(latest, connection, remote, retryReviews);
+        await closeAcceptedRepairIssues(latest, pull, connection, abort.signal, number => markRepairClosed(latest, number))
+          .catch(() => { unavailable = true; });
+      }
     }
     dispatchReady(retryReviews);
     if (unavailable) throw Error("部分 GitHub PR 暂时无法读取。");
@@ -885,7 +900,7 @@ export function createIssueDispatch(tracker: IssueTracker, store: Checkpoint<Cla
     amendmentClaim(number: number) { const c = claims.get(number); return c && structuredClone(c); },
     amendmentCandidate: amendments.candidate, authorizeAmendment: amendments.authorize,
     repairCards(actor: string) {
-      return repairDecisions(actor).map(({ repair, claim }) => repairDecisionCard(repair, claim.syncedAt));
+      return repairDecisions(actor).map(({ repair, claim, existing }) => repairDecisionCard(repair, claim.syncedAt, existing?.issue));
     },
     hasRepair(id: string) {
       return [...claims.values()].some(claim => claim.reviewRepairs?.some(item => item.id === id) || currentRepair(claim)?.id === id);
@@ -893,15 +908,30 @@ export function createIssueDispatch(tracker: IssueTracker, store: Checkpoint<Cla
     answerRepair(id: string, actor: string, input: unknown) {
       const selected = repairDecisions(actor).find(({ repair }) => repair.id === id);
       if (!selected) return 409;
-      const decision = readRepairDecision(input);
-      if (!decision) return 422;
-      const { claim, repair } = selected;
-      const record = { id, head: repair.fix.head, decision, at: Date.now() };
+      const { claim, repair, existing, managed } = selected;
+      const answer = readRepairDecision(input, existing?.issue);
+      if (!answer) return 422;
+      const decision = answer === "declined" ? "declined" : "approved";
+      const record: RepairRound = { id, head: repair.fix.head, decision, at: Date.now(),
+        ...(decision === "approved" && managed ? { publication: managedRepairRound(repair, answer === "approved" ? existing : undefined) } : {}) };
       try {
         save({ ...claim, reviewRepairs: [...(claim.reviewRepairs ?? []), record] }, `review-repair-${decision}`);
       } catch { return 503; }
       if (decision === "approved") void syncDelivery().catch(() => undefined);
       return 200;
+    },
+    async acceptRepairs(number: number, actor: string, input: unknown) {
+      const current = () => claims.get(number);
+      const status = await acceptRepairDelivery(actor, input, current, repairTarget, async (claim, target) => {
+        const connection = memberTrackers.get(claim.claimedBy) ?? tracker;
+        if (!claim.approval || !claim.target) return false;
+        const [issue, pull] = await Promise.all([connection.read(number),
+          publisher(connection)?.find(claim.target.branch, target.head, target.pull)]);
+        return !!pull && sameAcceptedPull(target, pull) && issueRevision(issue) === claim.approval.issueRevision
+          && issue.pulls.some(item => item.number === target.pull);
+      }, save);
+      if (status === 200) void syncDelivery().catch(() => undefined);
+      return status;
     },
     reviewStatus(flowId: string, actor: string, sharedReviewer = false) {
       return [...claims.values()].filter(c => c.approval?.flowId === flowId && (sharedReviewer || c.claimedBy === actor) && c.pull?.head)
@@ -913,7 +943,10 @@ export function createIssueDispatch(tracker: IssueTracker, store: Checkpoint<Cla
             ({ head, issue, completedHead, state: c.reviewFix?.repairId === id ? c.reviewFix.state : completedHead ? "complete" : issue ? "linked" : "queued",
               ...(issue ? { url: `https://github.com/${tracker.repo}/issues/${issue}` } : {}) }));
           const latestReview = lastReview(c, observed);
+          const acceptance = sharedReviewer && !c.repairAcceptance ? repairTarget(c) : undefined;
           return { number: c.number, pull: c.pull?.number, head: c.pull?.head, running: reviewJobs.has(c.number),
+            ...(acceptance ? { acceptRepairs: acceptance } : {}),
+            ...(c.repairAcceptance ? { acceptedRepairs: c.repairAcceptance.closedIssues.length } : {}),
             ...(repairs?.length ? { repairs } : {}),
             ...(proposedRepair && "reason" in proposedRepair ? { repairUnavailable: proposedRepair.reason } : {}),
             unavailable: reviewUnavailable.get(c.number) === observed
