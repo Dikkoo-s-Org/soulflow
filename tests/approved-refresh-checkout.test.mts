@@ -114,6 +114,8 @@ test("续修只允许发布固定目标分支的干净合并及其后的一次�
   const from = git(remote, "rev-parse", "HEAD");
   git(remote, "switch", "-q", "main");
   await writeFile(join(remote, "dependency.mjs"), "export const dependency = true;\n");
+  await mkdir(join(remote, "src"));
+  await writeFile(join(remote, "src/context.mts"), `// ${"a".repeat(70_000)}\nexport const integrated = true;\n`);
   git(remote, "add", ".");
   git(remote, "commit", "-qm", "dependency");
   const integrationRevision = git(remote, "rev-parse", "HEAD");
@@ -130,21 +132,25 @@ test("续修只允许发布固定目标分支的干净合并及其后的一次�
   const signal = AbortSignal.timeout(10_000);
   assert.ok(publisher.updatePublished);
   let merged: string | undefined;
+  let sourceMaterial: string | undefined;
   const prepare = createIssueDeveloper(createDispatchMonitor("fixture"), { root: join(root, "runs"), image: "unused",
     timeoutMs: 5000, startTask: options => {
       merged = options.workspace;
       const integration = git(options.workspace, "rev-parse", "HEAD");
       assert.equal(git(options.workspace, "rev-list", "--parents", "-n", "1", integration),
         `${integration} ${from} ${integrationRevision}`);
+      sourceMaterial = options.untrustedContext;
       throw Error("固定集成源码已交给模型");
     } });
   const prepareInput = { number: 2, branch, upstream: [], publisher, reviewTarget: { branch, head: from, base: "main", integrationRevision },
-    spec: { files: ["tests/feature.test.mts"], instructions: "纠正测试", dependsOn: [], baseRevision: original } };
+    spec: { files: ["tests/feature.test.mts"], instructions: "纠正测试", dependsOn: [], baseRevision: original,
+      sourcePaths: ["src/context.mts"] } };
   await assert.rejects(prepare({ ...prepareInput, reviewTarget: { ...prepareInput.reviewTarget, integrationRevision: original } }, () => {}, signal),
     IssueDeliverySourcesChanged);
   assert.equal(merged, undefined);
   await assert.rejects(prepare(prepareInput, () => {}, signal));
   assert.ok(merged);
+  assert.match(sourceMaterial ?? "", /export const integrated = true/);
   await writeFile(join(merged, "tests/feature.test.mts"), "export const scenario = 2;\n");
   git(merged, "commit", "-qam", "correct approved test");
   const head = git(merged, "rev-parse", "HEAD");

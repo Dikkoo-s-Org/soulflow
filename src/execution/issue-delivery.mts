@@ -18,6 +18,7 @@ import { readCandidateSnapshot, type CandidateSnapshot } from "./candidate-snaps
 import type { DispatchMonitor } from "./dispatch-monitor.mts";
 import { IssueVerificationUncertain } from "./issue-verification.mts";
 import type { CodeWorkerPool } from "./code-worker-pool.mts";
+import { qualitySourceInputBytes } from "../config/runtime.mts";
 import { contentDigest, type CodeWork, type WorkerFailureStage } from "./code-worker-protocol.mts";
 import type { PatchDiagnostic } from "./patch-diagnostics.mts";
 import { applyCheckedCodeChanges, codeResultSchema, deliveryPath, maxCodeProposalBytes, maxEdits, type PatchIssue,
@@ -48,6 +49,7 @@ export type PrepareIssue = (input: {
   previousFailure?: DeliveryFailure;
   previousCandidate?: { patch: string; sha256: string };
   reviewTarget?: DeliveryTarget & { base: string; integrationRevision?: string };
+  beforeIntegratedModel?: () => void;
   repairing?: (issue: PatchIssue) => void;
   workerProof?: Pick<CodeWork, "repo" | "issueRevision" | "plan">;
   requireDevice?: true;
@@ -199,7 +201,8 @@ export function createIssueDeveloper(monitor: DispatchMonitor, options: {
 }): PrepareIssue {
   const { root, image, model, timeoutMs, codexAccounts, workers, startTask = startCodexReadOnlyTask } = options;
   return async ({ number, flowId, planVersion, spec, branch, upstream, publisher, previousFailure, previousCandidate,
-    reviewTarget, repairing, workerProof, requireDevice, revalidateWorker, workerOffered, sourceHandoff, recoverCheckedHead, failedReviewDraft }, connected, signal, assigned) => {
+    reviewTarget, beforeIntegratedModel, repairing, workerProof, requireDevice, revalidateWorker, workerOffered, sourceHandoff,
+    recoverCheckedHead, failedReviewDraft }, connected, signal, assigned) => {
     const runOnDevice = !!(workers && workerProof && !reviewTarget);
     if (requireDevice && !runOnDevice) throw new IssueDeliverySourcesChanged();
     const session = runOnDevice ? undefined : monitor.begin({
@@ -255,7 +258,8 @@ export function createIssueDeveloper(monitor: DispatchMonitor, options: {
           checked: { head: recoverCheckedHead, passingTests } };
       }
       const readOnlySources = spec.sourcePaths?.length
-        ? await qualitySources(workspace, revision, spec.sourcePaths, signal)
+        ? await qualitySources(workspace, revision, spec.sourcePaths, signal, undefined,
+          reviewTarget?.integrationRevision ? qualitySourceInputBytes() : undefined)
         : {};
       if (spec.sourcePaths?.some(path => !Object.hasOwn(readOnlySources, path))) throw new IssueDeliverySourcesChanged();
       const ensureCurrent = async (currentSignal: AbortSignal) => {
@@ -317,6 +321,7 @@ export function createIssueDeveloper(monitor: DispatchMonitor, options: {
         stage = "patch";
         return result.output;
       }
+      beforeIntegratedModel?.();
       const checked = runOnDevice
         ? await (async () => {
           const output = await remoteProposal();
