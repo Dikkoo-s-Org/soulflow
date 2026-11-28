@@ -27,9 +27,9 @@ import { queueWorkerRecovery } from "./worker-recovery.mts";
 import { canWaitForDevice, deviceWaitBinding, restoreDeviceWait, type DeviceWait, type LegacyDeviceWait } from "./device-wait.mts";
 import { approvedRepairFiles, readRepairDecision, repairDecisionCard, repairFromApproval, repairFromReceipt } from "./delivery-review-repair.mts";
 import type { ReviewIssueDelivery } from "./github-delivery-review.mts";
-import { type createPlannedIssuePublication, hasPublicationMarker, readPublishedRepair } from "./planned-issue-publication.mts";
-import { acceptRepairDelivery, canManageRepairIssues, closeAcceptedRepairIssues, confirmManagedRepair, linkRepairRound,
-  managedRepairRound, repairAcceptanceTarget, reusableRepair, sameAcceptedPull, type RepairAcceptance, type RepairRound } from "./repair-issue-lifecycle.mts";
+import { type createPlannedIssuePublication, hasPublicationMarker } from "./planned-issue-publication.mts";
+import { acceptRepairDelivery, canManageRepairIssues, closeAcceptedRepairIssues, linkRepairRound, managedRepairRound,
+  readLinkedRepair, repairAcceptanceTarget, reusableRepair, sameAcceptedPull, type RepairAcceptance, type RepairRound } from "./repair-issue-lifecycle.mts";
 
 export type IssueDeliveryOptions = { specs: ReadonlyMap<number, DeliverySpec>; prepare: PrepareIssue; pollMs: number; conversation?: boolean;
   inspectRepairCandidate?: InspectRepairCandidate;
@@ -504,24 +504,14 @@ export function createIssueDispatch(tracker: IssueTracker, store: Checkpoint<Cla
       if (replay) {
         const decision = current().reviewRepairs?.find(row => row.id === replay.repair.id && row.decision === "approved");
         if (decision?.head !== fix.head || decision.issue !== replay.issue || decision.completedHead) throw Error("原修复授权已变化。");
-        await confirmLinkedRepair(replay.repair.batch, replay.issue, decision);
+        await readLinkedRepair(current(), replay.repair, connection, replay.issue);
       }
       if (integration) {
         if (await remote.currentRevision?.() !== integration.revision) throw Error("目标分支提交已变化。");
-        await confirmLinkedRepair(integration.repair.batch, integration.linkedIssue,
-          current().reviewRepairs?.find(row => row.id === integration.repair.id));
+        await readLinkedRepair(current(), integration.repair, connection, integration.linkedIssue);
       }
       return pull.baseName;
     };
-    async function confirmLinkedRepair(batch: NonNullable<typeof repair>["batch"], number: number, row?: RepairRound) {
-      if (!row?.publication) {
-        await readPublishedRepair(batch, connection, number);
-        return;
-      }
-      const root = current().reviewRepairs?.find(item => item.id === row.publication?.root);
-      if (root?.issue !== number) throw Error("修复单编号已变化。");
-      await confirmManagedRepair(row, root, connection, current().account);
-    }
     const job = (async () => {
       try {
         const base = await verify();

@@ -4,7 +4,7 @@ import type { IssuePull, IssueTracker } from "../connections/issue-tracker.mts";
 import type { DeliveryReviewReceipt } from "../planning/delivery-review.mts";
 import type { ReviewRepair } from "./delivery-review-repair.mts";
 import type { Claim } from "./issue-dispatch.mts";
-import { readPublishedRepair, type createPlannedIssuePublication, type PlannedIssueBatch } from "./planned-issue-publication.mts";
+import { PublishedRepairChanged, readPublishedRepair, type createPlannedIssuePublication, type PlannedIssueBatch } from "./planned-issue-publication.mts";
 
 export type RepairRound = {
   id: string; head: string; decision: "approved" | "declined"; at: number;
@@ -34,15 +34,31 @@ export function managedRepairRound(repair: ReviewRepair, existing?: RepairRound)
   return { batch, root: existing?.id ?? repair.id, pull: repair.fix.pull, files: [...new Set([...repair.fix.files, ...(repair.fix.testFiles ?? [])])] };
 }
 
-export async function confirmManagedRepair(round: RepairRound, root: RepairRound, tracker: IssueTracker, account: string) {
-  if (!round.publication || !root.publication || !root.issue || round.publication.root !== root.id) throw Error("修复单绑定无效。");
+async function confirmManagedRepair(round: RepairRound, root: RepairRound, tracker: IssueTracker, account: string) {
+  if (!round.publication || !root.publication || !root.issue || round.publication.root !== root.id) {
+    throw new PublishedRepairChanged("修复单绑定无效。");
+  }
   await readPublishedRepair(root.publication.batch, tracker, root.issue);
   if (round.id === root.id) return;
   const adapter = tracker.repairIssues;
   if (!adapter) throw Error("当前连接无法核对修复记录。");
   const { marker, comment } = repairRoundComment(round);
   const found = await adapter.commentsWithMarker(root.issue, marker, account);
-  if (found.length !== 1 || found[0] !== comment) throw Error("本轮修复单评论回执待核对。");
+  if (found.length !== 1 || found[0] !== comment) throw new PublishedRepairChanged("本轮修复单评论回执与授权不一致。");
+}
+
+export async function readLinkedRepair(claim: Claim, repair: ReviewRepair, tracker: IssueTracker, number: number) {
+  const rounds = claim.reviewRepairs ?? [];
+  const round = rounds.find(row => row.id === repair.id && row.decision === "approved");
+  const publication = round?.publication;
+  if (!publication) {
+    await readPublishedRepair(repair.batch, tracker, number);
+    return;
+  }
+  const root = rounds.find(row => row.id === publication.root && row.decision === "approved");
+  if (round.issue !== number || round.head !== repair.fix.head || publication.pull !== repair.fix.pull || root?.issue !== number
+    || root.publication?.pull !== publication.pull) throw new PublishedRepairChanged("原修复单绑定已变化。");
+  await confirmManagedRepair(round, root, tracker, claim.account);
 }
 
 export function repairRoundComment(round: RepairRound) {
