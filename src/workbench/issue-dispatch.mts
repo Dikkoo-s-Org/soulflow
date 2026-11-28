@@ -491,7 +491,7 @@ export function createIssueDispatch(tracker: IssueTracker, store: Checkpoint<Cla
     else markStarted();
     const current = () => claims.get(c.number) ?? c;
     let autoCorrectionNeeded = false;
-    const verify = async () => {
+    const verify = async (beforePublish = false) => {
       const [account, issue, pull] = await Promise.all([
         connection.account(), connection.read(c.number), remote.find(target.branch, fix.head, fix.pull),
       ]);
@@ -510,6 +510,12 @@ export function createIssueDispatch(tracker: IssueTracker, store: Checkpoint<Cla
       if (integration) {
         if (await remote.currentRevision?.() !== integration.revision) throw Error("目标分支提交已变化。");
         await readLinkedRepair(current(), integration.repair, connection, integration.linkedIssue);
+      }
+      if (beforePublish && repair && !replay && !integration) {
+        const latest = current();
+        const round = latest.reviewRepairs?.find(row => row.id === repair.id && row.decision === "approved");
+        if (!round?.issue) throw Error("原修复授权已变化。");
+        if (round.publication) await readLinkedRepair(latest, repair, connection, round.issue);
       }
       return pull.baseName;
     };
@@ -559,7 +565,7 @@ export function createIssueDispatch(tracker: IssueTracker, store: Checkpoint<Cla
           repairing: diagnostic => save(current(), "patch-repair", diagnostic),
         }, sessionId => save({ ...current(), sessionId }, "review-fix-connected"), abort.signal,
         accountAssignment => save({ ...current(), accountAssignment }, "account-assigned"));
-        if (prepared.base !== base || await verify() !== base) throw Error("PR 目标已变化。");
+        if (prepared.base !== base || await verify(true) !== base) throw Error("PR 目标已变化。");
         abort.signal.throwIfAborted();
         save({ ...current(), ...(prepared.checked ? { checked: prepared.checked } : {}),
           reviewFix: { ...state, state: "publishing", pendingHead: prepared.head, base } }, "review-fix-checked");

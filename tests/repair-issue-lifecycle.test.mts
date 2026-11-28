@@ -7,7 +7,7 @@ import { createIssueDispatch, type Claim } from "../src/workbench/issue-dispatch
 import { createPlannedIssuePublication, type IssuePublication } from "../src/workbench/planned-issue-publication.mts";
 import { canManageRepairIssues, closeAcceptedRepairIssues, reusableRepair } from "../src/workbench/repair-issue-lifecycle.mts";
 
-test("同一 PR 续修复用 Issue，评论回执恢复后不重发，验收后关闭已解决的修复单", async () => {
+async function exerciseRepairLifecycle(changeLinkedComment = false) {
   const heads = ["a", "b", "c", "d"].map(char => char.repeat(40));
   const hash = "e".repeat(64);
   const quality = { policy: 1, flowDigest: hash, batchDigest: hash };
@@ -82,6 +82,8 @@ test("同一 PR 续修复用 Issue，评论回执恢复后不重发，验收后�
     publishRepair: createPlannedIssuePublication({ load: () => [...journal.values()], save(key, value) { journal.set(key, value); return true; } }),
     async prepare({ branch, spec }) {
       assert.deepEqual(spec.files, files);
+      const linked = comments[0];
+      if (changeLinkedComment && pull.head === heads[1] && linked) linked.body = `${linked.body}\n在续修执行期间被编辑`;
       const head = heads[heads.indexOf(pull.head ?? "") + 1];
       assert.ok(head);
       return { workspace: "fixture", branch, base: "main", head, checked: { head, passingTests: ["AC-1 核对回执"] } };
@@ -131,6 +133,15 @@ test("同一 PR 续修复用 Issue，评论回执恢复后不重发，验收后�
   const restored = open();
   try {
     await restored.refresh();
+    if (changeLinkedComment) {
+      await settle(() => stored.reviewRepairs?.[1]?.issue === 66
+        && (stored.reviewFix?.state === "failed" || stored.reviewFix?.state === "complete"));
+      assert.equal(stored.reviewFix?.state, "failed");
+      assert.equal(pull.head, heads[1]);
+      assert.equal(stored.reviewRepairs?.[1]?.completedHead, undefined);
+      assert.deepEqual(closed, []);
+      return;
+    }
     await settle(() => stored.reviewFix?.state === "complete");
     assert.equal(comments.length, 1);
     assert.deepEqual(stored.reviewRepairs?.map(row => row.issue), [66, 66]);
@@ -170,4 +181,8 @@ test("同一 PR 续修复用 Issue，评论回执恢复后不重发，验收后�
     { ...tracker, repairIssues: { ...adapter, containsCommit: async () => false } }, new AbortController().signal,
     () => assert.fail("无交付证据的修复单不可关单"));
   } finally { await restored.close(); }
-});
+}
+
+test("同一 PR 续修复用 Issue，评论回执恢复后不重发，验收后关闭已解决的修复单", () => exerciseRepairLifecycle());
+
+test("复用修复单的评论在执行期间变化时不能发布", () => exerciseRepairLifecycle(true));
