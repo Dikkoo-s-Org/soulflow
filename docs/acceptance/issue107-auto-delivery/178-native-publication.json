@@ -1,0 +1,39 @@
+{
+  "issue": 178,
+  "pull": 145,
+  "planVersion": 14,
+  "parent": "8e22430b917e1c12f65809ade29f199cad02e1f3",
+  "head": "c4946867f7040302a29b546bc46d1b58157b2234",
+  "paths": [
+    "src/execution/code-worker-pool.mts",
+    "tests/code-worker-pool.test.mts"
+  ],
+  "passingCase": "AC-3 同一设备并发重取只复核一次，改派后两个请求均收不到工单",
+  "audit": [
+    {
+      "seq": 1473,
+      "at": 1795883954268,
+      "action": "review-fix-started"
+    },
+    {
+      "seq": 1476,
+      "at": 1795883957336,
+      "action": "review-repair-linked"
+    },
+    {
+      "seq": 1478,
+      "at": 1795883963122,
+      "action": "review-fix-connected"
+    },
+    {
+      "seq": 1479,
+      "at": 1795884038909,
+      "action": "review-fix-checked"
+    },
+    {
+      "seq": 1480,
+      "at": 1795884043684,
+      "action": "review-fix-published"
+    }
+  ]
+}
