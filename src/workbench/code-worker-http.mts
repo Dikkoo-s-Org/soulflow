@@ -53,7 +53,14 @@ export async function handleCodeWorkerRequest(request: IncomingMessage, response
         send(result.status, result.status === 200 ? { offer: result.offer } : {});
       } else {
         const receipt = readCodeReceipt(body.receipt, pool.config);
-        send(receipt ? pool.receipt({ id, instance }, receipt) : 422);
+        if (!receipt) { send(422); return true; }
+        if (receipt.phase === "accepted") {
+          const status = await pool.revalidateAcceptance({ id, instance }, receipt);
+          // 回读期间成员仍可能撤销设备。保存受理前重新核对凭据。
+          if (!handoff.canAuthenticateCodeDevice(id, request.headers.authorization)) { send(401); return true; }
+          if (status !== 200) { send(status); return true; }
+        }
+        send(pool.receipt({ id, instance }, receipt));
       }
     } catch {
       if (!response.headersSent) send(503);
