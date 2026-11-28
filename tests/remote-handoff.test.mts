@@ -14,6 +14,7 @@ import { createRemoteHandoff, type RemoteDevice, type RemoteJob } from "../src/e
 import { issueRevision, type IssueDetail, type IssueTracker } from "../src/connections/issue-tracker.mts";
 import { createCodeWorkerPool, type CodeWorkerPool } from "../src/execution/code-worker-pool.mts";
 import { contentDigest, workerProtocolVersion, type CodeOffer, type CodeWork } from "../src/execution/code-worker-protocol.mts";
+import { IssueVerificationUncertain } from "../src/execution/issue-verification.mts";
 import { createWorkbenchServer } from "../src/workbench/demo-server.mts";
 import type { Claim } from "../src/workbench/issue-dispatch.mts";
 import { readRemoteFiles, remoteWorkerNetwork } from "../src/workbench/remote-worker-ingress.mts";
@@ -89,7 +90,7 @@ test("工作台启动拒绝其他共享地址及与本机地址不符的证书",
   }
 });
 
-test("AC-3 工作台只向本人设备派单，GitHub 改派后拒绝同一尝试的 HTTPS 受理回执", { timeout: 20_000 }, async t => {
+test("AC-3 工作台只向本人设备派单，GitHub 改派尚未同步时拒绝原 HTTPS 受理回执", { timeout: 20_000 }, async t => {
   const openssl = spawnSync("openssl", ["version"]);
   if ((openssl.error as NodeJS.ErrnoException | undefined)?.code === "ENOENT") {
     t.skip("生成一次性 HTTPS 测试证书需要 OpenSSL");
@@ -207,7 +208,13 @@ test("AC-3 工作台只向本人设备派单，GitHub 改派后拒绝同一尝�
   const poll = (repository = repo) => postWorker("wait", { version: workerProtocolVersion, instance, repo: repository, slots: 1, ready: true });
   const receipt = (details: object) => postWorker("receipt", { instance, receipt: details });
   const started: string[] = [];
-  const run = (task: CodeWork, signal = stop.signal) => workers.execute(task, signal, 5000, thread => started.push(thread), async () => {});
+  const run = (task: CodeWork, signal = stop.signal) => workers.execute(task, signal, 5000, thread => started.push(thread), async () => {
+    const current = await tracker.read(task.issue);
+    if (current.state !== "OPEN" || issueRevision(current) !== task.issueRevision || current.pulls.length
+      || current.assignees.length !== 1 || current.assignees[0]?.toLowerCase() !== "alice") {
+      throw new IssueVerificationUncertain("needs-reconciliation");
+    }
+  });
   for (const blocked of [{ ...work, issue: other.number, issueRevision: issueRevision(other) },
     { ...work, plan: { ...plan, flowId: randomUUID() } }, { ...work, repo: "another/repository" }]) {
     const cancel = new AbortController();
@@ -241,12 +248,11 @@ test("AC-3 工作台只向本人设备派单，GitHub 改派后拒绝同一尝�
   const next = nextPoll.body.offer;
   assert.ok(next);
   assert.notEqual(next.id, offer.id);
+  const cached = await fetch(`${origin}/api/github/issues`, { signal: AbortSignal.timeout(3000) });
+  assert.equal(cached.status, 200);
+  const snapshot = await cached.json() as { items: Array<{ number: number; assignees: string[] }> };
+  assert.deepEqual(snapshot.items.find(item => item.number === own.number)?.assignees, ["alice"]);
   issues.set(own.number, { ...own, assignees: ["bob"] });
-  const synced = await fetch(`${origin}/api/github/issues/refresh`, { method: "POST", headers: { Origin: origin,
-    "Content-Type": "application/json" }, body: "{}", signal: AbortSignal.timeout(3000) });
-  assert.equal(synced.status, 200);
-  const snapshot = await synced.json() as { items: Array<{ number: number; assignees: string[] }> };
-  assert.deepEqual(snapshot.items.find(item => item.number === own.number)?.assignees, ["bob"]);
   const held = { id: next.id, digest: next.digest, at: Date.now() };
   assert.equal((await receipt({ ...held, phase: "accepted" })).status, 403);
   assert.equal((await receipt({ ...held, phase: "started", thread: "unexpected" })).status, 409);
@@ -254,7 +260,7 @@ test("AC-3 工作台只向本人设备派单，GitHub 改派后拒绝同一尝�
   assert.equal(attempt?.state, "offered");
   assert.equal(attempt?.receipt, undefined);
   assert.deepEqual(started, ["owner-session"]);
-  const denied = recorded.filter(event => (event.details as { action?: string }).action === "acceptance-denied");
+  const denied = recorded.filter(event => (event.details as { action?: string }).action === "acceptance-assignment-denied");
   assert.equal(denied.length, 1);
   const [denial] = denied;
   assert.ok(denial);
@@ -264,7 +270,7 @@ test("AC-3 工作台只向本人设备派单，GitHub 改派后拒绝同一尝�
   assert.equal(denial.flowId, plan.flowId);
   const { at, ...details } = denial.details as { at: number; action: string; direction: string; device: string; repo: string; issue: number };
   assert.ok(at >= held.at);
-  assert.deepEqual(details, { action: "acceptance-denied", direction: "from-device", device: bundle.id, repo, issue: own.number });
+  assert.deepEqual(details, { action: "acceptance-assignment-denied", direction: "from-device", device: bundle.id, repo, issue: own.number });
   stop.abort();
   await pending;
 });
