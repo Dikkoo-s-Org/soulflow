@@ -10,13 +10,16 @@ import { preparePlannedIssues, type PlannedIssueBatch } from "./planned-issue-pu
 import { activePrePrAmendment } from "./pre-pr-amendment.mts";
 
 const authorize = "授权创建修复 Issue 并续修";
+const reuse = "授权复用修复 Issue 并续修";
+const separate = "作为独立问题另开 Issue 并续修";
 const decline = "拒绝本次续修";
+const declineOption = { label: decline, description: "保留当前复核记录与拦截状态。" };
 const question = {
   id: "authorization", title: "交付修复授权", allowCustom: false,
   prompt: "允许把下方内容发布到原 GitHub 仓库，并由 Codex 在已授权的文件范围内续修原 PR？",
   options: [
     { label: authorize, description: "创建或回读一张关联 Issue，验证后更新原 PR，并复核最新提交。" },
-    { label: decline, description: "保留当前复核记录与拦截状态。" },
+    declineOption,
   ],
 };
 
@@ -30,9 +33,18 @@ export function approvedRepairFiles(claim: Claim): string[] {
   return [...new Set([...(claim.delivery?.files ?? []), ...(applied ? amendment.testFiles : []), ...(claim.reviewTestFiles ?? [])])];
 }
 
-export function readRepairDecision(input: unknown): "approved" | "declined" | undefined {
-  const answer = readDecisionAnswers([question], input)?.authorization;
-  return answer === authorize ? "approved" : answer === decline ? "declined" : undefined;
+function repairQuestion(existing?: number) {
+  if (!existing) return question;
+  return { ...question, options: [
+    { label: reuse, description: `将本轮授权和问题追加到 Issue #${existing}，验证后更新原 PR。` },
+    { label: separate, description: "为能单独验收的问题新建具体标题的 Issue，续修范围仍按本轮授权。" },
+    declineOption,
+  ] };
+}
+
+export function readRepairDecision(input: unknown, existing?: number): "approved" | "separate" | "declined" | undefined {
+  const answer = readDecisionAnswers([repairQuestion(existing)], input)?.authorization;
+  return answer === authorize || answer === reuse ? "approved" : answer === separate ? "separate" : answer === decline ? "declined" : undefined;
 }
 
 export function repairFromReceipt(repo: string, claim: Claim, receipt: DeliveryReviewReceipt): ReviewRepair | RepairUnavailable | undefined {
@@ -94,9 +106,9 @@ export function repairFromApproval(repo: string, claim: Claim, fix: ApprovedRevi
   return { id, fix, batch };
 }
 
-export function repairDecisionCard(repair: ReviewRepair, at: number): DecisionCard {
+export function repairDecisionCard(repair: ReviewRepair, at: number, existing?: number): DecisionCard {
   return { id: repair.id, kind: "github-authorization", flowId: repair.batch.flowId, title: "授权交付修复",
     session: `PR #${repair.fix.pull} · ${repair.fix.head.slice(0, 8)}`, status: "pending",
-    prompt: repair.batch.drafts[0]?.body ?? "", questions: [question],
+    prompt: repair.batch.drafts[0]?.body ?? "", questions: [repairQuestion(existing)],
     timeline: [{ label: "交付复核发现阻塞", at: new Date(at).toISOString() }] };
 }

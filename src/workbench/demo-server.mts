@@ -653,6 +653,16 @@ export function createWorkbenchServer(receiptDelay?: number, live?: LiveOptions,
           error: status === 503 ? "暂时无法保存工单。" : "工单尚未就绪，或确认的计划已失效。",
         });
       }
+      const repairAcceptance = /^\/api\/github\/issues\/([1-9]\d*)\/accept-repairs$/.exec(path)?.[1];
+      if (repairAcceptance && github && member) {
+        if (!allowed("reviewer", "github.repair.accept", repairAcceptance)) return;
+        const body = await readJson(request);
+        if ("status" in body) return send(body.status, { error: body.error });
+        const result = await github.acceptRepairs(Number(repairAcceptance), githubActor, body.value);
+        return result === 200 ? send(200, state()) : send(result, {
+          error: result === 503 ? "暂时无法核对或保存交付验收。" : "PR、复核或已合并提交发生变化，请刷新后核对。",
+        });
+      }
       const delivery = /^\/api\/acceptance\/([a-f0-9-]+)\/(submit|return|accept)$/.exec(path);
       if (delivery && member && acceptance && dispatch) {
         const action = delivery[2] as AcceptanceAction;
