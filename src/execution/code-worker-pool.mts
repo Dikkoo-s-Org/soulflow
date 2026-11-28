@@ -20,7 +20,7 @@ export type WorkerAttempt = {
 type Device = { id: string; name: string; instance: string; repo: string; slots: number; ready: boolean; local?: boolean; editFileBytes?: number };
 type Ready = { device: Device; send: (offer?: CodeOffer) => void };
 type Running = { offer: CodeOffer; settled: (receipt: CodeReceipt) => void; started: (thread: string) => void; startedReceipt?: string; interrupt: () => void;
-  revalidateAcceptance: () => Promise<void>;
+  revalidate: () => Promise<void>;
   verifyCandidate?: (receipt: Extract<CodeReceipt, { phase: "failed" }>) => boolean };
 const unfinished = (state: State) => state === "offered" || state === "accepted" || state === "started";
 const supportsFiles = (device: Device, work: CodeWork) =>
@@ -125,8 +125,15 @@ export function createCodeWorkerPool(store: Checkpoint<WorkerAttempt>, allowed: 
       const offered = [...attempts.values()].find(row => row.device === device.id && row.instance === device.instance
         && row.repo === device.repo && row.state === "offered");
       const replay = offered && running.get(offered.id);
-      if (replay && device.ready && supportsFiles(device, replay.offer.work) && permitsWork(device.id, replay.offer.work)) {
-        return { status: 200, offer: replay.offer } as const;
+      if (offered && replay && device.ready && supportsFiles(device, replay.offer.work) && permitsWork(device.id, replay.offer.work)) {
+        // 重发会返回完整工单，先回读 GitHub 归属。复核失败时沿用普通长轮询。
+        const verified = await replay.revalidate().then(() => true, () => false);
+        if (!allowed.has(device.id) || closed || signal.aborted) return { status: 403 } as const;
+        if (waiters.has(device.id)) return { status: 409 } as const;
+        if (running.get(offered.id) !== replay || attempts.get(offered.id)?.state !== "offered") {
+          return { status: 200, offer: null } as const;
+        }
+        if (verified && permitsWork(device.id, replay.offer.work)) return { status: 200, offer: replay.offer } as const;
       }
       const offer = await new Promise<CodeOffer | undefined>(resolve => {
         const settle = (offer?: CodeOffer) => {
@@ -255,7 +262,7 @@ export function createCodeWorkerPool(store: Checkpoint<WorkerAttempt>, allowed: 
             settle();
           };
           running.set(id, { offer, settled: settle, started, interrupt: interrupted,
-            revalidateAcceptance: () => revalidate(executionDeadline),
+            revalidate: () => revalidate(executionDeadline),
             ...(verifyCandidate ? { verifyCandidate } : {}) });
           executionDeadline.addEventListener("abort", interrupted, { once: true });
           target.send(offer);
@@ -273,7 +280,7 @@ export function createCodeWorkerPool(store: Checkpoint<WorkerAttempt>, allowed: 
       if (attempt.state !== "offered" && attempt.state !== "accepted") return 409;
       try {
         // 发出工单后的 GitHub 改派可能尚未被工作台轮询看到，受理时重新核对源头。
-        await active.revalidateAcceptance();
+        await active.revalidate();
         return 200;
       } catch (error) {
         if (!(error instanceof IssueVerificationUncertain)) return 503;

@@ -252,7 +252,11 @@ test("AC-3 工作台只向本人设备派单，GitHub 改派尚未同步时拒�
   assert.equal(cached.status, 200);
   const snapshot = await cached.json() as { items: Array<{ number: number; assignees: string[] }> };
   assert.deepEqual(snapshot.items.find(item => item.number === own.number)?.assignees, ["alice"]);
-  issues.set(own.number, { ...own, assignees: ["bob"] });
+  await t.test("AC-3 GitHub 改派后即使缓存仍是原负责人，原设备再次轮询也收不到工单内容", async () => {
+    assert.deepEqual(await poll(), nextPoll);
+    issues.set(own.number, { ...own, assignees: ["bob"] });
+    assert.deepEqual(await poll(), { status: 200, body: { offer: null } });
+  });
   const held = { id: next.id, digest: next.digest, at: Date.now() };
   assert.equal((await receipt({ ...held, phase: "accepted" })).status, 403);
   assert.equal((await receipt({ ...held, phase: "started", thread: "unexpected" })).status, 409);
