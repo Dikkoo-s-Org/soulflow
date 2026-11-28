@@ -51,6 +51,7 @@ export type IssueDeliveryOptions = { specs: ReadonlyMap<number, DeliverySpec>; p
   recoverCheckedHeads?: Readonly<Record<string, string>>;
   legacyReviewTestFailure?: (subject: string, head: string, repairId: string) => boolean;
   integrationStoppedBeforeSession?: (subject: string, head: string, repairId: string, revision: string) => boolean;
+  integrationCheckoutFailureSource?: (subject: string, head: string, repairId: string, revision: string) => DeliveryFailure | undefined;
   reviewSourceHandoff?: (claim: Claim, proof: SourceHandoff, sources: Record<string, string>, signal: AbortSignal) => Promise<TicketSourceFinding> };
 
 function publisher(tracker: IssueTracker) {
@@ -371,16 +372,20 @@ export function createIssueDispatch(tracker: IssueTracker, store: Checkpoint<Cla
     const integration = delivery.reviewIntegrationRetry;
     if (integration) {
       const claim = claims.get(integration.issue);
-      const bound = claim && continuationBinding(claim, currentRepair(claim));
       const previous = claim?.repairContinuation?.integrationRevision;
+      const checkoutFailure = claim?.failure?.stage === "checkout" && claim.failure.reason === "unavailable" && previous
+        && previous !== integration.revision && claim.reviewFix?.repairId === integration.repairId
+        ? delivery.integrationCheckoutFailureSource?.(subject(claim.number), claim.reviewFix.from, integration.repairId, previous) : undefined;
+      const candidateClaim = claim && (checkoutFailure ? { ...claim, failure: checkoutFailure } : claim);
+      const bound = candidateClaim && continuationBinding(candidateClaim, currentRepair(candidateClaim));
       if (claim && bound?.repair.id === integration.repairId
         && claim.repairContinuation?.repairId === integration.repairId && claim.repairContinuation.stopped
-        && (!previous || (previous !== integration.revision && !claim.repairContinuation.integrationPreflightRetried
+        && (checkoutFailure || !previous || (previous !== integration.revision && !claim.repairContinuation.integrationPreflightRetried
           && delivery.integrationStoppedBeforeSession?.(subject(claim.number), claim.repairContinuation.head, integration.repairId, previous)))) {
-        const files = claim.failure?.candidateSnapshot?.files.map(file => file.path);
+        const files = candidateClaim?.failure?.candidateSnapshot?.files.map(file => file.path);
         if (files?.length && files.every(path => path.startsWith("tests/") && bound.repair.fix.files.includes(path))) {
           startReviewFix({ ...bound.repair.fix, files }, false, undefined, undefined,
-            { ...integration, repair: bound.repair, linkedIssue: bound.issue });
+            { ...integration, repair: bound.repair, linkedIssue: bound.issue, ...(checkoutFailure ? { checkoutFailure } : {}) });
         }
       }
     }
@@ -399,7 +404,7 @@ export function createIssueDispatch(tracker: IssueTracker, store: Checkpoint<Cla
   }
   function startReviewFix(fix: ApprovedReviewFix, retry: boolean, authorized?: ReturnType<typeof authorizedRepair>,
     automatic?: PreparedRepairContinuation, integration?: ReviewIntegrationRetry & {
-      repair: NonNullable<ReturnType<typeof continuationBinding>>["repair"]; linkedIssue: number }) {
+      repair: NonNullable<ReturnType<typeof continuationBinding>>["repair"]; linkedIssue: number; checkoutFailure?: DeliveryFailure }) {
     if (!delivery) return;
     const c = claims.get(fix.issue);
     if (c && !automatic && !integration && continuations.owns(c)) return;
@@ -440,6 +445,7 @@ export function createIssueDispatch(tracker: IssueTracker, store: Checkpoint<Cla
     if (supplemental && !recorded) save({ ...c, reviewRepairs: [...(c.reviewRepairs ?? []),
       { id: supplemental.id, head: fix.head, decision: "approved", at: Date.now() }] }, "review-repair-maintainer-approved");
     const markStarted = () => save({ ...(claims.get(c.number) ?? c), reviewFix: state,
+      ...(integration?.checkoutFailure ? { failure: integration.checkoutFailure } : {}),
       ...(integration && c.repairContinuation ? { repairContinuation: { ...c.repairContinuation,
         integrationRevision: integration.revision,
         ...(c.repairContinuation.integrationRevision ? { integrationPreflightRetried: true as const } : {}) } } : {}),
@@ -486,7 +492,9 @@ export function createIssueDispatch(tracker: IssueTracker, store: Checkpoint<Cla
           markStarted();
         }
         if (integration) {
-          if (!isDeepStrictEqual(continuationBinding(current(), currentRepair(current())), { repair: integration.repair, issue: integration.linkedIssue })
+          const latest = current();
+          const candidate = integration.checkoutFailure ? { ...latest, failure: integration.checkoutFailure } : latest;
+          if (!isDeepStrictEqual(continuationBinding(candidate, currentRepair(latest)), { repair: integration.repair, issue: integration.linkedIssue })
             || failureFingerprint(current()) !== failureFingerprint(c)
             || !isDeepStrictEqual(current().repairContinuation, c.repairContinuation)) throw Error("集成续修的原授权或失败回执已变化。");
           abort.signal.throwIfAborted();

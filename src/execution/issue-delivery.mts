@@ -4,6 +4,7 @@ import { mkdir, mkdtemp, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+import { setTimeout as sleep } from "node:timers/promises";
 import { scrubAuditText } from "../audit/activity-store.mts";
 import type { IssuePublisher } from "../connections/issue-tracker.mts";
 import { startCodexReadOnlyTask } from "./codex-command-attempt.mts";
@@ -211,9 +212,15 @@ export function createIssueDeveloper(monitor: DispatchMonitor, options: {
     let stage: DeliveryFailure["stage"] = "checkout";
     try {
       await mkdir(root, { recursive: true, mode: 0o700 });
-      const target = await mkdtemp(join(root, `issue-${number}-`));
-      const workspace = join(target, "source");
-      const { base, author, email } = await publisher.checkout(workspace, signal);
+      let target = await mkdtemp(join(root, `issue-${number}-`));
+      let workspace = join(target, "source");
+      const { base, author, email } = await publisher.checkout(workspace, signal).catch(async error => {
+        if (!reviewTarget?.integrationRevision) throw error;
+        await sleep(1500, undefined, { signal });
+        target = await mkdtemp(join(root, `issue-${number}-`));
+        workspace = join(target, "source");
+        return publisher.checkout(workspace, signal);
+      });
       const git = async (args: string[]) => (await exec("git", ["-C", workspace, "-c", "core.hooksPath=/dev/null", ...args],
         { timeout: timeoutMs, signal, env: { ...process.env, GIT_NO_REPLACE_OBJECTS: "1" } })).stdout.trim();
       let handoff: SourceHandoff | undefined;

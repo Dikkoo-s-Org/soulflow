@@ -1,6 +1,7 @@
 import { closeSync, constants, fchmodSync, fstatSync, mkdirSync, openSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import type { DeliveryFailure } from "../execution/issue-delivery.mts";
 
 const views = ["home", "conversation", "decisions", "audit", "archive", "dispatch-monitor", "github-issues"] as const;
 const controls = [
@@ -216,6 +217,13 @@ export function openActivityStore(path = ":memory:", now = Date.now, thresholds 
     insertBusiness.run(now(), event.kind, event.flowId ?? null, event.attemptId ?? null, event.subject ?? null, details);
   }
 
+  function integrationStartBeforeSession(subject: string, head: string, repairId: string, revision: string) {
+    const [last, previous] = integrationRepairEvents.all(subject, head, repairId, revision).map(row =>
+      JSON.parse(String(row.details)) as { action: string; session?: string; failure?: DeliveryFailure;
+        reviewFix?: { testCheckFailed?: boolean } });
+    return last?.action === "review-fix-failed" && last.reviewFix?.testCheckFailed === false
+      && previous?.action === "review-fix-started" && last.session === previous.session ? { last, previous } : undefined;
+  }
   return {
     checkpoint<T extends object>(area: string): Checkpoint<T> {
       return {
@@ -264,10 +272,14 @@ export function openActivityStore(path = ":memory:", now = Date.now, thresholds 
       return last?.action === "review-fix-failed" && prior?.action === "review-fix-started" && failedChecks(last) && !failedChecks(prior);
     },
     integrationStoppedBeforeSession(subject: string, head: string, repairId: string, revision: string) {
-      const [last, previous] = integrationRepairEvents.all(subject, head, repairId, revision).map(row =>
-        JSON.parse(String(row.details)) as { action: string; session?: string; reviewFix?: { testCheckFailed?: boolean } });
-      return last?.action === "review-fix-failed" && last.reviewFix?.testCheckFailed === false
-        && previous?.action === "review-fix-started" && last.session === previous.session;
+      return integrationStartBeforeSession(subject, head, repairId, revision) !== undefined;
+    },
+    integrationCheckoutFailureSource(subject: string, head: string, repairId: string, revision: string) {
+      const interrupted = integrationStartBeforeSession(subject, head, repairId, revision);
+      return interrupted?.last.failure?.stage === "checkout" && interrupted.last.failure.reason === "unavailable"
+        && interrupted.previous.failure?.stage === "tests" && interrupted.previous.failure.reason === "check-failed"
+        && interrupted.previous.failure.candidateSnapshot
+        ? interrupted.previous.failure : undefined;
     },
     record(event: BusinessEvent) {
       if (closed) return false;
