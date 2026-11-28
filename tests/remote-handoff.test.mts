@@ -362,6 +362,36 @@ test("AC-3 配对码过期失效，跨成员确认不消费原码，并发确认
   assert.ok(!audit.includes(pending.code) && !audit.includes(key));
 });
 
+test("AC-3 首次设备写入失败后，同一所有者可用原配对码重试且只绑定一次", () => {
+  const events: BusinessEvent[] = [];
+  const devices = checkpoint<RemoteDevice>(events);
+  let writes = 0;
+  const hub = createRemoteHandoff({
+    ...devices,
+    save(id, row, event) {
+      if (++writes === 1) return false;
+      return devices.save(id, row, event);
+    },
+  }, checkpoint<RemoteJob>(events), 1000, () => 1000);
+  const owner = "alice";
+  const pending = hub.startPairing("新人 Mac", owner);
+  assert.ok(pending.status === 201);
+  const { code } = pending;
+
+  assert.equal(hub.confirmPairing(code, owner).status, 503);
+  assert.equal(writes, 1);
+  assert.deepEqual(devices.load(), []);
+
+  const confirmed = hub.confirmPairing(code, owner);
+  assert.ok(confirmed.status === 201);
+  const saved = devices.load();
+  assert.deepEqual(saved.map(({ id, owner }) => ({ id, owner })), [{ id: confirmed.bundle.id, owner }]);
+
+  assert.equal(hub.confirmPairing(code, owner).status, 409);
+  assert.equal(writes, 2);
+  assert.deepEqual(devices.load(), saved);
+});
+
 test("AC-3 个人设备列表拒绝访问或成员不符后，迟到的确认回执无法生成凭据下载链接", async t => {
   for (const [label, invalidResponse] of [
     ["列表返回 403", () => Response.json({}, { status: 403 })],
