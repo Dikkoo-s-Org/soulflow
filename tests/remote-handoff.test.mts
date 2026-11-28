@@ -396,7 +396,8 @@ test("AC-3 个人设备页在身份失效时清理配对和下载凭据", async 
   for (const [label, invalidResponse] of [
     ["列表返回 403 后，迟到的确认回执无法生成下载链接", () => Response.json({}, { status: 403 })],
     ["列表返回其他成员后，迟到的确认回执无法生成下载链接", () => Response.json({ identity: "Bob", devices: [] })],
-    ["操作返回 401 时立即撤销已有下载链接，即使列表请求仍在等待", undefined],
+    ["操作返回 401 时立即撤销已有下载链接，即使列表请求仍在等待", 401],
+    ["AC-3 确认连接返回 403 时立即撤销已有下载链接并隐藏确认按钮，即使列表请求仍在等待", 403],
   ] as const) {
     await t.test(label, async t => {
       class DeviceElement extends EventTarget {
@@ -482,7 +483,7 @@ test("AC-3 个人设备页在身份失效时清理配对和下载凭据", async 
       };
       await pair("新人 Mac");
 
-      if (!invalidResponse) {
+      if (typeof invalidResponse === "number") {
         let finishList!: (response: Response) => void;
         const pendingList = new Promise<Response>(resolve => { finishList = resolve; });
         listResponse = () => pendingList;
@@ -496,7 +497,9 @@ test("AC-3 个人设备页在身份失效时清理配对和下载凭据", async 
         assert.equal(pendingListSignal.aborted, false);
 
         await pair("备用 Mac");
-        confirmResponse = () => new Response(null, { status: 401 });
+        confirmResponse = () => invalidResponse === 403
+          ? Response.json({ error: "请以工作台成员身份登录。" }, { status: 403 })
+          : new Response(null, { status: 401 });
         confirm.dispatchEvent(new Event("click"));
         await flush();
         assert.equal(identity.textContent, "Alice");

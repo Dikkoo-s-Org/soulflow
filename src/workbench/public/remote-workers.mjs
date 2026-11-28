@@ -162,7 +162,7 @@ function createPersonalDevices(node) {
     try {
       const response = await fetch(`${path}/${route}`, { method: "POST", headers: { "Content-Type": "application/json" },
         body: JSON.stringify(body), signal: AbortSignal.any([request.signal, AbortSignal.timeout(10_000)]) });
-      if (response.status === 401) {
+      if (response.status === 401 || response.status === 403) {
         if (isCurrent(epoch) && action === current) {
           clearDeviceAccess();
           feedback.textContent = "成员登录已失效，请重新登录。";
