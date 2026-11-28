@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { once } from "node:events";
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { request as httpsRequest } from "node:https";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -9,6 +11,12 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { defaultAuditThresholds, openActivityStore, type BusinessEvent, type Checkpoint } from "../src/audit/activity-store.mts";
 import { createRemoteHandoff, type RemoteDevice, type RemoteJob } from "../src/execution/remote-handoff.mts";
+import { issueRevision, type IssueDetail, type IssueTracker } from "../src/connections/issue-tracker.mts";
+import { createCodeWorkerPool, type CodeWorkerPool } from "../src/execution/code-worker-pool.mts";
+import { contentDigest, workerProtocolVersion, type CodeOffer, type CodeWork } from "../src/execution/code-worker-protocol.mts";
+import { IssueVerificationUncertain } from "../src/execution/issue-verification.mts";
+import { createWorkbenchServer } from "../src/workbench/demo-server.mts";
+import type { Claim } from "../src/workbench/issue-dispatch.mts";
 import { readRemoteFiles, remoteWorkerNetwork } from "../src/workbench/remote-worker-ingress.mts";
 
 function checkpoint<T extends object>(events: BusinessEvent[]): Checkpoint<T> {
@@ -82,6 +90,195 @@ test("工作台启动拒绝其他共享地址及与本机地址不符的证书",
   }
 });
 
+test("AC-3 工作台只向本人设备派单，GitHub 改派尚未同步时拒绝原 HTTPS 受理回执", { timeout: 20_000 }, async t => {
+  const openssl = spawnSync("openssl", ["version"]);
+  if ((openssl.error as NodeJS.ErrnoException | undefined)?.code === "ENOENT") {
+    t.skip("生成一次性 HTTPS 测试证书需要 OpenSSL");
+    return;
+  }
+  assert.ifError(openssl.error);
+  assert.equal(openssl.status, 0);
+  const workspace = await mkdtemp(join(tmpdir(), "souflow-worker-authorization-"));
+  const stop = new AbortController();
+  let server: ReturnType<typeof createWorkbenchServer> | undefined;
+  t.after(async () => {
+    stop.abort();
+    try {
+      if (server?.listening) {
+        const closed = once(server, "workbenchClosed");
+        server.close();
+        await closed;
+      }
+    } finally { await rm(workspace, { recursive: true, force: true }); }
+  });
+  execFileSync("openssl", ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", "key.pem", "-out", "cert.pem",
+    "-days", "1", "-subj", "/CN=souflow-test", "-addext", "subjectAltName=IP:127.0.0.1"],
+  { cwd: workspace, stdio: "ignore", timeout: 5000 });
+  const [cert, tlsKey] = await Promise.all([readFile(join(workspace, "cert.pem"), "utf8"), readFile(join(workspace, "key.pem"), "utf8")]);
+  const path = join(workspace, "audit.sqlite");
+  const repo = "owner/repository";
+  const digest = contentDigest("authorization fixture");
+  const plan = { flowId: randomUUID(), version: 1, flowDigest: digest, batchDigest: digest };
+  const issue = (number: number, owner: string): IssueDetail => ({ number, title: `Issue ${number}`, body: "Review fixture",
+    url: `https://github.com/${repo}/issues/${number}`, state: "OPEN", assignees: [owner], pulls: [] });
+  const own = issue(10, "alice");
+  const other = issue(11, "bob");
+  const issues = new Map([[own.number, own], [other.number, other]]);
+  const tracker: IssueTracker = { repo, async account() { return "alice"; }, async candidates() { return []; },
+    async assign() { assert.fail("本用例使用已有认领"); },
+    async read(number) { const current = issues.get(number); assert.ok(current); return current; },
+  };
+  const work: CodeWork = { repo, issue: own.number, issueRevision: issueRevision(own), revision, upstream: [], plan,
+    files: [{ path: "src/worker.mts", sha256: digest }], instructions: "执行已批准的测试工单。", context: '{"editableFiles":[]}' };
+  const database = openActivityStore(path);
+  const bundle = (() => {
+    try {
+      const handoff = createRemoteHandoff(database.checkpoint<RemoteDevice>("remote-devices"),
+        database.checkpoint<RemoteJob>("remote-jobs"), 8000);
+      const pending = handoff.startPairing("Alice Mac", "alice");
+      assert.ok(pending.status === 201);
+      const enrolled = handoff.confirmPairing(pending.code, "alice");
+      assert.ok(enrolled.status === 201);
+      const claims = database.checkpoint<Claim>(`github-issues:${repo}`);
+      // 两条记录使用同一流程 ID，以便检查授权确实按 Issue 查找所有者。
+      for (const [source, owner] of [[own, "alice"], [other, "bob"]] as const) {
+        assert.ok(claims.save(String(source.number), { ...source, syncedAt: Date.now(), requestId: randomUUID(),
+          claimedBy: owner, account: owner, phase: "waiting", approval: { flowId: plan.flowId, planId: randomUUID(),
+            version: plan.version, issueRevision: issueRevision(source) } }));
+      }
+      return enrolled.bundle;
+    } finally { database.close(); }
+  })();
+
+  const pools: CodeWorkerPool[] = [];
+  const recorded: BusinessEvent[] = [];
+  server = createWorkbenchServer(undefined, [workspace], path, {
+    remoteLan: { host: "127.0.0.1", port: 0, offlineMs: 8000, cert, key: tlsKey }, codeDevices: new Set([bundle.id]),
+    issueTracker: tracker, issueDelivery: { conversation: true, specs: new Map(), pollMs: 60_000, image: "node:22", timeoutMs: 5000 },
+    // 直接提交工单给执行池，同时使用工作台的生产授权、HTTPS 入口和持久化审计。
+    createWorkers(store, allowed, config, now, record, authorize) {
+      assert.ok(config && record && authorize);
+      const pool = createCodeWorkerPool(store, allowed, { ...config, waitMs: 250 }, now, event => {
+        record(event);
+        recorded.push(event);
+      }, authorize);
+      pools.push(pool);
+      return pool;
+    },
+  });
+  const [workers] = pools;
+  assert.ok(workers);
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const address = server.address();
+  assert.ok(address && typeof address !== "string");
+  const origin = `http://127.0.0.1:${address.port}`;
+  async function status() {
+    const response = await fetch(`${origin}/api/dispatch-status`, { signal: AbortSignal.timeout(3000) });
+    assert.equal(response.status, 200);
+    return await response.json() as { remote: { endpoint?: string }; codeWorkers: ReturnType<CodeWorkerPool["snapshot"]> };
+  }
+  let endpoint = (await status()).remote.endpoint;
+  for (let index = 0; !endpoint && index < 20; ++index) {
+    await new Promise(resolve => setTimeout(resolve, 25));
+    endpoint = (await status()).remote.endpoint;
+  }
+  assert.ok(endpoint);
+  const instance = randomUUID();
+  const workerBase = new URL(`/v1/code-workers/${bundle.id}/`, endpoint);
+  function postWorker(route: "wait" | "receipt", value: object) {
+    return new Promise<{ status: number | undefined; body: { offer?: CodeOffer | null } }>((resolve, reject) => {
+      const body = JSON.stringify(value);
+      const request = httpsRequest(new URL(route, workerBase), { method: "POST", ca: cert, signal: AbortSignal.timeout(3000),
+        headers: { authorization: ["Bearer", bundle.key].join(" "), "Content-Type": "application/json", "Content-Length": Buffer.byteLength(body) },
+      }, response => {
+        response.setEncoding("utf8");
+        let text = "";
+        response.on("data", chunk => { text += chunk; });
+        response.on("error", reject);
+        response.on("end", () => {
+          try { resolve({ status: response.statusCode, body: JSON.parse(text) }); }
+          catch (error) { reject(error); }
+        });
+      });
+      request.on("error", reject);
+      request.end(body);
+    });
+  }
+  const poll = (repository = repo) => postWorker("wait", { version: workerProtocolVersion, instance, repo: repository, slots: 1, ready: true });
+  const receipt = (details: object) => postWorker("receipt", { instance, receipt: details });
+  const started: string[] = [];
+  const run = (task: CodeWork, signal = stop.signal) => workers.execute(task, signal, 5000, thread => started.push(thread), async () => {
+    const current = await tracker.read(task.issue);
+    if (current.state !== "OPEN" || issueRevision(current) !== task.issueRevision || current.pulls.length
+      || current.assignees.length !== 1 || current.assignees[0]?.toLowerCase() !== "alice") {
+      throw new IssueVerificationUncertain("needs-reconciliation");
+    }
+  });
+  for (const blocked of [{ ...work, issue: other.number, issueRevision: issueRevision(other) },
+    { ...work, plan: { ...plan, flowId: randomUUID() } }, { ...work, repo: "another/repository" }]) {
+    const cancel = new AbortController();
+    const pending = assert.rejects(run(blocked, cancel.signal), { reason: "interrupted" });
+    try {
+      assert.deepEqual(await poll(blocked.repo), { status: 200, body: { offer: null } });
+    } finally { cancel.abort(); }
+    await pending;
+  }
+  assert.deepEqual((await status()).codeWorkers.attempts, []);
+
+  const first = run(work);
+  void first.catch(() => undefined);
+  const firstPoll = await poll();
+  assert.equal(firstPoll.status, 200);
+  const offer = firstPoll.body.offer;
+  assert.ok(offer);
+  assert.equal(offer.work.issue, own.number);
+  const accepted = { id: offer.id, digest: offer.digest, at: Date.now() };
+  assert.equal((await receipt({ ...accepted, phase: "accepted" })).status, 200);
+  const firstAttempt = (await status()).codeWorkers.attempts.find(row => row.id === offer.id);
+  assert.equal(firstAttempt?.state, "accepted");
+  assert.equal(firstAttempt?.device, bundle.id);
+  assert.equal((await receipt({ ...accepted, phase: "started", thread: "owner-session" })).status, 200);
+  assert.equal((await receipt({ ...accepted, phase: "tested", output: "ok", patch: digest })).status, 200);
+  assert.equal((await first).phase, "tested");
+
+  const pending = assert.rejects(run(work), { reason: "needs-reconciliation" });
+  const nextPoll = await poll();
+  assert.equal(nextPoll.status, 200);
+  const next = nextPoll.body.offer;
+  assert.ok(next);
+  assert.notEqual(next.id, offer.id);
+  const cached = await fetch(`${origin}/api/github/issues`, { signal: AbortSignal.timeout(3000) });
+  assert.equal(cached.status, 200);
+  const snapshot = await cached.json() as { items: Array<{ number: number; assignees: string[] }> };
+  assert.deepEqual(snapshot.items.find(item => item.number === own.number)?.assignees, ["alice"]);
+  await t.test("AC-3 GitHub 改派后即使缓存仍是原负责人，原设备再次轮询也收不到工单内容", async () => {
+    assert.deepEqual(await poll(), nextPoll);
+    issues.set(own.number, { ...own, assignees: ["bob"] });
+    assert.deepEqual(await poll(), { status: 200, body: { offer: null } });
+  });
+  const held = { id: next.id, digest: next.digest, at: Date.now() };
+  assert.equal((await receipt({ ...held, phase: "accepted" })).status, 403);
+  assert.equal((await receipt({ ...held, phase: "started", thread: "unexpected" })).status, 409);
+  const attempt = (await status()).codeWorkers.attempts.find(row => row.id === held.id);
+  assert.equal(attempt?.state, "offered");
+  assert.equal(attempt?.receipt, undefined);
+  assert.deepEqual(started, ["owner-session"]);
+  const denied = recorded.filter(event => (event.details as { action?: string }).action === "acceptance-assignment-denied");
+  assert.equal(denied.length, 1);
+  const [denial] = denied;
+  assert.ok(denial);
+  assert.equal(denial.kind, "remote.code");
+  assert.equal(denial.subject, held.id);
+  assert.equal(denial.attemptId, held.id);
+  assert.equal(denial.flowId, plan.flowId);
+  const { at, ...details } = denial.details as { at: number; action: string; direction: string; device: string; repo: string; issue: number };
+  assert.ok(at >= held.at);
+  assert.deepEqual(details, { action: "acceptance-assignment-denied", direction: "from-device", device: bundle.id, repo, issue: own.number });
+  stop.abort();
+  await pending;
+});
+
 test("只允许绑定设备领取，重启及断线后继续同一工单，重复回执只写一次", () => {
   const events: BusinessEvent[] = [];
   const devices = checkpoint<RemoteDevice>(events);
@@ -126,6 +323,222 @@ test("只允许绑定设备领取，重启及断线后继续同一工单，重�
   assert.ok(!JSON.stringify(events).includes(key) && !JSON.stringify(hub.snapshot()).includes(key));
   assert.deepEqual(events.filter(event => event.kind === "remote.job").map(event => (event.details as {action: string}).action),
     ["queued", "claimed", "progress", "finished"]);
+});
+
+test("AC-3 配对码过期失效，跨成员确认不消费原码，并发确认只绑定一次", async () => {
+  const events: BusinessEvent[] = [];
+  const devices = checkpoint<RemoteDevice>(events);
+  let now = 1000;
+  const hub = createRemoteHandoff(devices, checkpoint<RemoteJob>(events), 1000, () => now,
+    event => { events.push(event); return true; });
+  const expired = hub.startPairing("过期 Mac", "alice");
+  assert.ok(expired.status === 201);
+  now = expired.expiresAt;
+  assert.equal(hub.confirmPairing(expired.code, "alice").status, 409);
+  assert.equal(devices.load().length, 0);
+
+  const pending = hub.startPairing("新人 Mac", "alice");
+  const other = hub.startPairing("另一台 Mac", "bob");
+  assert.ok(pending.status === 201 && other.status === 201);
+  assert.equal(hub.confirmPairing(pending.code, "bob").status, 409);
+  assert.equal(devices.load().length, 0);
+  const results = await Promise.all([pending.code, pending.code].map(async code => {
+    await Promise.resolve();
+    return hub.confirmPairing(code, "alice");
+  }));
+  assert.deepEqual(results.map(result => result.status), [201, 409]);
+  const [bound] = results;
+  assert.ok(bound?.status === 201);
+  const { id, key } = bound.bundle;
+  assert.equal(hub.confirmPairing(pending.code, "alice").status, 409);
+  assert.equal(hub.confirmPairing(other.code, "bob").status, 201);
+  assert.deepEqual(devices.load().map(device => device.owner), ["alice", "bob"]);
+  assert.equal(hub.ownsDevice(id, "alice"), true);
+  assert.equal(hub.ownsDevice(id, "bob"), false);
+  assert.equal(hub.revoke(id, "bob"), 404);
+  assert.equal(hub.canAuthenticateCodeDevice(id, `Bearer ${key}`), true);
+  assert.equal(hub.revoke(id, "alice"), 200);
+  assert.equal(hub.ownsDevice(id, "alice"), false);
+  assert.equal(hub.canAuthenticateCodeDevice(id, `Bearer ${key}`), false);
+  assert.deepEqual(events.filter(event => event.subject === id).map(event => (event.details as { action: string }).action),
+    ["pairing-started", "paired", "revoked"]);
+  const audit = JSON.stringify(events);
+  assert.ok(!audit.includes(pending.code) && !audit.includes(key));
+});
+
+test("AC-3 首次设备写入失败后，同一所有者可用原配对码重试且只绑定一次", () => {
+  const events: BusinessEvent[] = [];
+  const devices = checkpoint<RemoteDevice>(events);
+  let writes = 0;
+  const hub = createRemoteHandoff({
+    ...devices,
+    save(id, row, event) {
+      if (++writes === 1) return false;
+      return devices.save(id, row, event);
+    },
+  }, checkpoint<RemoteJob>(events), 1000, () => 1000);
+  const owner = "alice";
+  const pending = hub.startPairing("新人 Mac", owner);
+  assert.ok(pending.status === 201);
+  const { code } = pending;
+
+  assert.equal(hub.confirmPairing(code, owner).status, 503);
+  assert.equal(writes, 1);
+  assert.deepEqual(devices.load(), []);
+
+  const confirmed = hub.confirmPairing(code, owner);
+  assert.ok(confirmed.status === 201);
+  const saved = devices.load();
+  assert.deepEqual(saved.map(({ id, owner }) => ({ id, owner })), [{ id: confirmed.bundle.id, owner }]);
+
+  assert.equal(hub.confirmPairing(code, owner).status, 409);
+  assert.equal(writes, 2);
+  assert.deepEqual(devices.load(), saved);
+});
+
+test("AC-3 个人设备页在身份失效时清理配对和下载凭据", async t => {
+  for (const [label, invalidResponse] of [
+    ["列表返回 403 后，迟到的确认回执无法生成下载链接", () => Response.json({}, { status: 403 })],
+    ["列表返回其他成员后，迟到的确认回执无法生成下载链接", () => Response.json({ identity: "Bob", devices: [] })],
+    ["操作返回 401 时立即撤销已有下载链接，即使列表请求仍在等待", 401],
+    ["AC-3 确认连接返回 403 时立即撤销已有下载链接并隐藏确认按钮，即使列表请求仍在等待", 403],
+  ] as const) {
+    await t.test(label, async t => {
+      class DeviceElement extends EventTarget {
+        children: Array<DeviceElement | string> = [];
+        dataset: Record<string, string> = {};
+        hidden = false;
+        disabled = false;
+        value = "";
+        readonly tag: string;
+        textContent: string;
+
+        constructor(tag = "", textContent = "") {
+          super();
+          this.tag = tag;
+          this.textContent = textContent;
+        }
+        append(...children: Array<DeviceElement | string>) { this.children.push(...children); }
+        replaceChildren(...children: Array<DeviceElement | string>) { this.children = children; }
+        querySelector(tag: string) { return this.children.find(child => child instanceof DeviceElement && child.tag === tag); }
+        contains() { return false; }
+        setAttribute() {}
+        focus() {}
+        reset() {}
+      }
+
+      const section = new DeviceElement();
+      const identity = new DeviceElement("p", "Alice");
+      const elements = new Map([
+        ["#personal-home", new DeviceElement()], ["#personal-devices", section], ["#personal-identity", identity],
+        ["#personal-device-list", new DeviceElement()], ["#personal-devices-empty", new DeviceElement()],
+      ]);
+      const fallback = new DeviceElement();
+      for (const [key, value] of Object.entries({
+        document: { querySelector: (selector: string) => elements.get(selector) ?? fallback },
+        MutationObserver: class { observe() {} },
+      })) {
+        const previous = Object.getOwnPropertyDescriptor(globalThis, key);
+        Object.defineProperty(globalThis, key, { configurable: true, value });
+        t.after(() => {
+          if (previous) Object.defineProperty(globalThis, key, previous);
+          else Reflect.deleteProperty(globalThis, key);
+        });
+      }
+      t.mock.timers.enable({ apis: ["setInterval"] });
+      const createDownload = t.mock.method(URL, "createObjectURL", () => "blob:device-test");
+      const revokeDownload = t.mock.method(URL, "revokeObjectURL", (_url: string) => {});
+      let listResponse: () => Response | Promise<Response> = () => Response.json({ identity: "Alice", devices: [] });
+      let listSignal: AbortSignal | null | undefined;
+      let confirmSignal: AbortSignal | null | undefined;
+      let finishConfirmation!: (response: Response) => void;
+      const confirmation = new Promise<Response>(resolve => { finishConfirmation = resolve; });
+      let confirmResponse: () => Response | Promise<Response> = () => confirmation;
+      const path = "/api/remote/personal-devices";
+      t.mock.method(globalThis, "fetch", async (input: unknown, options?: RequestInit) => {
+        if (input === path) {
+          listSignal = options?.signal;
+          return listResponse();
+        }
+        if (input === `${path}/pair`) return Response.json({ code: "pairing-fixture" }, { status: 201 });
+        assert.equal(input, `${path}/confirm`);
+        confirmSignal = options?.signal;
+        // 模拟取消请求后，已经在途的成功回执仍被交付。
+        return confirmResponse();
+      });
+      const flush = () => new Promise<void>(resolve => setImmediate(resolve));
+      const { createRemoteWorkers } = await import(new URL("../src/workbench/public/remote-workers.mjs", import.meta.url).href);
+      createRemoteWorkers((tag: string, _className?: string, text?: string) => new DeviceElement(tag, text));
+      await flush();
+
+      const [form, confirm, feedback, result] = section.children;
+      assert.ok(form instanceof DeviceElement && confirm instanceof DeviceElement && feedback instanceof DeviceElement
+        && result instanceof DeviceElement);
+      const [nameLabel] = form.children;
+      assert.ok(nameLabel instanceof DeviceElement);
+      const name = nameLabel.querySelector("input");
+      assert.ok(name instanceof DeviceElement);
+      assert.equal(form.hidden, false);
+      const pair = async (deviceName: string) => {
+        name.value = deviceName;
+        form.dispatchEvent(new Event("submit", { cancelable: true }));
+        await flush();
+        assert.equal(confirm.hidden, false);
+      };
+      await pair("新人 Mac");
+
+      if (typeof invalidResponse === "number") {
+        let finishList!: (response: Response) => void;
+        const pendingList = new Promise<Response>(resolve => { finishList = resolve; });
+        listResponse = () => pendingList;
+        confirm.dispatchEvent(new Event("click"));
+        finishConfirmation(Response.json({ id: randomUUID(), key: "a".repeat(64), endpoint: "https://127.0.0.1:4717" }, { status: 201 }));
+        await flush();
+        assert.ok(result.querySelector("a"));
+        assert.equal(createDownload.mock.callCount(), 1);
+        const pendingListSignal = listSignal;
+        assert.ok(pendingListSignal);
+        assert.equal(pendingListSignal.aborted, false);
+
+        await pair("备用 Mac");
+        confirmResponse = () => invalidResponse === 403
+          ? Response.json({ error: "请以工作台成员身份登录。" }, { status: 403 })
+          : new Response(null, { status: 401 });
+        confirm.dispatchEvent(new Event("click"));
+        await flush();
+        assert.equal(identity.textContent, "Alice");
+        assert.equal(form.hidden, true);
+        assert.equal(confirm.hidden, true);
+        assert.equal(feedback.textContent, "成员登录已失效，请重新登录。");
+        assert.equal(result.querySelector("a"), undefined);
+        assert.deepEqual(revokeDownload.mock.calls.map(call => call.arguments), [["blob:device-test"]]);
+        assert.equal(pendingListSignal.aborted, true);
+
+        finishList(Response.json({ identity: "Alice", devices: [] }));
+        await flush();
+        assert.equal(form.hidden, true);
+        assert.equal(result.querySelector("a"), undefined);
+        return;
+      }
+
+      confirm.dispatchEvent(new Event("click"));
+      assert.ok(confirmSignal);
+
+      listResponse = invalidResponse;
+      t.mock.timers.tick(1500);
+      await flush();
+      assert.equal(identity.textContent, "Alice");
+      assert.equal(form.hidden, true);
+      assert.equal(confirm.hidden, true);
+      assert.equal(result.querySelector("a"), undefined);
+
+      finishConfirmation(Response.json({ id: randomUUID(), key: "a".repeat(64), endpoint: "https://127.0.0.1:4717" }, { status: 201 }));
+      await flush();
+      assert.equal(result.querySelector("a"), undefined);
+      assert.equal(createDownload.mock.callCount(), 0);
+      assert.equal(confirmSignal.aborted, true);
+    });
+  }
 });
 
 test("撤销设备后旧设备凭据无法继续领取或回传", () => {
