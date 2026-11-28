@@ -33,6 +33,7 @@ export function createCodeWorkerPool(store: Checkpoint<WorkerAttempt>, allowed: 
     authorize?.(device, repo, issue, plan.flowId) ?? true;
   const attempts = new Map(store.load().map(attempt => [attempt.id, attempt]));
   const waiters = new Map<string, Ready>();
+  const revalidatingDevices = new Set<string>();
   const online = new Map<string, { device: Device; at: number }>();
   const running = new Map<string, Running>();
   const wakeups = new Set<() => void>();
@@ -113,7 +114,7 @@ export function createCodeWorkerPool(store: Checkpoint<WorkerAttempt>, allowed: 
     },
     async poll(device: Device, signal: AbortSignal) {
       if (!allowed.has(device.id) || closed || signal.aborted) return { status: 403 } as const;
-      if (waiters.has(device.id)) return { status: 409 } as const;
+      if (waiters.has(device.id) || revalidatingDevices.has(device.id)) return { status: 409 } as const;
       const at = now();
       const previous = online.get(device.id);
       online.set(device.id, { device, at });
@@ -127,13 +128,17 @@ export function createCodeWorkerPool(store: Checkpoint<WorkerAttempt>, allowed: 
       const replay = offered && running.get(offered.id);
       if (offered && replay && device.ready && supportsFiles(device, replay.offer.work) && permitsWork(device.id, replay.offer.work)) {
         // 重发会返回完整工单，先回读 GitHub 归属。复核失败时沿用普通长轮询。
-        const verified = await replay.revalidate().then(() => true, () => false);
-        if (!allowed.has(device.id) || closed || signal.aborted) return { status: 403 } as const;
-        if (waiters.has(device.id)) return { status: 409 } as const;
-        if (running.get(offered.id) !== replay || attempts.get(offered.id)?.state !== "offered") {
-          return { status: 200, offer: null } as const;
+        revalidatingDevices.add(device.id);
+        try {
+          const verified = await replay.revalidate().then(() => true, () => false);
+          if (!allowed.has(device.id) || closed || signal.aborted) return { status: 403 } as const;
+          if (running.get(offered.id) !== replay || attempts.get(offered.id)?.state !== "offered") {
+            return { status: 200, offer: null } as const;
+          }
+          if (verified && permitsWork(device.id, replay.offer.work)) return { status: 200, offer: replay.offer } as const;
+        } finally {
+          revalidatingDevices.delete(device.id);
         }
-        if (verified && permitsWork(device.id, replay.offer.work)) return { status: 200, offer: replay.offer } as const;
       }
       const offer = await new Promise<CodeOffer | undefined>(resolve => {
         const settle = (offer?: CodeOffer) => {

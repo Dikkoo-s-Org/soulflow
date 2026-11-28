@@ -285,6 +285,39 @@ test("主机将两张同时可做的工单推给不同设备，拒绝跨设备�
   assert.ok(!JSON.stringify(audit).includes('"output"'));
 });
 
+test("AC-3 同一设备并发重取只复核一次，改派后两个请求均收不到工单", async t => {
+  const config = readCodeWorkerConfig({ SOULFLOW_CODE_WORKER_WAIT_MS: "100" });
+  const pool = createCodeWorkerPool(database().checkpoint, new Set([first.id]), config);
+  const stop = new AbortController();
+  let releaseReview!: () => void;
+  const reviewGate = new Promise<void>(resolve => { releaseReview = resolve; });
+  t.after(() => { releaseReview(); stop.abort(); pool.close(); });
+
+  let reviews = 0;
+  let assignee = "alice";
+  const execution = pool.execute(work, stop.signal, 5000, () => {}, async () => {
+    reviews++;
+    if (reviews > 1) await reviewGate;
+    if (assignee !== "alice") throw new IssueVerificationUncertain("needs-reconciliation");
+  });
+  const stopped = assert.rejects(execution, { reason: "needs-reconciliation" });
+  const initial = await pool.poll(first, stop.signal);
+  assert.ok(initial.status === 200 && initial.offer);
+  assert.equal(reviews, 1);
+
+  const replay = pool.poll(first, stop.signal);
+  assert.equal(reviews, 2);
+  const duplicate = pool.poll(first, stop.signal);
+  assignee = "bob";
+  releaseReview();
+
+  const results = await Promise.all([replay, duplicate]);
+  assert.equal(reviews, 2);
+  assert.deepEqual(results, [{ status: 200, offer: null }, { status: 409 }]);
+  stop.abort();
+  await stopped;
+});
+
 test("断线后只向原设备重发未确认工单，主机重启后不把状态未明的工单交给其他设备", async t => {
   const { checkpoint, audit } = database();
   const pool = createCodeWorkerPool(checkpoint, new Set([first.id, second.id]));
