@@ -25,16 +25,19 @@ test("固定集成续修只有停在模型启动之前才可使用新版本恢�
   try {
     const subject = "a/b#7", repairId = hash, integrationRevision = "d".repeat(40);
     const reviewFix = { from: head, repairId, testCheckFailed: false };
-    const record = (action: string, session: string) => audit.record({ kind: "github.issue", subject,
-      details: { action, session, reviewFix, repairContinuation: { integrationRevision } } });
-    record("review-fix-started", "prior-session");
-    record("review-fix-failed", "prior-session");
+    const failure = { stage: "tests", reason: "check-failed", candidateSnapshot: snapshot(0) };
+    const record = (action: string, session: string, observed?: object) => audit.record({ kind: "github.issue", subject,
+      details: { action, session, reviewFix, repairContinuation: { integrationRevision }, failure: observed } });
+    record("review-fix-started", "prior-session", failure);
+    record("review-fix-failed", "prior-session", { stage: "checkout", reason: "unavailable" });
     assert.equal(audit.integrationStoppedBeforeSession(subject, head, repairId, integrationRevision), true);
     assert.equal(audit.integrationStoppedBeforeSession(subject, head, repairId, next), false);
+    assert.deepEqual(audit.integrationCheckoutFailureSource(subject, head, repairId, integrationRevision), failure);
     record("review-fix-started", "prior-session");
     record("review-fix-model-ready", "prior-session");
     record("review-fix-failed", "prior-session");
     assert.equal(audit.integrationStoppedBeforeSession(subject, head, repairId, integrationRevision), false);
+    assert.equal(audit.integrationCheckoutFailureSource(subject, head, repairId, integrationRevision), undefined);
   } finally { audit.close(); }
 });
 
@@ -49,7 +52,8 @@ test("正常派发入口从原批准修复单自动检查候选，有限修正�
   t.after(() => { if (oldLimit === undefined) delete process.env.SOULFLOW_GITHUB_REPAIR_MAX_ROUNDS;
     else process.env.SOULFLOW_GITHUB_REPAIR_MAX_ROUNDS = oldLimit; });
   for (const scenario of ["different", "repeat", "prior-repeat", "budget", "configured-budget", "transient", "revoked", "changed-link", "changed-head", "outside", "info", "incomplete",
-    "restart-started", "restart-preflight", "concurrent", "save-failed", "integrated", "integrated-base-moved", "integrated-bad-repair", "integrated-restart"] as const) await t.test(scenario, async () => {
+    "restart-started", "restart-preflight", "concurrent", "save-failed", "integrated", "integrated-base-moved", "integrated-bad-repair",
+    "integrated-restart", "integrated-checkout-interrupted"] as const) await t.test(scenario, async () => {
     const integrated = scenario.startsWith("integrated");
     const baseRevision = "d".repeat(40);
     process.env.SOULFLOW_GITHUB_REPAIR_MAX_ROUNDS = scenario === "configured-budget" ? "2" : "3";
@@ -105,12 +109,19 @@ test("正常派发入口从原批准修复单自动检查候选，有限修正�
       ...(scenario === "prior-repeat" ? { testFailureNote: "隔离质量检查 · 命令失败 · 退出码 2 · tests/main.test.mts:1:1 TS1345" } : {}) };
     stored.failure = { stage: "tests", reason: "check-failed", candidateSnapshot: snapshot(0), candidatePatch: "PRIVATE PATCH", isolation: {
       step: "quality", outcome: "exit", exitCode: 1 } };
+    let checkoutBasis: Claim["failure"];
     if (integrated) {
       const candidate = snapshot(0);
       candidate.files = candidate.files.filter(file => file.path === "tests/main.test.mts");
       candidate.digest = contentDigest(JSON.stringify(candidate.files));
       stored.failure.candidateSnapshot = candidate;
       stored.repairContinuation = { repairId: repair.id, head, rounds: [], stopped: "已停止诊断续修" };
+      if (scenario === "integrated-checkout-interrupted") {
+        checkoutBasis = stored.failure;
+        stored.failure = { stage: "checkout", reason: "unavailable" };
+        stored.repairContinuation.integrationRevision = next;
+        stored.repairContinuation.integrationPreflightRetried = true;
+      }
     }
     for (let restart = 0; restart < 3; restart++) {
       const dispatch = createIssueDispatch(tracker, { load: () => [stored], save(_key, value, event) {
@@ -120,6 +131,7 @@ test("正常派发入口从原批准修复单自动检查候选，有限修正�
         reviewScopeCurrent: () => scopeCurrent, publishRepair: async () => assert.fail("只能回读原修复单"),
         ...(integrated ? { reviewIntegrationRetry: { issue: 7, repairId: scenario === "integrated-bad-repair" ? hash : repair.id,
           revision: baseRevision, note: "断言失败" } } : {}),
+        integrationCheckoutFailureSource: () => checkoutBasis,
         inspectRepairCandidate: async input => {
           assert.equal(integrated, false, "集成续修不能重复调用诊断续修");
           inspections++;
@@ -169,9 +181,11 @@ test("正常派发入口从原批准修复单自动检查候选，有限修正�
       } finally { await dispatch.close(); }
     }
     const expected = ["different", "configured-budget"].includes(scenario) ? 2 : scenario === "budget" ? 3
-      : ["repeat", "transient", "restart-started", "restart-preflight", "concurrent", "save-failed", "integrated", "integrated-restart"].includes(scenario) ? 1 : 0;
+      : ["repeat", "transient", "restart-started", "restart-preflight", "concurrent", "save-failed", "integrated", "integrated-restart",
+        "integrated-checkout-interrupted"].includes(scenario) ? 1 : 0;
     assert.equal(starts, expected);
-    assert.equal(pushes, ["different", "transient", "restart-preflight", "concurrent", "save-failed", "integrated"].includes(scenario) ? 1 : 0);
+    assert.equal(pushes, ["different", "transient", "restart-preflight", "concurrent", "save-failed", "integrated",
+      "integrated-checkout-interrupted"].includes(scenario) ? 1 : 0);
     assert.equal(stored.reviewRepairs?.[0]?.issue, 9);
     assert.deepEqual(stored.approval, approval);
     assert.ok(!JSON.stringify(events).includes("PRIVATE PATCH"));
