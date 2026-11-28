@@ -3,6 +3,12 @@ import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type { DeliveryFailure } from "../execution/issue-delivery.mts";
 
+import type { BusinessEvent, Checkpoint } from "./contracts.mts";
+import { credentialField, scrubAuditText } from "./redaction.mts";
+
+export type { BusinessEvent, Checkpoint, RecordBusiness } from "./contracts.mts";
+export { auditDecisionAnswers, scrubAuditText } from "./redaction.mts";
+
 const views = ["home", "conversation", "decisions", "audit", "archive", "dispatch-monitor", "github-issues"] as const;
 const controls = [
   "open-home", "open-audit", "select-flow", "open-decisions", "open-card", "more-decisions", "close-decisions",
@@ -13,22 +19,6 @@ const controls = [
   "open-github", "close-github", "claim-github", "refresh-github",
 ] as const;
 
-export type BusinessEvent = {
-  kind: "request.submitted" | "phase.started" | "phase.completed" | "flow.finished" | "decision.opened"
-    | "decision.answered" | "decision.updated" | "demo.reset" | "attempt.started" | "attempt.finished" | "model.started"
-    | "dispatch.prepared" | "dispatch.started" | "dispatch.reviewed" | "dispatch.finished" | "dispatch.account-assigned" | "dispatch.quality" | "plan.revised" | "prd.revised"
-    | "github.issue" | "github.selection" | "member.denied" | "member.revised" | "acceptance.decided" | "flow.resumed"
-    | "remote.device" | "remote.job" | "remote.code";
-  flowId?: string | undefined;
-  attemptId?: string | undefined;
-  subject?: string;
-  details?: object;
-};
-export type Checkpoint<T extends object> = {
-  load(): T[];
-  save(id: string, item: T, event?: BusinessEvent): boolean;
-};
-export type RecordBusiness = (event: BusinessEvent) => void;
 export const defaultAuditThresholds = {
   repeatClickMs: 2000,
   quickReturnMs: 30_000,
@@ -50,14 +40,6 @@ function oneOf<const T extends string>(value: unknown, allowed: readonly T[]): v
 const uuid = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
 const isId = (value: unknown): value is string => typeof value === "string" && uuid.test(value);
 const artifactKinds = ["request", "research", "requirements", "technology", "prd", "development-plan", "ticket-drafts"];
-const credentialLabel = /(?:password|passphrase|api[_\s-]?key|private[_\s-]?key|secret|credentials?|authorization|(?:access|refresh|api|github|auth|bearer)[_\s-]?token|密码|口令|密钥|私钥|令牌|验证码)/i;
-const credentialField = (value: string) => /^(?:token|pin)$/i.test(value) || credentialLabel.test(value);
-const credentialAssignment = new RegExp(
-  String.raw`((?<![\w-])(?:[\w-]*(?:${credentialLabel.source}|token)|pin)["']?\s*[:=：]\s*)`
-    + String.raw`(?:(?:Bearer|Basic)[ \t]+)?(?:"(?:[^"\\\r\n]|\\.)*"|'(?:[^'\\\r\n]|\\.)*'|[^\s,;，；]+)`,
-  "gi",
-);
-
 export function readActivity(input: unknown): Activity | undefined {
   if (!input || typeof input !== "object" || Array.isArray(input)) return;
   const event = input as Record<string, unknown>;
@@ -76,22 +58,6 @@ export function readActivity(input: unknown): Activity | undefined {
   if (event.kind === "ui.navigate" && oneOf(event.destination, views) && view !== event.destination) {
     return { id, session, view, elapsed, kind: event.kind, destination: event.destination };
   }
-}
-
-export function scrubAuditText(text: string) {
-  return text
-    .replace(/-----BEGIN [^-\r\n]*PRIVATE KEY-----[\s\S]*?(?:-----END [^-\r\n]*PRIVATE KEY-----|$)/g, "[已隐藏私钥]")
-    .replace(credentialAssignment, "$1[已隐藏凭据]")
-    .replace(/\b(?:sk-[\w-]{16,}|gh[pousr]_[\w-]{16,}|github_pat_[\w-]{16,})\b/g, "[已隐藏凭据]")
-    .replace(/\b(Bearer\s+)[\w.+/=~-]{8,}/gi, "$1[已隐藏凭据]");
-}
-
-export function auditDecisionAnswers(
-  questions: readonly { id: string; title: string; prompt: string }[], answers: Record<string, string>,
-) {
-  return Object.fromEntries(questions.map(question => [
-    question.id, credentialField(question.id) || credentialLabel.test(`${question.title} ${question.prompt}`) ? "[已隐藏凭据]" : answers[question.id],
-  ]));
 }
 
 function countDispatchJobs(details: unknown) {

@@ -3,7 +3,8 @@ import { realpath, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { contentDigest, workerCommit, workerDigest, type CandidateFile } from "./code-worker-protocol.mts";
-import { deliveryPath, maxCodeProposalBytes, readEditableFile } from "./local-code-changes.mts";
+import { deliveryPath } from "../delivery/plan.mts";
+import { maxCodeProposalBytes, readEditableFile } from "./local-code-changes.mts";
 import { verifyCandidatePatch } from "./candidate-patch-evidence.mts";
 import type { CandidateSnapshot } from "./candidate-snapshot.mts";
 

@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { scrubAuditText } from "../audit/activity-store.mts";
+import { scrubAuditText } from "../audit/redaction.mts";
 import type { AccountAssignment } from "./codex-account-dispatch.mts";
 
 type Target = {

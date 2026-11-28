@@ -1,6 +1,7 @@
 import { constants } from "node:fs";
 import { open } from "node:fs/promises";
-import { scrubAuditText, type BusinessEvent, type Checkpoint } from "../audit/activity-store.mts";
+import { scrubAuditText } from "../audit/redaction.mts";
+import type { BusinessEvent, Checkpoint } from "../audit/contracts.mts";
 import type { createLocalDispatch } from "../execution/local-dispatch.mts";
 import { readLocalCodePatch } from "../execution/local-code-changes.mts";
 import { currentDevelopmentPlan, type Flow } from "../planning/conversation-flow.mts";

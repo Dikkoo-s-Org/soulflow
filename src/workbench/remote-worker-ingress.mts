@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { createServer } from "node:https";
 import { isIPv4 } from "node:net";
 import { promisify } from "node:util";
-import { scrubAuditText } from "../audit/activity-store.mts";
+import { scrubAuditText } from "../audit/redaction.mts";
 import type { CodeWorkerPool } from "../execution/code-worker-pool.mts";
 import { remoteMaxFileBytes, remoteMaxFiles, remotePath, type RemoteHandoff } from "../execution/remote-handoff.mts";
 import { handleCodeWorkerRequest } from "./code-worker-http.mts";

@@ -1,5 +1,5 @@
 import { isDeepStrictEqual } from "node:util";
-import { scrubAuditText } from "../audit/activity-store.mts";
+import { scrubAuditText } from "../audit/redaction.mts";
 import type { IssuePull, IssueTracker } from "../connections/issue-tracker.mts";
 import type { DeliveryReviewReceipt } from "../planning/delivery-review.mts";
 import type { ReviewRepair } from "./delivery-review-repair.mts";

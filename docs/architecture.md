@@ -14,6 +14,17 @@
 
 业务模块定义自己需要的最小接口。执行适配器提交执行事实，不能直接修改工单表；UI 和 GitHub 适配器也必须走相同应用入口。模块可以共享数据库和事务。跨模块的一个用例由应用服务协调，各模块仍负责自己的校验和状态。
 
+### 从代码定位模块
+
+| 要改的行为 | 源码入口与依赖方向 |
+| --- | --- |
+| 事件、检查点与脱敏 | 业务模块依赖[事件与检查点类型](../src/audit/contracts.mts)及[脱敏函数](../src/audit/redaction.mts)。[SQLite 存储](../src/audit/activity-store.mts)实现写入和查询，由工作台或设备入口打开。 |
+| 选单与交付计划 | [GitHub 选单](../src/planning/github-selection.mts)与[交付执行器](../src/execution/issue-delivery.mts)共用[交付计划契约](../src/delivery/plan.mts)，其中定义可编辑路径、工单字段与无环依赖校验。 |
+| 读取固定版本的源码 | [Git 源码读取器](../src/connections/git-sources.mts)从指定提交读取普通文件，执行路径、字节预算与脱敏检查。派发和复核共用它。[Codex 质量复核](../src/execution/codex-quality-review.mts)负责组装提示及解释复核结果。 |
+| 跨模块流程 | [工作台入口](../src/workbench/demo-server.mts)装配配置、适配器和 HTTP 接口。[Issue 调度](../src/workbench/issue-dispatch.mts)协调认领、派发、复核和恢复，状态转换由相应业务流程处理。 |
+
+[模块依赖回归](../tests/module-boundaries.test.mts)在加载选单、交付规则及 Git 取证时检查实际依赖。引入 SQLite、完整交付执行器或 Codex 质量复核适配器会使该检查失败。
+
 ## 两类外部接口
 
 | 接口 | 最少要表达的行为 | 新接入时如何判断可用 |
@@ -231,7 +242,7 @@ node --experimental-strip-types src/workbench/code-device.mts
 
 若测试失败是因为缺少已进入目标分支的修复，维护者可配置 `SOULFLOW_GITHUB_REVIEW_INTEGRATION_RETRY`，绑定已停止的原批准修复卡及当前目标分支提交。工作台回读原修复 Issue，在隔离工作区合并两个固定提交，仅允许重写失败候选里已获批的测试文件。工作台先持久化这次唯一重试，检查通过后核对 PR 头、目标分支和中间合并树，才快进同一个 PR。合并冲突、目标分支变化和测试失败都保留在原修复记录中。
 
-2026-11-24 使用两台实体 Mac 连接隔离的 souflow 工作台，两台设备各上报一个执行位。工作台重启后，两台设备重新连入，调度拓扑和状态接口显示两台设备在线。自动化测试另行验证指定设备派发、已失效回执、发送前重验授权和满载等待。实体双机同时完成真实工单和自动提交关联 PR 待验收。[双机连接截图](acceptance/paired-code-workers/01-two-code-devices.png)
+2026-11-24，两台实体 Mac 各上报一个执行位，工作台重启后均重新连入。11 月 29 日归档的后续验收记录了两台 Mac 同时执行真实上游工单、自动开出关联 PR，以及上游合并后下游只唤醒一次。[双机连接截图](acceptance/paired-code-workers/01-two-code-devices.png) · [最终技术验收](acceptance/issue107-auto-delivery/README.md#首版技术验收结果)
 
 ### 调度本地代码工单
 

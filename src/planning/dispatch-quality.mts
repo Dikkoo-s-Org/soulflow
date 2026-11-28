@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { scrubAuditText } from "../audit/activity-store.mts";
+import { scrubAuditText } from "../audit/redaction.mts";
 import type { Flow } from "./conversation-flow.mts";
 import { ticketDeliveryLines, type TicketDelivery } from "./ticket-delivery.mts";
 import { type TicketDraft, validateTicketPlan } from "./validate-ticket-plan.mts";

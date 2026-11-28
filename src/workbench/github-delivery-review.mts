@@ -1,6 +1,6 @@
-import { scrubAuditText } from "../audit/activity-store.mts";
+import { scrubAuditText } from "../audit/redaction.mts";
 import { issueRevision, type IssuePublisher, type IssueTracker } from "../connections/issue-tracker.mts";
-import { qualitySources } from "../execution/codex-quality-review.mts";
+import { qualitySources } from "../connections/git-sources.mts";
 import { type DeliveryEvidence, type DeliveryReviewer, type DeliveryReviewReceipt, type DeliveryReviewScope,
   reviewDelivery } from "../planning/delivery-review.mts";
 import type { Claim } from "./issue-dispatch.mts";

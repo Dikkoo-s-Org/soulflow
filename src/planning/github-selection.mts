@@ -1,12 +1,11 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { scrubAuditText } from "../audit/activity-store.mts";
+import { scrubAuditText } from "../audit/redaction.mts";
 import { issueRevision, type IssueDetail } from "../connections/issue-tracker.mts";
 import { startCodexReadOnlyTask } from "../execution/codex-command-attempt.mts";
-import { qualitySourceFileBytes } from "../execution/codex-quality-review.mts";
-import { parseDeliveryPlan } from "../execution/issue-delivery.mts";
+import { qualitySourceFileBytes } from "../connections/git-sources.mts";
+import { deliveryPath, parseDeliveryPlan } from "../delivery/plan.mts";
 import { codeEditFileBytes } from "../config/runtime.mts";
-import { deliveryPath } from "../execution/local-code-changes.mts";
 import { currentDevelopmentPlan, type Flow } from "./conversation-flow.mts";
 import { acceptanceCriteria, prepareVerifiedDraft, readVerification, verificationSchema, type Verification } from "./dispatch-quality.mts";
 import { snapshotIssueCandidates } from "./project-context.mts";

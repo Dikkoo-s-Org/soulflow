@@ -6,9 +6,10 @@ import { dirname, join, relative } from "node:path";
 import { promisify } from "node:util";
 import { codeEditFileBytes } from "../config/runtime.mts";
 
+export { deliveryPath } from "../delivery/plan.mts";
+
 const exec = promisify(execFile);
 export const maxEdits = 16;
-export const deliveryPath = /^(src|tests)\/(?:[a-z\d_-]+\/)*[a-z\d_.-]+\.(?:mjs|mts|ts|js|css|html)$/i;
 const maxPatchBytes = 160_000;
 // JSON 同时携带替换前后文本和转义，按独立的传输体积限制接收。
 export const maxCodeProposalBytes = 320_000;

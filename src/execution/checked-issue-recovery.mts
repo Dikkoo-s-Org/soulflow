@@ -3,7 +3,8 @@ import { readdir } from "node:fs/promises";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { contentDigest, workerCommit, workerDigest } from "./code-worker-protocol.mts";
-import { deliveryPath, readEditableFile } from "./local-code-changes.mts";
+import { deliveryPath } from "../delivery/plan.mts";
+import { readEditableFile } from "./local-code-changes.mts";
 
 const exec = promisify(execFile);
 

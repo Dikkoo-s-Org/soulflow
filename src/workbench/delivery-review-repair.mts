@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
-import { scrubAuditText } from "../audit/activity-store.mts";
+import { scrubAuditText } from "../audit/redaction.mts";
 import { readDecisionAnswers } from "../decisions/questions.mts";
 import type { DeliveryReviewReceipt } from "../planning/delivery-review.mts";
 import { approvedReviewFixInstructionLimit, type ApprovedReviewFix } from "./approved-review-fix.mts";

@@ -1,5 +1,5 @@
 import { readCodeWorkerConfig } from "../config/runtime.mts";
-import { deliveryPath } from "./local-code-changes.mts";
+import { deliveryPath } from "../delivery/plan.mts";
 
 export type IsolationEvidence = {
   step: "dependencies" | "quality";

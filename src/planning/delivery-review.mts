@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { scrubAuditText } from "../audit/activity-store.mts";
+import { scrubAuditText } from "../audit/redaction.mts";
 import type { QualityBinding, Quote, Verification } from "./dispatch-quality.mts";
 
 export type DeliveryReviewKey = {

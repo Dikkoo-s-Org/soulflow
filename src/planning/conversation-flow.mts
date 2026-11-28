@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { type BusinessEvent, type Checkpoint, type RecordBusiness, scrubAuditText } from "../audit/activity-store.mts";
+import type { BusinessEvent, Checkpoint, RecordBusiness } from "../audit/contracts.mts";
+import { scrubAuditText } from "../audit/redaction.mts";
 import type { ProjectContext, ProjectEvidence } from "./project-context.mts";
 
 const definitions = {

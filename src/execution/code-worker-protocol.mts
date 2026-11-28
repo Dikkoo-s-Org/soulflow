@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { codeEditFileHardLimit, type CodeWorkerConfig, readCodeWorkerConfig } from "../config/runtime.mts";
-import { deliveryPath, maxCodeProposalBytes } from "./local-code-changes.mts";
+import { deliveryPath } from "../delivery/plan.mts";
+import { maxCodeProposalBytes } from "./local-code-changes.mts";
 import { readIsolationEvidence, type IsolationEvidence } from "./isolation-evidence.mts";
 import { readPatchDiagnostics, type PatchDiagnostic } from "./patch-diagnostics.mts";
 

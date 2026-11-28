@@ -3,7 +3,8 @@ import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { contentDigest, type CandidateFile } from "./code-worker-protocol.mts";
-import { deliveryPath, maxCodeProposalBytes } from "./local-code-changes.mts";
+import { deliveryPath } from "../delivery/plan.mts";
+import { maxCodeProposalBytes } from "./local-code-changes.mts";
 
 type Source = { content: string; mode: number };
 

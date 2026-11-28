@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import type { Checkpoint, RecordBusiness } from "../audit/activity-store.mts";
+import type { Checkpoint, RecordBusiness } from "../audit/contracts.mts";
 import { legacyCodeEditFileBytes, readCodeWorkerConfig } from "../config/runtime.mts";
 import { contentDigest, type CandidateFile, type CodeOffer, type CodeReceipt, type CodeWork, type WorkerFailureStage, validCodeWork,
   workerProtocolVersion } from "./code-worker-protocol.mts";
