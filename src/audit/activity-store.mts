@@ -199,7 +199,7 @@ export function openActivityStore(path = ":memory:", now = Date.now, thresholds 
   const integrationRepairEvents = db.prepare(`
     SELECT details FROM activity_events WHERE kind = 'github.issue' AND subject = ?
       AND json_extract(details, '$.reviewFix.from') = ? AND json_extract(details, '$.reviewFix.repairId') = ?
-      AND json_extract(details, '$.repairContinuation.integrationRevision') = ?
+      AND json_extract(details, '$.repairContinuation.integrationRevision') IS ?
       AND json_extract(details, '$.action') IN ('review-fix-started', 'review-fix-failed',
         'review-fix-model-ready', 'review-fix-connected', 'review-fix-checked', 'review-fix-published')
     ORDER BY seq DESC LIMIT 2
@@ -217,7 +217,7 @@ export function openActivityStore(path = ":memory:", now = Date.now, thresholds 
     insertBusiness.run(now(), event.kind, event.flowId ?? null, event.attemptId ?? null, event.subject ?? null, details);
   }
 
-  function integrationStartBeforeSession(subject: string, head: string, repairId: string, revision: string) {
+  function integrationStartBeforeSession(subject: string, head: string, repairId: string, revision: string | null) {
     const [last, previous] = integrationRepairEvents.all(subject, head, repairId, revision).map(row =>
       JSON.parse(String(row.details)) as { action: string; session?: string; failure?: DeliveryFailure;
         reviewFix?: { testCheckFailed?: boolean } });
@@ -271,7 +271,7 @@ export function openActivityStore(path = ":memory:", now = Date.now, thresholds 
       const failedChecks = (details: typeof last) => details?.failure?.stage === "tests" && details.failure.reason === "check-failed";
       return last?.action === "review-fix-failed" && prior?.action === "review-fix-started" && failedChecks(last) && !failedChecks(prior);
     },
-    integrationStoppedBeforeSession(subject: string, head: string, repairId: string, revision: string) {
+    integrationStoppedBeforeSession(subject: string, head: string, repairId: string, revision: string | null) {
       return integrationStartBeforeSession(subject, head, repairId, revision) !== undefined;
     },
     integrationCheckoutFailureSource(subject: string, head: string, repairId: string, revision: string) {

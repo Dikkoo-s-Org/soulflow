@@ -266,7 +266,7 @@ export function createIssueDeveloper(monitor: DispatchMonitor, options: {
       }
       const readOnlySources = spec.sourcePaths?.length
         ? await qualitySources(workspace, revision, spec.sourcePaths, signal, undefined,
-          reviewTarget?.integrationRevision ? qualitySourceInputBytes() : undefined)
+          reviewTarget ? qualitySourceInputBytes() : undefined)
         : {};
       if (spec.sourcePaths?.some(path => !Object.hasOwn(readOnlySources, path))) throw new IssueDeliverySourcesChanged();
       const ensureCurrent = async (currentSignal: AbortSignal) => {
