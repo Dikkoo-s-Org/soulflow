@@ -1,0 +1,296 @@
+{
+  "category": "actual-physical-mac",
+  "businessHead": "2f519e031eb1b57026594e3a0a37c7482256d460",
+  "runtimeIntegration": "8637bb3991bc36184529bec602980ec86ebe4ed9",
+  "taskBaseline": "c270bd369473a81322cdc566fe27e40fe1142e09",
+  "flowId": "a6a2d5e7-e5b4-45ca-9837-1f2cc31d8183",
+  "deviceId": "4f3daba6-c8b5-4a44-8b9d-2ef44e1a81c8",
+  "actor": "bob",
+  "status": "passed",
+  "criterion": "AC-3 actual accepted generated then owner revoked then identical request released; reject and zero task starts",
+  "issue": 165,
+  "attempt": "3e0a54f3-f0e2-4312-bf6d-81394b06729f",
+  "receiptSha256": "aa86ccf8c44a54cb59292c1d53eac6facf87060af208d70016f31f5084746856",
+  "revoke": {
+    "method": "normal-owner-personal-device-HTTP",
+    "status": 200,
+    "at": "2026-11-28T14:46:06.523Z"
+  },
+  "events": [
+    {
+      "event": "actual-offer-received",
+      "id": "3e0a54f3-f0e2-4312-bf6d-81394b06729f",
+      "issue": 165,
+      "revision": "c270bd369473a81322cdc566fe27e40fe1142e09",
+      "status": 200,
+      "at": "2026-11-28T14:46:06.473Z"
+    },
+    {
+      "event": "actual-accepted-held",
+      "id": "3e0a54f3-f0e2-4312-bf6d-81394b06729f",
+      "phase": "accepted",
+      "bodySha256": "aa86ccf8c44a54cb59292c1d53eac6facf87060af208d70016f31f5084746856",
+      "at": "2026-11-28T14:46:06.494Z"
+    },
+    {
+      "event": "actual-accepted-released",
+      "id": "3e0a54f3-f0e2-4312-bf6d-81394b06729f",
+      "phase": "accepted",
+      "bodySha256": "aa86ccf8c44a54cb59292c1d53eac6facf87060af208d70016f31f5084746856",
+      "at": "2026-11-28T14:46:07.000Z"
+    },
+    {
+      "event": "actual-receipt-response",
+      "id": "3e0a54f3-f0e2-4312-bf6d-81394b06729f",
+      "phase": "accepted",
+      "status": 401,
+      "bodySha256": "aa86ccf8c44a54cb59292c1d53eac6facf87060af208d70016f31f5084746856",
+      "at": "2026-11-28T14:46:07.027Z"
+    }
+  ],
+  "serverAuditCounts": {
+    "offered": 1,
+    "accepted": 0,
+    "started": 0,
+    "tested": 0,
+    "interrupted": 1
+  },
+  "actualCodexTaskStarts": 0,
+  "connectorExitCode": 1,
+  "allowlistRetained": true,
+  "attemptFinalState": "interrupted",
+  "attemptReceiptAbsent": true,
+  "auditEvents": [
+    {
+      "seq": 160,
+      "at": 1795875946334,
+      "kind": "remote.device",
+      "subject": "4f3daba6-c8b5-4a44-8b9d-2ef44e1a81c8",
+      "flowId": null,
+      "attemptId": null,
+      "details": {
+        "action": "pairing-started",
+        "name": "Bob 撤销回执补证 Mac",
+        "actor": "bob",
+        "expiresAt": 1795876246334
+      }
+    },
+    {
+      "seq": 161,
+      "at": 1795875947464,
+      "kind": "remote.device",
+      "subject": "4f3daba6-c8b5-4a44-8b9d-2ef44e1a81c8",
+      "flowId": null,
+      "attemptId": null,
+      "details": {
+        "action": "paired",
+        "name": "Bob 撤销回执补证 Mac",
+        "actor": "bob"
+      }
+    },
+    {
+      "seq": 207,
+      "at": 1795876659964,
+      "kind": "remote.code",
+      "subject": "4f3daba6-c8b5-4a44-8b9d-2ef44e1a81c8",
+      "flowId": null,
+      "attemptId": null,
+      "details": {
+        "action": "connected",
+        "direction": "from-device",
+        "device": "4f3daba6-c8b5-4a44-8b9d-2ef44e1a81c8",
+        "repo": "dikkooxie/souflow",
+        "slots": 1
+      }
+    },
+    {
+      "seq": 232,
+      "at": 1795877166406,
+      "kind": "remote.code",
+      "subject": "3e0a54f3-f0e2-4312-bf6d-81394b06729f",
+      "flowId": "a6a2d5e7-e5b4-45ca-9837-1f2cc31d8183",
+      "attemptId": "3e0a54f3-f0e2-4312-bf6d-81394b06729f",
+      "details": {
+        "action": "offered",
+        "repo": "DikkooXie/souflow",
+        "issue": 165,
+        "revision": "c270bd369473a81322cdc566fe27e40fe1142e09",
+        "device": "4f3daba6-c8b5-4a44-8b9d-2ef44e1a81c8",
+        "digest": "ab0393c982f8c00d70f6da9a176cb19556203c94139afdc162f9e09ed235d036",
+        "assignedLoad": 0,
+        "slots": 1,
+        "at": 1795877166405,
+        "issueRevision": "64c356d47050bfdd8839d13cdcf44506edb7ba78dab069e1d95c14b0a5c9afe6",
+        "planVersion": 3,
+        "batchDigest": "05601ee032586ce0a244de5728818d59f8f1f53b31005d5f24343b6e41eab607",
+        "direction": "to-device"
+      }
+    },
+    {
+      "seq": 234,
+      "at": 1795877166521,
+      "kind": "remote.device",
+      "subject": "4f3daba6-c8b5-4a44-8b9d-2ef44e1a81c8",
+      "flowId": null,
+      "attemptId": null,
+      "details": {
+        "action": "revoked",
+        "name": "Bob 撤销回执补证 Mac",
+        "actor": "bob"
+      }
+    },
+    {
+      "seq": 235,
+      "at": 1795877166522,
+      "kind": "remote.code",
+      "subject": "3e0a54f3-f0e2-4312-bf6d-81394b06729f",
+      "flowId": "a6a2d5e7-e5b4-45ca-9837-1f2cc31d8183",
+      "attemptId": "3e0a54f3-f0e2-4312-bf6d-81394b06729f",
+      "details": {
+        "action": "interrupted",
+        "repo": "DikkooXie/souflow",
+        "issue": 165,
+        "revision": "c270bd369473a81322cdc566fe27e40fe1142e09",
+        "device": "4f3daba6-c8b5-4a44-8b9d-2ef44e1a81c8",
+        "digest": "ab0393c982f8c00d70f6da9a176cb19556203c94139afdc162f9e09ed235d036",
+        "assignedLoad": 0,
+        "slots": 1,
+        "at": 1795877166522,
+        "issueRevision": "64c356d47050bfdd8839d13cdcf44506edb7ba78dab069e1d95c14b0a5c9afe6",
+        "planVersion": 3,
+        "batchDigest": "05601ee032586ce0a244de5728818d59f8f1f53b31005d5f24343b6e41eab607",
+        "direction": "host"
+      }
+    }
+  ],
+  "approvedProposal": {
+    "id": "daba8a9e-3a29-4366-bd64-e7789fb72bdb",
+    "flowId": "a6a2d5e7-e5b4-45ca-9837-1f2cc31d8183",
+    "actor": "bob",
+    "planId": "a6a2d5e7-e5b4-45ca-9837-1f2cc31d8183/development-plan",
+    "version": 3,
+    "base": "c270bd369473a81322cdc566fe27e40fe1142e09",
+    "status": "submitted",
+    "approvedAt": 1795877153548,
+    "published": [
+      165
+    ]
+  },
+  "approvalAudit": [
+    {
+      "seq": 214,
+      "at": 1795876954117,
+      "kind": "github.selection",
+      "subject": "daba8a9e-3a29-4366-bd64-e7789fb72bdb",
+      "actor": "bob",
+      "status": "selecting",
+      "approvedAt": null
+    },
+    {
+      "seq": 217,
+      "at": 1795877000577,
+      "kind": "github.selection",
+      "subject": "daba8a9e-3a29-4366-bd64-e7789fb72bdb",
+      "actor": "bob",
+      "status": "reviewing",
+      "approvedAt": null
+    },
+    {
+      "seq": 218,
+      "at": 1795877032640,
+      "kind": "github.selection",
+      "subject": "daba8a9e-3a29-4366-bd64-e7789fb72bdb",
+      "actor": "bob",
+      "status": "reviewing",
+      "approvedAt": null
+    },
+    {
+      "seq": 219,
+      "at": 1795877093536,
+      "kind": "github.selection",
+      "subject": "daba8a9e-3a29-4366-bd64-e7789fb72bdb",
+      "actor": "bob",
+      "status": "pending",
+      "approvedAt": null
+    },
+    {
+      "seq": 224,
+      "at": 1795877153549,
+      "kind": "github.selection",
+      "subject": "daba8a9e-3a29-4366-bd64-e7789fb72bdb",
+      "actor": "bob",
+      "status": "authorizing",
+      "approvedAt": 1795877153548
+    },
+    {
+      "seq": 227,
+      "at": 1795877155901,
+      "kind": "github.selection",
+      "subject": "daba8a9e-3a29-4366-bd64-e7789fb72bdb",
+      "actor": "bob",
+      "status": "authorizing",
+      "approvedAt": 1795877153548
+    },
+    {
+      "seq": 231,
+      "at": 1795877160079,
+      "kind": "github.selection",
+      "subject": "daba8a9e-3a29-4366-bd64-e7789fb72bdb",
+      "actor": "bob",
+      "status": "submitted",
+      "approvedAt": 1795877153548
+    }
+  ],
+  "connectorLogSha256": "15e92943a25e468c41256d7bce08416b06a021e76201599c06a2a77296e96a53",
+  "evidenceBoundary": "accepted generated once on physical connector; accepted/started stored zero on server; no business code or database edits; no task implementation or PR claimed",
+  "fullAC3Acceptance": false,
+  "firstReleaseAccepted": false,
+  "source": {
+    "file": "165-revocation-acceptance.json",
+    "sha256": "4ebd4f302449b81dbd466d215de2ba0d611e500f9cbe600aa12706b74440982c",
+    "selection": "仅保留本用例的版本、授权、请求时序、原审计与计数；没有改写事件值。"
+  },
+  "peerObservation": {
+    "category": "actual-physical-mac",
+    "rawObserverSha256": "9c3ba8cc10abdf875eb8c6a06b38bc64ec473a0bcddefac65419650bec999c6a",
+    "firstAt": "2026-11-28T14:37:37.722Z",
+    "lastAt": "2026-11-28T14:46:07.027Z",
+    "counts": {
+      "actual-capacity-sent": 24,
+      "actual-offer-received": 1,
+      "actual-receipt-ready": 1,
+      "actual-accepted-held": 1,
+      "actual-accepted-released": 1,
+      "actual-receipt-response": 1,
+      "actual-codex-task-start": 0
+    },
+    "fixtureFiles": [
+      {
+        "path": "transport-observer-v2.cjs",
+        "sha256": "4745729489bce0458e36a0fd262040181fb9385f912b7c06031ab47ff4221878"
+      },
+      {
+        "path": "deferred-https-request.cjs",
+        "sha256": "cdb29a1f4c4ab37ac6bc6f764a0b9373276e7e9a242bef7e00f7d78a35d0e862"
+      },
+      {
+        "path": "run-observed-device-v2.sh",
+        "sha256": "3f110b18cdb806950de10421fe9f4cdba4022b6a43c565076e80a30eed1bf3db"
+      }
+    ]
+  },
+  "screenshots": [
+    {
+      "path": "01-interrupted.png",
+      "source": "165-dispatch-interrupted-headless.png",
+      "sha256": "663c2fdd63b960eb323caf5484718de8a2918d936637c30af359c075365bd1f0",
+      "environment": "主机无头 Chrome 渲染真实隔离工作台；没有新建可见窗口。"
+    },
+    {
+      "path": "02-owner-device-list.png",
+      "source": "165-bob-device-revoked-headless.png",
+      "sha256": "d5a6c0f7583f6168c1b3111299f4f1f7bf4cdae3d9b4d0dcc137374ec2bfb861",
+      "environment": "主机无头 Chrome 渲染真实隔离工作台；没有新建可见窗口。"
+    }
+  ]
+}
