@@ -15,7 +15,7 @@ import { IssueVerificationUncertain, type VerifyIssue } from "../execution/issue
 import type { PatchIssue } from "../execution/local-code-changes.mts";
 import type { DeliveryReviewReceipt } from "../planning/delivery-review.mts";
 import { qualityBindingCurrent, type QualityBinding, type TicketSourceFinding } from "../planning/dispatch-quality.mts";
-import type { ApprovedReviewFix } from "./approved-review-fix.mts";
+import type { ApprovedReviewFix, ReviewIntegrationRetry } from "./approved-review-fix.mts";
 import { selectApprovedRepairReplay } from "./approved-repair-replay.mts";
 import { continuationBinding, createRepairContinuation, failureFingerprint, type PreparedRepairContinuation,
   type RepairContinuation } from "./repair-continuation.mts";
@@ -37,6 +37,7 @@ export type IssueDeliveryOptions = { specs: ReadonlyMap<number, DeliverySpec>; p
   recoverDeviceWait?: LegacyDeviceWait;
   requireQuality?: boolean; recoverFailedIssue?: number; reviewFix?: ApprovedReviewFix; review?: ReviewIssueDelivery;
   reviewFixes?: readonly ApprovedReviewFix[];
+  reviewIntegrationRetry?: ReviewIntegrationRetry;
   sourceRefresh?: ApprovedSourceRefresh;
   hasWorkerAttempt?: (repo: string, issue: number) => boolean;
   publishRepair?: ReturnType<typeof createPlannedIssuePublication>;
@@ -366,6 +367,20 @@ export function createIssueDispatch(tracker: IssueTracker, store: Checkpoint<Cla
   }
   function dispatchReviewFix(retry = false) {
     if (!delivery?.conversation || jobs.size >= maxActive) return;
+    const integration = delivery.reviewIntegrationRetry;
+    if (integration) {
+      const claim = claims.get(integration.issue);
+      const bound = claim && continuationBinding(claim, currentRepair(claim));
+      if (claim && bound?.repair.id === integration.repairId
+        && claim.repairContinuation?.repairId === integration.repairId && claim.repairContinuation.stopped
+        && !claim.repairContinuation.integrationRevision) {
+        const files = claim.failure?.candidateSnapshot?.files.map(file => file.path);
+        if (files?.length && files.every(path => path.startsWith("tests/") && bound.repair.fix.files.includes(path))) {
+          startReviewFix({ ...bound.repair.fix, files }, false, undefined, undefined,
+            { ...integration, repair: bound.repair, linkedIssue: bound.issue });
+        }
+      }
+    }
     for (const claim of claims.values()) {
       if (jobs.size >= maxActive) break;
       continuations.enqueue(claim);
@@ -379,10 +394,12 @@ export function createIssueDispatch(tracker: IssueTracker, store: Checkpoint<Cla
       startReviewFix(fix, retry);
     }
   }
-  function startReviewFix(fix: ApprovedReviewFix, retry: boolean, authorized?: ReturnType<typeof authorizedRepair>, automatic?: PreparedRepairContinuation) {
+  function startReviewFix(fix: ApprovedReviewFix, retry: boolean, authorized?: ReturnType<typeof authorizedRepair>,
+    automatic?: PreparedRepairContinuation, integration?: ReviewIntegrationRetry & {
+      repair: NonNullable<ReturnType<typeof continuationBinding>>["repair"]; linkedIssue: number }) {
     if (!delivery) return;
     const c = claims.get(fix.issue);
-    if (c && !automatic && continuations.owns(c)) return;
+    if (c && !automatic && !integration && continuations.owns(c)) return;
     const target = c?.target;
     const approved = c?.delivery;
     const scope = c && approvedRepairFiles(c);
@@ -391,10 +408,10 @@ export function createIssueDispatch(tracker: IssueTracker, store: Checkpoint<Cla
       || !approved?.baseRevision || !qualityBindingCurrent(c.approval?.quality)
       || !scope || !fix.files.every(path => scope.includes(path)) || !permits(c.claimedBy)) return;
     const replay = automatic ?? (fix.repairId ? selectApprovedRepairReplay(c, fix, currentRepair(c)) : undefined);
-    if (fix.repairId && (!replay || replayPreflights.has(c.number))) return;
+    if ((fix.repairId && !replay) || ((replay || integration) && replayPreflights.has(c.number))) return;
     const supplemental = !authorized && !replay && fix.testFiles?.length ? repairFromApproval(tracker.repo, c, fix) : undefined;
     if (fix.testFiles?.length && (!replay && !supplemental || !activeReviewScope(c) || !delivery.publishRepair)) return;
-    const repair = authorized?.repair ?? replay?.repair ?? supplemental;
+    const repair = authorized?.repair ?? replay?.repair ?? supplemental ?? integration?.repair;
     const autoCorrection = !!(authorized && retry && c.reviewFix?.repairId === repair?.id && c.reviewFix?.state === "failed"
       && c.reviewFix?.testCheckFailed && !c.reviewFix?.retriedTests && c.failure?.candidatePatch);
     const recorded = supplemental && c.reviewRepairs?.find(item => item.id === supplemental.id);
@@ -405,10 +422,10 @@ export function createIssueDispatch(tracker: IssueTracker, store: Checkpoint<Cla
     const replayDraft = replay || priorTestFailure && c.reviewFix?.retriedTests && !c.reviewFix.replayedDraft ? fix.failedDraft : undefined;
     const repeatTests = priorTestFailure && !c.reviewFix?.retriedTests && !fix.failedDraft;
     if ((fix.testFailureNote && !repeatTests && !replayDraft)
-      || (!authorized && c.reviewFix?.from === fix.head && !repeatLink && !repeatTests && !replayDraft)) return;
+      || (!authorized && !integration && c.reviewFix?.from === fix.head && !repeatLink && !repeatTests && !replayDraft)) return;
     const connection = memberTrackers.get(c.claimedBy) ?? tracker;
     const remote = publisher(connection);
-    if (!remote?.checkoutPublished || !remote.updatePublished) return;
+    if (!remote?.checkoutPublished || !remote.updatePublished || integration && !remote.currentRevision) return;
     const update = remote.updatePublished;
     const state = { from: fix.head, state: "running" as const, ...(repair ? { repairId: repair.id } : {}),
       ...(fix.testFiles ? { testFiles: fix.testFiles } : {}),
@@ -420,10 +437,12 @@ export function createIssueDispatch(tracker: IssueTracker, store: Checkpoint<Cla
     if (supplemental && !recorded) save({ ...c, reviewRepairs: [...(c.reviewRepairs ?? []),
       { id: supplemental.id, head: fix.head, decision: "approved", at: Date.now() }] }, "review-repair-maintainer-approved");
     const markStarted = () => save({ ...(claims.get(c.number) ?? c), reviewFix: state,
+      ...(integration && c.repairContinuation ? { repairContinuation: { ...c.repairContinuation,
+        integrationRevision: integration.revision } } : {}),
       ...(automatic ? { repairContinuation: { ...automatic.previous, rounds: [...automatic.previous.rounds,
         { failure: automatic.failure, diagnostics: automatic.diagnostics, candidate: automatic.candidate.digest }] } } : {}) },
       replayDraft ? "review-fix-draft-replay-started" : repeatTests ? "review-fix-test-retry-started" : "review-fix-started");
-    if (replay) replayPreflights.add(c.number);
+    if (replay || integration) replayPreflights.add(c.number);
     else markStarted();
     const current = () => claims.get(c.number) ?? c;
     let autoCorrectionNeeded = false;
@@ -434,7 +453,7 @@ export function createIssueDispatch(tracker: IssueTracker, store: Checkpoint<Cla
       if (account.toLowerCase() !== c.account.toLowerCase() || !stillAssignee(c, issue)
         || !issue.pulls.some(item => item.number === fix.pull) || pull?.state !== "OPEN"
         || pull.head !== fix.head || pull.baseName !== fix.base
-        || ((authorized || replay) && currentRepair(current())?.id !== repair?.id)
+        || ((authorized || replay || integration) && currentRepair(current())?.id !== repair?.id)
         || (supplemental && !activeReviewScope(current()))) {
         throw Error("PR 或原工单授权已变化。");
       }
@@ -442,6 +461,10 @@ export function createIssueDispatch(tracker: IssueTracker, store: Checkpoint<Cla
         const decision = current().reviewRepairs?.find(row => row.id === replay.repair.id && row.decision === "approved");
         if (decision?.head !== fix.head || decision.issue !== replay.issue || decision.completedHead) throw Error("原修复授权已变化。");
         await readPublishedRepair(replay.repair.batch, connection, replay.issue);
+      }
+      if (integration) {
+        if (await remote.currentRevision?.() !== integration.revision) throw Error("目标分支提交已变化。");
+        await readPublishedRepair(integration.repair.batch, connection, integration.linkedIssue);
       }
       return pull.baseName;
     };
@@ -458,7 +481,14 @@ export function createIssueDispatch(tracker: IssueTracker, store: Checkpoint<Cla
           }
           markStarted();
         }
-        if (repair && !replay) {
+        if (integration) {
+          if (!isDeepStrictEqual(continuationBinding(current(), currentRepair(current())), { repair: integration.repair, issue: integration.linkedIssue })
+            || failureFingerprint(current()) !== failureFingerprint(c)
+            || !isDeepStrictEqual(current().repairContinuation, c.repairContinuation)) throw Error("集成续修的原授权或失败回执已变化。");
+          abort.signal.throwIfAborted();
+          markStarted();
+        }
+        if (repair && !replay && !integration) {
           const issued = await delivery.publishRepair?.(repair.batch, connection, abort.signal, c.account);
           const issue = issued?.get("REPAIR");
           if (issue?.state !== "OPEN") throw Error("关联修复 Issue 未确认或已关闭。");
@@ -470,11 +500,13 @@ export function createIssueDispatch(tracker: IssueTracker, store: Checkpoint<Cla
         const prepared = await delivery.prepare({
           number: c.number, spec: { ...approved, files: [...fix.files, ...(fix.testFiles ?? [])],
             instructions: [`只处理本轮评审要求。\n${fix.instructions}`,
+              ...(integration ? [`已核实的失败依据：${scrubAuditText(integration.note)}`] : []),
               ...(state.testFailureNote && !autoCorrection ? [`上次同一修订的隔离检查诊断（仅供纠正）：${state.testFailureNote}`] : [])].join("\n") },
           ...(autoCorrection && c.failure?.candidatePatch && c.failure.candidatePatchDigest
             ? { previousCandidate: { patch: c.failure.candidatePatch, sha256: c.failure.candidatePatchDigest } } : {}),
           ...(autoCorrection && c.failure ? { previousFailure: c.failure } : {}),
-          branch: target.branch, upstream: [], publisher: remote, reviewTarget: { ...target, base: fix.base },
+          branch: target.branch, upstream: [], publisher: remote, reviewTarget: { ...target, base: fix.base,
+            ...(integration ? { integrationRevision: integration.revision } : {}) },
           ...(replayDraft && fix.testFiles ? { failedReviewDraft: { ...replayDraft, testFiles: fix.testFiles,
             ...(replay ? { evidence: replay.candidate } : {}) } } : {}),
           ...(c.approval ? { flowId: c.approval.flowId, planVersion: c.approval.version } : {}),
@@ -486,7 +518,8 @@ export function createIssueDispatch(tracker: IssueTracker, store: Checkpoint<Cla
         save({ ...current(), ...(prepared.checked ? { checked: prepared.checked } : {}),
           reviewFix: { ...state, state: "publishing", pendingHead: prepared.head, base } }, "review-fix-checked");
         const pull = await update({ workspace: prepared.workspace, branch: target.branch,
-          from: fix.head, head: prepared.head, pull: fix.pull, base }, abort.signal);
+          from: fix.head, head: prepared.head, pull: fix.pull, base,
+          ...(integration ? { integrationRevision: integration.revision } : {}) }, abort.signal);
         confirmReviewFix(current(), pull, target);
       } catch (error) {
         const latest = current();

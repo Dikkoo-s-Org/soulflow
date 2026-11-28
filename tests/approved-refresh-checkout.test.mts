@@ -94,3 +94,63 @@ test("恢复固定授权提交，拒绝旁支祖先，并从旧提交向当前�
   assert.equal(git(repository, "rev-parse", "main"), latest);
   assert.equal(git(repository, "rev-parse", `${head}^`), approved);
 });
+
+test("续修只允许发布固定目标分支的干净合并及其后的一次修订", async t => {
+  const root = await mkdtemp(join(tmpdir(), "souflow-review-integration-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const remote = join(root, "remote");
+  const git = (cwd: string, ...args: string[]) => execFileSync("git", ["-C", cwd, "-c", "user.name=Test",
+    "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false", ...args],
+  { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+  await mkdir(remote);
+  git(remote, "init", "-q", "--initial-branch=main");
+  git(remote, "commit", "--allow-empty", "-qm", "original");
+  const original = git(remote, "rev-parse", "HEAD"), branch = "feat/2-123456789abc";
+  git(remote, "switch", "-qc", branch);
+  await mkdir(join(remote, "tests"));
+  await writeFile(join(remote, "tests/feature.test.mts"), "export const scenario = 1;\n");
+  git(remote, "add", ".");
+  git(remote, "commit", "-qm", "first delivery");
+  const from = git(remote, "rev-parse", "HEAD");
+  git(remote, "switch", "-q", "main");
+  await writeFile(join(remote, "dependency.mjs"), "export const dependency = true;\n");
+  git(remote, "add", ".");
+  git(remote, "commit", "-qm", "dependency");
+  const integrationRevision = git(remote, "rev-parse", "HEAD");
+  const repo = "fixture/integration";
+  const publisher = createGitHubDelivery(repo, async (args) => {
+    if (args[0] === `repos/${repo}`) return JSON.stringify({ default_branch: "main" });
+    if (args[0] === "user") return JSON.stringify({ login: "fixture", id: 42 });
+    assert.equal(args[0], "graphql");
+    const headRefOid = git(remote, "rev-parse", branch);
+    return JSON.stringify({ data: { repository: { pullRequests: { nodes: [{ number: 11, state: "OPEN", isDraft: true,
+      headRefOid, baseRefName: "main", mergeCommit: null, headRepository: { nameWithOwner: repo }, commits: { nodes: [] } }] } } } });
+  }, async () => ({ ...process.env, GIT_CONFIG_COUNT: "2", GIT_CONFIG_KEY_0: `url.${pathToFileURL(remote)}.insteadOf`,
+    GIT_CONFIG_VALUE_0: `https://github.com/${repo}.git`, GIT_CONFIG_KEY_1: "protocol.file.allow", GIT_CONFIG_VALUE_1: "always" }));
+  const signal = AbortSignal.timeout(10_000);
+  assert.ok(publisher.updatePublished);
+  let merged: string | undefined;
+  const prepare = createIssueDeveloper(createDispatchMonitor("fixture"), { root: join(root, "runs"), image: "unused",
+    timeoutMs: 5000, startTask: options => {
+      merged = options.workspace;
+      const integration = git(options.workspace, "rev-parse", "HEAD");
+      assert.equal(git(options.workspace, "rev-list", "--parents", "-n", "1", integration),
+        `${integration} ${from} ${integrationRevision}`);
+      throw Error("固定集成源码已交给模型");
+    } });
+  const prepareInput = { number: 2, branch, upstream: [], publisher, reviewTarget: { branch, head: from, base: "main", integrationRevision },
+    spec: { files: ["tests/feature.test.mts"], instructions: "纠正测试", dependsOn: [], baseRevision: original } };
+  await assert.rejects(prepare({ ...prepareInput, reviewTarget: { ...prepareInput.reviewTarget, integrationRevision: original } }, () => {}, signal),
+    IssueDeliverySourcesChanged);
+  assert.equal(merged, undefined);
+  await assert.rejects(prepare(prepareInput, () => {}, signal));
+  assert.ok(merged);
+  await writeFile(join(merged, "tests/feature.test.mts"), "export const scenario = 2;\n");
+  git(merged, "commit", "-qam", "correct approved test");
+  const head = git(merged, "rev-parse", "HEAD");
+  const update = { workspace: merged, branch, from, head, pull: 11, base: "main", integrationRevision };
+  await assert.rejects(publisher.updatePublished({ ...update, integrationRevision: original }, signal), /集成树/);
+  assert.equal(git(remote, "rev-parse", branch), from);
+  assert.equal((await publisher.updatePublished(update, signal)).head, head);
+  assert.equal(git(remote, "rev-parse", "main"), integrationRevision);
+});

@@ -39,7 +39,8 @@ export type IssuePublisher = {
   find(branch: string, head: string, knownPull?: number): Promise<IssuePull | undefined>;
   reviewChanges?(pull: IssuePull, signal: AbortSignal): Promise<IssuePullChanges>;
   checkoutPublished?(workspace: string, target: { branch: string; head: string }, signal: AbortSignal): Promise<void>;
-  updatePublished?(input: { workspace: string; branch: string; from: string; head: string; pull: number; base: string }, signal: AbortSignal): Promise<IssuePull>;
+  updatePublished?(input: { workspace: string; branch: string; from: string; head: string; pull: number; base: string;
+    integrationRevision?: string }, signal: AbortSignal): Promise<IssuePull>;
 };
 
 export type DeliveryTracker = IssueTracker & { delivery: IssuePublisher };
