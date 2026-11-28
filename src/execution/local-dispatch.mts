@@ -4,7 +4,8 @@ import { mkdir, mkdtemp, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
-import { type BusinessEvent, type Checkpoint, scrubAuditText } from "../audit/activity-store.mts";
+import type { BusinessEvent, Checkpoint } from "../audit/contracts.mts";
+import { scrubAuditText } from "../audit/redaction.mts";
 import { codeEditFileBytes, dispatchTicketOutputBytes, qualitySourceInputBytes } from "../config/runtime.mts";
 import { currentDevelopmentPlan, type Flow } from "../planning/conversation-flow.mts";
 import { acceptanceCriteria, batchAcceptanceSchema, planningDigest, prepareVerifiedDraft, qualityBlock, qualityCurrent, qualityPacket,
@@ -15,8 +16,9 @@ import { type TicketDraft, validateTicketPlan } from "../planning/validate-ticke
 import { startCodexQuestionAttempt, startCodexReadOnlyTask } from "./codex-command-attempt.mts";
 import { type AccountAssignment, type CodexAccountDispatch, withCodexAccount } from "./codex-account-dispatch.mts";
 import type { DispatchMonitor } from "./dispatch-monitor.mts";
-import { qualitySourceFileBytes, qualitySourcePath, qualitySources } from "./codex-quality-review.mts";
-import { applyLocalCodeChanges, codeResultSchema, deliveryPath, type LocalCodePatch, readEditableFile, readLocalCodePatch, replayLocalCodePatch } from "./local-code-changes.mts";
+import { qualitySourceFileBytes, qualitySourcePath, qualitySources } from "../connections/git-sources.mts";
+import { applyLocalCodeChanges, codeResultSchema, type LocalCodePatch, readEditableFile, readLocalCodePatch, replayLocalCodePatch } from "./local-code-changes.mts";
+import { deliveryPath } from "../delivery/plan.mts";
 
 const exec = promisify(execFile);
 const maxReportLength = 8000;

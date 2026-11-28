@@ -1,7 +1,8 @@
 import { isDeepStrictEqual } from "node:util";
-import { scrubAuditText, type Checkpoint } from "../audit/activity-store.mts";
+import { scrubAuditText } from "../audit/redaction.mts";
+import type { Checkpoint } from "../audit/contracts.mts";
 import { workerId } from "../execution/code-worker-protocol.mts";
-import type { DeliverySpec } from "../execution/issue-delivery.mts";
+import type { DeliverySpec } from "../delivery/plan.mts";
 import type { DeliveryReviewScope } from "../planning/delivery-review.mts";
 import type { QualityTicket } from "../planning/dispatch-quality.mts";
 import type { DecisionCard } from "./demo-state.mts";

@@ -49,7 +49,7 @@ npm run dev
 
 已用两张有依赖的真实 Issue 实测。从「继续推进 souflow 首版开发」出发，工作台读取首版计划，自主选单并标明依赖。确认待决策后，本机 Codex 在独立工作区完成上游工单，工作台开出关联 PR 并同步 CI。上游经评审合并后，下游自动唤醒，在另一个工作区完成开发和测试并开出关联 PR，中途无需人工重试或补交。[对话选单与接力实测](docs/acceptance/conversation-github-delivery.md#单句续推与自动接力复验) · [本机交付计划复验](docs/acceptance/b5-delivery.md)
 
-本机账号池已接入，工作台显示工单分配及理由。真实单账号多会话和重启回读通过，双账号选择已做自动化测试。两台 Mac 用同一个 Codex 账号分开开发，并通过 GitHub 合并提交交接，已实测。[双机试用证据](docs/acceptance/two-mac-code-handoff.md)。服务器版再交付网页设备配对与远程代码执行，并在具备多个独立 Codex 登录时复验多机多账号派发。[账号调度验收](docs/acceptance/codex-account-dispatch.md)
+2026 年 11 月 29 日，首版双机开发链路通过技术验收。原对话创建三张工单，两台 Mac 并行执行上游约 75 秒，上游合并后下游只启动一次。工作台对最终 PR 的同一提交分别复核实现质量和需求兑现。新人从受保护的个人主页配对自己的 Mac，浏览器经受信转发访问，设备通过 HTTPS 接单。团队业务验收、正式发布和真实多账号派发仍需单独验证。[双机技术验收与截图](docs/acceptance/issue107-auto-delivery/README.md#首版技术验收结果) · [设备接入实测](docs/acceptance/issue107-auto-delivery/pair-ui-evidence.json) · [账号调度验收](docs/acceptance/codex-account-dispatch.md)
 
 ## 每个模块如何选择方案
 
@@ -72,4 +72,4 @@ npm run dev
 
 未来，souflow 希望覆盖传统公司的各项职能，包括行政、人力、财税、法务、情报收集和文档编写。用户可以在 souflow 里开会，由 AI 生成纪要，把决定整理成正式文档或待办并发给负责人；也可以让 AI 总结群聊，或在单聊中把一个原始想法谈成可落地的方案，再交给开发模块执行。从想法走到交付的过程中，人始终能看到依据、进展，以及哪些决定还需要自己做。
 
-**先开发能帮助我们开发下一项功能的能力。** 首版先收尾 [#67 双机开发闭环](https://github.com/DikkooXie/souflow/issues/67)，之后推进持续排期、技术发现与科研、知识库和自动进化。办公场景先从真实飞书会议纪要走通任务执行和结果回填，再扩展到原生会议、群聊及更多事务。各阶段的交付、验收、能力复用和授权边界见 [souflow 长期开发方案](docs/long-term-development-plan.md)。阶段排序依据见[长期计划的编排方法](docs/requirements-workflow.md#编排长期开发计划)。
+**先开发能帮助我们开发下一项功能的能力。** 首版双机开发链路完成技术验收后，路线图依次推进持续排期、技术发现与科研、知识库和自动进化。办公场景先从真实飞书会议纪要走通任务执行和结果回填，再扩展到原生会议、群聊及更多事务。各阶段的交付、验收、能力复用和授权边界见 [souflow 长期开发方案](docs/long-term-development-plan.md)。阶段排序依据见[长期计划的编排方法](docs/requirements-workflow.md#编排长期开发计划)。

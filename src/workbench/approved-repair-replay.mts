@@ -1,7 +1,7 @@
 import { contentDigest, workerDigest } from "../execution/code-worker-protocol.mts";
 import type { FailedReviewDraftEvidence } from "../execution/failed-review-draft.mts";
 import { readIsolationEvidence } from "../execution/isolation-evidence.mts";
-import { deliveryPath } from "../execution/local-code-changes.mts";
+import { deliveryPath } from "../delivery/plan.mts";
 import type { ApprovedReviewFix } from "./approved-review-fix.mts";
 import type { ReviewRepair } from "./delivery-review-repair.mts";
 import type { Claim } from "./issue-dispatch.mts";

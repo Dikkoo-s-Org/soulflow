@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { auditDecisionAnswers, type BusinessEvent, type Checkpoint, type RecordBusiness, scrubAuditText } from "../audit/activity-store.mts";
+import { auditDecisionAnswers, scrubAuditText } from "../audit/redaction.mts";
+import type { BusinessEvent, Checkpoint, RecordBusiness } from "../audit/contracts.mts";
 import { readDecisionAnswers } from "../decisions/questions.mts";
 import { startCodexQuestionAttempt, type CodexAttemptEvent } from "../execution/codex-command-attempt.mts";
 import type { DispatchMonitor } from "../execution/dispatch-monitor.mts";

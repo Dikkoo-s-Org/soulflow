@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { lstatSync, readFileSync, realpathSync } from "node:fs";
 import { dirname, isAbsolute, join, relative } from "node:path";
 import { isDeepStrictEqual } from "node:util";
-import { scrubAuditText } from "../audit/activity-store.mts";
+import { scrubAuditText } from "../audit/redaction.mts";
 import { contentDigest, workerCommit, workerDigest } from "../execution/code-worker-protocol.mts";
 import { qualityBindingCurrent } from "../planning/dispatch-quality.mts";
 import type { DeliveryCriterion, DeliveryEvidence, DeliveryReviewKey, DeliveryReviewScope } from "../planning/delivery-review.mts";

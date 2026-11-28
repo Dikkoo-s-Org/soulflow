@@ -5,13 +5,13 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { setTimeout as sleep } from "node:timers/promises";
-import { scrubAuditText } from "../audit/activity-store.mts";
+import { scrubAuditText } from "../audit/redaction.mts";
 import type { IssuePublisher } from "../connections/issue-tracker.mts";
 import { startCodexReadOnlyTask } from "./codex-command-attempt.mts";
 import { recoverCheckedWorkspace } from "./checked-issue-recovery.mts";
 import { type FailedReviewDraft, type FailedReviewDraftEvidence, restoreFailedReviewDraft } from "./failed-review-draft.mts";
 import { type AccountAssignment, type CodexAccountDispatch, withCodexAccount } from "./codex-account-dispatch.mts";
-import { qualitySources } from "./codex-quality-review.mts";
+import { qualitySources } from "../connections/git-sources.mts";
 import { checkoutApprovedRefresh, IssueDeliverySourcesChanged, proveRefreshedSources, proveSourceHandoff, type SourceHandoff, type SourceProducer } from "./dependency-source-handoff.mts";
 import { diagnoseIsolationFailure, type IsolationEvidence } from "./isolation-evidence.mts";
 import { verifyCandidatePatch } from "./candidate-patch-evidence.mts";
@@ -22,13 +22,15 @@ import type { CodeWorkerPool } from "./code-worker-pool.mts";
 import { qualitySourceInputBytes } from "../config/runtime.mts";
 import { contentDigest, type CodeWork, type WorkerFailureStage } from "./code-worker-protocol.mts";
 import type { PatchDiagnostic } from "./patch-diagnostics.mts";
-import { applyCheckedCodeChanges, codeResultSchema, deliveryPath, maxCodeProposalBytes, maxEdits, type PatchIssue,
+import { applyCheckedCodeChanges, codeResultSchema, maxCodeProposalBytes, maxEdits, type PatchIssue,
   PatchRejection, prepareCodeProposal, readEditableFile } from "./local-code-changes.mts";
+
+import type { DeliverySpec } from "../delivery/plan.mts";
+
+export { parseDeliveryPlan, type DeliverySpec } from "../delivery/plan.mts";
 
 const exec = promisify(execFile);
 const acceptanceTestInstruction = "在获授权的测试文件里验证实际行为。测试名标注其真正验证的 AC 编号，沿用工单里的编号格式。不要给无关测试加编号。";
-export type DeliverySpec = { instructions: string; files: string[]; dependsOn: number[]; baseRevision?: string; basePlanPath?: string; sourcePaths?: string[];
-  sourceFrom?: { path: string; issue: number }[] };
 export type DeliveryTarget = { branch: string; head: string; base?: string };
 export type CheckedIssue = { head: string; passingTests: string[] };
 export type PreparedDelivery = DeliveryTarget & { workspace: string; base: string; executionRevision?: string; checked?: CheckedIssue };
@@ -141,34 +143,6 @@ export async function checkoutReviewedIssueBase(git: (args: string[]) => Promise
   }
   await git(["switch", "--detach", base]);
   return handoff;
-}
-
-export function parseDeliveryPlan(raw: string): ReadonlyMap<number, DeliverySpec> {
-  const value: unknown = JSON.parse(raw);
-  const invalid = () => Error("工单计划需指定有效 Issue、已批准的源码或测试路径，以及无环依赖。");
-  if (!value || typeof value !== "object" || Array.isArray(value)) throw invalid();
-  const specs = new Map<number, DeliverySpec>();
-  for (const [key, spec] of Object.entries(value)) {
-    const number = Number(key);
-    if (!/^[1-9]\d*$/.test(key) || !Number.isSafeInteger(number) || !spec || typeof spec.instructions !== "string"
-      || !spec.instructions.trim() || spec.instructions.length > 8000 || !Array.isArray(spec.files) || spec.files.length < 1
-      || spec.files.length > 16 || new Set(spec.files).size !== spec.files.length
-      || !spec.files.every((path: unknown) => typeof path === "string"
-        && deliveryPath.test(path))
-      || !Array.isArray(spec.dependsOn) || !spec.dependsOn.every(Number.isSafeInteger)
-      || new Set(spec.dependsOn).size !== spec.dependsOn.length) throw invalid();
-    specs.set(number, { instructions: spec.instructions, files: spec.files, dependsOn: spec.dependsOn });
-  }
-  if (!specs.size) throw invalid();
-  const ordering = new Set<number>();
-  while (ordering.size < specs.size) {
-    const before = ordering.size;
-    for (const [number, spec] of specs) {
-      if (spec.dependsOn.every(dep => ordering.has(dep))) ordering.add(number);
-    }
-    if (ordering.size === before) throw invalid();
-  }
-  return specs;
 }
 
 export async function isolatedIssueCheck(workspace: string, image: string, timeoutMs: number, signal: AbortSignal, install: boolean) {

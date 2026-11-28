@@ -2,7 +2,7 @@ import { matchesGitHubOrigin, validateGitHubRepo } from "../connections/github.m
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { promisify } from "node:util";
-import { scrubAuditText } from "../audit/activity-store.mts";
+import { scrubAuditText } from "../audit/redaction.mts";
 import { runtimeInteger } from "../config/runtime.mts";
 import { issueRevision, type IssueDetail, type IssueTracker, type PlanningReference } from "../connections/issue-tracker.mts";
 

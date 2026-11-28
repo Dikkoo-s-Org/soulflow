@@ -1,4 +1,4 @@
-import { scrubAuditText } from "../audit/activity-store.mts";
+import { scrubAuditText } from "../audit/redaction.mts";
 
 export type TicketDelivery = {
   outcome: string;

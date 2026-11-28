@@ -1,4 +1,4 @@
-import { deliveryPath } from "../execution/local-code-changes.mts";
+import { deliveryPath } from "../delivery/plan.mts";
 import type { FailedReviewDraft } from "../execution/failed-review-draft.mts";
 import { workerDigest } from "../execution/code-worker-protocol.mts";
 

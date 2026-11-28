@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { scrubAuditText } from "../audit/activity-store.mts";
+import { scrubAuditText } from "../audit/redaction.mts";
 import { createGitHubDelivery, githubPull, githubPullFields } from "./github-delivery.mts";
 import { maxIssueBodyCharacters, type DeliveryTracker, type IssueDetail, type PlanningReference } from "./issue-tracker.mts";
 

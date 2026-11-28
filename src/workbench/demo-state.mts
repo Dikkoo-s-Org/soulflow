@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { auditDecisionAnswers, type RecordBusiness } from "../audit/activity-store.mts";
+import { auditDecisionAnswers } from "../audit/redaction.mts";
+import type { RecordBusiness } from "../audit/contracts.mts";
 import { type DecisionQuestion, readDecisionAnswers } from "../decisions/questions.mts";
 import type { ClarificationOrigin, Flow, Phase } from "../planning/conversation-flow.mts";
 

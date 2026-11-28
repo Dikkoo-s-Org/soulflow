@@ -1,8 +1,8 @@
 import { randomUUID } from "node:crypto";
-import type { Checkpoint } from "../audit/activity-store.mts";
+import type { Checkpoint } from "../audit/contracts.mts";
 import { issueRevision } from "../connections/issue-tracker.mts";
 import { IssueDeliverySourcesChanged, type SourceHandoff } from "../execution/dependency-source-handoff.mts";
-import type { DeliverySpec } from "../execution/issue-delivery.mts";
+import type { DeliverySpec } from "../delivery/plan.mts";
 import { currentDevelopmentPlan, type Flow } from "../planning/conversation-flow.mts";
 import type { DeliveryReviewScope } from "../planning/delivery-review.mts";
 import { acceptanceCriteria, planningDigest, qualityBlock, qualityCurrent, qualityPacket, reviewQuality, reviewTicketSources, withTicketSourceEvidence,
