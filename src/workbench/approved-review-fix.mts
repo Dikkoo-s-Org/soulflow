@@ -6,6 +6,19 @@ export const approvedReviewFixInstructionLimit = 4000;
 export type ApprovedReviewFix = { issue: number; pull: number; head: string; base: string; files: string[]; instructions: string;
   testFiles?: string[]; testFailureNote?: string; failedDraft?: FailedReviewDraft; repairId?: string };
 const testPath = /^tests\/[\w./-]+\.test\.[cm]?[jt]s$/;
+export type ReviewIntegrationRetry = { issue: number; repairId: string; revision: string; note: string };
+
+export function readReviewIntegrationRetry(raw: string): ReviewIntegrationRetry {
+  const value = JSON.parse(raw) as Partial<ReviewIntegrationRetry> | null;
+  if (!value || Object.keys(value).sort().join(",") !== "issue,note,repairId,revision"
+    || !Number.isSafeInteger(value.issue) || (value.issue ?? 0) < 1
+    || typeof value.repairId !== "string" || !workerDigest.test(value.repairId)
+    || typeof value.revision !== "string" || !/^[a-f0-9]{40}$/.test(value.revision)
+    || typeof value.note !== "string" || !value.note.trim() || value.note.length > approvedReviewFixInstructionLimit) {
+    throw Error("集成续修需要指定原修复 ID、目标分支提交和失败依据。");
+  }
+  return value as ReviewIntegrationRetry;
+}
 
 export function readApprovedReviewFix(raw: string): ApprovedReviewFix {
   const value = JSON.parse(raw);

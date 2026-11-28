@@ -118,14 +118,27 @@ export function createGitHubDelivery(repo: string, api: (args: string[]) => Prom
       if (await run(["rev-parse", "FETCH_HEAD"]) !== head) throw Error("续修分支已经变化。");
       await run(["switch", "--detach", head]);
     },
-    async updatePublished({ workspace, branch, from, head, pull, base }, signal) {
+    async updatePublished({ workspace, branch, from, head, pull, base, integrationRevision }, signal) {
       if (!/^feat\/\d+-[a-f0-9]{12}$/.test(branch) || ![from, head].every(sha => /^[a-f0-9]{40}$/.test(sha))) {
         throw Error("续修提交目标无效。");
       }
       const previous = await find(branch, from, pull);
+      const run = (args: string[]) => git(["-C", workspace, ...args], signal);
+      const parents = (await run(["rev-list", "--parents", "-n", "1", head])).split(" ");
       if (previous?.state !== "OPEN" || previous.head !== from || previous.baseName !== base
-        || await git(["-C", workspace, "rev-list", "--parents", "-n", "1", head], signal) !== `${head} ${from}`) {
+        || parents.length !== 2 || parents[0] !== head) {
         throw Error("PR 已变化，或续修提交不满足快进条件。");
+      }
+      const parent = parents[1] as string;
+      if (integrationRevision) {
+        if (!revision.test(integrationRevision)
+          || await run(["rev-list", "--parents", "-n", "1", parent]) !== `${parent} ${from} ${integrationRevision}`
+          || await run(["rev-parse", `${parent}^{tree}`]) !== await run(["merge-tree", "--write-tree", from, integrationRevision])
+          || (await run(["ls-remote", "--heads", url, `refs/heads/${base}`])).split(/\s+/)[0] !== integrationRevision) {
+          throw Error("续修集成树或目标分支已变化。");
+        }
+      } else if (parent !== from) {
+        throw Error("续修提交不满足快进条件。");
       }
       const ref = `refs/heads/${branch}`;
       await git(["-C", workspace, "push", `--force-with-lease=${ref}:${from}`, url, `${head}:${ref}`], signal);

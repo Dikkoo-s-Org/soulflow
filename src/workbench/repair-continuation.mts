@@ -11,7 +11,7 @@ import type { ReviewRepair } from "./delivery-review-repair.mts";
 import { PublishedRepairChanged, readPublishedRepair } from "./planned-issue-publication.mts";
 
 export type RepairContinuation = { repairId: string; head: string; rounds: { failure: string; diagnostics: string[]; candidate: string }[];
-  stopped?: string };
+  stopped?: string; integrationRevision?: string };
 export type PreparedRepairContinuation = { repair: ReviewRepair; issue: number; candidate: CandidateSnapshot;
   failure: string; diagnostics: string[]; previous: RepairContinuation };
 export const failureFingerprint = (claim: Claim) => contentDigest(JSON.stringify(claim.failure));
@@ -49,7 +49,7 @@ export function createRepairContinuation(options: {
       if (!bound) return false;
       const previous = claim.repairContinuation?.repairId === bound.repair.id ? claim.repairContinuation
         : { repairId: bound.repair.id, head: bound.repair.fix.head, rounds: [] };
-      if (previous.repairId !== bound.repair.id || previous.head !== bound.repair.fix.head || previous.stopped) return false;
+      if (previous.repairId !== bound.repair.id || previous.head !== bound.repair.fix.head || previous.stopped || previous.integrationRevision) return false;
       const fingerprint = failureFingerprint(claim);
       const stop = (reason: string) => {
         const current = options.current(claim.number);

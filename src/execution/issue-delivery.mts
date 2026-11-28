@@ -47,7 +47,7 @@ export type PrepareIssue = (input: {
   number: number; flowId?: string; planVersion?: number; spec: DeliverySpec; branch: string; upstream: string[]; publisher: IssuePublisher;
   previousFailure?: DeliveryFailure;
   previousCandidate?: { patch: string; sha256: string };
-  reviewTarget?: DeliveryTarget & { base: string };
+  reviewTarget?: DeliveryTarget & { base: string; integrationRevision?: string };
   repairing?: (issue: PatchIssue) => void;
   workerProof?: Pick<CodeWork, "repo" | "issueRevision" | "plan">;
   requireDevice?: true;
@@ -216,8 +216,16 @@ export function createIssueDeveloper(monitor: DispatchMonitor, options: {
       let handoff: SourceHandoff | undefined;
       if (reviewTarget) {
         if (!publisher.checkoutPublished || !spec.baseRevision || !/^[a-f0-9]{40}$/.test(spec.baseRevision)) throw new IssueDeliverySourcesChanged();
+        const checkedBase = await git(["rev-parse", "HEAD"]);
         await publisher.checkoutPublished(workspace, reviewTarget, signal);
         await git(["merge-base", "--is-ancestor", spec.baseRevision, "HEAD"]);
+        if (reviewTarget.integrationRevision) {
+          if (!/^[a-f0-9]{40}$/.test(reviewTarget.integrationRevision) || base !== reviewTarget.base
+            || checkedBase !== reviewTarget.integrationRevision) throw new IssueDeliverySourcesChanged();
+          // 只在隔离工作区整合固定目标分支；冲突时不由模型解决。
+          await git(["-c", `user.name=${author}`, "-c", `user.email=${email}`, "-c", "commit.gpgsign=false",
+            "merge", "--no-ff", "--no-edit", checkedBase]);
+        }
       } else if (sourceHandoff?.refreshRevision && spec.baseRevision) {
         if (sourceHandoff.reuseApprovedRevision) await checkoutApprovedRefresh(git, sourceHandoff.refreshRevision);
         handoff = await proveRefreshedSources(git, spec.baseRevision, sourceHandoff.refreshRevision,
