@@ -6,15 +6,18 @@ export const approvedReviewFixInstructionLimit = 4000;
 export type ApprovedReviewFix = { issue: number; pull: number; head: string; base: string; files: string[]; instructions: string;
   testFiles?: string[]; testFailureNote?: string; failedDraft?: FailedReviewDraft; repairId?: string };
 const testPath = /^tests\/[\w./-]+\.test\.[cm]?[jt]s$/;
-export type ReviewIntegrationRetry = { issue: number; repairId: string; revision: string; note: string };
+export type ReviewIntegrationRetry = { issue: number; repairId: string; revision: string; note: string; testFiles?: string[] };
 
 export function readReviewIntegrationRetry(raw: string): ReviewIntegrationRetry {
   const value = JSON.parse(raw) as Partial<ReviewIntegrationRetry> | null;
-  if (!value || Object.keys(value).sort().join(",") !== "issue,note,repairId,revision"
+  if (!value || Object.keys(value).sort().join(",") !== `issue,note,repairId,revision${Object.hasOwn(value, "testFiles") ? ",testFiles" : ""}`
     || !Number.isSafeInteger(value.issue) || (value.issue ?? 0) < 1
     || typeof value.repairId !== "string" || !workerDigest.test(value.repairId)
     || typeof value.revision !== "string" || !/^[a-f0-9]{40}$/.test(value.revision)
-    || typeof value.note !== "string" || !value.note.trim() || value.note.length > approvedReviewFixInstructionLimit) {
+    || typeof value.note !== "string" || !value.note.trim() || value.note.length > approvedReviewFixInstructionLimit
+    || (value.testFiles !== undefined && (!Array.isArray(value.testFiles) || !value.testFiles.length || value.testFiles.length > 16
+      || new Set(value.testFiles).size !== value.testFiles.length || !value.testFiles.every(path => typeof path === "string"
+        && deliveryPath.test(path) && testPath.test(path))))) {
     throw Error("集成续修需要指定原修复 ID、目标分支提交和失败依据。");
   }
   return value as ReviewIntegrationRetry;

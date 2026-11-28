@@ -53,8 +53,9 @@ test("正常派发入口从原批准修复单自动检查候选，有限修正�
     else process.env.SOULFLOW_GITHUB_REPAIR_MAX_ROUNDS = oldLimit; });
   for (const scenario of ["different", "repeat", "prior-repeat", "budget", "configured-budget", "transient", "revoked", "changed-link", "changed-head", "outside", "info", "incomplete",
     "restart-started", "restart-preflight", "concurrent", "save-failed", "integrated", "integrated-base-moved", "integrated-bad-repair",
-    "integrated-restart", "integrated-checkout-interrupted"] as const) await t.test(scenario, async () => {
+    "integrated-restart", "integrated-checkout-interrupted", "integrated-early", "integrated-early-model-ready", "integrated-early-outside"] as const) await t.test(scenario, async () => {
     const integrated = scenario.startsWith("integrated");
+    const early = scenario.startsWith("integrated-early");
     const baseRevision = "d".repeat(40);
     process.env.SOULFLOW_GITHUB_REPAIR_MAX_ROUNDS = scenario === "configured-budget" ? "2" : "3";
     const quality = { policy: 1, flowDigest: hash, batchDigest: hash };
@@ -116,6 +117,10 @@ test("正常派发入口从原批准修复单自动检查候选，有限修正�
       candidate.digest = contentDigest(JSON.stringify(candidate.files));
       stored.failure.candidateSnapshot = candidate;
       stored.repairContinuation = { repairId: repair.id, head, rounds: [], stopped: "已停止诊断续修" };
+      if (early) {
+        delete stored.failure;
+        stored.repairContinuation = { repairId: "prior-repair", head, rounds: [], integrationRevision: next };
+      }
       if (scenario === "integrated-checkout-interrupted") {
         checkoutBasis = stored.failure;
         stored.failure = { stage: "checkout", reason: "unavailable" };
@@ -130,7 +135,10 @@ test("正常派发入口从原批准修复单自动检查候选，有限修正�
       } }, async () => assert.fail(), () => true, 2, new Map(), { specs: new Map(), conversation: true, pollMs: 60_000,
         reviewScopeCurrent: () => scopeCurrent, publishRepair: async () => assert.fail("只能回读原修复单"),
         ...(integrated ? { reviewIntegrationRetry: { issue: 7, repairId: scenario === "integrated-bad-repair" ? hash : repair.id,
-          revision: baseRevision, note: "断言失败" } } : {}),
+          revision: baseRevision, note: "断言失败", ...(early ? {
+            testFiles: [scenario === "integrated-early-outside" ? "tests/unapproved.test.mts" : "tests/main.test.mts"],
+          } : {}) } } : {}),
+        integrationStoppedBeforeSession: () => early && scenario !== "integrated-early-model-ready",
         integrationCheckoutFailureSource: () => checkoutBasis,
         inspectRepairCandidate: async input => {
           assert.equal(integrated, false, "集成续修不能重复调用诊断续修");
@@ -182,10 +190,10 @@ test("正常派发入口从原批准修复单自动检查候选，有限修正�
     }
     const expected = ["different", "configured-budget"].includes(scenario) ? 2 : scenario === "budget" ? 3
       : ["repeat", "transient", "restart-started", "restart-preflight", "concurrent", "save-failed", "integrated", "integrated-restart",
-        "integrated-checkout-interrupted"].includes(scenario) ? 1 : 0;
-    assert.equal(starts, expected);
+        "integrated-checkout-interrupted", "integrated-early"].includes(scenario) ? 1 : 0;
+    assert.equal(starts, expected, JSON.stringify(events.map(event => (event as { details?: { action?: string } }).details?.action)));
     assert.equal(pushes, ["different", "transient", "restart-preflight", "concurrent", "save-failed", "integrated",
-      "integrated-checkout-interrupted"].includes(scenario) ? 1 : 0);
+      "integrated-checkout-interrupted", "integrated-early"].includes(scenario) ? 1 : 0);
     assert.equal(stored.reviewRepairs?.[0]?.issue, 9);
     assert.deepEqual(stored.approval, approval);
     assert.ok(!JSON.stringify(events).includes("PRIVATE PATCH"));
