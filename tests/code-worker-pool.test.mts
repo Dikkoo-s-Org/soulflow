@@ -10,6 +10,7 @@ import { codeEditFileBytes, legacyCodeEditFileBytes, readCodeWorkerConfig } from
 import { createCodeWorkerPool, type WorkerAttempt } from "../src/execution/code-worker-pool.mts";
 import { probeCodeDeviceLogin } from "../src/execution/code-device-login.mts";
 import { contentDigest, readCodeOffer, readCodeReceipt, readWorkerCapacity, workerProtocolVersion, type CodeOffer, type CodeWork } from "../src/execution/code-worker-protocol.mts";
+import { IssueVerificationUncertain } from "../src/execution/issue-verification.mts";
 import { createRemoteHandoff, type RemoteDevice, type RemoteJob } from "../src/execution/remote-handoff.mts";
 import { handleCodeWorkerRequest } from "../src/workbench/code-worker-http.mts";
 
@@ -24,6 +25,58 @@ const work: CodeWork = {
   files: [{ path: "src/worker.mts", sha256: digest }],
   instructions: "修复已批准的问题。", context: JSON.stringify({ editableFiles: [] }),
 };
+
+test("设备受理前回读工单归属，改派或读取失败时不保存受理", async t => {
+  const devices = new Map<string, RemoteDevice>();
+  const handoff = createRemoteHandoff({ load: () => [...devices.values()], save(id, device) { devices.set(id, device); return true; } },
+    { load: (): RemoteJob[] => [], save: () => true }, 1000);
+  const enrolled = handoff.addDevice("测试设备", "owner");
+  assert.equal(enrolled.status, 201);
+  const { id, key } = enrolled.bundle;
+  const { checkpoint, audit } = database();
+  const pool = createCodeWorkerPool(checkpoint, new Set([id]), readCodeWorkerConfig(), Date.now, event => { audit.push(event); });
+  const server = createServer((request, response) => { void handleCodeWorkerRequest(request, response, pool, handoff); });
+  server.listen(0, "127.0.0.1");
+  t.after(() => { pool.close(); server.close(); });
+  await once(server, "listening");
+  const address = server.address();
+  assert.ok(address && typeof address !== "string");
+  const endpoint = `http://127.0.0.1:${address.port}/v1/code-workers/${id}`;
+  const send = (path: string, body: object) => fetch(`${endpoint}/${path}`, {
+    method: "POST", headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json" }, body: JSON.stringify(body),
+  });
+  let assignment = "owner";
+  let reads = 0;
+  let starts = 0;
+  const stop = new AbortController();
+  t.after(() => stop.abort());
+  const execution = pool.execute(work, stop.signal, 5000, () => { starts++; }, async () => {
+    reads++;
+    if (assignment === "unavailable") throw Error("工单读取失败");
+    if (assignment !== "owner") throw new IssueVerificationUncertain("needs-reconciliation");
+  });
+  const stopped = assert.rejects(execution, IssueVerificationUncertain);
+  const waiting = await send("wait", { ...first, version: workerProtocolVersion });
+  assert.equal(waiting.status, 200);
+  const offer = readCodeOffer((await waiting.json()).offer, pool.config);
+  assert.ok(offer);
+  assert.equal(reads, 1);
+  const accepted = { instance: first.instance, receipt: { id: offer.id, digest: offer.digest, at: 100, phase: "accepted" } };
+  assignment = "other";
+  assert.equal((await send("receipt", accepted)).status, 403);
+  assert.equal(reads, 2);
+  assignment = "unavailable";
+  assert.equal((await send("receipt", accepted)).status, 503);
+  assert.equal(reads, 3);
+  assert.equal(checkpoint.load()[0]?.state, "offered");
+  assert.equal(audit.filter(event => (event.details as { action?: string } | undefined)?.action === "acceptance-assignment-denied").length, 1);
+  assert.equal(starts, 0);
+  assignment = "owner";
+  assert.equal((await send("receipt", accepted)).status, 200);
+  assert.equal(checkpoint.load()[0]?.state, "accepted");
+  stop.abort();
+  await stopped;
+});
 
 test("AC-3 设备自检只核对已许可的凭据，保留新设备与现有设备的正常实例", async t => {
   const devices = new Map<string, RemoteDevice>();

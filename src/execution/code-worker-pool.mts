@@ -20,6 +20,7 @@ export type WorkerAttempt = {
 type Device = { id: string; name: string; instance: string; repo: string; slots: number; ready: boolean; local?: boolean; editFileBytes?: number };
 type Ready = { device: Device; send: (offer?: CodeOffer) => void };
 type Running = { offer: CodeOffer; settled: (receipt: CodeReceipt) => void; started: (thread: string) => void; startedReceipt?: string; interrupt: () => void;
+  revalidateAcceptance: () => Promise<void>;
   verifyCandidate?: (receipt: Extract<CodeReceipt, { phase: "failed" }>) => boolean };
 const unfinished = (state: State) => state === "offered" || state === "accepted" || state === "started";
 const supportsFiles = (device: Device, work: CodeWork) =>
@@ -243,6 +244,7 @@ export function createCodeWorkerPool(store: Checkpoint<WorkerAttempt>, allowed: 
             settle();
           };
           running.set(id, { offer, settled: settle, started, interrupt: interrupted,
+            revalidateAcceptance: () => revalidate(executionDeadline),
             ...(verifyCandidate ? { verifyCandidate } : {}) });
           executionDeadline.addEventListener("abort", interrupted, { once: true });
           target.send(offer);
@@ -251,6 +253,25 @@ export function createCodeWorkerPool(store: Checkpoint<WorkerAttempt>, allowed: 
         return result;
       }
       throw new IssueVerificationUncertain("interrupted");
+    },
+    async revalidateAcceptance(device: { id: string; instance: string }, receipt: Extract<CodeReceipt, { phase: "accepted" }>) {
+      const attempt = attempts.get(receipt.id);
+      if (!attempt || attempt.device !== device.id || attempt.instance !== device.instance || attempt.digest !== receipt.digest) return 409;
+      const active = running.get(attempt.id);
+      if (!active) return 410;
+      if (attempt.state !== "offered" && attempt.state !== "accepted") return 409;
+      try {
+        // 发出工单后的 GitHub 改派可能尚未被工作台轮询看到，受理时重新核对源头。
+        await active.revalidateAcceptance();
+        return 200;
+      } catch (error) {
+        if (!(error instanceof IssueVerificationUncertain)) return 503;
+        if (running.get(attempt.id) !== active) return 410;
+        record?.({ kind: "remote.code", subject: attempt.id, flowId: attempt.flowId, attemptId: attempt.id,
+          details: { action: "acceptance-assignment-denied", direction: "from-device", device: device.id,
+            repo: attempt.repo, issue: attempt.issue, at: now() } });
+        return 403;
+      }
     },
     snapshot() {
       const at = now();
