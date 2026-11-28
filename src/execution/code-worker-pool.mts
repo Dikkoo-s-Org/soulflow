@@ -5,6 +5,7 @@ import { contentDigest, type CandidateFile, type CodeOffer, type CodeReceipt, ty
   workerProtocolVersion } from "./code-worker-protocol.mts";
 import type { IsolationEvidence } from "./isolation-evidence.mts";
 import { IssueVerificationUncertain } from "./issue-verification.mts";
+import { describePatchDiagnostics, type PatchDiagnostic } from "./patch-diagnostics.mts";
 
 type State = "offered" | CodeReceipt["phase"] | "cancelled";
 export type WorkerFailureScope = Pick<CodeWork, "repo" | "issue" | "issueRevision" | "plan">;
@@ -13,11 +14,13 @@ export type WorkerAttempt = {
   flowId: string; digest: string; issueRevision: string; state: State; assignedAt: number; updatedAt: number;
   plan: CodeWork["plan"]; weight: number; slots: number; assignedLoad: number; files: CodeWork["files"];
   receipt?: { digest: string; at: number; thread?: string; patch?: string; failureStage?: WorkerFailureStage;
+    patchDiagnostics?: PatchDiagnostic[];
     isolation?: IsolationEvidence; candidateDigest?: string; candidateFiles?: CandidateFile[]; candidatePatch?: string; candidatePatchDigest?: string };
 };
 type Device = { id: string; name: string; instance: string; repo: string; slots: number; ready: boolean; local?: boolean; editFileBytes?: number };
 type Ready = { device: Device; send: (offer?: CodeOffer) => void };
-type Running = { offer: CodeOffer; settled: (receipt: CodeReceipt) => void; started: (thread: string) => void; interrupt: () => void;
+type Running = { offer: CodeOffer; settled: (receipt: CodeReceipt) => void; started: (thread: string) => void; startedReceipt?: string; interrupt: () => void;
+  revalidateAcceptance: () => Promise<void>;
   verifyCandidate?: (receipt: Extract<CodeReceipt, { phase: "failed" }>) => boolean };
 const unfinished = (state: State) => state === "offered" || state === "accepted" || state === "started";
 const supportsFiles = (device: Device, work: CodeWork) =>
@@ -44,6 +47,8 @@ export function createCodeWorkerPool(store: Checkpoint<WorkerAttempt>, allowed: 
         direction: state === "offered" ? "to-device" : fromDevice ? "from-device" : "host",
         ...(fromDevice && receipt ? { deviceAt: receipt.at, thread: receipt.thread, patch: receipt.patch,
           failureStage: receipt.failureStage, isolation: receipt.isolation, candidateDigest: receipt.candidateDigest,
+          patchDiagnostics: receipt.patchDiagnostics,
+          ...(receipt.patchDiagnostics ? { patchDiagnosticSummary: describePatchDiagnostics(receipt.patchDiagnostics) } : {}),
           candidateFiles: receipt.candidateFiles, candidatePatchDigest: receipt.candidatePatchDigest } : {}) } })) return false;
     attempts.set(id, attempt);
     return true;
@@ -84,6 +89,8 @@ export function createCodeWorkerPool(store: Checkpoint<WorkerAttempt>, allowed: 
   return {
     config,
     permits: (id: string) => allowed.has(id),
+    hasAnyAttempt: (repo: string, issue: number) => [...attempts.values()].some(row =>
+      row.repo.toLowerCase() === repo.toLowerCase() && row.issue === issue),
     hasAttempt: (repo: string, issue: number) => [...attempts.values()].some(row => row.state !== "cancelled"
       && row.repo.toLowerCase() === repo.toLowerCase() && row.issue === issue),
     failedAttempt(scope: WorkerFailureScope) {
@@ -91,6 +98,7 @@ export function createCodeWorkerPool(store: Checkpoint<WorkerAttempt>, allowed: 
       const latest = latestForScope(scope);
       if (latest?.state === "failed" && latest.receipt) return { id: latest.id,
         ...(latest.receipt.failureStage ? { failureStage: latest.receipt.failureStage } : {}),
+        ...(latest.receipt.patchDiagnostics ? { patchDiagnostics: latest.receipt.patchDiagnostics } : {}),
         ...(latest.receipt.isolation ? { isolation: latest.receipt.isolation } : {}),
         ...(latest.receipt.candidateDigest ? { candidateDigest: latest.receipt.candidateDigest } : {}),
         ...(latest.receipt.candidateFiles ? { candidateFiles: latest.receipt.candidateFiles } : {}),
@@ -149,8 +157,14 @@ export function createCodeWorkerPool(store: Checkpoint<WorkerAttempt>, allowed: 
       }
       const digest = contentDigest(JSON.stringify(receipt));
       const active = running.get(attempt.id);
+      const notifyStarted = () => {
+        if (receipt.phase !== "started" || !active || active.startedReceipt === digest) return;
+        // 业务回调可能写库失败；成功返回后才确认，重放仍可补齐尚未成功的开工通知。
+        active.started(receipt.thread);
+        active.startedReceipt = digest;
+      };
       if (attempt.receipt?.digest === digest) {
-        if (receipt.phase === "started") active?.started(receipt.thread);
+        notifyStarted();
         return 200;
       }
       const permitted = attempt.state === "offered" ? ["accepted", "declined", "interrupted"]
@@ -167,6 +181,7 @@ export function createCodeWorkerPool(store: Checkpoint<WorkerAttempt>, allowed: 
         ...("thread" in receipt ? { thread: receipt.thread } : attempt.receipt?.thread
           ? { thread: attempt.receipt.thread } : {}),
         ...("patch" in receipt ? { patch: receipt.patch } : {}),
+        ...("patchDiagnostics" in receipt && receipt.patchDiagnostics ? { patchDiagnostics: receipt.patchDiagnostics } : {}),
         ...(receipt.phase === "failed" && receipt.failureStage ? { failureStage: receipt.failureStage } : {}),
         ...(receipt.phase === "failed" && receipt.isolation ? { isolation: receipt.isolation } : {}),
         ...(receipt.phase === "failed" && receipt.candidateDigest ? { candidateDigest: receipt.candidateDigest,
@@ -175,7 +190,7 @@ export function createCodeWorkerPool(store: Checkpoint<WorkerAttempt>, allowed: 
           candidatePatchDigest: receipt.candidatePatchDigest } : {}) } }, true)) return 503;
       const current = online.get(device.id);
       if (current) current.at = now();
-      if (receipt.phase === "started") active?.started(receipt.thread);
+      notifyStarted();
       if (!unfinished(receipt.phase)) active?.settled(receipt);
       changed();
       return 200;
@@ -240,6 +255,7 @@ export function createCodeWorkerPool(store: Checkpoint<WorkerAttempt>, allowed: 
             settle();
           };
           running.set(id, { offer, settled: settle, started, interrupt: interrupted,
+            revalidateAcceptance: () => revalidate(executionDeadline),
             ...(verifyCandidate ? { verifyCandidate } : {}) });
           executionDeadline.addEventListener("abort", interrupted, { once: true });
           target.send(offer);
@@ -248,6 +264,25 @@ export function createCodeWorkerPool(store: Checkpoint<WorkerAttempt>, allowed: 
         return result;
       }
       throw new IssueVerificationUncertain("interrupted");
+    },
+    async revalidateAcceptance(device: { id: string; instance: string }, receipt: Extract<CodeReceipt, { phase: "accepted" }>) {
+      const attempt = attempts.get(receipt.id);
+      if (!attempt || attempt.device !== device.id || attempt.instance !== device.instance || attempt.digest !== receipt.digest) return 409;
+      const active = running.get(attempt.id);
+      if (!active) return 410;
+      if (attempt.state !== "offered" && attempt.state !== "accepted") return 409;
+      try {
+        // 发出工单后的 GitHub 改派可能尚未被工作台轮询看到，受理时重新核对源头。
+        await active.revalidateAcceptance();
+        return 200;
+      } catch (error) {
+        if (!(error instanceof IssueVerificationUncertain)) return 503;
+        if (running.get(attempt.id) !== active) return 410;
+        record?.({ kind: "remote.code", subject: attempt.id, flowId: attempt.flowId, attemptId: attempt.id,
+          details: { action: "acceptance-assignment-denied", direction: "from-device", device: device.id,
+            repo: attempt.repo, issue: attempt.issue, at: now() } });
+        return 403;
+      }
     },
     snapshot() {
       const at = now();
@@ -259,9 +294,10 @@ export function createCodeWorkerPool(store: Checkpoint<WorkerAttempt>, allowed: 
         })),
         attempts: rows.filter((attempt, index) => unfinished(attempt.state) || index >= rows.length - config.recentAttempts)
           .map(({ instance: _instance, ...attempt }) => {
-            if (!attempt.receipt?.candidatePatch) return attempt;
+            if (!attempt.receipt) return { ...attempt, patchDiagnosticSummary: undefined };
             const { candidatePatch: _candidatePatch, ...receipt } = attempt.receipt;
-            return { ...attempt, receipt };
+            return { ...attempt, receipt,
+              ...(receipt.patchDiagnostics ? { patchDiagnosticSummary: describePatchDiagnostics(receipt.patchDiagnostics) } : {}) };
           }),
       };
     },

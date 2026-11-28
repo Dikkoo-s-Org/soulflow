@@ -4,6 +4,7 @@ import { createPlannedIssuePublication, type IssuePublication } from "./planned-
 import { readFile } from "node:fs/promises";
 import { X509Certificate } from "node:crypto";
 import { createIssueDeveloper } from "../execution/issue-delivery.mts";
+import { createRepairCandidateInspector } from "../execution/repair-candidate-inspection.mts";
 import { createCodexDeliveryReviewer } from "../execution/codex-delivery-review.mts";
 import { createCodexQualityReviewer, createCodexTicketSourceReviewer, qualitySources } from "../execution/codex-quality-review.mts";
 import type { DeliveryReviewScope } from "../planning/delivery-review.mts";
@@ -13,8 +14,10 @@ import type { IssueTracker } from "../connections/issue-tracker.mts";
 import { createIssueVerifier, type VerifyIssue } from "../execution/issue-verification.mts";
 import { createIssueDispatch, IssueActionError, type Claim, type IssueDeliveryOptions } from "./issue-dispatch.mts";
 import { createGitHubDeliveryReviewer } from "./github-delivery-review.mts";
-import { readApprovedReviewFixes } from "./approved-review-fix.mts";
+import { readApprovedReviewFixes, readReviewIntegrationRetry } from "./approved-review-fix.mts";
 import { readApprovedSourceRefresh } from "./approved-source-refresh.mts";
+import { readLegacyDeviceWait } from "./device-wait.mts";
+import { loadTrustedVerification, readTrustedVerificationConfig, type TrustedVerificationConfig } from "./trusted-verification.mts";
 import { createPrePrAmendments, type PrePrAmendmentEvent } from "./pre-pr-amendment.mts";
 import { readFileSync } from "node:fs";
 import { createServer, type IncomingMessage } from "node:http";
@@ -92,7 +95,8 @@ type WorkbenchOptions = {
   members?: MemberKeys;
   issueTracker?: IssueTracker;
   verifyIssue?: VerifyIssue;
-  issueDelivery?: Omit<IssueDeliveryOptions, "prepare"> & { image: string; model?: string; planningModel?: string; timeoutMs: number };
+  issueDelivery?: Omit<IssueDeliveryOptions, "prepare"> & { image: string; model?: string; planningModel?: string; timeoutMs: number;
+    verificationBundle?: TrustedVerificationConfig };
   memberTrackers?: ReadonlyMap<string, IssueTracker>;
   hostName?: string;
   codexAccounts?: CodexAccountDispatch;
@@ -179,27 +183,36 @@ export function createWorkbenchServer(receiptDelay?: number, live?: LiveOptions,
         ? createPlannedIssuePublication(audit.checkpoint<IssuePublication>(`github-publications:${issueTracker.repo.toLowerCase()}`)) : undefined;
       let reviewScope: ((claim: Claim) => DeliveryReviewScope | undefined) | undefined;
       let reviewSourceHandoff: NonNullable<IssueDeliveryOptions["reviewSourceHandoff"]> | undefined;
+      const trustedVerification = issueDelivery?.verificationBundle && live && issueTracker
+        ? { repo: issueTracker.repo, bundle: loadTrustedVerification(issueDelivery.verificationBundle, live[0]) } : undefined;
       const github = issueTracker && monitor ? createIssueDispatch(issueTracker,
         audit.checkpoint<Claim>(`github-issues:${issueTracker.repo.toLowerCase()}`),
         verifyIssue ?? createIssueVerifier(monitor, codexAccounts ? { codexAccounts } : {}),
         audit.record, dispatchConcurrency, memberTrackers, issueDelivery && {
           specs: issueDelivery.specs, pollMs: issueDelivery.pollMs, conversation: true, requireQuality: true,
+          executionMode: codeDevices?.size && remoteLink?.code ? "device" : "local",
+          hasIssueExecutionHistory: audit.hasIssueExecutionHistory,
+          ...(issueDelivery.recoverDeviceWait ? { recoverDeviceWait: issueDelivery.recoverDeviceWait } : {}),
           ...(issueDelivery.recoverFailedIssue ? { recoverFailedIssue: issueDelivery.recoverFailedIssue } : {}),
           ...(issueDelivery.recoverDeviceTestAttempts ? { recoverDeviceTestAttempts: issueDelivery.recoverDeviceTestAttempts } : {}),
           ...(issueDelivery.recoverCheckedHeads ? { recoverCheckedHeads: issueDelivery.recoverCheckedHeads } : {}),
           legacyReviewTestFailure: audit.legacyReviewTestFailure,
+          integrationStoppedBeforeSession: audit.integrationStoppedBeforeSession,
+          integrationCheckoutFailureSource: audit.integrationCheckoutFailureSource,
           ...(issueDelivery.reviewFix ? { reviewFix: issueDelivery.reviewFix } : {}),
           ...(issueDelivery.reviewFixes ? { reviewFixes: issueDelivery.reviewFixes } : {}),
+          ...(issueDelivery.reviewIntegrationRetry ? { reviewIntegrationRetry: issueDelivery.reviewIntegrationRetry } : {}),
           ...(issueDelivery.sourceRefresh ? { sourceRefresh: issueDelivery.sourceRefresh } : {}),
-          ...(remoteLink?.code ? { hasWorkerAttempt: remoteLink.code.hasAttempt } : {}),
+          ...(remoteLink?.code ? { hasWorkerAttempt: remoteLink.code.hasAttempt, hasAnyWorkerAttempt: remoteLink.code.hasAnyAttempt } : {}),
           ...(publishIssues ? { publishRepair: publishIssues } : {}),
           ...(remoteLink?.code ? { failedWorkerAttempt: remoteLink.code.failedAttempt } : {}),
+          inspectRepairCandidate: createRepairCandidateInspector({ ...issueDelivery, root: `${database}.artifacts/github` }),
           async reviewSourceHandoff(claim, proof, sources, signal) {
             if (!reviewSourceHandoff) throw Error("无法复核上游源码交接。");
             return reviewSourceHandoff(claim, proof, sources, signal);
           },
           ...(live ? { review: issueDelivery.review ?? createGitHubDeliveryReviewer(live[0], claim => reviewScope?.(claim),
-            createCodexDeliveryReviewer(live[0], issueDelivery.timeoutMs, qualityModel ?? issueDelivery.planningModel)),
+            createCodexDeliveryReviewer(live[0], issueDelivery.timeoutMs, qualityModel ?? issueDelivery.planningModel), trustedVerification),
             reviewScopeCurrent: issueDelivery.reviewScopeCurrent ?? (claim => !!reviewScope?.(claim)) } : {}),
           prepare: createIssueDeveloper(monitor, { ...issueDelivery, root: `${database}.artifacts/github`,
             ...(codexAccounts ? { codexAccounts } : {}),
@@ -818,11 +831,20 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   const image = process.env.SOULFLOW_GITHUB_CHECK_IMAGE?.trim();
   const conversationDelivery = process.env.SOULFLOW_GITHUB_CONVERSATION_DELIVERY === "1";
   const reviewFix = process.env.SOULFLOW_GITHUB_REVIEW_FIX;
+  const reviewIntegration = process.env.SOULFLOW_GITHUB_REVIEW_INTEGRATION_RETRY;
   const sourceRefresh = process.env.SOULFLOW_GITHUB_SOURCE_REFRESH;
+  const deviceWaitRecovery = process.env.SOULFLOW_GITHUB_RECOVER_DEVICE_WAIT;
+  const verificationBundle = process.env.SOULFLOW_GITHUB_VERIFICATION_EVIDENCE;
   delete process.env.SOULFLOW_GITHUB_REVIEW_FIX;
+  delete process.env.SOULFLOW_GITHUB_REVIEW_INTEGRATION_RETRY;
   delete process.env.SOULFLOW_GITHUB_SOURCE_REFRESH;
+  delete process.env.SOULFLOW_GITHUB_RECOVER_DEVICE_WAIT;
+  delete process.env.SOULFLOW_GITHUB_VERIFICATION_EVIDENCE;
   if (reviewFix !== undefined && !conversationDelivery) throw Error("PR 续修需要启用对话工单交付。");
+  if (reviewIntegration !== undefined && !conversationDelivery) throw Error("集成续修需要启用对话工单交付。");
   if (sourceRefresh !== undefined && !conversationDelivery) throw Error("源码复核续派需要启用对话工单交付。");
+  if (deviceWaitRecovery !== undefined && !conversationDelivery) throw Error("设备等待恢复需要启用对话工单交付。");
+  if (verificationBundle !== undefined && !conversationDelivery) throw Error("运行验收证据需要启用对话工单交付。");
   const recoverFailedIssue = process.env.SOULFLOW_GITHUB_RECOVER_FAILED_ISSUE === undefined ? undefined
     : integerSetting("SOULFLOW_GITHUB_RECOVER_FAILED_ISSUE", 0, 1, Number.MAX_SAFE_INTEGER);
   if (recoverFailedIssue !== undefined && !conversationDelivery) throw Error("恢复旧工单前请启用对话工单交付。");
@@ -849,7 +871,10 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     ...(deviceTestAttempts.length ? { recoverDeviceTestAttempts: new Set(deviceTestAttempts) } : {}),
     recoverCheckedHeads,
     ...(reviewFix === undefined ? {} : { reviewFixes: readApprovedReviewFixes(reviewFix) }),
+    ...(reviewIntegration === undefined ? {} : { reviewIntegrationRetry: readReviewIntegrationRetry(reviewIntegration) }),
     ...(sourceRefresh === undefined ? {} : { sourceRefresh: readApprovedSourceRefresh(sourceRefresh) }),
+    ...(deviceWaitRecovery === undefined ? {} : { recoverDeviceWait: readLegacyDeviceWait(deviceWaitRecovery) }),
+    ...(verificationBundle === undefined ? {} : { verificationBundle: readTrustedVerificationConfig(verificationBundle) }),
     pollMs: integerSetting("SOULFLOW_GITHUB_POLL_MS", 20_000, 5000, 3_600_000),
     timeoutMs: runtimeInteger("SOULFLOW_GITHUB_DELIVERY_TIMEOUT_MS", 1000, 3_600_000),
   } : undefined;

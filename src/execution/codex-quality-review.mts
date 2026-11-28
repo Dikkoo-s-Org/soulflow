@@ -18,17 +18,17 @@ export function qualitySourcePath(path: string) {
 }
 
 export async function qualitySources(workspace: string, revision: string, paths: readonly string[], signal: AbortSignal,
-  inputMaxBytes = qualitySourceInputBytes()) {
+  inputMaxBytes = qualitySourceInputBytes(), fileMaxBytes = qualitySourceFileBytes) {
   if (!/^[a-f0-9]{40,64}$/.test(revision)) throw Error("工单校验未通过：缺少固定仓库提交。");
   const candidates = [...new Set(paths)].filter(qualitySourcePath);
   const inputs = await Promise.all(candidates.slice(0, sourceLimit).map(async path => {
     const git = (args: string[]) => exec("git", ["-C", workspace, ...args], {
-      signal, timeout: 5000, maxBuffer: 96_000, env: { ...process.env, GIT_NO_REPLACE_OBJECTS: "1" },
+      signal, timeout: 5000, maxBuffer: Math.max(96_000, fileMaxBytes), env: { ...process.env, GIT_NO_REPLACE_OBJECTS: "1" },
     });
     // 内容只取指定 Git 对象，跳过符号链接和过大的文件。
     const { stdout } = await git(["ls-tree", "-l", revision, "--", path]);
     const blob = /^100(?:644|755) blob ([a-f0-9]+) +(\d+)\t(.+)$/.exec(stdout.trimEnd());
-    if (!blob?.[1] || blob[3] !== path || Number(blob[2]) > qualitySourceFileBytes) return;
+    if (!blob?.[1] || blob[3] !== path || Number(blob[2]) > Math.min(inputMaxBytes, fileMaxBytes)) return;
     const raw = await git(["cat-file", "blob", blob[1]]);
     return [path, scrubAuditText(raw.stdout)] as const;
   }));

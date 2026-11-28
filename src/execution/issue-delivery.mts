@@ -4,20 +4,24 @@ import { mkdir, mkdtemp, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+import { setTimeout as sleep } from "node:timers/promises";
 import { scrubAuditText } from "../audit/activity-store.mts";
 import type { IssuePublisher } from "../connections/issue-tracker.mts";
 import { startCodexReadOnlyTask } from "./codex-command-attempt.mts";
 import { recoverCheckedWorkspace } from "./checked-issue-recovery.mts";
-import { type FailedReviewDraft, restoreFailedReviewDraft } from "./failed-review-draft.mts";
+import { type FailedReviewDraft, type FailedReviewDraftEvidence, restoreFailedReviewDraft } from "./failed-review-draft.mts";
 import { type AccountAssignment, type CodexAccountDispatch, withCodexAccount } from "./codex-account-dispatch.mts";
 import { qualitySources } from "./codex-quality-review.mts";
-import { IssueDeliverySourcesChanged, proveRefreshedSources, proveSourceHandoff, type SourceHandoff, type SourceProducer } from "./dependency-source-handoff.mts";
+import { checkoutApprovedRefresh, IssueDeliverySourcesChanged, proveRefreshedSources, proveSourceHandoff, type SourceHandoff, type SourceProducer } from "./dependency-source-handoff.mts";
 import { diagnoseIsolationFailure, type IsolationEvidence } from "./isolation-evidence.mts";
 import { verifyCandidatePatch } from "./candidate-patch-evidence.mts";
+import { readCandidateSnapshot, type CandidateSnapshot } from "./candidate-snapshot.mts";
 import type { DispatchMonitor } from "./dispatch-monitor.mts";
 import { IssueVerificationUncertain } from "./issue-verification.mts";
 import type { CodeWorkerPool } from "./code-worker-pool.mts";
+import { qualitySourceInputBytes } from "../config/runtime.mts";
 import { contentDigest, type CodeWork, type WorkerFailureStage } from "./code-worker-protocol.mts";
+import type { PatchDiagnostic } from "./patch-diagnostics.mts";
 import { applyCheckedCodeChanges, codeResultSchema, deliveryPath, maxCodeProposalBytes, maxEdits, type PatchIssue,
   PatchRejection, prepareCodeProposal, readEditableFile } from "./local-code-changes.mts";
 
@@ -30,28 +34,33 @@ export type CheckedIssue = { head: string; passingTests: string[] };
 export type PreparedDelivery = DeliveryTarget & { workspace: string; base: string; executionRevision?: string; checked?: CheckedIssue };
 export type DeliveryFailure = {
   stage: "preflight" | "checkout" | "codex" | "dependencies" | "patch" | "tests" | "commit" | "publish" | "legacy" | "device";
-  reason: "unavailable" | "format" | "scope" | "redacted" | "match" | "size" | "empty" | "check-failed" | "device-failed";
+  reason: "unavailable" | "format" | "scope" | "redacted" | "match" | "size" | "empty" | "apply" | "check-failed" | "device-failed";
   patchIssue?: PatchIssue;
+  patchDiagnostics?: PatchDiagnostic[];
   workerStage?: WorkerFailureStage;
   isolation?: IsolationEvidence;
   candidateDigest?: string;
   candidateFiles?: import("./code-worker-protocol.mts").CandidateFile[];
   candidatePatch?: string;
   candidatePatchDigest?: string;
+  candidateSnapshot?: CandidateSnapshot;
 };
 export type PrepareIssue = (input: {
   number: number; flowId?: string; planVersion?: number; spec: DeliverySpec; branch: string; upstream: string[]; publisher: IssuePublisher;
   previousFailure?: DeliveryFailure;
   previousCandidate?: { patch: string; sha256: string };
-  reviewTarget?: DeliveryTarget & { base: string };
+  reviewTarget?: DeliveryTarget & { base: string; integrationRevision?: string };
+  beforeIntegratedModel?: () => void;
   repairing?: (issue: PatchIssue) => void;
   workerProof?: Pick<CodeWork, "repo" | "issueRevision" | "plan">;
+  requireDevice?: true;
   recoverCheckedHead?: string;
-  failedReviewDraft?: FailedReviewDraft & { testFiles: readonly string[] };
+  failedReviewDraft?: FailedReviewDraft & { testFiles: readonly string[]; evidence?: FailedReviewDraftEvidence | CandidateSnapshot };
   revalidateWorker?: (signal: AbortSignal) => Promise<void>;
   workerOffered?: (attemptId: string) => void;
   sourceHandoff?: {
     refreshRevision?: string;
+    reuseApprovedRevision?: true;
     current: (branch: string, signal: AbortSignal) => Promise<readonly SourceProducer[]>;
     review: (handoff: SourceHandoff, sources: Record<string, string>, signal: AbortSignal) => Promise<void>;
     ready: () => void;
@@ -101,6 +110,7 @@ const retryInstruction = {
   unavailable: "恢复旧工单时，优先用较短且唯一的原文锚点；逐字复制 before，按顺序考虑每次替换后的内容，并核对既有测试契约。",
   scope: "",
   redacted: "",
+  apply: "",
 } satisfies Record<DeliveryFailure["reason"], string>;
 
 export { IssueDeliverySourcesChanged };
@@ -166,13 +176,15 @@ export async function isolatedIssueCheck(workspace: string, image: string, timeo
     const deadline = AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]);
     const runner = fileURLToPath(new URL("./isolated-issue-check.sh", import.meta.url));
     const runnerPath = "/souflow-issue-check.sh";
+    const diagnostics = fileURLToPath(new URL("./quality-diagnostics.mjs", import.meta.url));
     // 安装只针对合并后的锁文件，补丁应用后的检查使用无网络、只读工作区。
     try {
       const { stdout } = await exec("docker", ["run", "--rm", "--name", name, "--pull=never", "--cap-drop=ALL",
         "--security-opt=no-new-privileges", "--pids-limit=256", "--tmpfs", "/tmp:exec",
         "--mount", `type=bind,source=${workspace},target=/workspace${install ? "" : ",readonly"}`,
         "--workdir", "/workspace", "-e", "npm_config_cache=/tmp/npm-cache",
-        ...(!install ? ["--network=none", "--mount", `type=bind,source=${runner},target=${runnerPath},readonly`] : []),
+        ...(!install ? ["--network=none", "--mount", `type=bind,source=${runner},target=${runnerPath},readonly`,
+          "--mount", `type=bind,source=${diagnostics},target=/quality-diagnostics.mjs,readonly`] : []),
         image, ...(install ? ["npm", "ci", "--ignore-scripts"] : ["sh", runnerPath])],
       { maxBuffer: 2 * 1024 * 1024, signal: deadline });
       return install ? [] : passingAcceptanceTests(stdout);
@@ -190,25 +202,42 @@ export function createIssueDeveloper(monitor: DispatchMonitor, options: {
 }): PrepareIssue {
   const { root, image, model, timeoutMs, codexAccounts, workers, startTask = startCodexReadOnlyTask } = options;
   return async ({ number, flowId, planVersion, spec, branch, upstream, publisher, previousFailure, previousCandidate,
-    reviewTarget, repairing, workerProof, revalidateWorker, workerOffered, sourceHandoff, recoverCheckedHead, failedReviewDraft }, connected, signal, assigned) => {
+    reviewTarget, beforeIntegratedModel, repairing, workerProof, requireDevice, revalidateWorker, workerOffered, sourceHandoff,
+    recoverCheckedHead, failedReviewDraft }, connected, signal, assigned) => {
     const runOnDevice = !!(workers && workerProof && !reviewTarget);
+    if (requireDevice && !runOnDevice) throw new IssueDeliverySourcesChanged();
     const session = runOnDevice ? undefined : monitor.begin({
       title: `GitHub #${number}`, task: "开发与测试", ticketId: `#${number}`, flowId, ...(planVersion ? { planVersion } : {}),
     });
     let stage: DeliveryFailure["stage"] = "checkout";
     try {
       await mkdir(root, { recursive: true, mode: 0o700 });
-      const target = await mkdtemp(join(root, `issue-${number}-`));
-      const workspace = join(target, "source");
-      const { base, author, email } = await publisher.checkout(workspace, signal);
+      let target = await mkdtemp(join(root, `issue-${number}-`));
+      let workspace = join(target, "source");
+      const { base, author, email } = await publisher.checkout(workspace, signal).catch(async error => {
+        if (!reviewTarget?.integrationRevision) throw error;
+        await sleep(1500, undefined, { signal });
+        target = await mkdtemp(join(root, `issue-${number}-`));
+        workspace = join(target, "source");
+        return publisher.checkout(workspace, signal);
+      });
       const git = async (args: string[]) => (await exec("git", ["-C", workspace, "-c", "core.hooksPath=/dev/null", ...args],
         { timeout: timeoutMs, signal, env: { ...process.env, GIT_NO_REPLACE_OBJECTS: "1" } })).stdout.trim();
       let handoff: SourceHandoff | undefined;
       if (reviewTarget) {
         if (!publisher.checkoutPublished || !spec.baseRevision || !/^[a-f0-9]{40}$/.test(spec.baseRevision)) throw new IssueDeliverySourcesChanged();
+        const checkedBase = await git(["rev-parse", "HEAD"]);
         await publisher.checkoutPublished(workspace, reviewTarget, signal);
         await git(["merge-base", "--is-ancestor", spec.baseRevision, "HEAD"]);
+        if (reviewTarget.integrationRevision) {
+          if (!/^[a-f0-9]{40}$/.test(reviewTarget.integrationRevision) || base !== reviewTarget.base
+            || checkedBase !== reviewTarget.integrationRevision) throw new IssueDeliverySourcesChanged();
+          // 只在隔离工作区整合固定目标分支；冲突时不由模型解决。
+          await git(["-c", `user.name=${author}`, "-c", `user.email=${email}`, "-c", "commit.gpgsign=false",
+            "merge", "--no-ff", "--no-edit", checkedBase]);
+        }
       } else if (sourceHandoff?.refreshRevision && spec.baseRevision) {
+        if (sourceHandoff.reuseApprovedRevision) await checkoutApprovedRefresh(git, sourceHandoff.refreshRevision);
         handoff = await proveRefreshedSources(git, spec.baseRevision, sourceHandoff.refreshRevision,
           [...spec.files, ...(spec.sourcePaths ?? [])], spec.basePlanPath, upstream, await sourceHandoff.current(base, signal));
       } else {
@@ -219,7 +248,7 @@ export function createIssueDeveloper(monitor: DispatchMonitor, options: {
       if (failedReviewDraft && (!reviewTarget || !failedReviewDraft.testFiles.length
         || failedReviewDraft.testFiles.some(file => !spec.files.includes(file)))) throw new IssueDeliverySourcesChanged();
       const recoveredFiles = failedReviewDraft
-        ? await restoreFailedReviewDraft(root, target, workspace, number, revision, failedReviewDraft, spec.files, timeoutMs, signal)
+        ? await restoreFailedReviewDraft(root, target, workspace, number, revision, failedReviewDraft, spec.files, timeoutMs, signal, failedReviewDraft.evidence)
         : [];
       const editable = new Map(await Promise.all((failedReviewDraft?.testFiles ?? spec.files)
         .map(async file => [file, await readEditableFile(workspace, file)] as const)));
@@ -236,7 +265,8 @@ export function createIssueDeveloper(monitor: DispatchMonitor, options: {
           checked: { head: recoverCheckedHead, passingTests } };
       }
       const readOnlySources = spec.sourcePaths?.length
-        ? await qualitySources(workspace, revision, spec.sourcePaths, signal)
+        ? await qualitySources(workspace, revision, spec.sourcePaths, signal, undefined,
+          reviewTarget?.integrationRevision ? qualitySourceInputBytes() : undefined)
         : {};
       if (spec.sourcePaths?.some(path => !Object.hasOwn(readOnlySources, path))) throw new IssueDeliverySourcesChanged();
       const ensureCurrent = async (currentSignal: AbortSignal) => {
@@ -289,6 +319,7 @@ export function createIssueDeveloper(monitor: DispatchMonitor, options: {
           !!receipt.candidatePatch && !!receipt.candidateFiles
             && verifyCandidatePatch(editable, receipt.candidateFiles, receipt.candidatePatch), workerOffered);
         if (result.phase === "failed") throw new IssueDeliveryFailed({ stage: "device", reason: "device-failed",
+          ...(result.patchDiagnostics ? { patchDiagnostics: result.patchDiagnostics } : {}),
           ...(result.failureStage ? { workerStage: result.failureStage } : {}), ...(result.isolation ? { isolation: result.isolation } : {}),
           ...(result.candidateDigest ? { candidateDigest: result.candidateDigest, candidateFiles: result.candidateFiles } : {}),
           ...(result.candidatePatch ? { candidatePatch: result.candidatePatch, candidatePatchDigest: result.candidatePatchDigest } : {}) });
@@ -297,6 +328,7 @@ export function createIssueDeveloper(monitor: DispatchMonitor, options: {
         stage = "patch";
         return result.output;
       }
+      beforeIntegratedModel?.();
       const checked = runOnDevice
         ? await (async () => {
           const output = await remoteProposal();
@@ -366,10 +398,11 @@ export function createIssueDeveloper(monitor: DispatchMonitor, options: {
       catch (error) {
         if (reviewTarget && error instanceof IssueDeliveryFailed && error.failure.isolation) {
           const candidatePatch = await readFile(applied.patchPath, "utf8");
+          const candidateSnapshot = await readCandidateSnapshot(workspace, revision, spec.files, signal);
           throw new IssueDeliveryFailed({ ...error.failure, candidateDigest: contentDigest(JSON.stringify(checked.changes)),
             candidateFiles: checked.changes.map(file => ({ path: file.path, before: file.before, after: file.after,
               mode: (file.mode === 0o100755 ? 0o100755 : 0o100644) as 0o100644 | 0o100755 })),
-            candidatePatch, candidatePatchDigest: applied.patchSha256 });
+            candidatePatch, candidatePatchDigest: applied.patchSha256, candidateSnapshot });
         }
         throw error;
       }

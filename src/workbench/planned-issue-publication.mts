@@ -56,6 +56,20 @@ export function preparePlannedIssues(batch: PlannedIssueBatch, repo: string) {
   });
 }
 
+export class PublishedRepairChanged extends Error {}
+
+export async function readPublishedRepair(batch: PlannedIssueBatch, tracker: IssueTracker, number: number) {
+  const prepared = preparePlannedIssues(batch, tracker.repo);
+  const row = prepared[0];
+  if (prepared.length !== 1 || row?.draft.id !== "REPAIR" || row.draft.dependsOn.length) throw Error("修复工单绑定无效。");
+  const expected = render(batch, row.draft, row.marker, []);
+  const issue = await tracker.read(number);
+  if (issue.number !== number || issue.state !== "OPEN" || issue.title !== expected.title || issue.body !== expected.body) {
+    throw new PublishedRepairChanged("已关联修复 Issue 与原授权不一致。");
+  }
+  return issue;
+}
+
 export function createPlannedIssuePublication(store: Checkpoint<IssuePublication>) {
   const receipts = new Map(store.load().map(record => [record.key, record]));
   const active = new Set<string>();

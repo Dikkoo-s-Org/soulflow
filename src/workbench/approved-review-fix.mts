@@ -4,13 +4,26 @@ import { workerDigest } from "../execution/code-worker-protocol.mts";
 
 export const approvedReviewFixInstructionLimit = 4000;
 export type ApprovedReviewFix = { issue: number; pull: number; head: string; base: string; files: string[]; instructions: string;
-  testFiles?: string[]; testFailureNote?: string; failedDraft?: FailedReviewDraft };
+  testFiles?: string[]; testFailureNote?: string; failedDraft?: FailedReviewDraft; repairId?: string };
 const testPath = /^tests\/[\w./-]+\.test\.[cm]?[jt]s$/;
+export type ReviewIntegrationRetry = { issue: number; repairId: string; revision: string; note: string };
+
+export function readReviewIntegrationRetry(raw: string): ReviewIntegrationRetry {
+  const value = JSON.parse(raw) as Partial<ReviewIntegrationRetry> | null;
+  if (!value || Object.keys(value).sort().join(",") !== "issue,note,repairId,revision"
+    || !Number.isSafeInteger(value.issue) || (value.issue ?? 0) < 1
+    || typeof value.repairId !== "string" || !workerDigest.test(value.repairId)
+    || typeof value.revision !== "string" || !/^[a-f0-9]{40}$/.test(value.revision)
+    || typeof value.note !== "string" || !value.note.trim() || value.note.length > approvedReviewFixInstructionLimit) {
+    throw Error("集成续修需要指定原修复 ID、目标分支提交和失败依据。");
+  }
+  return value as ReviewIntegrationRetry;
+}
 
 export function readApprovedReviewFix(raw: string): ApprovedReviewFix {
   const value = JSON.parse(raw);
   if (!value || typeof value !== "object" || Object.keys(value).length !== 6 + Number(Object.hasOwn(value, "testFiles"))
-      + Number(Object.hasOwn(value, "testFailureNote")) + Number(Object.hasOwn(value, "failedDraft"))
+      + Number(Object.hasOwn(value, "testFailureNote")) + Number(Object.hasOwn(value, "failedDraft")) + Number(Object.hasOwn(value, "repairId"))
     || ![value.issue, value.pull].every(number => Number.isSafeInteger(number) && number > 0)
     || typeof value.head !== "string" || !/^[a-f0-9]{40}$/.test(value.head)
     || typeof value.base !== "string" || !/^[a-zA-Z0-9][a-zA-Z0-9_./-]{0,199}$/.test(value.base) || value.base.includes("..")
@@ -24,6 +37,7 @@ export function readApprovedReviewFix(raw: string): ApprovedReviewFix {
         typeof path === "string" && deliveryPath.test(path) && testPath.test(path))))
     || (value.testFailureNote !== undefined && (!value.testFiles || typeof value.testFailureNote !== "string"
       || !value.testFailureNote.trim() || value.testFailureNote.length > approvedReviewFixInstructionLimit))
+    || (value.repairId !== undefined && (typeof value.repairId !== "string" || !workerDigest.test(value.repairId) || !value.failedDraft))
     || (value.failedDraft !== undefined && (!value.testFailureNote || !value.failedDraft
       || typeof value.failedDraft !== "object" || Object.keys(value.failedDraft).length !== 2
       || typeof value.failedDraft.artifact !== "string" || !new RegExp(`^issue-${value.issue}-[A-Za-z0-9]+$`).test(value.failedDraft.artifact)
@@ -33,6 +47,7 @@ export function readApprovedReviewFix(raw: string): ApprovedReviewFix {
   return { issue: value.issue, pull: value.pull, head: value.head, base: value.base, files: value.files, instructions: value.instructions,
     ...(value.testFiles ? { testFiles: value.testFiles } : {}),
     ...(value.testFailureNote ? { testFailureNote: value.testFailureNote } : {}),
+    ...(value.repairId ? { repairId: value.repairId } : {}),
     ...(value.failedDraft ? { failedDraft: value.failedDraft } : {}) };
 }
 
