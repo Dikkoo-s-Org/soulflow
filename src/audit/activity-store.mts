@@ -195,6 +195,14 @@ export function openActivityStore(path = ":memory:", now = Date.now, thresholds 
       AND json_extract(details, '$.action') IN ('review-fix-started', 'review-fix-failed')
     ORDER BY seq DESC LIMIT 2
   `);
+  const integrationRepairEvents = db.prepare(`
+    SELECT details FROM activity_events WHERE kind = 'github.issue' AND subject = ?
+      AND json_extract(details, '$.reviewFix.from') = ? AND json_extract(details, '$.reviewFix.repairId') = ?
+      AND json_extract(details, '$.repairContinuation.integrationRevision') = ?
+      AND json_extract(details, '$.action') IN ('review-fix-started', 'review-fix-failed',
+        'review-fix-model-ready', 'review-fix-connected', 'review-fix-checked', 'review-fix-published')
+    ORDER BY seq DESC LIMIT 2
+  `);
   const save = db.prepare(`
     INSERT INTO workbench_checkpoints(area, id, version, payload) VALUES (?, ?, 1, ?)
     ON CONFLICT(area, id) DO UPDATE SET version = excluded.version, payload = excluded.payload
@@ -254,6 +262,12 @@ export function openActivityStore(path = ":memory:", now = Date.now, thresholds 
       });
       const failedChecks = (details: typeof last) => details?.failure?.stage === "tests" && details.failure.reason === "check-failed";
       return last?.action === "review-fix-failed" && prior?.action === "review-fix-started" && failedChecks(last) && !failedChecks(prior);
+    },
+    integrationStoppedBeforeSession(subject: string, head: string, repairId: string, revision: string) {
+      const [last, previous] = integrationRepairEvents.all(subject, head, repairId, revision).map(row =>
+        JSON.parse(String(row.details)) as { action: string; session?: string; reviewFix?: { testCheckFailed?: boolean } });
+      return last?.action === "review-fix-failed" && last.reviewFix?.testCheckFailed === false
+        && previous?.action === "review-fix-started" && last.session === previous.session;
     },
     record(event: BusinessEvent) {
       if (closed) return false;

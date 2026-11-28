@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { setImmediate } from "node:timers/promises";
+import { openActivityStore } from "../src/audit/activity-store.mts";
 import { repairContinuationLimit } from "../src/config/runtime.mts";
 import { issueRevision, type DeliveryTracker, type IssueDetail, type IssuePull } from "../src/connections/issue-tracker.mts";
 import { contentDigest } from "../src/execution/code-worker-protocol.mts";
@@ -18,6 +19,24 @@ const snapshot = (round: number): CandidateSnapshot => {
   return { version: 1, head, artifact: `issue-7-candidate${round}`, sha256: contentDigest(`diff-${round}`), files,
     digest: contentDigest(JSON.stringify(files)) };
 };
+
+test("固定集成续修只有停在模型启动之前才可使用新版本恢复", () => {
+  const audit = openActivityStore();
+  try {
+    const subject = "a/b#7", repairId = hash, integrationRevision = "d".repeat(40);
+    const reviewFix = { from: head, repairId, testCheckFailed: false };
+    const record = (action: string, session: string) => audit.record({ kind: "github.issue", subject,
+      details: { action, session, reviewFix, repairContinuation: { integrationRevision } } });
+    record("review-fix-started", "prior-session");
+    record("review-fix-failed", "prior-session");
+    assert.equal(audit.integrationStoppedBeforeSession(subject, head, repairId, integrationRevision), true);
+    assert.equal(audit.integrationStoppedBeforeSession(subject, head, repairId, next), false);
+    record("review-fix-started", "prior-session");
+    record("review-fix-model-ready", "prior-session");
+    record("review-fix-failed", "prior-session");
+    assert.equal(audit.integrationStoppedBeforeSession(subject, head, repairId, integrationRevision), false);
+  } finally { audit.close(); }
+});
 
 test("续修次数读取共享环境缺省值与覆盖值，非法预算不能启动", () => {
   assert.equal(repairContinuationLimit({}), 3);

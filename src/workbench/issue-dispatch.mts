@@ -50,6 +50,7 @@ export type IssueDeliveryOptions = { specs: ReadonlyMap<number, DeliverySpec>; p
   recoverDeviceTestAttempts?: ReadonlySet<string>;
   recoverCheckedHeads?: Readonly<Record<string, string>>;
   legacyReviewTestFailure?: (subject: string, head: string, repairId: string) => boolean;
+  integrationStoppedBeforeSession?: (subject: string, head: string, repairId: string, revision: string) => boolean;
   reviewSourceHandoff?: (claim: Claim, proof: SourceHandoff, sources: Record<string, string>, signal: AbortSignal) => Promise<TicketSourceFinding> };
 
 function publisher(tracker: IssueTracker) {
@@ -371,9 +372,11 @@ export function createIssueDispatch(tracker: IssueTracker, store: Checkpoint<Cla
     if (integration) {
       const claim = claims.get(integration.issue);
       const bound = claim && continuationBinding(claim, currentRepair(claim));
+      const previous = claim?.repairContinuation?.integrationRevision;
       if (claim && bound?.repair.id === integration.repairId
         && claim.repairContinuation?.repairId === integration.repairId && claim.repairContinuation.stopped
-        && !claim.repairContinuation.integrationRevision) {
+        && (!previous || (previous !== integration.revision && !claim.repairContinuation.integrationPreflightRetried
+          && delivery.integrationStoppedBeforeSession?.(subject(claim.number), claim.repairContinuation.head, integration.repairId, previous)))) {
         const files = claim.failure?.candidateSnapshot?.files.map(file => file.path);
         if (files?.length && files.every(path => path.startsWith("tests/") && bound.repair.fix.files.includes(path))) {
           startReviewFix({ ...bound.repair.fix, files }, false, undefined, undefined,
@@ -438,7 +441,8 @@ export function createIssueDispatch(tracker: IssueTracker, store: Checkpoint<Cla
       { id: supplemental.id, head: fix.head, decision: "approved", at: Date.now() }] }, "review-repair-maintainer-approved");
     const markStarted = () => save({ ...(claims.get(c.number) ?? c), reviewFix: state,
       ...(integration && c.repairContinuation ? { repairContinuation: { ...c.repairContinuation,
-        integrationRevision: integration.revision } } : {}),
+        integrationRevision: integration.revision,
+        ...(c.repairContinuation.integrationRevision ? { integrationPreflightRetried: true as const } : {}) } } : {}),
       ...(automatic ? { repairContinuation: { ...automatic.previous, rounds: [...automatic.previous.rounds,
         { failure: automatic.failure, diagnostics: automatic.diagnostics, candidate: automatic.candidate.digest }] } } : {}) },
       replayDraft ? "review-fix-draft-replay-started" : repeatTests ? "review-fix-test-retry-started" : "review-fix-started");
@@ -507,6 +511,7 @@ export function createIssueDispatch(tracker: IssueTracker, store: Checkpoint<Cla
           ...(autoCorrection && c.failure ? { previousFailure: c.failure } : {}),
           branch: target.branch, upstream: [], publisher: remote, reviewTarget: { ...target, base: fix.base,
             ...(integration ? { integrationRevision: integration.revision } : {}) },
+          ...(integration ? { beforeIntegratedModel: () => save(current(), "review-fix-model-ready") } : {}),
           ...(replayDraft && fix.testFiles ? { failedReviewDraft: { ...replayDraft, testFiles: fix.testFiles,
             ...(replay ? { evidence: replay.candidate } : {}) } } : {}),
           ...(c.approval ? { flowId: c.approval.flowId, planVersion: c.approval.version } : {}),
