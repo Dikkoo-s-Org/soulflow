@@ -51,6 +51,8 @@ npm run dev
 
 2026 年 11 月 29 日，首版双机开发链路通过技术验收。原对话创建三张工单，两台 Mac 并行执行上游约 75 秒，上游合并后下游只启动一次。工作台对最终 PR 的同一提交分别复核实现质量和需求兑现。新人从受保护的个人主页配对自己的 Mac，浏览器经受信转发访问，设备通过 HTTPS 接单。团队业务验收、正式发布和真实多账号派发仍需单独验证。[双机技术验收与截图](docs/acceptance/issue107-auto-delivery/README.md#首版技术验收结果) · [设备接入实测](docs/acceptance/issue107-auto-delivery/pair-ui-evidence.json) · [账号调度验收](docs/acceptance/codex-account-dispatch.md)
 
+日常开发优先使用一台 Mac、同一 Codex 登录和多个 souflow 对话，先试三个工单执行位。团队试用从真实工单开始，验证跨对话并行、验收成员退回与接受，以及从原需求到 PR 的审计回读。 [单 Mac 试用与验收步骤](docs/acceptance/single-mac-business-trial.md)
+
 ## 每个模块如何选择方案
 
 先在工单里写出要解决的问题、项目约束、可观察的验收条件和一个失败场景。随后查阅现有实现、官方文档及成熟项目，记录参考版本，并说明它解决的问题与本项目有多相近。需求尚在探索，现阶段选择 TypeScript 是为了缩短原型验证周期；架构和依赖也按实际约束逐项论证。

@@ -21,9 +21,11 @@
 | 事件、检查点与脱敏 | 业务模块依赖[事件与检查点类型](../src/audit/contracts.mts)及[脱敏函数](../src/audit/redaction.mts)。[SQLite 存储](../src/audit/activity-store.mts)实现写入和查询，由工作台或设备入口打开。 |
 | 选单与交付计划 | [GitHub 选单](../src/planning/github-selection.mts)与[交付执行器](../src/execution/issue-delivery.mts)共用[交付计划契约](../src/delivery/plan.mts)，其中定义可编辑路径、工单字段与无环依赖校验。 |
 | 读取固定版本的源码 | [Git 源码读取器](../src/connections/git-sources.mts)从指定提交读取普通文件，执行路径、字节预算与脱敏检查。派发和复核共用它。[Codex 质量复核](../src/execution/codex-quality-review.mts)负责组装提示及解释复核结果。 |
+| 本机模型任务 | 工作台装配[共享准入队列](../src/execution/codex-admission.mts)。规划、拆单、核验、复核和本机开发共用执行位，各自保留业务状态。 |
+| 交付状态与恢复 | [交付状态](../src/delivery/issue-state.mts)描述工单记录。[重启恢复策略](../src/delivery/issue-recovery.mts)处理检查点。[审计恢复规则](../src/delivery/recovery-history.mts)解释历史证据，SQLite 提供按种类和对象读取的明细。 |
 | 跨模块流程 | [工作台入口](../src/workbench/demo-server.mts)装配配置、适配器和 HTTP 接口。[Issue 调度](../src/workbench/issue-dispatch.mts)协调认领、派发、复核和恢复，状态转换由相应业务流程处理。 |
 
-[模块依赖回归](../tests/module-boundaries.test.mts)在加载选单、交付规则及 Git 取证时检查实际依赖。引入 SQLite、完整交付执行器或 Codex 质量复核适配器会使该检查失败。
+[模块依赖回归](../tests/module-boundaries.test.mts)在加载选单、交付规则、恢复策略及 Git 取证时检查实际依赖。引入 SQLite、完整交付执行器或 Codex 质量复核适配器会使该检查失败。
 
 ## 两类外部接口
 
@@ -92,6 +94,8 @@ GitHub 允许同一张 Issue 有多位负责人。在同一持久化工作台内
 
 工作台从远端默认分支创建独立 Git 工作区，再固定到本轮审查的 Git 提交。依赖工单固定到包含所有已确认上游的声明合并提交，启动前检查该提交没有改变已审查的编辑文件或项目计划。使用本机登录的 Codex 生成精确文本替换。依赖安装使用该提交的锁文件并禁用安装脚本。应用补丁后，工作台用无网络、只读挂载的容器运行 `npm run check`。成功后由工作台创建原子提交，推送新分支并开草稿 PR，使用关闭引用关联原工单。[GitHub PR 接口](https://docs.github.com/en/rest/pulls/pulls#create-a-pull-request)
 
+单 Mac 可设 `SOULFLOW_GITHUB_EXECUTION_MODE=local`，让新 GitHub 代码工单使用工作台本机的 Codex 队列。默认 `auto` 沿用配置了代码设备时的设备派发。调整模式前先结束已受理的设备工单。已有设备回执的恢复任务在本机模式下保留原绑定和待核对状态。
+
 工作台轮询已关联 PR 的当前提交 CI、合并状态和合并 SHA。所有上游关联 PR 确认合并后，下游开始，并在运行前校验上游合并提交确实进入默认分支。独立维护者按贡献指南评审合并。恢复时，缺派发前质量记录的旧待执行工单进入「待核对」。失败或回执丢失时，使用 SQLite 审计的提交和分支核对 GitHub，独立工作区和补丁留在数据库旁的 artifacts 目录。若仅发生推送、尚无 PR，维护者可根据分支及提交决定如何恢复。关闭交付配置后可继续使用只读认领核验，已保存的交付记录仍可查阅。
 
 双机实测、截图与审计可通过[维护者运行验收包](trusted-verification.md)进入原双维复核。受信启动配置固定包摘要，逐项绑定原工单、PR 业务头、计划和 AC，验证实际集成提交包含业务头以及本地材料摘要。部分事实不能作为完整通过凭据；新增或变更证明会在同一业务头触发新复核，历史回执保留。
@@ -128,7 +132,7 @@ GitHub 建单没有客户端幂等键。工作台在请求前保存写入意图�
 
 ### 对话首页与决策抽屉
 
-在仓库根目录启动时，`npm run dev` 和 `npm run dev:codex` 会读取可选的 `.env`，终端中已有的环境变量优先。可以从 `.env.example` 复制模板。`SOULFLOW_DEMO_PORT` 控制端口，`SOULFLOW_DEMO_MAX_CONCURRENT` 和 `SOULFLOW_CODEX_MAX_CONCURRENT` 分别控制演示流程和 Codex 并发上限，默认分别为 24 和 4。
+在仓库根目录启动时，`npm run dev` 和 `npm run dev:codex` 会读取可选的 `.env`，终端中已有的环境变量优先。可以从 `.env.example` 复制模板。`SOULFLOW_DEMO_PORT` 控制端口。`SOULFLOW_DEMO_MAX_CONCURRENT` 控制演示流程数，默认 24。`SOULFLOW_CODEX_MAX_CONCURRENT` 控制工作台接受的规划流程和澄清会话数，默认 4。本机 Codex 尝试还受共享执行位限制。
 
 `SOULFLOW_PROMPT_MAX_LENGTH` 和 `SOULFLOW_ANSWER_MAX_LENGTH` 分别控制需求和自定义答复的长度，默认分别为 4,000 和 1,000，两者均可设为 1 到 16,000。页面从 `GET /api/decisions` 的 `inputLimits` 读取同一组上限。自由文本长度按浏览器输入框的 UTF-16 码元计数，一个表情可能占两个码元。预设选项按原问题中的标签验证。
 
@@ -259,6 +263,10 @@ node --experimental-strip-types src/workbench/code-device.mts
 规划就绪后，在「本地执行工单」选择「编写代码」。负责人确认开发计划版本、仓库提交和每单可编辑文件后，服务在独立的快照目录为每单启动本机 Codex 会话。工单可修改已纳入 Git 的普通源文件、测试和文档。没有先后关系的工单可以并行，编辑范围须互斥。需要改同一文件的工单必须按依赖串行。
 
 工单准备保存完整依赖图。执行器根据 `SOULFLOW_DISPATCH_MAX_CONCURRENT` 批次并发上限逐张启动已就绪的工单。本地和 GitHub 拆单均通过 `SOULFLOW_DISPATCH_TICKET_OUTPUT_MAX_BYTES` 限制整批返回的 UTF-8 JSON，包括工单、依赖和验收映射。默认 512 KiB，可在 `.env` 中配置，最高 2 MiB。校验和 Codex 接收使用同一数值。超限时停止准备并报告实际字节数及上限。
+
+同一个 `SOULFLOW_DISPATCH_MAX_CONCURRENT` 也限制工作台进程内的 Codex 尝试总数。不同对话可同时准备和执行各自批次，同一对话的准备和执行互斥。队列优先照顾占位较少的对话，同一对话内按提交顺序取任务。执行超时从启动计时，排队时可取消。等待人工澄清的会话保留执行位，确保原会话继续运行时仍满足并发限制。工作台关闭时终止排队和活动尝试，检查点沿原规则恢复。
+
+`GET /api/dispatch-status` 的 `localCodex` 提供执行位上限、占用和排队数量。配置的执行账号池继续按账号管理用量和并发。独立连接器有自己的执行位，直接从 Codex 桌面打开的聊天也独立于工作台队列。
 
 执行模型根据提供的文件内容返回文本替换和交付说明。服务核对路径、原文和范围，再将改动写入该工单的工作目录并保存 `changes.patch`。涉及已脱敏的凭据片段时，改用未脱敏的原文锚点或缩小工单范围。
 
