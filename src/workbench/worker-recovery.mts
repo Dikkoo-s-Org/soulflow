@@ -2,17 +2,24 @@ import { isDeepStrictEqual } from "node:util";
 import { qualityBindingCurrent } from "../planning/dispatch-quality.mts";
 import type { WorkerFailureScope } from "../execution/code-worker-pool.mts";
 import type { DeliveryFailure } from "../delivery/execution-contracts.mts";
-import type { Claim, IssueDeliveryOptions } from "./issue-dispatch.mts";
+import type { Claim } from "../delivery/issue-state.mts";
+import type { IssueDeliveryOptions } from "./issue-dispatch-contracts.mts";
 import { matchesSourceRefresh } from "./approved-source-refresh.mts";
 import { activePrePrAmendment } from "./pre-pr-amendment.mts";
 
+export function workerScope(repo: string, c: Claim): WorkerFailureScope | undefined {
+  const approved = c.approval;
+  if (approved?.quality) return { repo, issue: c.number, issueRevision: approved.issueRevision,
+    plan: { flowId: approved.flowId, version: approved.version, flowDigest: approved.quality.flowDigest,
+      batchDigest: approved.quality.batchDigest } };
+}
+
 type RecoveryOptions = {
   delivery: IssueDeliveryOptions | undefined; repo: string;
-  workerScope: (repo: string, claim: Claim) => WorkerFailureScope | undefined;
   save: (claim: Claim, action: string) => void;
 };
 
-export function queueWorkerRecovery(c: Claim, { delivery, repo, workerScope, save }: RecoveryOptions) {
+export function queueWorkerRecovery(c: Claim, { delivery, repo, save }: RecoveryOptions) {
   const requested = delivery?.sourceRefresh;
   const recoveringPending = !!c.pendingWorkerAttempt;
   const recoveringLegacy = !recoveringPending && !c.recoveryDispatchAttempt && c.retryCount === 1 && !!c.retriedWorkerAttempt

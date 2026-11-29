@@ -1,0 +1,203 @@
+import { randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
+import { issuePublisher, issueRevision, type IssueDetail, type IssueTracker } from "../connections/issue-tracker.mts";
+import { canWaitForDevice, deviceWaitBinding } from "../delivery/device-wait.mts";
+import { IssueDeliveryFailed, IssueDeliverySourcesChanged } from "../delivery/execution-contracts.mts";
+import type { Claim } from "../delivery/issue-state.mts";
+import type { DeliverySpec } from "../delivery/plan.mts";
+import type { SourceHandoff, SourceProducer } from "../execution/dependency-source-handoff.mts";
+import { IssueVerificationUncertain } from "../execution/issue-verification.mts";
+import type { IssueDeliveryOptions, SaveIssueClaim } from "./issue-dispatch-contracts.mts";
+import { amendmentRecoveryBound } from "./pre-pr-amendment.mts";
+import { workerScope } from "./worker-recovery.mts";
+
+type IssueDevelopmentOptions = {
+  delivery: IssueDeliveryOptions | undefined;
+  claims: Map<number, Claim>;
+  abortSignal: AbortSignal;
+  connectionFor: (actor: string) => IssueTracker;
+  save: SaveIssueClaim;
+  permits: (actor: string) => boolean;
+  stillAssignee: (claim: Claim, issue: IssueDetail) => boolean;
+  queueRetry: (claim: Claim) => void;
+};
+
+export function createIssueDevelopment({ delivery, claims, abortSignal, connectionFor, save, permits, stillAssignee, queueRetry }: IssueDevelopmentOptions) {
+  return async function develop(c: Claim, spec: DeliverySpec, upstream: string[], recoverCheckedHead?: string) {
+    const connection = connectionFor(c.claimedBy);
+    const remote = issuePublisher(connection);
+    const current = () => claims.get(c.number) ?? c;
+    const producers = async (baseName: string, signal: AbortSignal) => {
+      signal.throwIfAborted();
+      if (!remote || !c.approval?.quality || !delivery?.reviewScopeCurrent?.(current())) throw new IssueDeliverySourcesChanged();
+      const groups = new Map<number, string[]>();
+      for (const { issue, path } of spec.sourceFrom ?? []) {
+        if (!spec.dependsOn.includes(issue) || !spec.sourcePaths?.includes(path)) throw new IssueDeliverySourcesChanged();
+        groups.set(issue, [...(groups.get(issue) ?? []), path]);
+      }
+      return Promise.all([...groups].map(async ([issue, sources]): Promise<SourceProducer> => {
+        const parent = claims.get(issue);
+        const target = parent?.target;
+        const pull = parent?.pull;
+        if (!parent?.delivery || !parent.approval || parent.requestId !== c.requestId || parent.claimedBy !== c.claimedBy
+          || parent.account !== c.account || !isDeepStrictEqual(parent.approval.quality, c.approval?.quality)
+          || parent.delivery.baseRevision !== spec.baseRevision || !target || !pull || pull.state !== "MERGED"
+          || !pull.mergeCommit || !upstream.includes(pull.mergeCommit) || pull.baseName !== baseName || pull.head !== target.head
+          || sources.some(path => !parent.delivery?.files.includes(path))) throw new IssueDeliverySourcesChanged();
+        const [livePull, liveIssue] = await Promise.all([remote.find(target.branch, target.head, pull.number), connection.read(issue)])
+          .catch(() => { throw new IssueDeliverySourcesChanged(); });
+        signal.throwIfAborted();
+        if (claims.get(issue)?.target !== target || livePull?.number !== pull.number || livePull.head !== target.head
+          || livePull.state !== "MERGED" || livePull.baseName !== baseName || livePull.mergeCommit !== pull.mergeCommit
+          || issueRevision(liveIssue) !== parent.approval.issueRevision || !liveIssue.pulls.some(item => item.number === pull.number)) {
+          throw new IssueDeliverySourcesChanged();
+        }
+        return { issue, pull: pull.number, head: target.head, merge: pull.mergeCommit, baseName, files: parent.delivery.files, sources };
+      }));
+    };
+    try {
+      if (!remote || !delivery || !permits(c.claimedBy)) throw new IssueDeliverySourcesChanged();
+      if (!c.prepared) {
+        if ((await connection.account()).toLowerCase() !== c.account.toLowerCase()) throw new IssueDeliverySourcesChanged();
+        const issue = await connection.read(c.number);
+        if (!stillAssignee(c, issue) || issue.pulls.length) throw new IssueDeliverySourcesChanged();
+      }
+      if (c.approval && delivery.reviewScopeCurrent && !delivery.reviewScopeCurrent(current())) {
+        throw new IssueDeliverySourcesChanged();
+      }
+      const scope = workerScope(connection.repo, c);
+      const branch = c.prepared?.branch ?? `feat/${c.number}-${randomUUID().replaceAll("-", "").slice(0, 12)}`;
+      const prepared = c.prepared ?? await delivery.prepare({ number: c.number, spec, branch, publisher: remote, upstream,
+        ...(c.deviceWait || c.pendingWorkerAttempt ? { requireDevice: true as const } : {}),
+        ...(recoverCheckedHead ? { recoverCheckedHead } : {}),
+        ...(c.failure && (c.retryCount || c.pendingWorkerAttempt) ? { previousFailure: c.failure } : {}),
+        ...(spec.sourceFrom?.length && delivery.reviewSourceHandoff ? { sourceHandoff: {
+          ...(c.sourceRefresh ? { refreshRevision: c.sourceRefresh.revision } : {}),
+          ...(c.pendingWorkerAttempt && c.recoveryDispatchAttempt === c.pendingWorkerAttempt && c.sourceRefresh
+            && amendmentRecoveryBound(c, c.pendingWorkerAttempt, c.sourceRefresh.revision)
+            ? { reuseApprovedRevision: true as const } : {}),
+          current: producers,
+          ready() {
+            abortSignal.throwIfAborted();
+            const latest = current();
+            if (latest.phase !== "checkingSources" || !delivery.reviewScopeCurrent?.(latest)) throw new IssueDeliverySourcesChanged();
+            const pendingAttempt = c.pendingWorkerAttempt ?? c.retriedWorkerAttempt;
+            const recoveringAttempt = !!pendingAttempt && delivery.sourceRefresh?.attemptId === pendingAttempt;
+            if (c.sourceRefresh && (latest.sourceHandoff?.finding.status !== "pass"
+              || latest.sourceHandoff.proof.execution !== c.sourceRefresh.revision
+              || (recoveringAttempt ? !delivery.hasWorkerAttempt?.(connection.repo, c.number)
+                : delivery.hasWorkerAttempt?.(connection.repo, c.number) !== false))) {
+              throw new IssueDeliverySourcesChanged();
+            }
+            if (recoveringAttempt && pendingAttempt) {
+              const scope = workerScope(connection.repo, latest);
+              if (!scope || delivery.failedWorkerAttempt?.(scope)?.id !== pendingAttempt
+                || !delivery.recoverDeviceTestAttempts?.has(pendingAttempt)) throw new IssueDeliverySourcesChanged();
+            }
+            save({ ...latest, ...(c.sourceRefresh ? { sourceRefresh: { ...c.sourceRefresh, state: "passed", woken: true } } : {}),
+              phase: c.deviceWait ? "waitingDevice" : "developing" }, recoveringAttempt ? "source-refresh-reviewed" : c.sourceRefresh?.woken ? "source-refresh-resumed" : "woken");
+          },
+          async review(proof: SourceHandoff, sources: Record<string, string>, signal: AbortSignal) {
+            const finding = await delivery.reviewSourceHandoff?.(current(), proof, sources, signal);
+            if (!finding || finding.revision !== proof.execution) throw new IssueDeliverySourcesChanged();
+            signal.throwIfAborted();
+            save({ ...current(), sourceHandoff: { proof, finding } }, `dependency-source-${finding.status}`);
+            if (finding.status !== "pass") throw new IssueDeliverySourcesChanged();
+          },
+        } } : {}),
+        repairing: diagnostic => save(current(), "patch-repair", diagnostic),
+        ...(scope ? { workerProof: scope,
+          async revalidateWorker(signal: AbortSignal) {
+            signal.throwIfAborted();
+            const latest = await connection.read(c.number);
+            const account = await connection.account();
+            if (account.toLowerCase() !== c.account.toLowerCase() || !permits(c.claimedBy) || !stillAssignee(c, latest) || latest.pulls.length
+              || (delivery.reviewScopeCurrent && !delivery.reviewScopeCurrent(current()))) {
+              throw new IssueVerificationUncertain("needs-reconciliation");
+            }
+            const claim = current();
+            if (claim.deviceWait && (delivery.executionMode !== "device"
+              || !claim.deviceWait.offered && !canWaitForDevice(connection.repo, claim, delivery)
+              || claim.deviceWait.binding !== deviceWaitBinding(connection.repo, claim))) throw new IssueDeliverySourcesChanged();
+            if (claim.pendingWorkerAttempt) {
+              const recoveryScope = workerScope(connection.repo, claim);
+              const sourceReady = claim.phase === "checkingSources" && claim.sourceRefresh?.state === "reviewing"
+                && claim.sourceHandoff?.finding.status === "pass"
+                || (claim.phase === "developing" || claim.phase === "waitingDevice" && !!claim.deviceWait)
+                  && claim.sourceRefresh?.state === "passed";
+              if (!recoveryScope || delivery.failedWorkerAttempt?.(recoveryScope)?.id !== claim.pendingWorkerAttempt
+                || !delivery.recoverDeviceTestAttempts?.has(claim.pendingWorkerAttempt)
+                || claim.deviceWait && claim.deviceWait.offered !== claim.pendingWorkerAttempt
+                || !sourceReady) throw new IssueDeliverySourcesChanged();
+            }
+            signal.throwIfAborted();
+          } } : {}),
+        ...(c.pendingWorkerAttempt ? { workerOffered: (attemptId: string) => {
+          abortSignal.throwIfAborted();
+          const pendingAttempt = c.pendingWorkerAttempt;
+          const latest = current();
+          if (!pendingAttempt || latest.pendingWorkerAttempt !== pendingAttempt
+            || (latest.phase !== "developing" && !(latest.phase === "waitingDevice" && latest.deviceWait?.offered === pendingAttempt))
+            || latest.sourceRefresh?.state !== "passed") throw new IssueDeliverySourcesChanged();
+          const { pendingWorkerAttempt: _pendingWorkerAttempt, ...confirmed } = latest;
+          // 明确批准的失败回执沿原恢复门槛消费；新 offer 与旧回执在同次保存中交接。
+          save({ ...confirmed, retriedWorkerAttempt: pendingAttempt, recoveryDispatchAttempt: attemptId,
+            ...(latest.deviceWait ? { phase: "deviceOffered", deviceWait: { ...latest.deviceWait, offered: attemptId } } : {}),
+            recoveredWorkerAttempts: [...new Set([...(latest.recoveredWorkerAttempts ?? []),
+              ...(latest.recoveryDispatchAttempt && latest.retriedWorkerAttempt ? [latest.retriedWorkerAttempt] : []), pendingAttempt])],
+            retryCount: (latest.recoveryDispatchAttempt ? latest.retryCount ?? 0 : 0) + 1 }, "worker-redispatched");
+        } } : c.deviceWait ? { workerOffered: (attemptId: string) => {
+          abortSignal.throwIfAborted();
+          const latest = current();
+          if (latest.phase !== "waitingDevice" || latest.deviceWait?.offered
+            || latest.deviceWait?.binding !== deviceWaitBinding(connection.repo, latest)) throw new IssueDeliverySourcesChanged();
+          save({ ...latest, phase: "deviceOffered", deviceWait: { ...latest.deviceWait, offered: attemptId } }, "device-offered");
+        } } : {}),
+        ...(c.approval ? { flowId: c.approval.flowId, planVersion: c.approval.version } : {}) },
+        sessionId => { if (current().sessionId !== sessionId) save({ ...current(), sessionId,
+          ...(current().deviceWait ? { phase: "developing" as const } : {}) }, "connected"); }, abortSignal,
+        accountAssignment => save({ ...current(), accountAssignment }, "account-assigned"));
+      if (!c.prepared) {
+        abortSignal.throwIfAborted();
+        if (current().phase !== "developing") throw new IssueDeliverySourcesChanged();
+        save({ ...current(), prepared, phase: "readyToPublish" }, "local-check-complete");
+      }
+      // 网络读失败时保留已经测试过的提交。重试只重新读取，仍须先写入发布目标再推送。
+      const observed = await Promise.all([connection.account(), connection.read(c.number)]).catch(() => undefined);
+      if (!observed || abortSignal.aborted) return;
+      const [account, checkedIssue] = observed;
+      if (account.toLowerCase() !== c.account.toLowerCase() || !stillAssignee(c, checkedIssue)
+        || checkedIssue.pulls.length || current().phase !== "readyToPublish") throw new IssueDeliverySourcesChanged();
+      const handoff = current().sourceHandoff;
+      if (handoff && (handoff.finding.status !== "pass" || handoff.proof.execution !== prepared.executionRevision
+        || JSON.stringify(await producers(handoff.proof.producers[0]?.baseName ?? "", abortSignal))
+          !== JSON.stringify(handoff.proof.producers))) throw new IssueDeliverySourcesChanged();
+      if (!permits(c.claimedBy) || (c.approval && delivery.reviewScopeCurrent && !delivery.reviewScopeCurrent(current()))) {
+        throw new IssueDeliverySourcesChanged();
+      }
+      abortSignal.throwIfAborted();
+      const target = { branch, head: prepared.head, base: prepared.base };
+      const { prepared: _prepared, ...local } = current();
+      save({ ...local, target, ...(prepared.checked ? { checked: prepared.checked } : {}), phase: "publishing" }, "checked");
+      const pull = await remote.publish({ ...prepared, branch, issue: c.number, title: `feat(issue): deliver #${c.number}` }, abortSignal);
+      save({ ...current(), pull, phase: "submitted" }, "published");
+    } catch (error) {
+      const last = current();
+      if (last.phase === "waitingDevice" && canWaitForDevice(connection.repo, last, delivery)
+        && (abortSignal.aborted || error instanceof IssueVerificationUncertain && error.reason === "interrupted")) return;
+      const stale = error instanceof IssueDeliverySourcesChanged;
+      const refreshingSources = last.sourceRefresh?.state === "reviewing";
+      const uncertain = stale || refreshingSources || !!last.target || abortSignal.aborted || error instanceof IssueVerificationUncertain;
+      const failure = !refreshingSources && error instanceof IssueDeliveryFailed ? error.failure
+        : { stage: last.target ? "publish" as const : "preflight" as const, reason: "unavailable" as const };
+      const stopped: Claim = { ...last, phase: uncertain ? "uncertain" : "deliveryFailed", failure };
+      if (last.sourceRefresh?.state === "reviewing" && last.sourceHandoff?.proof.execution === last.sourceRefresh.revision
+        && last.sourceHandoff.finding.status === "block") stopped.sourceRefresh = { ...last.sourceRefresh, state: "blocked" };
+      try {
+        save(stopped, stale ? "quality-source-changed" : uncertain ? "reconcile" : "failed");
+        queueRetry(stopped);
+      }
+      catch { claims.set(c.number, { ...stopped, phase: "uncertain" }); }
+    }
+  };
+}

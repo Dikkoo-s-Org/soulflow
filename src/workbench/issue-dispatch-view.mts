@@ -1,0 +1,44 @@
+import { type Claim, issuePhases, type RemoteIssueState } from "../delivery/issue-state.mts";
+import { describeIsolationEvidence } from "../execution/isolation-evidence.mts";
+import { describePatchDiagnostics } from "../execution/patch-diagnostics.mts";
+import type { IssueDeliveryOptions } from "./issue-dispatch-contracts.mts";
+
+const stageNames = { preflight: "工单状态核对", checkout: "工作区准备", codex: "Codex 运行", dependencies: "依赖安装",
+  patch: "补丁校验与应用", tests: "隔离检查", commit: "生成本地提交", publish: "远端发布", legacy: "旧版执行", device: "设备执行" };
+const reasonNames = { unavailable: "暂无更细的失败记录", format: "替换格式无效", scope: "涉及未授权文件", redacted: "涉及已脱敏字段",
+  apply: "补丁应用失败",
+  match: "替换原文无法唯一定位", size: "文件大小超出边界", empty: "没有实际代码差异", "check-failed": "质量命令退出失败",
+  "device-failed": "执行设备已确认失败" };
+
+export function issueDispatchSnapshot(repo: string, claims: ReadonlyMap<number, Claim>, candidates: readonly RemoteIssueState[],
+  canClaim: boolean, delivery?: Pick<IssueDeliveryOptions, "conversation">) {
+  return { repo, canClaim: canClaim && !delivery?.conversation, ...(delivery ? { deliveryEnabled: true, conversationEnabled: delivery.conversation === true } : {}), items: [
+    ...[...claims.values()].reverse().map(({ requestId: _id, account: _account, phase, delivery, pull, approval, failure,
+      checked: _checked, deliveryReviews: _reviews, reviewRepairs: _repairs, repairAcceptance: _repairAcceptance,
+      sourceHandoff: _sourceHandoff, sourceRefresh: _sourceRefresh,
+      observedIssueRevision: _issueRevision, observedReviewLink: _reviewLink, retriedWorkerAttempt: _retriedWorkerAttempt,
+      pendingWorkerAttempt: _pendingWorkerAttempt, recoveryDispatchAttempt: _recoveryDispatchAttempt,
+      recoveredWorkerAttempts: _recoveredWorkerAttempts,
+      interruptedDevelopment: _interruptedDevelopment, prepared: _prepared, attemptedCheckedRecovery: _attemptedCheckedRecovery,
+      reviewTestFiles: _reviewTestFiles,
+      deviceWait: _deviceWait,
+      ...item }) => ({ ...item,
+      ...(delivery ? { dependsOn: delivery.dependsOn, mode: "delivery" } : {}),
+      ...(approval ? { flowId: approval.flowId } : {}),
+      ...(failure ? { failureMessage: `${stageNames[failure.workerStage ?? failure.stage]} · ${reasonNames[failure.reason]}`,
+        ...(failure.isolation || failure.patchDiagnostics ? { failureEvidence: {
+          summary: [failure.isolation && describeIsolationEvidence(failure.isolation),
+            failure.patchDiagnostics && describePatchDiagnostics(failure.patchDiagnostics)].filter(Boolean).join("；"),
+          diagnostics: failure.isolation?.diagnostics ?? [],
+          ...(failure.candidateDigest ? { candidateDigest: failure.candidateDigest } : {}),
+          ...(failure.candidateFiles ? { candidateFiles: failure.candidateFiles.map(file => ({ path: file.path,
+            before: file.before, after: file.after, mode: file.mode })) } : {}),
+        } } : {}) } : {}),
+      pulls: pull ? [...item.pulls.filter(other => other.number !== pull.number), pull] : item.pulls,
+      progress: item.reviewFix?.state === "running" ? "Codex 正在续修 PR"
+        : item.reviewFix?.state === "publishing" ? "正在核对续修发布"
+        : item.reviewFix?.state === "failed" ? "PR 续修失败"
+        : phase === "waiting" && item.retryCount ? "等待自动重试" : issuePhases[phase] })),
+    ...candidates.filter(c => !claims.has(c.number)).map(c => ({ ...c, progress: "待认领" })),
+  ] };
+}
