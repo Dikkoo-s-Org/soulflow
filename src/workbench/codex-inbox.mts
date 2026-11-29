@@ -109,7 +109,7 @@ export function createCodexInbox(workspace: string, options: {
     };
     try {
       const fields = step?.phase.fields;
-      attempt = startAttempt({ workspace, prompt, onEvent, answerMaxLength,
+      attempt = startAttempt({ workspace, prompt, onEvent, answerMaxLength, admissionGroup: flowId,
         ...(step?.flow.project ? { disableWebSearch: true } : {}),
         ...(step?.sourceInput ? { untrustedContext: step.sourceInput } : {}),
         ...(monitored ? { onThread: monitored.connected, onAccount: monitored.account } : {}),
@@ -126,7 +126,9 @@ export function createCodexInbox(workspace: string, options: {
       return 503;
     }
     if (!step) record?.({ kind: "request.submitted", ...trace, details: { text: prompt } });
-    record?.({ kind: "attempt.started", ...trace, details: { phase: step?.phase.title } });
+    const recordStart = () => record?.({ kind: "attempt.started", ...trace, details: { phase: step?.phase.title } });
+    if (attempt.started) void attempt.started.then(started => { if (started) recordStart(); });
+    else recordStart();
     active.add(attempt);
     lastMessage = "";
     void attempt.finished.then(outcome => {

@@ -53,6 +53,11 @@ export function queueWorkerRecovery(c: Claim, { delivery, repo, workerScope, sav
     if (evidenceClaim !== c) save(evidenceClaim, "worker-failure-restored");
     return evidenceClaim;
   }
+  if (delivery.executionMode === "local") {
+    const held = { ...evidenceClaim, phase: "uncertain" as const };
+    if (evidenceClaim !== c || c.phase !== "uncertain") save(held, "worker-recovery-device-required");
+    return held;
+  }
   // 先持久化待恢复回执。源码复核真正通过并即将交给执行器时，才消耗唯一恢复机会。
   const queued = queuedCandidate;
   if (!recoveringPending) save(queued, recoveringLegacy ? "worker-recovery-migrated" : "worker-retry-queued");

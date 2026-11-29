@@ -1,5 +1,6 @@
 import { deliveryReviewLimits, deliveryReviewSchema, type DeliveryReviewer } from "../planning/delivery-review.mts";
 import { startCodexReadOnlyTask } from "./codex-command-attempt.mts";
+import { codexDeadline } from "./codex-admission.mts";
 
 const instructions = {
   implementation: [
@@ -17,13 +18,13 @@ const instructions = {
 
 export function createCodexDeliveryReviewer(workspace: string, timeoutMs: number, model?: string,
   startAttempt = startCodexReadOnlyTask): DeliveryReviewer {
-  return async (axis, packet, signal) => {
+  return async (axis, packet, signal, flowId) => {
     signal.throwIfAborted();
     const { summary, references, quote } = deliveryReviewLimits;
     const count = axis === "implementation" ? 1 : packet.criteria.length;
     const longestRef = Math.max(...packet.evidence.map(item => item.id.length), ...packet.criteria.map(item => `criterion:${item.criterion}`.length));
     const attempt = startAttempt({
-      workspace, ...(model ? { model } : {}), localLoginOnly: true, disableWebSearch: true,
+      workspace, admissionGroup: flowId, ...(model ? { model } : {}), localLoginOnly: true, disableWebSearch: true,
       outputSchema: deliveryReviewSchema(axis), onEvent() {},
       outputMaxBytes: 1024 + count * (256 + 6 * (summary + references * (quote + longestRef + 32))),
       prompt: [
@@ -35,13 +36,13 @@ export function createCodexDeliveryReviewer(workspace: string, timeoutMs: number
       ].join("\n"),
       untrustedContext: JSON.stringify(axis === "implementation" ? { key: packet.key, evidence: packet.evidence } : packet),
     });
-    const timer = setTimeout(attempt.close, timeoutMs);
+    const cancelDeadline = codexDeadline(attempt, timeoutMs);
     signal.addEventListener("abort", attempt.close, { once: true });
     if (signal.aborted) attempt.close();
     try {
       return await attempt.finished === "completed" ? attempt.output() : undefined;
     } finally {
-      clearTimeout(timer);
+      cancelDeadline();
       signal.removeEventListener("abort", attempt.close);
     }
   };

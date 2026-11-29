@@ -3,17 +3,18 @@ import { qualityReviewLimits, qualityReviewOutputBytes, qualityReviewSchema, Rev
   ticketSourceReviewReferenceLimit, ticketSourceReviewSchema,
   type QualityReviewer, type TicketSourceReviewer } from "../planning/dispatch-quality.mts";
 import { startCodexReadOnlyTask } from "./codex-command-attempt.mts";
+import { codexDeadline } from "./codex-admission.mts";
 
 export { qualitySourceFileBytes, qualitySourcePath, qualitySources } from "../connections/git-sources.mts";
 
 export function createCodexQualityReviewer(workspace: string, model?: string, timeoutMs = runtimeTimeout("SOULFLOW_QUALITY_REVIEW_TIMEOUT_MS"),
   startAttempt = startCodexReadOnlyTask): QualityReviewer {
-  return async (packet, signal) => {
+  return async (packet, signal, flowId) => {
     signal.throwIfAborted();
     const planned = packet.tickets.some(ticket => ticket.delivery);
     let overflow = false;
     const attempt = startAttempt({
-      workspace, ...(model ? { model } : {}), localLoginOnly: true, disableWebSearch: true,
+      workspace, admissionGroup: flowId, ...(model ? { model } : {}), localLoginOnly: true, disableWebSearch: true,
       outputSchema: qualityReviewSchema(planned), onEvent() {},
       outputMaxBytes: qualityReviewOutputBytes(packet), onOutputOverflow(bytes) { overflow = bytes !== undefined; },
       prompt: [
@@ -37,7 +38,7 @@ export function createCodexQualityReviewer(workspace: string, model?: string, ti
       ].join("\n"),
       untrustedContext: JSON.stringify(packet),
     });
-    const timer = setTimeout(attempt.close, timeoutMs);
+    const cancelDeadline = codexDeadline(attempt, timeoutMs);
     signal.addEventListener("abort", attempt.close, { once: true });
     if (signal.aborted) attempt.close();
     try {
@@ -45,7 +46,7 @@ export function createCodexQualityReviewer(workspace: string, model?: string, ti
       if (overflow) throw Error("独立质量复核输出超过本轮引用和结论的预算，可以重试。");
       return attempt.output();
     } finally {
-      clearTimeout(timer);
+      cancelDeadline();
       signal.removeEventListener("abort", attempt.close);
     }
   };
@@ -53,7 +54,7 @@ export function createCodexQualityReviewer(workspace: string, model?: string, ti
 
 export function createCodexTicketSourceReviewer(workspace: string, model: string | undefined, timeoutMs: number,
   startAttempt = startCodexReadOnlyTask): TicketSourceReviewer {
-  return async (packet, signal, correction) => {
+  return async (packet, signal, correction, flowId) => {
     signal.throwIfAborted();
     const { summaryCharacters, quoteMinCharacters, quoteCharacters } = qualityReviewLimits;
     const references = Object.keys(packet.references);
@@ -61,7 +62,7 @@ export function createCodexTicketSourceReviewer(workspace: string, model: string
     const longestReference = Math.max(...references.map(ref => ref.length));
     const outputMaxBytes = 512 + 6 * (summaryCharacters + referenceLimit * (quoteCharacters + longestReference + 36));
     let overflowBytes: number | undefined;
-    const attempt = startAttempt({ workspace, ...(model ? { model } : {}), localLoginOnly: true, disableWebSearch: true,
+    const attempt = startAttempt({ workspace, admissionGroup: flowId, ...(model ? { model } : {}), localLoginOnly: true, disableWebSearch: true,
       outputSchema: ticketSourceReviewSchema(references, referenceLimit), outputMaxBytes,
       onOutputOverflow(bytes) { overflowBytes = bytes; }, onEvent() {}, prompt: [
         "只复核这一张准备派发的工单。用固定提交的真实源码核对就绪前置、编辑范围、可复用接口、相对实现成本、关键失败路径和对应的可执行验收。摘要写出可供批次复核比较的实际就绪或阻塞依据。",
@@ -76,7 +77,7 @@ export function createCodexTicketSourceReviewer(workspace: string, model: string
         ...(correction ? [`上一份结论未通过格式或引文校验：${correction}。按同一份固定资料重新返回完整结论，继续按原标准判断是否阻塞。`] : []),
       ].join("\n"), untrustedContext: JSON.stringify(packet),
     });
-    const timer = setTimeout(attempt.close, timeoutMs);
+    const cancelDeadline = codexDeadline(attempt, timeoutMs);
     signal.addEventListener("abort", attempt.close, { once: true });
     if (signal.aborted) attempt.close();
     try {
@@ -86,7 +87,7 @@ export function createCodexTicketSourceReviewer(workspace: string, model: string
       }
       return attempt.output();
     } finally {
-      clearTimeout(timer);
+      cancelDeadline();
       signal.removeEventListener("abort", attempt.close);
     }
   };

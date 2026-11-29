@@ -40,7 +40,7 @@ export type QualityReceipt = {
   sourceChecks?: TicketSourceFinding[];
 };
 export type QualityBinding = Pick<QualityReceipt, "policy" | "flowDigest" | "batchDigest">;
-export type QualityReviewer = (packet: QualityPacket, signal: AbortSignal) => Promise<string | undefined>;
+export type QualityReviewer = (packet: QualityPacket, signal: AbortSignal, flowId?: string) => Promise<string | undefined>;
 export const verificationSchema = {
   type: "array", items: { type: "object", additionalProperties: false, required: ["criterion", "procedure", "expected"],
     properties: { criterion: { type: "string" }, procedure: { type: "string" }, expected: { type: "string" } } },
@@ -195,7 +195,7 @@ export type TicketSourcePacket = {
   handoff?: { original: string; changedPaths: readonly string[]; authorizedTestPaths?: readonly string[] };
 };
 export type TicketSourceFinding = Finding & { ticket: string; revision: string; paths: string[]; sourceDigest: string };
-export type TicketSourceReviewer = (packet: TicketSourcePacket, signal: AbortSignal, correction?: string) => Promise<string | undefined>;
+export type TicketSourceReviewer = (packet: TicketSourcePacket, signal: AbortSignal, correction?: string, flowId?: string) => Promise<string | undefined>;
 
 export function withTicketSourceEvidence(packet: QualityPacket, sourceChecks: readonly TicketSourceFinding[]): QualityPacket {
   const findings = Object.fromEntries(sourceChecks.map(check => [`source-check:${check.ticket}`,
@@ -288,7 +288,7 @@ function readFinding(value: unknown, packet: Pick<QualityPacket, "references">, 
 
 export async function reviewTicketSources(batch: QualityPacket, ticket: QualityTicket,
   sources: Record<string, string>, reviewer: TicketSourceReviewer, signal: AbortSignal,
-  handoff?: TicketSourcePacket["handoff"]): Promise<TicketSourceFinding> {
+  handoff?: TicketSourcePacket["handoff"], flowId?: string): Promise<TicketSourceFinding> {
   const paths = [...new Set([...ticket.paths, ...(ticket.sources ?? [])])];
   const missing = paths.filter(path => !Object.hasOwn(sources, path));
   if (missing.length) throw Error(`工单校验未通过：${ticket.id} 的固定源码未完整读入（${missing.join("、")}）。`);
@@ -300,7 +300,7 @@ export async function reviewTicketSources(batch: QualityPacket, ticket: QualityT
   try {
     const finding = await prepareVerifiedDraft(async correction => {
       signal.throwIfAborted();
-      const output = await reviewer(packet, signal, correction);
+      const output = await reviewer(packet, signal, correction, flowId);
       signal.throwIfAborted();
       return output;
     }, raw => {
@@ -340,10 +340,11 @@ function readBreakdown(raw: unknown, packet: QualityPacket) {
   });
 }
 
-export async function reviewQuality(packet: QualityPacket, payload: unknown, reviewer: QualityReviewer, signal: AbortSignal): Promise<QualityReceipt> {
+export async function reviewQuality(packet: QualityPacket, payload: unknown, reviewer: QualityReviewer, signal: AbortSignal,
+  flowId?: string): Promise<QualityReceipt> {
   const flowDigest = hash(packet.planning);
   const batchDigest = hash(payload);
-  const output = await reviewer(packet, signal);
+  const output = await reviewer(packet, signal, flowId);
   signal.throwIfAborted();
   const parsed = object(JSON.parse(output ?? "null"));
   const planned = packet.tickets.some(ticket => ticket.delivery);

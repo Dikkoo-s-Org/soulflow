@@ -22,7 +22,7 @@ export type DeliveryReviewPacket = {
 type ReviewFinding = { status: "pass" | "block"; summary: string; evidence: Quote[] };
 const axes = ["implementation", "requirements"] as const;
 export type DeliveryReviewAxis = (typeof axes)[number];
-export type DeliveryReviewer = (axis: DeliveryReviewAxis, packet: DeliveryReviewPacket, signal: AbortSignal) => Promise<string | undefined>;
+export type DeliveryReviewer = (axis: DeliveryReviewAxis, packet: DeliveryReviewPacket, signal: AbortSignal, flowId?: string) => Promise<string | undefined>;
 type ImplementationReview = ReviewFinding;
 type RequirementsReview = { criteria: (ReviewFinding & { criterion: string })[] };
 export type DeliveryReviewReceipt = {
@@ -109,7 +109,8 @@ export function deliveryReviewPacketId(packet: DeliveryReviewPacket) {
   return createHash("sha256").update(JSON.stringify(packet)).digest("hex");
 }
 
-export async function reviewDelivery(packet: DeliveryReviewPacket, run: DeliveryReviewer, signal: AbortSignal): Promise<DeliveryReviewReceipt> {
+export async function reviewDelivery(packet: DeliveryReviewPacket, run: DeliveryReviewer, signal: AbortSignal,
+  flowId?: string): Promise<DeliveryReviewReceipt> {
   // 两次调用都只收到同一份快照，任何一方的判断都不会作为另一方的输入。
   signal.throwIfAborted();
   const packetId = deliveryReviewPacketId(packet);
@@ -117,8 +118,8 @@ export async function reviewDelivery(packet: DeliveryReviewPacket, run: Delivery
     || new Set(packet.evidence.map(item => item.id)).size !== packet.evidence.length
     || packet.evidence.some(item => item.id.startsWith("criterion:"))) return { packetId, key: packet.key, status: "incomplete" };
   const [implementation, requirements] = await Promise.allSettled([
-    Promise.resolve().then(() => run("implementation", structuredClone(packet), signal)).then(raw => parseReview("implementation", raw, packet)),
-    Promise.resolve().then(() => run("requirements", structuredClone(packet), signal)).then(raw => parseReview("requirements", raw, packet)),
+    Promise.resolve().then(() => run("implementation", structuredClone(packet), signal, flowId)).then(raw => parseReview("implementation", raw, packet)),
+    Promise.resolve().then(() => run("requirements", structuredClone(packet), signal, flowId)).then(raw => parseReview("requirements", raw, packet)),
   ]);
   signal.throwIfAborted();
   const code = implementation.status === "fulfilled" ? implementation.value : undefined;

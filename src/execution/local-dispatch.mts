@@ -14,6 +14,7 @@ import { acceptanceCriteria, batchAcceptanceSchema, planningDigest, prepareVerif
 import { readTicketDelivery, ticketDeliverySchema, type TicketDelivery, validateDeliveryOrder } from "../planning/ticket-delivery.mts";
 import { type TicketDraft, validateTicketPlan } from "../planning/validate-ticket-plan.mts";
 import { startCodexQuestionAttempt, startCodexReadOnlyTask } from "./codex-command-attempt.mts";
+import { codexDeadline } from "./codex-admission.mts";
 import { type AccountAssignment, type CodexAccountDispatch, withCodexAccount } from "./codex-account-dispatch.mts";
 import type { DispatchMonitor } from "./dispatch-monitor.mts";
 import { qualitySourceFileBytes, qualitySourcePath, qualitySources } from "../connections/git-sources.mts";
@@ -308,7 +309,7 @@ export function createLocalDispatch(workspace: string, concurrency: number, {
   qualityReviewer?: QualityReviewer; ticketOutputMaxBytes?: number; sourceInputMaxBytes?: number;
 } = {}) {
   const runs = new Map<string, Run>();
-  const operations = new Set<Promise<void>>();
+  const operations = new Map<string, Promise<void>>();
   const attempts = new Set<ReturnType<Start>>();
   const shutdown = new AbortController();
   let notifyReviewChange: () => void;
@@ -359,19 +360,20 @@ export function createLocalDispatch(workspace: string, concurrency: number, {
     }));
   }
 
-  function track(operation: Promise<void>) {
-    operations.add(operation);
-    void operation.then(() => operations.delete(operation));
+  function track(flowId: string, operation: Promise<void>) {
+    operations.set(flowId, operation);
+    const release = () => operations.delete(flowId);
+    void operation.then(release, release);
   }
 
   async function result(start: () => ReturnType<Start>, session?: ReturnType<DispatchMonitor["begin"]>) {
     let attempt: ReturnType<Start> | undefined;
-    let timer: ReturnType<typeof setTimeout> | undefined;
+    let cancelDeadline: (() => void) | undefined;
     try {
       const timeoutMs = codexTaskTimeoutMs();
       attempt = start();
       attempts.add(attempt);
-      timer = setTimeout(attempt.close, timeoutMs);
+      cancelDeadline = codexDeadline(attempt, timeoutMs);
       const outcome = await attempt.finished;
       session?.finish(outcome);
       if (outcome !== "completed") throw Error("本机 Codex 未正常完成工单。");
@@ -379,7 +381,7 @@ export function createLocalDispatch(workspace: string, concurrency: number, {
     } finally {
       session?.finish("failed");
       if (attempt) attempts.delete(attempt);
-      clearTimeout(timer);
+      cancelDeadline?.();
     }
   }
 
@@ -451,7 +453,7 @@ export function createLocalDispatch(workspace: string, concurrency: number, {
         let overflowBytes: number | undefined;
         const output = await result(() => {
           const attempt = split({
-            workspace, prompt: feedback ? `${prompt}\n\n上一份草稿未用于授权：${feedback}\n对照相同计划完整重写 JSON。` : prompt,
+            workspace, admissionGroup: flow.id, prompt: feedback ? `${prompt}\n\n上一份草稿未用于授权：${feedback}\n对照相同计划完整重写 JSON。` : prompt,
             outputSchema: ticketSchema(run.kind, !!routing, !!reviewer, github), outputMaxBytes: ticketOutputMaxBytes,
             onOutputOverflow(bytes) { overflowBytes = bytes; },
             disableWebSearch: true, onModel(model) { run.planningModel = model; session?.model(model); },
@@ -482,7 +484,7 @@ export function createLocalDispatch(workspace: string, concurrency: number, {
         const evidence = await qualitySources(workspace, revision,
           tickets.flatMap(ticket => [...(ticket.sources ?? []), ...ticket.paths]), shutdown.signal, sourceInputMaxBytes);
         const packet = qualityPacket(flow, revision, run.id, tickets, evidence);
-        const receipt = await reviewQuality(packet, reviewedBatch(run), reviewer, shutdown.signal);
+        const receipt = await reviewQuality(packet, reviewedBatch(run), reviewer, shutdown.signal, run.flowId);
         if (receipt.flowDigest !== planningDigest(current)) throw Error("工单校验未通过：规划版本已变化，请重新准备。");
         run.quality = receipt;
         const problem = qualityBlock(receipt);
@@ -558,7 +560,7 @@ export function createLocalDispatch(workspace: string, concurrency: number, {
             title, task: job.title, ticketId: job.id, ...(job.accountAssignment ? { accountAssignment: job.accountAssignment } : {}) });
           return result(() => execute({
             ...accountOptions,
-            workspace: source, outputSchema: code ? codeResultSchema : reportSchema, onEvent() {},
+            workspace: source, admissionGroup: run.flowId, outputSchema: code ? codeResultSchema : reportSchema, onEvent() {},
             ...(job.modelRoute ? { model: job.modelRoute.requestedModel } : {}),
             onModel(model) {
               job.model = model;
@@ -640,7 +642,8 @@ export function createLocalDispatch(workspace: string, concurrency: number, {
       return { tickets: tickets.map(ticket => ({ ...ticket, delivery: readTicketDelivery(ticket.delivery, ticket.id, ticket.dependsOn) })),
         batchAcceptance };
     },
-    isRunning: (flowId: string) => [...runs.values()].some(run => run.flowId === flowId && (active(run) || run.status === "paused")),
+    isRunning: (flowId: string) => operations.has(flowId)
+      || [...runs.values()].some(run => run.flowId === flowId && (active(run) || run.status === "paused")),
     reviews: pendingReviews,
     async review(id: string, body: unknown, flows: readonly Flow[], actor?: string) {
       const pending = pendingReviews().find(item => item.artifact.id === id);
@@ -678,12 +681,12 @@ export function createLocalDispatch(workspace: string, concurrency: number, {
       const { id, version } = context.plan;
       const previous = [...runs.values()].reverse().find(run => run.flowId === flow.id && run.kind === kind && run.plan.version === version);
       if (previous && previous.status !== "failed") return 200;
-      if (operations.size) return 409;
+      if (operations.has(flow.id)) return 409;
       const run: Run = { id: randomUUID(), flowId: flow.id, plan: { id, version }, kind, status: "preparing", jobs: [] };
       if (!save(run)) return 503;
       if (previous && !store) runs.delete(previous.id);
       runs.set(run.id, run);
-      track(prepare(flow, run));
+      track(flow.id, prepare(flow, run));
       return 200;
     },
     start(flow: Flow, id: unknown) {
@@ -691,19 +694,19 @@ export function createLocalDispatch(workspace: string, concurrency: number, {
       const plan = planFor(flow)?.plan;
       if (shutdown.signal.aborted || !run || !plan || plan.id !== run.plan.id || plan.version !== run.plan.version) return 409;
       if (active(run) || run.status === "finished") return 200;
-      if ((run.status !== "ready" && run.status !== "paused") || operations.size) return 409;
+      if ((run.status !== "ready" && run.status !== "paused") || operations.has(flow.id)) return 409;
       if (qualityReviewer && run.kind === "code" && !qualityCurrent(run.quality, flow, reviewedBatch(run))) return 409;
       if (!save({ ...run, status: "running" }, { kind: "dispatch.started", flowId: run.flowId, subject: run.id,
         details: { kind: run.kind, plan: run.plan, revision: run.revision, resumed: run.status === "paused" } })) return 503;
       run.status = "running";
-      track(dispatch(run, flow.title));
+      track(flow.id, dispatch(run, flow.title));
       return 200;
     },
     close() {
       shutdown.abort();
       wakeDispatch();
       for (const attempt of attempts) attempt.close();
-      return Promise.allSettled(operations);
+      return Promise.allSettled(operations.values());
     },
   };
 }

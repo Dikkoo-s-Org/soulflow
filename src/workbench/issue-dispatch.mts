@@ -590,7 +590,7 @@ export function createIssueDispatch(tracker: IssueTracker, store: Checkpoint<Cla
       const scope = workerScope(connection.repo, c);
       const branch = c.prepared?.branch ?? `feat/${c.number}-${randomUUID().replaceAll("-", "").slice(0, 12)}`;
       const prepared = c.prepared ?? await delivery.prepare({ number: c.number, spec, branch, publisher: remote, upstream,
-        ...(c.deviceWait ? { requireDevice: true as const } : {}),
+        ...(c.deviceWait || c.pendingWorkerAttempt ? { requireDevice: true as const } : {}),
         ...(recoverCheckedHead ? { recoverCheckedHead } : {}),
         ...(c.failure && (c.retryCount || c.pendingWorkerAttempt) ? { previousFailure: c.failure } : {}),
         ...(spec.sourceFrom?.length && delivery.reviewSourceHandoff ? { sourceHandoff: {
@@ -746,11 +746,12 @@ export function createIssueDispatch(tracker: IssueTracker, store: Checkpoint<Cla
       // 只要旧尝试尚未确认完成源码复核后的新派发，就不能落入普通派发路径。
       const legacyRecovery = !c.recoveryDispatchAttempt && ["waiting", "uncertain"].includes(c.phase)
         && !!c.retriedWorkerAttempt;
-      if ((c.pendingWorkerAttempt || legacyRecovery) && !refresh) {
+      if ((c.pendingWorkerAttempt || legacyRecovery) && (delivery.executionMode === "local" || !refresh)) {
         if (c.phase !== "uncertain") save({ ...c, phase: "uncertain" }, "worker-recovery-configuration-required");
         continue;
       }
-      const recoverCheckedHead = c.phase === "deliveryFailed" && !c.attemptedCheckedRecovery && !c.target && !c.pull && !c.pulls.length
+      const recoverCheckedHead = delivery.executionMode !== "local" && c.phase === "deliveryFailed"
+        && !c.attemptedCheckedRecovery && !c.target && !c.pull && !c.pulls.length
         && c.failure?.stage === "preflight" && c.failure.reason === "unavailable" && !c.delivery.dependsOn.length
         && delivery.reviewScopeCurrent?.(c) ? delivery.recoverCheckedHeads?.[String(c.number)] : undefined;
       if (c.phase !== "waiting" && c.phase !== "waitingDevice" && c.phase !== "readyToPublish" && !recoverCheckedHead && !refresh) continue;

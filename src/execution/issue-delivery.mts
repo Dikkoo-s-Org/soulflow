@@ -7,6 +7,7 @@ import { promisify } from "node:util";
 import { setTimeout as sleep } from "node:timers/promises";
 import { scrubAuditText } from "../audit/redaction.mts";
 import { startCodexReadOnlyTask } from "./codex-command-attempt.mts";
+import { codexDeadline } from "./codex-admission.mts";
 import { recoverCheckedWorkspace } from "./checked-issue-recovery.mts";
 import { restoreFailedReviewDraft } from "./failed-review-draft.mts";
 import { type CodexAccountDispatch, withCodexAccount } from "./codex-account-dispatch.mts";
@@ -259,7 +260,7 @@ export function createIssueDeveloper(monitor: DispatchMonitor, options: {
         stage = "patch";
         return result.output;
       }
-      beforeIntegratedModel?.();
+      let modelStarting = beforeIntegratedModel;
       const checked = runOnDevice
         ? await (async () => {
           const output = await remoteProposal();
@@ -277,9 +278,14 @@ export function createIssueDeveloper(monitor: DispatchMonitor, options: {
         const safePriorPatch = priorPatch ? scrubAuditText(priorPatch) : undefined;
         const attempt = startTask({
           ...accountOptions,
-          workspace, ...(model ? { model } : {}), localLoginOnly: true, outputSchema: codeResultSchema,
+          workspace, admissionGroup: flowId ?? `issue:${number}`, ...(model ? { model } : {}), localLoginOnly: true, outputSchema: codeResultSchema,
           outputMaxBytes: maxCodeProposalBytes,
           onOutputOverflow(bytes) { overflowBytes = bytes; },
+          onStarting() {
+            signal.throwIfAborted();
+            modelStarting?.();
+            modelStarting = undefined;
+          },
           onEvent() {}, ...(session ? { onModel: session.model, onAccount: session.account } : {}),
           onThread(id) { connected(id); session?.connected(id); },
           prompt: [
@@ -300,7 +306,7 @@ export function createIssueDeveloper(monitor: DispatchMonitor, options: {
             ...(safePriorPatch ? { previousCandidatePatch: { sha256: contentDigest(safePriorPatch), patch: safePriorPatch } } : {}) }),
         });
         const stop = () => attempt.close();
-        const timer = setTimeout(stop, timeoutMs);
+        const cancelDeadline = codexDeadline(attempt, timeoutMs);
         signal.addEventListener("abort", stop, { once: true });
         if (signal.aborted) stop();
         try {
@@ -312,7 +318,7 @@ export function createIssueDeveloper(monitor: DispatchMonitor, options: {
             throw new PatchRejection("format", { code: "output-too-large", bytes: overflowBytes }, "补丁回复超过接收上限。");
           }
           return attempt.output();
-        } finally { clearTimeout(timer); signal.removeEventListener("abort", stop); }
+        } finally { cancelDeadline(); signal.removeEventListener("abort", stop); }
       }, repairing));
       if (remotePatch && contentDigest(JSON.stringify(checked.changes)) !== remotePatch) {
         throw new IssueVerificationUncertain("needs-reconciliation");

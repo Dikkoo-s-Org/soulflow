@@ -40,7 +40,7 @@ export function createGitHubDeliveryReviewer(workspace: string, getScope: (claim
       request: scrubAuditText(scope.request), criteria: scope.criteria.map(({ criterion, text, procedure, expected }) => ({
         criterion, text: scrubAuditText(text), procedure: scrubAuditText(procedure), expected: scrubAuditText(expected),
       })), evidence,
-    }, reviewer, signal);
+    }, reviewer, signal, approval.flowId);
     const latest = await connection.read(claim.number);
     const readBack = await remote.find(claim.target?.branch ?? "", pull.head, pull.number);
     if (issueRevision(latest) !== approval.issueRevision || !latest.pulls.some(other => other.number === pull.number)
