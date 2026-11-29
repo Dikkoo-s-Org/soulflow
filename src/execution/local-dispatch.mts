@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { promisify } from "node:util";
 import type { BusinessEvent, Checkpoint } from "../audit/contracts.mts";
 import { scrubAuditText } from "../audit/redaction.mts";
-import { codeEditFileBytes, codexTaskTimeoutMs, dispatchTicketOutputBytes, qualitySourceInputBytes } from "../config/runtime.mts";
+import { codeEditFileBytes, codexTaskTimeoutMs, dispatchTicketOutputBytes, qualitySourceFileBytes, qualitySourceInputBytes } from "../config/runtime.mts";
 import { currentDevelopmentPlan, type Flow } from "../planning/conversation-flow.mts";
 import { acceptanceCriteria, batchAcceptanceSchema, planningDigest, prepareVerifiedDraft, qualityBlock, qualityCurrent, qualityPacket,
   readBatchAcceptance, readVerification, reviewQuality, verificationSchema, type DraftCorrection, type PlannedTicketBatch, type QualityReceipt, type QualityReviewer,
@@ -17,7 +17,7 @@ import { startCodexQuestionAttempt, startCodexReadOnlyTask } from "./codex-comma
 import { codexDeadline } from "./codex-admission.mts";
 import { type AccountAssignment, type CodexAccountDispatch, withCodexAccount } from "./codex-account-dispatch.mts";
 import type { DispatchMonitor } from "./dispatch-monitor.mts";
-import { qualitySourceFileBytes, qualitySourcePath, qualitySources } from "../connections/git-sources.mts";
+import { qualitySourcePath, qualitySources } from "../connections/git-sources.mts";
 import { applyLocalCodeChanges, codeResultSchema, type LocalCodePatch, readEditableFile, readLocalCodePatch, replayLocalCodePatch } from "./local-code-changes.mts";
 import { deliveryPath } from "../delivery/plan.mts";
 
@@ -282,6 +282,7 @@ function reviewedBatch(run: Run) {
 
 type Start = typeof startCodexReadOnlyTask;
 async function evidenceCatalog(workspace: string, revision: string, github = false) {
+  const fileLimit = github ? qualitySourceFileBytes() : undefined;
   const entries = (await exec("git", ["-C", workspace, "ls-tree", "-r", "-z", "-l", revision, "--", "docs", "src", "tests"],
     { env: { ...process.env, GIT_NO_REPLACE_OBJECTS: "1" } })).stdout;
   const catalog = new Map<string, { blob: string; bytes: number; editable: boolean }>();
@@ -292,7 +293,7 @@ async function evidenceCatalog(workspace: string, revision: string, github = fal
     const [, blob, size, path] = match;
     const bytes = Number(size);
     const localPath = /^(?:src|docs|tests)\/[a-zA-Z0-9._/-]+\.(?:md|mts|mjs|html|css)$/.test(path);
-    if (github ? qualitySourcePath(path) && bytes <= qualitySourceFileBytes : localPath) {
+    if (fileLimit === undefined ? localPath : qualitySourcePath(path) && bytes <= fileLimit) {
       // 复核可以读项目文档和较大的源码，编辑仍限于原有 GitHub 可交付文件。
       catalog.set(path, { blob, bytes, editable: localPath && (!github || (deliveryPath.test(path) && bytes <= editLimit)) });
     }

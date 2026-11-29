@@ -4,9 +4,8 @@ import { scrubAuditText } from "../audit/redaction.mts";
 import { issueRevision, type IssueDetail } from "../connections/issue-tracker.mts";
 import { startCodexReadOnlyTask } from "../execution/codex-command-attempt.mts";
 import { codexDeadline } from "../execution/codex-admission.mts";
-import { qualitySourceFileBytes } from "../connections/git-sources.mts";
 import { deliveryPath, parseDeliveryPlan } from "../delivery/plan.mts";
-import { codeEditFileBytes, localGitTimeoutMs } from "../config/runtime.mts";
+import { codeEditFileBytes, qualitySourceFileBytes, qualitySourceGitTimeoutMs } from "../config/runtime.mts";
 import { currentDevelopmentPlan, type Flow } from "./conversation-flow.mts";
 import { acceptanceCriteria, prepareVerifiedDraft, readVerification, verificationSchema, type Verification } from "./dispatch-quality.mts";
 import { snapshotIssueCandidates } from "./project-context.mts";
@@ -103,11 +102,12 @@ export function createGitHubSelector(workspace: string, options: { model?: strin
     const plan = currentDevelopmentPlan(flow);
     if (!revision || !/^[a-f0-9]{40}$/.test(revision) || !plan) throw Error("缺少冻结的仓库和计划版本。");
     const { stdout } = await exec("git", ["-C", workspace, "ls-tree", "-r", "-z", "-l", revision, "--", "src", "tests"],
-      { maxBuffer: 512 * 1024, timeout: localGitTimeoutMs(), signal });
+      { maxBuffer: 512 * 1024, timeout: qualitySourceGitTimeoutMs(), signal });
+    const fileLimit = qualitySourceFileBytes();
     const catalog = stdout.split("\0").flatMap(entry => {
       const match = /^100(?:644|755) blob [a-f0-9]+ +([0-9]+)\t(.+)$/.exec(entry);
       const path = match?.[2];
-      return path && Number(match?.[1]) <= qualitySourceFileBytes && deliveryPath.test(path) ? [{ path, size: Number(match?.[1]) }] : [];
+      return path && Number(match?.[1]) <= fileLimit && deliveryPath.test(path) ? [{ path, size: Number(match?.[1]) }] : [];
     }).slice(0, 240);
     const editLimit = codeEditFileBytes();
     const files = new Set(catalog.filter(entry => entry.size <= editLimit).map(entry => entry.path));

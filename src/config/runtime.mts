@@ -35,8 +35,16 @@ export const evidenceGitTimeoutMs = () => runtimeTimeout("SOULFLOW_EVIDENCE_GIT_
 
 export const qualitySourceInputBytes = (env?: NodeJS.ProcessEnv) =>
   runtimeInteger("SOULFLOW_QUALITY_SOURCE_INPUT_MAX_BYTES", 1, 512 * 1024, env);
+export const qualitySourceFileBytes = (env?: NodeJS.ProcessEnv) =>
+  runtimeInteger("SOULFLOW_QUALITY_SOURCE_FILE_MAX_BYTES", 1, 512 * 1024, env);
+export const qualitySourceMaxFiles = (env?: NodeJS.ProcessEnv) =>
+  runtimeInteger("SOULFLOW_QUALITY_SOURCE_MAX_FILES", 1, 32, env);
+export const qualitySourceGitTimeoutMs = (env?: NodeJS.ProcessEnv) =>
+  runtimeInteger("SOULFLOW_QUALITY_SOURCE_GIT_TIMEOUT_MS", 1, 120_000, env);
+export const githubPrDiffMaxBytes = (env?: NodeJS.ProcessEnv) =>
+  runtimeInteger("SOULFLOW_GITHUB_PR_DIFF_MAX_BYTES", 1, 2 * 1024 * 1024, env);
 
-// 编辑范围的单文件上限与复核可读取的最大普通文件保持一致。
+// 设备协议按此上限核对编辑能力与文件快照。
 export const codeEditFileHardLimit = 65_536;
 export const legacyCodeEditFileBytes = 36_000;
 export const codeEditFileBytes = (env?: NodeJS.ProcessEnv) =>

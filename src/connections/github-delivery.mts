@@ -3,12 +3,11 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
-import { runtimeTimeout } from "../config/runtime.mts";
+import { githubPrDiffMaxBytes, runtimeTimeout } from "../config/runtime.mts";
 import type { IssuePublisher, IssuePull } from "./issue-tracker.mts";
 
 const exec = promisify(execFile);
 const revision = /^[a-f0-9]{40}$/;
-const maxReviewDiffBytes = 160 * 1024;
 
 export const githubPullFields = "number state isDraft headRefOid baseRefName mergeCommit{oid} commits(last:1){nodes{commit{oid statusCheckRollup{state}}}}";
 type PullNode = {
@@ -61,6 +60,7 @@ export function createGitHubDelivery(repo: string, api: (args: string[]) => Prom
       if (!pull.head || !revision.test(pull.head) || !Number.isSafeInteger(pull.number) || pull.number < 1) {
         throw Error("缺少可复核的 PR 提交。");
       }
+      const maxReviewDiffBytes = githubPrDiffMaxBytes();
       const merged = pull.state === "MERGED";
       const merge = merged ? pull.mergeCommit : undefined;
       if (merged && (!merge || !revision.test(merge))) throw Error("已合并 PR 缺少合并提交。");

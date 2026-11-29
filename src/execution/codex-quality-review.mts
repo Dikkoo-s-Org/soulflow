@@ -5,7 +5,7 @@ import { qualityReviewLimits, qualityReviewOutputBytes, qualityReviewSchema, Rev
 import { startCodexReadOnlyTask } from "./codex-command-attempt.mts";
 import { codexDeadline } from "./codex-admission.mts";
 
-export { qualitySourceFileBytes, qualitySourcePath, qualitySources } from "../connections/git-sources.mts";
+export { qualitySourcePath, qualitySources } from "../connections/git-sources.mts";
 
 export function createCodexQualityReviewer(workspace: string, model?: string, timeoutMs = runtimeTimeout("SOULFLOW_QUALITY_REVIEW_TIMEOUT_MS"),
   startAttempt = startCodexReadOnlyTask): QualityReviewer {

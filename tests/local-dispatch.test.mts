@@ -6,12 +6,12 @@ import { join } from "node:path";
 import { setImmediate, setTimeout as delay } from "node:timers/promises";
 import test from "node:test";
 import { promisify } from "node:util";
-import { codeEditFileBytes, dispatchTicketOutputBytes, legacyCodeEditFileBytes, qualitySourceInputBytes } from "../src/config/runtime.mts";
+import { codeEditFileBytes, dispatchTicketOutputBytes, legacyCodeEditFileBytes, qualitySourceFileBytes, qualitySourceInputBytes } from "../src/config/runtime.mts";
 import { createLocalDispatch, readDispatchTickets, runLocalJobs } from "../src/execution/local-dispatch.mts";
 import { applyLocalCodeChanges, readEditableFile, replayLocalCodePatch } from "../src/execution/local-code-changes.mts";
 import type { Flow } from "../src/planning/conversation-flow.mts";
 import { createDispatchMonitor } from "../src/execution/dispatch-monitor.mts";
-import { qualitySourceFileBytes, qualitySources } from "../src/execution/codex-quality-review.mts";
+import { qualitySources } from "../src/connections/git-sources.mts";
 import { createLocalCodexRuntime } from "../src/workbench/local-codex-runtime.mts";
 import { passingQualityReview, readyQualityFlow, validation } from "./fixtures/planning-quality.mts";
 
@@ -85,6 +85,7 @@ test("GitHub 拆单按固定提交校验来源与编辑范围，草稿错误只�
   const secondEditable = "src/integration.mts";
   const large = "src/reader.mts";
   const additional = Array.from({ length: 4 }, (_, index) => `src/support-${index}.mts`);
+  const fileLimit = qualitySourceFileBytes({});
   await git("init", "-q");
   await mkdir(join(repo, "docs"));
   await mkdir(join(repo, "src"));
@@ -93,8 +94,8 @@ test("GitHub 拆单按固定提交校验来源与编辑范围，草稿错误只�
   await writeFile(join(repo, secondEditable), "export const active = false;");
   const largeBytes = codeEditFileBytes() + 1;
   await writeFile(join(repo, large), "a".repeat(largeBytes));
-  await Promise.all(additional.map(path => writeFile(join(repo, path), "a".repeat(qualitySourceFileBytes))));
-  await writeFile(join(repo, "docs/oversize.md"), "a".repeat(qualitySourceFileBytes + 1));
+  await Promise.all(additional.map(path => writeFile(join(repo, path), "a".repeat(fileLimit))));
+  await writeFile(join(repo, "docs/oversize.md"), "a".repeat(fileLimit + 1));
   await writeFile(join(repo, "docs/.private.md"), "ignore hidden files");
   await symlink("guide.md", join(repo, "docs/linked.md"));
   await git("add", ".");
@@ -112,7 +113,7 @@ test("GitHub 拆单按固定提交校验来源与编辑范围，草稿错误只�
   const ticket = { ...baseTicket, sources: [guide, large], editPaths: [editable], validation,
     delivery: { outcome: "用户确认纪要后收到一条待办", priorityReason: "独立交付确认行为", prerequisites: [] } };
   const prompts: string[] = [];
-  const sourceInputMaxBytes = qualitySourceInputBytes({});
+  const sourceInputMaxBytes = fileLimit * additional.length;
   const ticketOutputMaxBytes = dispatchTicketOutputBytes({});
   let overflowBytes: number | undefined;
   let responses: unknown[] = [{ ...ticket, sources: ["docs/later.md"] }, ticket];
@@ -275,20 +276,34 @@ test("整批拆单按 UTF-8 字节数接受超过旧上限的工单并拦截超�
 test("the process reads local .env and inherited settings take precedence", async t => {
   const dir = await mkdtemp(join(tmpdir(), "souflow-dispatch-env-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
-  await writeFile(join(dir, ".env"), "SOULFLOW_DISPATCH_TICKET_OUTPUT_MAX_BYTES=1428\nSOULFLOW_QUALITY_SOURCE_INPUT_MAX_BYTES=230000\n");
+  const local = {
+    SOULFLOW_DISPATCH_TICKET_OUTPUT_MAX_BYTES: "1428",
+    SOULFLOW_QUALITY_SOURCE_INPUT_MAX_BYTES: "230000",
+    SOULFLOW_QUALITY_SOURCE_FILE_MAX_BYTES: "131072",
+    SOULFLOW_QUALITY_SOURCE_MAX_FILES: "18",
+    SOULFLOW_QUALITY_SOURCE_GIT_TIMEOUT_MS: "6500",
+  };
+  await writeFile(join(dir, ".env"), Object.entries(local).map(([key, value]) => `${key}=${value}\n`).join(""));
   const runtime = new URL("../src/config/runtime.mts", import.meta.url).href;
   const args = ["--experimental-strip-types", "--input-type=module", "--eval", `
-    import { loadLocalEnv, dispatchTicketOutputBytes, qualitySourceInputBytes } from ${JSON.stringify(runtime)};
+    import { loadLocalEnv, dispatchTicketOutputBytes, qualitySourceInputBytes, qualitySourceFileBytes, qualitySourceMaxFiles,
+      qualitySourceGitTimeoutMs } from ${JSON.stringify(runtime)};
     loadLocalEnv();
-    process.stdout.write(JSON.stringify([dispatchTicketOutputBytes(), qualitySourceInputBytes()]));
+    const readers = [dispatchTicketOutputBytes, qualitySourceInputBytes, qualitySourceFileBytes, qualitySourceMaxFiles, qualitySourceGitTimeoutMs];
+    process.stdout.write(JSON.stringify({ configured: readers.map(read => read()), defaults: readers.map(read => read({})) }));
   `];
   const env = { ...process.env };
-  delete env.SOULFLOW_DISPATCH_TICKET_OUTPUT_MAX_BYTES;
-  delete env.SOULFLOW_QUALITY_SOURCE_INPUT_MAX_BYTES;
-  assert.deepEqual(JSON.parse((await exec(process.execPath, args, { cwd: dir, env })).stdout), [1428, 230000]);
+  for (const key of Object.keys(local)) delete env[key];
+  const defaults = [524288, 327680, 131072, 20, 10000];
+  assert.deepEqual(JSON.parse((await exec(process.execPath, args, { cwd: dir, env })).stdout),
+    { configured: [1428, 230000, 131072, 18, 6500], defaults });
   assert.deepEqual(JSON.parse((await exec(process.execPath, args, {
-    cwd: dir, env: { ...env, SOULFLOW_DISPATCH_TICKET_OUTPUT_MAX_BYTES: "2856", SOULFLOW_QUALITY_SOURCE_INPUT_MAX_BYTES: "280000" },
-  })).stdout), [2856, 280000]);
+    cwd: dir, env: { ...env, SOULFLOW_DISPATCH_TICKET_OUTPUT_MAX_BYTES: "2856", SOULFLOW_QUALITY_SOURCE_INPUT_MAX_BYTES: "280000",
+      SOULFLOW_QUALITY_SOURCE_FILE_MAX_BYTES: "98304", SOULFLOW_QUALITY_SOURCE_MAX_FILES: "16", SOULFLOW_QUALITY_SOURCE_GIT_TIMEOUT_MS: "3000" },
+  })).stdout), { configured: [2856, 280000, 98304, 16, 3000], defaults });
+  await assert.rejects(exec(process.execPath, args, {
+    cwd: dir, env: { ...env, SOULFLOW_QUALITY_SOURCE_MAX_FILES: "0" },
+  }), /SOULFLOW_QUALITY_SOURCE_MAX_FILES/);
 });
 
 test("编辑器按配置处理超过旧限制的普通文件", async t => {
