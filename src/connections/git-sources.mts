@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { scrubAuditText } from "../audit/redaction.mts";
-import { codeEditFileHardLimit, qualitySourceInputBytes } from "../config/runtime.mts";
+import { codeEditFileHardLimit, localGitTimeoutMs, qualitySourceInputBytes } from "../config/runtime.mts";
 import { deliveryPath } from "../delivery/plan.mts";
 
 const exec = promisify(execFile);
@@ -19,7 +19,7 @@ export async function qualitySources(workspace: string, revision: string, paths:
   const candidates = [...new Set(paths)].filter(qualitySourcePath);
   const inputs = await Promise.all(candidates.slice(0, sourceLimit).map(async path => {
     const git = (args: string[]) => exec("git", ["-C", workspace, ...args], {
-      signal, timeout: 5000, maxBuffer: Math.max(96_000, fileMaxBytes), env: { ...process.env, GIT_NO_REPLACE_OBJECTS: "1" },
+      signal, timeout: localGitTimeoutMs(), maxBuffer: Math.max(96_000, fileMaxBytes), env: { ...process.env, GIT_NO_REPLACE_OBJECTS: "1" },
     });
     // 内容只取指定 Git 对象，跳过符号链接和过大的文件。
     const { stdout } = await git(["ls-tree", "-l", revision, "--", path]);

@@ -2,6 +2,7 @@ import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { realpathSync } from "node:fs";
 import { createInterface } from "node:readline";
+import { runtimeTimeout } from "../config/runtime.mts";
 import { isDeepStrictEqual } from "node:util";
 import { type DecisionQuestion, maxQuestionsPerDecision, readDecisionAnswers } from "../decisions/questions.mts";
 import type { AccountOptions } from "./codex-account-dispatch.mts";
@@ -137,6 +138,7 @@ function startAttempt(options: Options, mode: "commands" | "questions" | "local-
   ];
   // GitHub 代码工单使用本机登录，模型进程不继承工作台、GitHub 或 API 的凭据变量。
   const env = options.localLoginOnly || options.account ? codexLoginEnvironment(options.account?.directory) : process.env;
+  const startupTimeoutMs = runtimeTimeout("SOULFLOW_CODEX_STARTUP_TIMEOUT_MS");
   const child = spawn(executable, args, { cwd: workspace, env, stdio: ["pipe", "pipe", "ignore"] });
   const input = createInterface({ input: child.stdout });
   let threadId: string | undefined;
@@ -153,7 +155,7 @@ function startAttempt(options: Options, mode: "commands" | "questions" | "local-
   const finished = new Promise<Outcome>(resolve => { complete = resolve; });
   const serverRequests = new Map<RequestId, PendingRequest | null>();
   const answerable = new Map<string, RequestId>();
-  const startupDeadline = setTimeout(connectionLost, 15_000);
+  const startupDeadline = setTimeout(connectionLost, startupTimeoutMs);
 
   function send(message: Record<string, unknown>) {
     child.stdin.write(`${JSON.stringify(message)}\n`);

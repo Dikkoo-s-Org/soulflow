@@ -1,6 +1,7 @@
 import { closeSync, constants, fchmodSync, fstatSync, mkdirSync, openSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { auditThresholds } from "../config/workbench.mts";
 import type { DeliveryFailure } from "../execution/issue-delivery.mts";
 
 import type { BusinessEvent, Checkpoint } from "./contracts.mts";
@@ -19,11 +20,7 @@ const controls = [
   "open-github", "close-github", "claim-github", "refresh-github",
 ] as const;
 
-export const defaultAuditThresholds = {
-  repeatClickMs: 2000,
-  quickReturnMs: 30_000,
-  insightMinCount: 3,
-};
+export const defaultAuditThresholds = auditThresholds({});
 
 type Activity = {
   id: string;

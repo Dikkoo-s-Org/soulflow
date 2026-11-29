@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { promisify } from "node:util";
 import type { BusinessEvent, Checkpoint } from "../audit/contracts.mts";
 import { scrubAuditText } from "../audit/redaction.mts";
-import { codeEditFileBytes, dispatchTicketOutputBytes, qualitySourceInputBytes } from "../config/runtime.mts";
+import { codeEditFileBytes, codexTaskTimeoutMs, dispatchTicketOutputBytes, qualitySourceInputBytes } from "../config/runtime.mts";
 import { currentDevelopmentPlan, type Flow } from "../planning/conversation-flow.mts";
 import { acceptanceCriteria, batchAcceptanceSchema, planningDigest, prepareVerifiedDraft, qualityBlock, qualityCurrent, qualityPacket,
   readBatchAcceptance, readVerification, reviewQuality, verificationSchema, type DraftCorrection, type PlannedTicketBatch, type QualityReceipt, type QualityReviewer,
@@ -368,9 +368,10 @@ export function createLocalDispatch(workspace: string, concurrency: number, {
     let attempt: ReturnType<Start> | undefined;
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
+      const timeoutMs = codexTaskTimeoutMs();
       attempt = start();
       attempts.add(attempt);
-      timer = setTimeout(attempt.close, 180_000);
+      timer = setTimeout(attempt.close, timeoutMs);
       const outcome = await attempt.finished;
       session?.finish(outcome);
       if (outcome !== "completed") throw Error("本机 Codex 未正常完成工单。");

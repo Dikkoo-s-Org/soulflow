@@ -1,3 +1,5 @@
+import { inputLimits } from "../config/workbench.mts";
+
 export type DecisionQuestion = Readonly<{
   id: string;
   title: string;
@@ -6,7 +8,7 @@ export type DecisionQuestion = Readonly<{
   allowCustom: boolean;
 }>;
 
-export const defaultAnswerMaxLength = 1000;
+export const defaultAnswerMaxLength = inputLimits({}).answerMaxLength;
 export const maxQuestionsPerDecision = 3;
 
 export function readDecisionAnswers(questions: readonly DecisionQuestion[], input: unknown, maxLength = defaultAnswerMaxLength) {

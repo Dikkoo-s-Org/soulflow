@@ -29,12 +29,17 @@ async function main() {
     await rename(temp, stateFile);
   };
   await save();
-  const pollMs = Number(process.env.SOULFLOW_WORKER_POLL_MS ?? 1500);
+  // 旧版接入文件没有时间参数，独立下载的设备程序仍须能用原文件重连。
+  const legacyEnrollmentPollMs = 1500;
+  const legacyEnrollmentTimeoutMs = 8000;
+  const pollMs = Number(process.env.SOULFLOW_WORKER_POLL_MS ?? config.pollMs ?? legacyEnrollmentPollMs);
   if (!Number.isSafeInteger(pollMs) || pollMs < 250 || pollMs > 60_000) throw Error("设备轮询间隔无效。");
+  const timeout = config.requestTimeoutMs ?? legacyEnrollmentTimeoutMs;
+  if (!Number.isSafeInteger(timeout) || timeout < 1 || timeout > 60_000) throw Error("设备请求超时配置无效。");
   const url = new URL(`/v1/devices/${config.id}/poll`, endpoint);
   const poll = () => new Promise((fulfill, reject) => {
     const payload = JSON.stringify(state);
-    const req = request(url, { method: "POST", ca: config.certificate, timeout: 8000,
+    const req = request(url, { method: "POST", ca: config.certificate, timeout,
       headers: { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(payload), Authorization: `Bearer ${config.key}` },
     }, response => {
       let body = "";

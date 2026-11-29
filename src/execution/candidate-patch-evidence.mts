@@ -1,6 +1,7 @@
 import { execFileSync } from "node:child_process";
 import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
+import { localGitTimeoutMs } from "../config/runtime.mts";
 import { dirname, join } from "node:path";
 import { contentDigest, type CandidateFile } from "./code-worker-protocol.mts";
 import { deliveryPath } from "../delivery/plan.mts";
@@ -36,8 +37,9 @@ export function verifyCandidatePatch(sources: ReadonlyMap<string, Source>, files
     }
     const patchPath = join(directory, "candidate.patch");
     writeFileSync(patchPath, patch, { flag: "wx", mode: 0o600 });
-    execFileSync("git", ["apply", "--check", "--binary", "-p2", patchPath], { cwd: directory, timeout: 5000, stdio: "ignore" });
-    execFileSync("git", ["apply", "--binary", "-p2", patchPath], { cwd: directory, timeout: 5000, stdio: "ignore" });
+    const timeout = localGitTimeoutMs();
+    execFileSync("git", ["apply", "--check", "--binary", "-p2", patchPath], { cwd: directory, timeout, stdio: "ignore" });
+    execFileSync("git", ["apply", "--binary", "-p2", patchPath], { cwd: directory, timeout, stdio: "ignore" });
     const resultFiles = listFiles(directory);
     if (!resultFiles || JSON.stringify(resultFiles.filter(path => path !== "candidate.patch").sort()) !== JSON.stringify([...paths].sort())) return false;
     return files.every(file => {

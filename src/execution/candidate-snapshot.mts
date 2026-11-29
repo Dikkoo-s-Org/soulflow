@@ -2,6 +2,7 @@ import { execFile } from "node:child_process";
 import { readdir, realpath } from "node:fs/promises";
 import { basename, join } from "node:path";
 import { promisify } from "node:util";
+import { evidenceGitTimeoutMs } from "../config/runtime.mts";
 import { contentDigest, type CandidateFile, workerCommit, workerDigest } from "./code-worker-protocol.mts";
 import { deliveryPath } from "../delivery/plan.mts";
 import { maxCodeProposalBytes, readEditableFile } from "./local-code-changes.mts";
@@ -15,7 +16,7 @@ const exec = promisify(execFile);
 const mode = (value: number) => value & 0o100 ? 0o100755 as const : 0o100644 as const;
 const git = async (workspace: string, signal: AbortSignal, ...args: string[]) => (await exec("git",
   ["-C", workspace, "-c", "core.hooksPath=/dev/null", ...args],
-  { signal, timeout: 10_000, maxBuffer: maxCodeProposalBytes, env: { ...process.env, GIT_NO_REPLACE_OBJECTS: "1" } })).stdout;
+  { signal, timeout: evidenceGitTimeoutMs(), maxBuffer: maxCodeProposalBytes, env: { ...process.env, GIT_NO_REPLACE_OBJECTS: "1" } })).stdout;
 
 export function validCandidateFiles(files: readonly CandidateFile[], allowed: readonly string[]) {
   return files.length > 0 && files.length <= 16 && new Set(files.map(file => file.path)).size === files.length
