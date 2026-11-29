@@ -3,17 +3,10 @@ import { scrubAuditText } from "../audit/redaction.mts";
 import type { IssuePull, IssueTracker } from "../connections/issue-tracker.mts";
 import type { DeliveryReviewReceipt } from "../planning/delivery-review.mts";
 import type { ReviewRepair } from "./delivery-review-repair.mts";
-import type { Claim } from "./issue-dispatch.mts";
-import { PublishedRepairChanged, readPublishedRepair, type createPlannedIssuePublication, type PlannedIssueBatch } from "./planned-issue-publication.mts";
+import type { Claim, RepairAcceptanceTarget, RepairRound } from "../delivery/issue-state.mts";
+import { PublishedRepairChanged, readPublishedRepair, type createPlannedIssuePublication } from "./planned-issue-publication.mts";
 
-export type RepairRound = {
-  id: string; head: string; decision: "approved" | "declined"; at: number;
-  issue?: number; completedHead?: string;
-  publication?: { batch: PlannedIssueBatch; root: string; pull: number; files: string[]; commentPrepared?: true };
-};
-
-export type RepairAcceptanceTarget = { pull: number; head: string; mergeCommit: string; packetId: string };
-export type RepairAcceptance = RepairAcceptanceTarget & { actor: string; at: number; closedIssues: number[] };
+export type { RepairAcceptance, RepairAcceptanceTarget, RepairRound } from "../delivery/issue-state.mts";
 
 export function canManageRepairIssues(claim: Claim, tracker: IssueTracker) {
   // 已有续修会按原有授权和发布回执收尾。

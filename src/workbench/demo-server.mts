@@ -4,6 +4,7 @@ import { createPlannedIssuePublication, type IssuePublication } from "./planned-
 import { readFile } from "node:fs/promises";
 import { X509Certificate } from "node:crypto";
 import { createIssueDeveloper } from "../execution/issue-delivery.mts";
+import { createDeliveryRecoveryHistory } from "../delivery/recovery-history.mts";
 import { createRepairCandidateInspector } from "../execution/repair-candidate-inspection.mts";
 import { createCodexDeliveryReviewer } from "../execution/codex-delivery-review.mts";
 import { createCodexQualityReviewer, createCodexTicketSourceReviewer } from "../execution/codex-quality-review.mts";
@@ -17,7 +18,7 @@ import { createIssueDispatch, IssueActionError, type Claim, type IssueDeliveryOp
 import { createGitHubDeliveryReviewer } from "./github-delivery-review.mts";
 import { readApprovedReviewFixes, readReviewIntegrationRetry } from "./approved-review-fix.mts";
 import { readApprovedSourceRefresh } from "./approved-source-refresh.mts";
-import { readLegacyDeviceWait } from "./device-wait.mts";
+import { readLegacyDeviceWait } from "../delivery/device-wait.mts";
 import { loadTrustedVerification, readTrustedVerificationConfig, type TrustedVerificationConfig } from "./trusted-verification.mts";
 import { createPrePrAmendments, type PrePrAmendmentEvent } from "./pre-pr-amendment.mts";
 import { readFileSync } from "node:fs";
@@ -33,7 +34,9 @@ import { createDispatchMonitor, dispatchOverview } from "../execution/dispatch-m
 import { createRemoteHandoff, type RemoteDevice, type RemoteJob } from "../execution/remote-handoff.mts";
 import { createCodeWorkerPool, type WorkerAttempt } from "../execution/code-worker-pool.mts";
 import { loadLocalEnv, readCodeWorkerConfig, runtimeInteger } from "../config/runtime.mts";
-import { auditThresholds as readAuditThresholds, dispatchConcurrency as readDispatchConcurrency, inputLimits as readInputLimits, workbenchLimits } from "../config/workbench.mts";
+import { auditThresholds as readAuditThresholds, dispatchConcurrency as readDispatchConcurrency,
+  githubExecutionMode as readGitHubExecutionMode, inputLimits as readInputLimits, workbenchLimits } from "../config/workbench.mts";
+import { createLocalCodexRuntime } from "./local-codex-runtime.mts";
 import { workerCommit, workerId } from "../execution/code-worker-protocol.mts";
 import { createRemoteWorkerIngress, readRemoteFiles, remoteWorkerNetwork, type RemoteLanConfig } from "./remote-worker-ingress.mts";
 import { createCodexAccountDispatch, readCodexProfiles, type CodexAccountDispatch } from "../execution/codex-account-dispatch.mts";
@@ -91,6 +94,7 @@ type WorkbenchOptions = {
   inputLimits?: typeof defaultInputLimits;
   auditThresholds?: typeof defaultAuditThresholds;
   dispatchConcurrency?: number;
+  githubExecutionMode?: ReturnType<typeof readGitHubExecutionMode>;
   dispatchAdapters?: Omit<NonNullable<Parameters<typeof createLocalDispatch>[2]>, "record" | "store" | "artifactRoot">;
   project?: ProjectSettings;
   members?: MemberKeys;
@@ -111,7 +115,8 @@ type WorkbenchOptions = {
 
 export function createWorkbenchServer(receiptDelay?: number, live?: LiveOptions, auditPath?: string, {
   limits = defaultLimits, inputLimits = defaultInputLimits, auditThresholds = defaultAuditThresholds,
-  dispatchConcurrency = readDispatchConcurrency({}), dispatchAdapters, project, members, issueTracker, verifyIssue, issueDelivery,
+  dispatchConcurrency = readDispatchConcurrency({}), githubExecutionMode = readGitHubExecutionMode({}),
+  dispatchAdapters, project, members, issueTracker, verifyIssue, issueDelivery,
   memberTrackers, hostName = hostname(), codexAccounts, remoteLan, codeDevices, qualityReviewer, ticketSourceReviewer, qualityModel,
   createWorkers = createCodeWorkerPool,
 }: WorkbenchOptions = {}) {
@@ -140,6 +145,7 @@ export function createWorkbenchServer(receiptDelay?: number, live?: LiveOptions,
   const answerBodyBytes = jsonMetadataBudget + 6 * answerMaxLength * maxQuestionsPerDecision;
   const demo = createDecisionDemo(receiptDelay, audit.record, answerMaxLength);
   const monitor = live ? createDispatchMonitor(hostName) : undefined;
+  const localCodex = createLocalCodexRuntime(dispatchConcurrency);
   const recovery = !!(live && database);
   const remoteLink = (() => {
     if (!remoteLan) return undefined;
@@ -167,15 +173,19 @@ export function createWorkbenchServer(receiptDelay?: number, live?: LiveOptions,
   })();
   const { codex, inbox, flows, dispatch, acceptance, github, issuePlanning, issueAmendments } = (() => {
     try {
+      const readOnly = localCodex.readOnly();
+      const deliveryWorkers = githubExecutionMode === "auto" && codeDevices?.size ? remoteLink?.code : undefined;
       if (database) bindWorkbench(audit, live ? resolve(live[0]) : "", !!memberFor);
       const codex = live ? createCodexInbox(live[0], {
-        limit: limits.codex, answerMaxLength, startAttempt: live[1], record: audit.record,
+        limit: limits.codex, answerMaxLength, startAttempt: localCodex.questions(live[1]), record: audit.record,
         ...(monitor ? { monitor } : {}),
         ...(recovery ? { store: audit.checkpoint<DecisionCard>("decisions") } : {}),
       }) : undefined;
       const inbox = codex ?? demo;
-      const reviewQuality = live ? qualityReviewer ?? createCodexQualityReviewer(live[0], qualityModel ?? issueDelivery?.planningModel) : undefined;
+      const reviewQuality = live ? qualityReviewer ?? createCodexQualityReviewer(live[0],
+        qualityModel ?? issueDelivery?.planningModel, undefined, readOnly) : undefined;
       const dispatch = live ? createLocalDispatch(live[0], dispatchConcurrency, { ...dispatchAdapters, record: audit.record,
+        split: localCodex.questions(dispatchAdapters?.split), execute: localCodex.readOnly(dispatchAdapters?.execute),
         ...(reviewQuality ? { qualityReviewer: reviewQuality } : {}),
         ...(monitor ? { monitor } : {}),
         ...(codexAccounts ? { codexAccounts } : {}),
@@ -192,18 +202,15 @@ export function createWorkbenchServer(receiptDelay?: number, live?: LiveOptions,
         ? { repo: issueTracker.repo, bundle: loadTrustedVerification(issueDelivery.verificationBundle, live[0]) } : undefined;
       const github = issueTracker && monitor ? createIssueDispatch(issueTracker,
         audit.checkpoint<Claim>(`github-issues:${issueTracker.repo.toLowerCase()}`),
-        verifyIssue ?? createIssueVerifier(monitor, codexAccounts ? { codexAccounts } : {}),
+        verifyIssue ?? createIssueVerifier(monitor, { startAttempt: readOnly, ...(codexAccounts ? { codexAccounts } : {}) }),
         audit.record, dispatchConcurrency, memberTrackers, issueDelivery && {
           specs: issueDelivery.specs, pollMs: issueDelivery.pollMs, conversation: true, requireQuality: true,
-          executionMode: codeDevices?.size && remoteLink?.code ? "device" : "local",
-          hasIssueExecutionHistory: audit.hasIssueExecutionHistory,
+          executionMode: deliveryWorkers ? "device" : "local",
+          ...createDeliveryRecoveryHistory(audit.readBusinessDetails),
           ...(issueDelivery.recoverDeviceWait ? { recoverDeviceWait: issueDelivery.recoverDeviceWait } : {}),
           ...(issueDelivery.recoverFailedIssue ? { recoverFailedIssue: issueDelivery.recoverFailedIssue } : {}),
           ...(issueDelivery.recoverDeviceTestAttempts ? { recoverDeviceTestAttempts: issueDelivery.recoverDeviceTestAttempts } : {}),
           ...(issueDelivery.recoverCheckedHeads ? { recoverCheckedHeads: issueDelivery.recoverCheckedHeads } : {}),
-          legacyReviewTestFailure: audit.legacyReviewTestFailure,
-          integrationStoppedBeforeSession: audit.integrationStoppedBeforeSession,
-          integrationCheckoutFailureSource: audit.integrationCheckoutFailureSource,
           ...(issueDelivery.reviewFix ? { reviewFix: issueDelivery.reviewFix } : {}),
           ...(issueDelivery.reviewFixes ? { reviewFixes: issueDelivery.reviewFixes } : {}),
           ...(issueDelivery.reviewIntegrationRetry ? { reviewIntegrationRetry: issueDelivery.reviewIntegrationRetry } : {}),
@@ -217,23 +224,24 @@ export function createWorkbenchServer(receiptDelay?: number, live?: LiveOptions,
             return reviewSourceHandoff(claim, proof, sources, signal);
           },
           ...(live ? { review: issueDelivery.review ?? createGitHubDeliveryReviewer(live[0], claim => reviewScope?.(claim),
-            createCodexDeliveryReviewer(live[0], issueDelivery.timeoutMs, qualityModel ?? issueDelivery.planningModel), trustedVerification),
+            createCodexDeliveryReviewer(live[0], issueDelivery.timeoutMs, qualityModel ?? issueDelivery.planningModel, readOnly), trustedVerification),
             reviewScopeCurrent: issueDelivery.reviewScopeCurrent ?? (claim => !!reviewScope?.(claim)) } : {}),
-          prepare: createIssueDeveloper(monitor, { ...issueDelivery, root: `${database}.artifacts/github`,
+          prepare: createIssueDeveloper(monitor, { ...issueDelivery, root: `${database}.artifacts/github`, startTask: readOnly,
             ...(codexAccounts ? { codexAccounts } : {}),
-            ...(codeDevices?.size && remoteLink?.code ? { workers: remoteLink.code } : {}) }),
+            ...(deliveryWorkers ? { workers: deliveryWorkers } : {}) }),
         }) : undefined;
       const issuePlanning = live && github && issueTracker && issueDelivery?.conversation && reviewQuality
         ? createConversationDelivery(github, audit.checkpoint<IssueProposal>(`github-proposals:${issueTracker.repo.toLowerCase()}`),
           createGitHubSelector(live[0], { timeoutMs: issueDelivery.timeoutMs, newIssues: !!(dispatch && issueTracker.creation),
-            ...(issueDelivery.planningModel ? { model: issueDelivery.planningModel } : {}) }), reviewQuality,
+            ...(issueDelivery.planningModel ? { model: issueDelivery.planningModel } : {}) }, readOnly), reviewQuality,
           (revision, paths, signal) => qualitySources(live[0], revision, paths, signal),
           dispatch && publishIssues ? {
             draft: dispatch.planGitHub,
             publish: publishIssues,
             connection: actor => github.permits(actor) ? memberTrackers?.get(actor) ?? issueTracker : undefined,
             ...(!qualityReviewer || ticketSourceReviewer ? { sourceReview: { concurrency: dispatchConcurrency,
-              reviewer: ticketSourceReviewer ?? createCodexTicketSourceReviewer(live[0], qualityModel ?? issueDelivery.planningModel, issueDelivery.timeoutMs) } } : {}),
+              reviewer: ticketSourceReviewer ?? createCodexTicketSourceReviewer(live[0], qualityModel ?? issueDelivery.planningModel,
+                issueDelivery.timeoutMs, readOnly) } } : {}),
           } : undefined) : undefined;
       const projectContext = loadProject && live ? async (flow: Flow) => {
         const [context, issues] = await Promise.all([
@@ -293,7 +301,6 @@ export function createWorkbenchServer(receiptDelay?: number, live?: LiveOptions,
     const plan = currentDevelopmentPlan(flow);
     if (!plan) return;
     const runs = dispatch?.list() ?? [];
-    if (runs.some(run => run.flowId === flow.id && run.status === "preparing")) return;
     const decision = acceptance?.decision(flow, runs);
     if (decision === "submitted" || decision === "accepted") return;
     const remote = issuePlanning?.replanFeedback(flow, actor);
@@ -423,7 +430,7 @@ export function createWorkbenchServer(receiptDelay?: number, live?: LiveOptions,
           });
         const remote = remoteLink?.handoff.snapshot();
         const code = remoteLink?.code;
-        return send(200, { ...monitor.snapshot(), jobs, overview: dispatchOverview(jobs, remote?.jobs ?? []),
+        return send(200, { ...monitor.snapshot(), localCodex: localCodex.snapshot(), jobs, overview: dispatchOverview(jobs, remote?.jobs ?? []),
           waiting: jobs.filter(job => job.status === "queued"), ...(remoteLink ? {
           remote: { ...remote, devices: remote?.devices.map(device => ({ ...device, code: code?.permits(device.id) ?? false })),
             endpoint: remoteLink.ingress.endpoint(), canManage: !member || member.id === "implementer" },
@@ -754,6 +761,7 @@ export function createWorkbenchServer(receiptDelay?: number, live?: LiveOptions,
     remoteLink?.code?.close();
     remoteLink?.ingress.close();
     const attempts = inbox.close();
+    localCodex.close();
     // 结束尝试时仍会产生最终状态，先让编排写完这些事件再关闭存储。
     void Promise.allSettled([attempts, flows.settled(), dispatch?.close(), issuePlanning?.close(), github?.close()]).then(() => {
       closeStore();
@@ -879,7 +887,8 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   delete process.env.SOULFLOW_MEMBER_IMPLEMENTER_KEY;
   delete process.env.SOULFLOW_MEMBER_REVIEWER_KEY;
   const server = createWorkbenchServer(undefined, live ? [process.cwd()] : undefined, auditPath, {
-    limits, inputLimits, auditThresholds, dispatchConcurrency, ...(issueDelivery ? { issueDelivery } : {}),
+    limits, inputLimits, auditThresholds, dispatchConcurrency, githubExecutionMode: readGitHubExecutionMode(),
+    ...(issueDelivery ? { issueDelivery } : {}),
     ...(codexAccounts ? { codexAccounts } : {}),
     ...(advanced ? { qualityModel: advanced } : {}),
     ...(remoteLan ? { remoteLan } : {}),

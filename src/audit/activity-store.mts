@@ -2,9 +2,7 @@ import { closeSync, constants, fchmodSync, fstatSync, mkdirSync, openSync } from
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { auditThresholds } from "../config/workbench.mts";
-import type { DeliveryFailure } from "../execution/issue-delivery.mts";
-
-import type { BusinessEvent, Checkpoint } from "./contracts.mts";
+import type { BusinessEvent, Checkpoint, ReadBusinessDetails } from "./contracts.mts";
 import { credentialField, scrubAuditText } from "./redaction.mts";
 
 export type { BusinessEvent, Checkpoint, RecordBusiness } from "./contracts.mts";
@@ -152,21 +150,8 @@ export function openActivityStore(path = ":memory:", now = Date.now, thresholds 
   let closed = false;
 
   const load = db.prepare("SELECT version, payload FROM workbench_checkpoints WHERE area = ? ORDER BY rowid");
-  const issueExecutionEvents = db.prepare("SELECT details FROM activity_events WHERE kind = 'github.issue' AND lower(subject) = lower(?)");
-  const reviewTestEvents = db.prepare(`
-    SELECT details FROM activity_events WHERE kind = 'github.issue' AND subject = ?
-      AND json_extract(details, '$.reviewFix.from') = ? AND json_extract(details, '$.reviewFix.repairId') = ?
-      AND json_extract(details, '$.action') IN ('review-fix-started', 'review-fix-failed')
-    ORDER BY seq DESC LIMIT 2
-  `);
-  const integrationRepairEvents = db.prepare(`
-    SELECT details FROM activity_events WHERE kind = 'github.issue' AND subject = ?
-      AND json_extract(details, '$.reviewFix.from') = ? AND json_extract(details, '$.reviewFix.repairId') = ?
-      AND json_extract(details, '$.repairContinuation.integrationRevision') IS ?
-      AND json_extract(details, '$.action') IN ('review-fix-started', 'review-fix-failed',
-        'review-fix-model-ready', 'review-fix-connected', 'review-fix-checked', 'review-fix-published')
-    ORDER BY seq DESC LIMIT 2
-  `);
+  const exactDetails = db.prepare("SELECT details FROM activity_events WHERE kind = ? AND subject = ? ORDER BY seq DESC");
+  const foldedDetails = db.prepare("SELECT details FROM activity_events WHERE kind = ? AND lower(subject) = lower(?) ORDER BY seq DESC");
   const save = db.prepare(`
     INSERT INTO workbench_checkpoints(area, id, version, payload) VALUES (?, ?, 1, ?)
     ON CONFLICT(area, id) DO UPDATE SET version = excluded.version, payload = excluded.payload
@@ -180,13 +165,10 @@ export function openActivityStore(path = ":memory:", now = Date.now, thresholds 
     insertBusiness.run(now(), event.kind, event.flowId ?? null, event.attemptId ?? null, event.subject ?? null, details);
   }
 
-  function integrationStartBeforeSession(subject: string, head: string, repairId: string, revision: string | null) {
-    const [last, previous] = integrationRepairEvents.all(subject, head, repairId, revision).map(row =>
-      JSON.parse(String(row.details)) as { action: string; session?: string; failure?: DeliveryFailure;
-        reviewFix?: { testCheckFailed?: boolean } });
-    return last?.action === "review-fix-failed" && last.reviewFix?.testCheckFailed === false
-      && previous?.action === "review-fix-started" && last.session === previous.session ? { last, previous } : undefined;
-  }
+  const readBusinessDetails: ReadBusinessDetails = function* (kind, subject, ignoreSubjectCase) {
+    const query = ignoreSubjectCase ? foldedDetails : exactDetails;
+    for (const row of query.iterate(kind, subject)) yield JSON.parse(String(row.details ?? "null")) as unknown;
+  };
   return {
     checkpoint<T extends object>(area: string): Checkpoint<T> {
       return {
@@ -218,32 +200,7 @@ export function openActivityStore(path = ":memory:", now = Date.now, thresholds 
         },
       };
     },
-    hasIssueExecutionHistory(subject: string) {
-      return issueExecutionEvents.all(subject).some(row => {
-        const detail = JSON.parse(String(row.details ?? "null"));
-        return !detail || !!(detail.session || detail.codexAccount || detail.branch || detail.head || detail.patchCheck
-          || detail.reviewFix || detail.workerAttempt || detail.recoveredAttempt)
-          || ["connected", "account-assigned", "local-check-complete", "checked", "published", "patch-repair"].includes(detail.action)
-          || detail.failure && detail.failure.stage !== "preflight";
-      });
-    },
-    legacyReviewTestFailure(subject: string, head: string, repairId: string) {
-      const [last, prior] = reviewTestEvents.all(subject, head, repairId).map(row => {
-        return JSON.parse(String(row.details)) as { action: string; failure?: { stage?: string; reason?: string } };
-      });
-      const failedChecks = (details: typeof last) => details?.failure?.stage === "tests" && details.failure.reason === "check-failed";
-      return last?.action === "review-fix-failed" && prior?.action === "review-fix-started" && failedChecks(last) && !failedChecks(prior);
-    },
-    integrationStoppedBeforeSession(subject: string, head: string, repairId: string, revision: string | null) {
-      return integrationStartBeforeSession(subject, head, repairId, revision) !== undefined;
-    },
-    integrationCheckoutFailureSource(subject: string, head: string, repairId: string, revision: string) {
-      const interrupted = integrationStartBeforeSession(subject, head, repairId, revision);
-      return interrupted?.last.failure?.stage === "checkout" && interrupted.last.failure.reason === "unavailable"
-        && interrupted.previous.failure?.stage === "tests" && interrupted.previous.failure.reason === "check-failed"
-        && interrupted.previous.failure.candidateSnapshot
-        ? interrupted.previous.failure : undefined;
-    },
+    readBusinessDetails,
     record(event: BusinessEvent) {
       if (closed) return false;
       try {

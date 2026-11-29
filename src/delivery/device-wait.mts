@@ -1,9 +1,15 @@
 import { contentDigest, workerDigest } from "../execution/code-worker-protocol.mts";
 import { qualityBindingCurrent } from "../planning/dispatch-quality.mts";
-import type { Claim, IssueDeliveryOptions } from "./issue-dispatch.mts";
+import type { Claim } from "./issue-state.mts";
 
-export type DeviceWait = { version: 1; binding: string; offered?: string };
 export type LegacyDeviceWait = { issue: number; claimDigest: string; originalMode: "device" };
+export type DeviceWaitPolicy = {
+  executionMode?: "device" | "local";
+  conversation?: boolean;
+  hasAnyWorkerAttempt?: (repo: string, issue: number) => boolean;
+  hasIssueExecutionHistory?: (subject: string) => boolean;
+  recoverDeviceWait?: LegacyDeviceWait;
+};
 
 export function readLegacyDeviceWait(raw: string): LegacyDeviceWait {
   const value = JSON.parse(raw);
@@ -26,14 +32,14 @@ export function unstartedDeviceClaim(claim: Claim) {
     && !claim.reviewFix && !claim.attemptedCheckedRecovery && !claim.sourceRefresh && !claim.deviceWait?.offered;
 }
 
-export function canWaitForDevice(repo: string, claim: Claim, delivery?: IssueDeliveryOptions) {
+export function canWaitForDevice(repo: string, claim: Claim, delivery?: DeviceWaitPolicy) {
   return delivery?.executionMode === "device" && delivery.conversation && !!claim.delivery?.baseRevision
     && qualityBindingCurrent(claim.approval?.quality) && unstartedDeviceClaim(claim)
     // cancelled 也算历史 offer，不能把曾尝试发送的记录当作零派发。
     && delivery.hasAnyWorkerAttempt?.(repo, claim.number) === false;
 }
 
-export function restoreDeviceWait(repo: string, claim: Claim, delivery?: IssueDeliveryOptions): Claim | undefined {
+export function restoreDeviceWait(repo: string, claim: Claim, delivery?: DeviceWaitPolicy): Claim | undefined {
   const bound = claim.deviceWait?.version === 1 && claim.deviceWait.binding === deviceWaitBinding(repo, claim);
   const requested = delivery?.recoverDeviceWait;
   const legacy = !claim.deviceWait && requested?.issue === claim.number

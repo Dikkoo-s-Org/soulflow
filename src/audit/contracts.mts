@@ -14,3 +14,5 @@ export type Checkpoint<T extends object> = {
   save(id: string, item: T, event?: BusinessEvent): boolean;
 };
 export type RecordBusiness = (event: BusinessEvent) => void;
+// 相同种类与对象的审计明细按写入顺序倒排。
+export type ReadBusinessDetails = (kind: BusinessEvent["kind"], subject: string, ignoreSubjectCase?: boolean) => Iterable<unknown>;

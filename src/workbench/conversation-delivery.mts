@@ -142,7 +142,7 @@ export function createConversationDelivery(github: Pick<ReturnType<typeof create
       for (let offset = 0; offset < packet.tickets.length; offset += concurrency) {
         abort.signal.throwIfAborted();
         const findings = await Promise.allSettled(packet.tickets.slice(offset, offset + concurrency).map(async ticket =>
-          reviewTicketSources(packet, ticket, await readSources(base, ticketPaths(ticket), abort.signal), reviewer, abort.signal)));
+          reviewTicketSources(packet, ticket, await readSources(base, ticketPaths(ticket), abort.signal), reviewer, abort.signal, undefined, flow.id)));
         sourceChecks.push(...findings.flatMap(finding => finding.status === "fulfilled" ? [finding.value] : []));
         sourceFailure = findings.find(result => result.status === "rejected");
         if (sourceFailure) break;
@@ -150,7 +150,7 @@ export function createConversationDelivery(github: Pick<ReturnType<typeof create
       keepFindings(sourceChecks, sourceFailure ? reviewError(sourceFailure.reason, "逐单源码复核未完成，可以重试。") : undefined);
     }
     const quality = await reviewQuality(sourceReview ? withTicketSourceEvidence(packet, sourceChecks) : packet,
-      reviewedSelection(draft), review, abort.signal);
+      reviewedSelection(draft), review, abort.signal, flow.id);
     return { quality: sourceReview ? { ...quality, sourceChecks } : quality, sourceFailure };
   }
 
@@ -384,7 +384,7 @@ export function createConversationDelivery(github: Pick<ReturnType<typeof create
       // 原批次仍按原文校验；追加验证有独立授权，作为本次源码复核工单传入。
       const packet = qualityPacket(flow, p.base, amendment?.id ?? p.id, p.drafts, {}, p.batchAcceptance);
       return reviewTicketSources({ ...packet, revision: proof.execution }, draft, sources, reviewer, signal,
-        { original: p.base, changedPaths: proof.changedPaths, ...(amendment ? { authorizedTestPaths: amendment.testFiles } : {}) });
+        { original: p.base, changedPaths: proof.changedPaths, ...(amendment ? { authorizedTestPaths: amendment.testFiles } : {}) }, flow.id);
     },
     publicationNeedsCheck(id: string, actor: string) {
       const p = proposals.get(id);

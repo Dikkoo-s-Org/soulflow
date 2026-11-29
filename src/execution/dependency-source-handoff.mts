@@ -1,3 +1,7 @@
+import { IssueDeliverySourcesChanged } from "../delivery/execution-contracts.mts";
+
+export { IssueDeliverySourcesChanged } from "../delivery/execution-contracts.mts";
+
 type Git = (args: string[]) => Promise<string>;
 
 export type SourceProducer = {
@@ -10,10 +14,6 @@ export type SourceHandoff = {
   blobs: { path: string; mode: string; sha: string }[];
   refreshed?: true;
 };
-
-export class IssueDeliverySourcesChanged extends Error {
-  constructor() { super("依赖合并改变了已校验的源码或项目计划，请重新规划。"); }
-}
 
 const commit = /^[a-f0-9]{40}$/;
 const splitPaths = (value: string) => value.split("\0").filter(Boolean);

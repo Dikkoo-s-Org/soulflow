@@ -9,7 +9,12 @@ import type { AccountOptions } from "./codex-account-dispatch.mts";
 import { codexIdentity, codexLoginEnvironment } from "./codex-account-status.mts";
 
 type CommandDecision = "accept" | "decline" | "cancel";
-type Outcome = "completed" | "failed" | "interrupted" | "needs-reconciliation";
+export type CodexOutcome = "completed" | "failed" | "interrupted" | "needs-reconciliation";
+export type CodexAttempt = {
+  finished: Promise<CodexOutcome>;
+  close(): void;
+  started?: Promise<boolean>;
+};
 type Approval = Readonly<{
   id: string;
   command: string;
@@ -63,6 +68,8 @@ export type CodexAttemptEvent =
 type Options = AccountOptions & {
   workspace: string;
   prompt: string;
+  admissionGroup?: string | undefined;
+  onStarting?: (() => void) | undefined;
   model?: string;
   onEvent: (event: CodexAttemptEvent) => void;
   onModel?: (model: string) => void;
@@ -139,6 +146,7 @@ function startAttempt(options: Options, mode: "commands" | "questions" | "local-
   // GitHub 代码工单使用本机登录，模型进程不继承工作台、GitHub 或 API 的凭据变量。
   const env = options.localLoginOnly || options.account ? codexLoginEnvironment(options.account?.directory) : process.env;
   const startupTimeoutMs = runtimeTimeout("SOULFLOW_CODEX_STARTUP_TIMEOUT_MS");
+  options.onStarting?.();
   const child = spawn(executable, args, { cwd: workspace, env, stdio: ["pipe", "pipe", "ignore"] });
   const input = createInterface({ input: child.stdout });
   let threadId: string | undefined;
@@ -151,8 +159,8 @@ function startAttempt(options: Options, mode: "commands" | "questions" | "local-
   let reportedLimit = false;
   let pendingCall: { id: number; receive: (result: Record<string, unknown>) => void } | undefined;
   const earlyMessages: { method: string; id: RequestId | undefined; params: Record<string, unknown> }[] = [];
-  let complete!: (outcome: Outcome) => void;
-  const finished = new Promise<Outcome>(resolve => { complete = resolve; });
+  let complete!: (outcome: CodexOutcome) => void;
+  const finished = new Promise<CodexOutcome>(resolve => { complete = resolve; });
   const serverRequests = new Map<RequestId, PendingRequest | null>();
   const answerable = new Map<string, RequestId>();
   const startupDeadline = setTimeout(connectionLost, startupTimeoutMs);
@@ -171,7 +179,7 @@ function startAttempt(options: Options, mode: "commands" | "questions" | "local-
     send({ id, method, params });
   }
 
-  function finish(outcome: Outcome) {
+  function finish(outcome: CodexOutcome) {
     if (closed) return;
     closed = true;
     clearTimeout(startupDeadline);
@@ -490,12 +498,15 @@ export function startCodexCommandAttempt(options: Options) {
   return { finished, close, answer };
 }
 
-export function startCodexQuestionAttempt(options: Options) {
+export function startCodexQuestionAttempt(options: Options): CodexAttempt & {
+  answerQuestions(requestId: string, input: unknown): boolean;
+  output(): string | undefined;
+} {
   const { finished, close, answerQuestions, output } = startAttempt(options, "questions");
   return { finished, close, answerQuestions, output };
 }
 
-export function startCodexReadOnlyTask(options: Options) {
+export function startCodexReadOnlyTask(options: Options): CodexAttempt & { output(): string | undefined } {
   const { finished, close, output } = startAttempt(options, "local-task");
   return { finished, close, output };
 }

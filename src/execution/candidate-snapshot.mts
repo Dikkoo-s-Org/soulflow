@@ -8,7 +8,7 @@ import { deliveryPath } from "../delivery/plan.mts";
 import { maxCodeProposalBytes, readEditableFile } from "./local-code-changes.mts";
 import { verifyCandidatePatch } from "./candidate-patch-evidence.mts";
 import type { FailedReviewDraft } from "./failed-review-draft.mts";
-import type { DeliveryFailure } from "./issue-delivery.mts";
+import type { DeliveryFailure } from "../delivery/execution-contracts.mts";
 
 export type CandidateSnapshot = { version: 1; artifact: string; head: string; sha256: string; files: CandidateFile[]; digest: string };
 export type CandidateParent = { draft: FailedReviewDraft; files: CandidateFile[]; digest: string };

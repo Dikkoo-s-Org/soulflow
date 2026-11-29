@@ -1,13 +1,10 @@
 import { createHash } from "node:crypto";
 import { scrubAuditText } from "../audit/redaction.mts";
 import type { Checkpoint } from "../audit/contracts.mts";
-import { maxIssueBodyCharacters, type IssueCreation, type IssueDetail, type IssueTracker } from "../connections/issue-tracker.mts";
+import { maxIssueBodyCharacters, type IssueDetail, type IssueTracker } from "../connections/issue-tracker.mts";
+import type { PlannedIssueBatch, PlannedIssueDraft } from "../delivery/execution-contracts.mts";
 
-export type PlannedIssueDraft = IssueCreation & { id: string; dependsOn: readonly string[] };
-export type PlannedIssueBatch = {
-  id: string; actor: string; flowId: string; planId: string; version: number;
-  drafts: readonly PlannedIssueDraft[];
-};
+export type { PlannedIssueBatch, PlannedIssueDraft } from "../delivery/execution-contracts.mts";
 export type IssuePublication = {
   key: string; batch: string; ticket: string; account: string; preparedAt: number;
   digest: string; number?: number;

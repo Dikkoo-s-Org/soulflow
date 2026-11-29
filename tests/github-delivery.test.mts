@@ -7,6 +7,7 @@ import test from "node:test";
 import { setImmediate } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { openActivityStore } from "../src/audit/activity-store.mts";
+import { createDeliveryRecoveryHistory } from "../src/delivery/recovery-history.mts";
 import { createGitHubDelivery, githubPull } from "../src/connections/github-delivery.mts";
 import { type DeliveryTracker, issueRevision, type IssueDetail, type IssuePull } from "../src/connections/issue-tracker.mts";
 import { qualitySources } from "../src/execution/codex-quality-review.mts";
@@ -182,6 +183,7 @@ test("恢复同一失败候选需要原提交、允许路径和补丁摘要匹�
 
 test("旧续修只有本次失败回执能证明测试失败，继承的诊断不能作为依据", () => {
   const audit = openActivityStore();
+  const history = createDeliveryRecoveryHistory(audit.readBusinessDetails);
   const subject = "a/b#7";
   const from = "a".repeat(40);
   const repairId = "b".repeat(64);
@@ -191,11 +193,11 @@ test("旧续修只有本次失败回执能证明测试失败，继承的诊断�
   try {
     assert.ok(record("review-fix-started", failure));
     assert.ok(record("review-fix-failed", failure));
-    assert.equal(audit.legacyReviewTestFailure(subject, from, repairId), false);
+    assert.equal(history.legacyReviewTestFailure(subject, from, repairId), false);
     assert.ok(record("review-fix-started"));
     assert.ok(record("review-fix-failed", failure));
-    assert.equal(audit.legacyReviewTestFailure(subject, from, repairId), true);
-    assert.equal(audit.legacyReviewTestFailure(subject, from, "c".repeat(64)), false);
+    assert.equal(history.legacyReviewTestFailure(subject, from, repairId), true);
+    assert.equal(history.legacyReviewTestFailure(subject, from, "c".repeat(64)), false);
   } finally { audit.close(); }
 });
 

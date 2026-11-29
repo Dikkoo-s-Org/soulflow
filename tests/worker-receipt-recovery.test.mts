@@ -7,7 +7,7 @@ import { currentDevelopmentPlan } from "../src/planning/conversation-flow.mts";
 import { qualityPacket, reviewQuality, type QualityTicket } from "../src/planning/dispatch-quality.mts";
 import { createConversationDelivery, type IssueProposal } from "../src/workbench/conversation-delivery.mts";
 import { createIssueDispatch, type Claim, type IssueDeliveryOptions } from "../src/workbench/issue-dispatch.mts";
-import { deviceWaitBinding } from "../src/workbench/device-wait.mts";
+import { deviceWaitBinding } from "../src/delivery/device-wait.mts";
 import { createPlannedIssuePublication } from "../src/workbench/planned-issue-publication.mts";
 import type { Checkpoint } from "../src/audit/activity-store.mts";
 import { passingQualityReview, readyQualityFlow, validation } from "./fixtures/planning-quality.mts";
@@ -23,7 +23,7 @@ function memory<T extends object>(rows = new Map<string, T>()): Checkpoint<T> {
 test("已修订工单的每个明确失败回执仅续派一次，保留原 4+2 文件授权", async t => {
   for (const deviceMode of [false, true]) for (const scenario of ["success", "fails-again", "no-request", "old-request", "wrong-revision", "wrong-version", "wrong-issue",
     "wrong-owner", "wrong-parent", "wrong-amendment", "scope-revoked", "review-blocked", "review-transient", "offer-save-failed",
-    "consumed-receipt", "unknown-lineage", "wrong-offer"] as const) {
+    "consumed-receipt", "unknown-lineage", "wrong-offer", "local-mode"] as const) {
     if (!deviceMode && scenario === "wrong-offer") continue;
     await t.test(`${deviceMode ? "设备等待标记" : "旧记录"}/${scenario}`, async () => {
     const flow = await readyQualityFlow();
@@ -80,13 +80,15 @@ test("已修订工单的每个明确失败回执仅续派一次，保留原 4+2 
     for (let restart = 0; restart < 3; restart++) {
       let conversation: ReturnType<typeof createConversationDelivery>;
       const options: IssueDeliveryOptions = { specs: new Map(), pollMs: 60_000, conversation: true, requireQuality: true,
-        ...(deviceMode ? { executionMode: "device" as const, hasAnyWorkerAttempt: () => true } : {}),
+        ...(scenario === "local-mode" ? { executionMode: "local" as const, hasAnyWorkerAttempt: () => true }
+          : deviceMode ? { executionMode: "device" as const, hasAnyWorkerAttempt: () => true } : {}),
         sourceRefresh: requested, recoverDeviceTestAttempts: recoveryRequests, hasWorkerAttempt: () => true,
         failedWorkerAttempt: () => ({ id: latestAttempt, failureStage: "patch" }),
         reviewScopeCurrent: c => scenario !== "scope-revoked" && !!conversation?.reviewScope(c, flow),
         reviewSourceHandoff: (c, proof, sources, signal) => conversation.reviewHandoff(c, flow, proof, sources, signal),
         async prepare({ spec, sourceHandoff, revalidateWorker, workerOffered, branch, previousFailure, requireDevice }, connected, signal) {
-          assert.equal(requireDevice, deviceMode ? true : undefined);
+          assert.notEqual(scenario, "local-mode", "已有设备回执不能改由本机重跑");
+          assert.equal(requireDevice, true);
           assert.ok(sourceHandoff);
           assert.equal(sourceHandoff.refreshRevision, revision);
           assert.equal(sourceHandoff.reuseApprovedRevision, true);
@@ -151,6 +153,15 @@ test("已修订工单的每个明确失败回执仅续派一次，保留原 4+2 
     assert.deepEqual(records.get("2")?.approval, original?.approval);
     assert.deepEqual(records.get("2")?.delivery, original?.delivery);
     assert.deepEqual(records.get("2")?.prePrAmendments, [amendment]);
+    if (scenario === "local-mode") {
+      assert.equal(records.get("2")?.phase, "uncertain");
+      assert.equal(records.get("2")?.retryCount, 1);
+      assert.equal(records.get("2")?.recoveryDispatchAttempt, original?.recoveryDispatchAttempt);
+      assert.equal(records.get("2")?.pendingWorkerAttempt, original?.pendingWorkerAttempt);
+      assert.equal(events.filter(action => action === "worker-recovery-device-required").length, 1);
+      assert.equal(events.filter(action => action === "worker-retry-queued" || action === "worker-retry-resumed").length, 0);
+      assert.equal(reviews, 0);
+    }
     if (expected) {
       assert.ok(reviews >= expected);
       assert.equal(records.get("2")?.retryCount, 1 + expected);

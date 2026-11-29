@@ -1,4 +1,4 @@
-import { runtimeInteger } from "./runtime.mts";
+import { runtimeInteger, runtimeSetting } from "./runtime.mts";
 
 const maxConfigurableInputLength = 16_000;
 
@@ -26,3 +26,9 @@ export function auditThresholds(env?: NodeJS.ProcessEnv) {
 
 export const dispatchConcurrency = (env?: NodeJS.ProcessEnv) =>
   runtimeInteger("SOULFLOW_DISPATCH_MAX_CONCURRENT", 1, 6, env);
+
+export function githubExecutionMode(env?: NodeJS.ProcessEnv) {
+  const mode = runtimeSetting("SOULFLOW_GITHUB_EXECUTION_MODE", env);
+  if (mode !== "auto" && mode !== "local") throw Error("SOULFLOW_GITHUB_EXECUTION_MODE 必须是 auto 或 local。");
+  return mode;
+}

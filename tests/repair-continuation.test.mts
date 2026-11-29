@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { setImmediate } from "node:timers/promises";
 import { openActivityStore } from "../src/audit/activity-store.mts";
+import { createDeliveryRecoveryHistory } from "../src/delivery/recovery-history.mts";
 import { repairContinuationLimit } from "../src/config/runtime.mts";
 import { issueRevision, type DeliveryTracker, type IssueDetail, type IssuePull } from "../src/connections/issue-tracker.mts";
 import { contentDigest } from "../src/execution/code-worker-protocol.mts";
@@ -23,6 +24,7 @@ const snapshot = (round: number): CandidateSnapshot => {
 
 test("固定集成续修只有停在模型启动之前才可使用新版本恢复", () => {
   const audit = openActivityStore();
+  const history = createDeliveryRecoveryHistory(audit.readBusinessDetails);
   try {
     const subject = "a/b#7", repairId = hash, integrationRevision = "d".repeat(40);
     const reviewFix = { from: head, repairId, testCheckFailed: false };
@@ -31,14 +33,14 @@ test("固定集成续修只有停在模型启动之前才可使用新版本恢�
       details: { action, session, reviewFix, repairContinuation: { integrationRevision }, failure: observed } });
     record("review-fix-started", "prior-session", failure);
     record("review-fix-failed", "prior-session", { stage: "checkout", reason: "unavailable" });
-    assert.equal(audit.integrationStoppedBeforeSession(subject, head, repairId, integrationRevision), true);
-    assert.equal(audit.integrationStoppedBeforeSession(subject, head, repairId, next), false);
-    assert.deepEqual(audit.integrationCheckoutFailureSource(subject, head, repairId, integrationRevision), failure);
+    assert.equal(history.integrationStoppedBeforeSession(subject, head, repairId, integrationRevision), true);
+    assert.equal(history.integrationStoppedBeforeSession(subject, head, repairId, next), false);
+    assert.deepEqual(history.integrationCheckoutFailureSource(subject, head, repairId, integrationRevision), failure);
     record("review-fix-started", "prior-session");
     record("review-fix-model-ready", "prior-session");
     record("review-fix-failed", "prior-session");
-    assert.equal(audit.integrationStoppedBeforeSession(subject, head, repairId, integrationRevision), false);
-    assert.equal(audit.integrationCheckoutFailureSource(subject, head, repairId, integrationRevision), undefined);
+    assert.equal(history.integrationStoppedBeforeSession(subject, head, repairId, integrationRevision), false);
+    assert.equal(history.integrationCheckoutFailureSource(subject, head, repairId, integrationRevision), undefined);
   } finally { audit.close(); }
 });
 

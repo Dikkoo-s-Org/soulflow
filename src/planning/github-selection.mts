@@ -3,6 +3,7 @@ import { promisify } from "node:util";
 import { scrubAuditText } from "../audit/redaction.mts";
 import { issueRevision, type IssueDetail } from "../connections/issue-tracker.mts";
 import { startCodexReadOnlyTask } from "../execution/codex-command-attempt.mts";
+import { codexDeadline } from "../execution/codex-admission.mts";
 import { qualitySourceFileBytes } from "../connections/git-sources.mts";
 import { deliveryPath, parseDeliveryPlan } from "../delivery/plan.mts";
 import { codeEditFileBytes, localGitTimeoutMs } from "../config/runtime.mts";
@@ -135,13 +136,13 @@ export function createGitHubSelector(workspace: string, options: { model?: strin
     let coverageGap: IssueCoverageGap | undefined;
     return prepareVerifiedDraft(async feedback => {
       signal.throwIfAborted();
-      const attempt = startAttempt({ workspace, ...(options.model ? { model: options.model } : {}), localLoginOnly: true,
+      const attempt = startAttempt({ workspace, admissionGroup: flow.id, ...(options.model ? { model: options.model } : {}), localLoginOnly: true,
         outputSchema, onEvent() {},
         prompt: feedback ? `${prompt}\n\n上一份选单未用于授权：${feedback}\n按相同的范围完整重写 JSON。` : prompt,
         untrustedContext: context,
       });
       const stop = () => attempt.close();
-      const timer = setTimeout(stop, options.timeoutMs);
+      const cancelDeadline = codexDeadline(attempt, options.timeoutMs);
       signal.addEventListener("abort", stop, { once: true });
       if (signal.aborted) stop();
       try {
@@ -149,7 +150,7 @@ export function createGitHubSelector(workspace: string, options: { model?: strin
         signal.throwIfAborted();
         return attempt.output();
       } finally {
-        clearTimeout(timer);
+        cancelDeadline();
         signal.removeEventListener("abort", stop);
       }
     }, output => {

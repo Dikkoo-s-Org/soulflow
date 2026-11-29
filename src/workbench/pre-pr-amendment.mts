@@ -4,16 +4,10 @@ import type { Checkpoint } from "../audit/contracts.mts";
 import { workerId } from "../execution/code-worker-protocol.mts";
 import type { DeliverySpec } from "../delivery/plan.mts";
 import type { DeliveryReviewScope } from "../planning/delivery-review.mts";
-import type { QualityTicket } from "../planning/dispatch-quality.mts";
+import type { Claim, PrePrAmendment } from "../delivery/issue-state.mts";
 import type { DecisionCard } from "./demo-state.mts";
-import type { Claim } from "./issue-dispatch.mts";
 
-export type PrePrAmendment = {
-  id: string; flowId: string; actor: string; requestId: string; issue: number; version: number;
-  issueRevision: string; attemptId: string; blockedRevision: string; revision: string;
-  testFiles: string[]; validation: QualityTicket["validation"];
-};
-export type ApprovedPrePrAmendment = PrePrAmendment & { approvedAt: number };
+export type { ApprovedPrePrAmendment, PrePrAmendment } from "../delivery/issue-state.mts";
 export type PrePrAmendmentEvent = { kind: "request"; amendment: PrePrAmendment; at: number }
   | { kind: "decision"; id: string; actor: string; decision: "approved" | "declined"; at: number };
 type AmendmentClaim = Pick<Claim, "number" | "claimedBy" | "requestId" | "approval" | "sourceRefresh" | "prePrAmendments">;
