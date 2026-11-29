@@ -23,9 +23,20 @@
 | 读取固定版本的源码 | [Git 源码读取器](../src/connections/git-sources.mts)从指定提交读取普通文件，执行路径、字节预算与脱敏检查。派发和复核共用它。[Codex 质量复核](../src/execution/codex-quality-review.mts)负责组装提示及解释复核结果。 |
 | 本机模型任务 | 工作台装配[共享准入队列](../src/execution/codex-admission.mts)。规划、拆单、核验、复核和本机开发共用执行位，各自保留业务状态。 |
 | 交付状态与恢复 | [交付状态](../src/delivery/issue-state.mts)描述工单记录。[重启恢复策略](../src/delivery/issue-recovery.mts)处理检查点。[审计恢复规则](../src/delivery/recovery-history.mts)解释历史证据，SQLite 提供按种类和对象读取的明细。 |
-| 跨模块流程 | [工作台入口](../src/workbench/demo-server.mts)装配配置、适配器和 HTTP 接口。[Issue 调度](../src/workbench/issue-dispatch.mts)协调认领、派发、复核和恢复，状态转换由相应业务流程处理。 |
+| 工作台启动和接口 | [命令行启动](../src/workbench/workbench-cli.mts)读取本机配置和凭据，[工作台入口](../src/workbench/demo-server.mts)装配业务服务、构造状态视图并管理进程内资源，[HTTP 接口](../src/workbench/workbench-http.mts)处理本机鉴权、请求和响应。 |
+| Issue 调度 | [调度入口](../src/workbench/issue-dispatch.mts)负责认领、调度、回读和持久化，共享执行配额及关闭信号。[常规开发](../src/workbench/issue-development.mts)执行并发布草稿 PR，[续修流程](../src/workbench/issue-review-repairs.mts)核对批准、执行续修并更新原 PR。两个流程通过同一个调用入口保存工单与审计事件。 |
 
 [模块依赖回归](../tests/module-boundaries.test.mts)在加载选单、交付规则、恢复策略及 Git 取证时检查实际依赖。引入 SQLite、完整交付执行器或 Codex 质量复核适配器会使该检查失败。
+
+### 复用现有实现
+
+设计新功能时先从上表和相邻功能定位现有入口，核对职责、输入输出、状态所有权和现有测试。优先直接复用或组合已有实现。职责相同且差异明确时，可以在原模块增加小范围扩展，并验证旧调用方和新调用方。
+
+- 工作台页面优先沿用现有控件、样式和展示函数。例如，对话和派发面板共用[质量详情](../src/workbench/public/quality-details.mjs)，派发面板、调度监控和 GitHub 工单面板共用[账号分派说明](../src/workbench/public/account-assignment.mjs)。
+- 同一业务规则由拥有该状态的模块维护，各入口通过它的契约调用。身份校验、取消、超时和恢复按各自契约执行。抽出共享实现时，保留这些行为及已有调用方依赖的结果。
+- 新增模块或组件应有明确的职责边界。两个现有调用方存在相同规则且要一起维护时，适合抽出共享实现。仅服务一个用例的实现留在所属模块，待出现真实复用需求再评估。避免为了共享而扩大公共接口或引入跨层依赖。
+
+评审时检查新增代码的归属、已有实现能否覆盖、受影响的调用方及验证证据。修改共享逻辑时，优先复用现有测试覆盖，并补足有风险的回归场景。
 
 ## 两类外部接口
 
