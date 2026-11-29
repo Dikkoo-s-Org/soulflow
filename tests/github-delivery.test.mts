@@ -507,6 +507,16 @@ test("同一个 PR 合并后仍能复核合并前的差异", async t => {
   const before = await publisher.reviewChanges(pull, signal);
   assert.equal(before.mergeBase, initial);
   assert.deepEqual(before.files.map(file => file.path), ["file.txt"]);
+  await t.test("PR 复核接受配置的精确差异字节上限，超出时拒绝", async t => {
+    const original = process.env;
+    t.after(() => { process.env = original; });
+    const bytes = before.files.reduce((sum, file) => sum + Buffer.byteLength(file.path) + Buffer.byteLength(file.diff), 0);
+    process.env = { ...original, SOULFLOW_GITHUB_PR_DIFF_MAX_BYTES: String(bytes) };
+    assert.ok(publisher.reviewChanges);
+    assert.deepEqual(await publisher.reviewChanges(pull, AbortSignal.timeout(10_000)), before);
+    process.env.SOULFLOW_GITHUB_PR_DIFF_MAX_BYTES = String(bytes - 1);
+    await assert.rejects(publisher.reviewChanges(pull, AbortSignal.timeout(10_000)), /PR 差异超出完整复核范围/);
+  });
   git("merge", "--no-ff", "--no-edit", "feat/review");
   merge = git("rev-parse", "HEAD");
   git("commit", "--allow-empty", "-qm", "advance after merge");

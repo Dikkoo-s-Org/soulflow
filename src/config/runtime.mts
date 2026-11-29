@@ -41,6 +41,8 @@ export const qualitySourceMaxFiles = (env?: NodeJS.ProcessEnv) =>
   runtimeInteger("SOULFLOW_QUALITY_SOURCE_MAX_FILES", 1, 32, env);
 export const qualitySourceGitTimeoutMs = (env?: NodeJS.ProcessEnv) =>
   runtimeInteger("SOULFLOW_QUALITY_SOURCE_GIT_TIMEOUT_MS", 1, 120_000, env);
+export const githubPrDiffMaxBytes = (env?: NodeJS.ProcessEnv) =>
+  runtimeInteger("SOULFLOW_GITHUB_PR_DIFF_MAX_BYTES", 1, 2 * 1024 * 1024, env);
 
 // 设备协议按此上限核对编辑能力与文件快照。
 export const codeEditFileHardLimit = 65_536;
