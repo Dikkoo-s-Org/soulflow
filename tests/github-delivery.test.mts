@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter, join } from "node:path";
 import test from "node:test";
 import { setImmediate } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -317,8 +317,28 @@ test("GitHub 允许编辑的 TS 和 JS 文件使用固定提交的内容复核",
   git("add", "--", ...paths);
   git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "--no-gpg-sign", "-qm", "fixture");
   await writeFile(join(repo, "src/feature.ts"), "未提交");
-  assert.deepEqual(await qualitySources(repo, git("rev-parse", "HEAD"), paths, new AbortController().signal),
+  const revision = git("rev-parse", "HEAD");
+  const signal = new AbortController().signal;
+  assert.deepEqual(await qualitySources(repo, revision, paths, signal),
     Object.fromEntries(paths.map(path => [path, code])));
+  await t.test("复核源码读取应用单文件和文件数配置", async t => {
+    const original = process.env;
+    t.after(() => { process.env = original; });
+    process.env = { ...original, SOULFLOW_QUALITY_SOURCE_MAX_FILES: "1",
+      SOULFLOW_QUALITY_SOURCE_FILE_MAX_BYTES: String(Buffer.byteLength(code)) };
+    assert.deepEqual(await qualitySources(repo, revision, paths, signal), { "src/feature.ts": code });
+    process.env.SOULFLOW_QUALITY_SOURCE_FILE_MAX_BYTES = String(Buffer.byteLength(code) - 1);
+    assert.deepEqual(await qualitySources(repo, revision, paths, signal), {});
+  });
+  await t.test("Git 读取应用配置的命令超时", { skip: process.platform === "win32" }, async t => {
+    const bin = join(repo, "bin");
+    await mkdir(bin);
+    await writeFile(join(bin, "git"), "#!/bin/sh\nexec /bin/sleep 1\n", { mode: 0o700 });
+    const original = process.env;
+    t.after(() => { process.env = original; });
+    process.env = { ...original, PATH: [bin, original.PATH].join(delimiter), SOULFLOW_QUALITY_SOURCE_GIT_TIMEOUT_MS: "25" };
+    await assert.rejects(qualitySources(repo, revision, paths.slice(0, 1), signal), { killed: true, signal: "SIGTERM" });
+  });
 });
 
 test("派发只使用已校验基线或声明的前置合并，拒绝其间变更的已审查文件", async t => {
