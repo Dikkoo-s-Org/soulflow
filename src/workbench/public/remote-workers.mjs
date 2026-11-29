@@ -42,6 +42,20 @@ function showEnrollment(result, node, data, command) {
   }
 }
 
+async function postDeviceAction(path, body, { signal, accessDenied } = {}) {
+  const response = await fetch(path, {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+    ...(signal ? { signal } : {}),
+  });
+  if (accessDenied && (response.status === 401 || response.status === 403)) {
+    accessDenied();
+    return;
+  }
+  const data = await response.json();
+  if (!response.ok) throw Error(data.error);
+  return data;
+}
+
 function createPersonalDevices(node) {
   const panel = document.querySelector("#personal-home");
   const section = document.querySelector("#personal-devices");
@@ -160,19 +174,16 @@ function createPersonalDevices(node) {
     button.disabled = true;
     feedback.textContent = "";
     try {
-      const response = await fetch(`${path}/${route}`, { method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(body), signal: AbortSignal.any([request.signal, AbortSignal.timeout(10_000)]) });
-      if (response.status === 401 || response.status === 403) {
-        if (isCurrent(epoch) && action === current) {
-          clearDeviceAccess();
-          feedback.textContent = "成员登录已失效，请重新登录。";
-        }
-        return;
-      }
-      const data = await response.json();
-      if (!isCurrent(epoch) || action !== current) return;
-      if (!response.ok) throw Error(data.error);
-      update(data);
+      const data = await postDeviceAction(`${path}/${route}`, body, {
+        signal: AbortSignal.any([request.signal, AbortSignal.timeout(10_000)]),
+        accessDenied() {
+          if (isCurrent(epoch) && action === current) {
+            clearDeviceAccess();
+            feedback.textContent = "成员登录已失效，请重新登录。";
+          }
+        },
+      });
+      if (data !== undefined && isCurrent(epoch) && action === current) update(data);
     } catch (error) {
       if (isCurrent(epoch) && action === current) feedback.textContent = error.message || "设备操作暂不可用。";
     } finally {
@@ -244,10 +255,7 @@ export function createRemoteWorkers(node) {
     button.disabled = true;
     feedback.textContent = "";
     try {
-      const response = await fetch(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
-      const data = await response.json();
-      if (!response.ok) throw Error(data.error);
-      update(data);
+      update(await postDeviceAction(path, body));
     } catch (error) {
       feedback.textContent = error.message || "设备操作暂不可用。";
     } finally {

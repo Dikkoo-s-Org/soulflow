@@ -16,7 +16,7 @@ import { recoverCheckedWorkspace } from "../src/execution/checked-issue-recovery
 import { restoreFailedReviewDraft } from "../src/execution/failed-review-draft.mts";
 import { contentDigest } from "../src/execution/code-worker-protocol.mts";
 import { createDispatchMonitor } from "../src/execution/dispatch-monitor.mts";
-import { checkoutReviewedIssueBase, createIssueDeveloper, type DeliveryFailure, isolatedCheckFailed, IssueDeliveryFailed, IssueDeliverySourcesChanged, parseDeliveryPlan,
+import { checkoutReviewedIssueBase, createIssueDeveloper, type DeliveryFailure, IssueDeliveryFailed, IssueDeliverySourcesChanged, parseDeliveryPlan,
   passingAcceptanceTests } from "../src/execution/issue-delivery.mts";
 import { type Claim, createIssueDispatch } from "../src/workbench/issue-dispatch.mts";
 import { createPlannedIssuePublication, type IssuePublication } from "../src/workbench/planned-issue-publication.mts";
@@ -967,12 +967,6 @@ test("续修沿用批准范围和现有 PR，推送响应丢失时只回读", as
       if (scenario === "changed-base") assert.equal(stored.reviewFix?.state, "publishing");
     });
   }
-});
-
-test("类型检查失败允许重试，Docker 启动失败或退出信号不视为检查结论", () => {
-  assert.ok(isolatedCheckFailed(1));
-  assert.ok(isolatedCheckFailed(2));
-  for (const code of [0, 125, 126, 127, 137, null, "ETIMEDOUT"]) assert.equal(isolatedCheckFailed(code), false);
 });
 
 test("交付失败留存可用诊断，仅在原授权内重试一次", async t => {

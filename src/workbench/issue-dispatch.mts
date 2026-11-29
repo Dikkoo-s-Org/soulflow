@@ -1,76 +1,29 @@
-import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
-import { scrubAuditText } from "../audit/redaction.mts";
 import type { BusinessEvent, Checkpoint } from "../audit/contracts.mts";
-import { issueRevision, type DeliveryTracker, type IssueDetail, type IssuePull, type IssueTracker } from "../connections/issue-tracker.mts";
-import type { WorkerFailureScope } from "../execution/code-worker-pool.mts";
-import type { WorkerFailureStage } from "../execution/code-worker-protocol.mts";
-import { describeIsolationEvidence } from "../execution/isolation-evidence.mts";
-import { describePatchDiagnostics, type PatchDiagnostic } from "../execution/patch-diagnostics.mts";
-import type { SourceHandoff, SourceProducer } from "../execution/dependency-source-handoff.mts";
-import { IssueDeliveryFailed, IssueDeliverySourcesChanged, type DeliveryFailure, type DeliveryTarget,
-  type PrepareIssue } from "../delivery/execution-contracts.mts";
-import { type Claim, issuePhases, type RemoteIssueState } from "../delivery/issue-state.mts";
+import { issuePublisher, issueRevision, type IssueDetail, type IssueTracker } from "../connections/issue-tracker.mts";
+import { canWaitForDevice, deviceWaitBinding } from "../delivery/device-wait.mts";
+import type { DeliveryFailure } from "../delivery/execution-contracts.mts";
 import { restoreIssueClaim } from "../delivery/issue-recovery.mts";
+import type { Claim, RemoteIssueState } from "../delivery/issue-state.mts";
 import type { DeliverySpec } from "../delivery/plan.mts";
 import { IssueVerificationUncertain, type VerifyIssue } from "../execution/issue-verification.mts";
 import type { PatchIssue } from "../execution/local-code-changes.mts";
-import { qualityBindingCurrent, type TicketSourceFinding } from "../planning/dispatch-quality.mts";
-import type { ApprovedReviewFix, ReviewIntegrationRetry } from "./approved-review-fix.mts";
-import { selectApprovedRepairReplay } from "./approved-repair-replay.mts";
-import { continuationBinding, createRepairContinuation, failureFingerprint, type PreparedRepairContinuation } from "./repair-continuation.mts";
-import type { InspectRepairCandidate } from "../execution/repair-candidate-inspection.mts";
-import { matchesSourceRefresh, type ApprovedSourceRefresh } from "./approved-source-refresh.mts";
-import { activePrePrAmendment, amendedSpec, amendmentRecoveryBound } from "./pre-pr-amendment.mts";
+import { qualityBindingCurrent } from "../planning/dispatch-quality.mts";
+import { matchesSourceRefresh } from "./approved-source-refresh.mts";
+import { readRepairDecision, repairDecisionCard, repairFromReceipt } from "./delivery-review-repair.mts";
+import { createIssueDevelopment } from "./issue-development.mts";
+import type { IssueDeliveryOptions } from "./issue-dispatch-contracts.mts";
+import { issueDispatchSnapshot } from "./issue-dispatch-view.mts";
+import { createIssueReviewRepairs } from "./issue-review-repairs.mts";
+import { hasPublicationMarker } from "./planned-issue-publication.mts";
+import { activePrePrAmendment, amendedSpec } from "./pre-pr-amendment.mts";
 import { createPrePrAmendmentAuthorization } from "./pre-pr-amendment-authorization.mts";
-import { queueWorkerRecovery } from "./worker-recovery.mts";
-import { canWaitForDevice, deviceWaitBinding, type DeviceWaitPolicy } from "../delivery/device-wait.mts";
-import { approvedRepairFiles, readRepairDecision, repairDecisionCard, repairFromApproval, repairFromReceipt } from "./delivery-review-repair.mts";
-import type { ReviewIssueDelivery } from "./github-delivery-review.mts";
-import { type createPlannedIssuePublication, hasPublicationMarker } from "./planned-issue-publication.mts";
-import { acceptRepairDelivery, canManageRepairIssues, closeAcceptedRepairIssues, linkRepairRound, managedRepairRound,
-  readLinkedRepair, repairAcceptanceTarget, reusableRepair, sameAcceptedPull, type RepairRound } from "./repair-issue-lifecycle.mts";
+import { acceptRepairDelivery, canManageRepairIssues, closeAcceptedRepairIssues, managedRepairRound,
+  repairAcceptanceTarget, reusableRepair, sameAcceptedPull, type RepairRound } from "./repair-issue-lifecycle.mts";
+import { queueWorkerRecovery, workerScope } from "./worker-recovery.mts";
 
 export type { Claim } from "../delivery/issue-state.mts";
-
-export type IssueDeliveryOptions = DeviceWaitPolicy & { specs: ReadonlyMap<number, DeliverySpec>; prepare: PrepareIssue; pollMs: number;
-  inspectRepairCandidate?: InspectRepairCandidate;
-  requireQuality?: boolean; recoverFailedIssue?: number; reviewFix?: ApprovedReviewFix; review?: ReviewIssueDelivery;
-  reviewFixes?: readonly ApprovedReviewFix[];
-  reviewIntegrationRetry?: ReviewIntegrationRetry;
-  sourceRefresh?: ApprovedSourceRefresh;
-  hasWorkerAttempt?: (repo: string, issue: number) => boolean;
-  publishRepair?: ReturnType<typeof createPlannedIssuePublication>;
-  reviewScopeCurrent?: (claim: Claim) => boolean;
-  failedWorkerAttempt?: (scope: WorkerFailureScope) => { id: string; failureStage?: WorkerFailureStage;
-    patchDiagnostics?: PatchDiagnostic[];
-    isolation?: import("../execution/isolation-evidence.mts").IsolationEvidence; candidateDigest?: string;
-    candidateFiles?: import("../execution/code-worker-protocol.mts").CandidateFile[]; candidatePatch?: string;
-    candidatePatchDigest?: string } | undefined;
-  recoverDeviceTestAttempts?: ReadonlySet<string>;
-  recoverCheckedHeads?: Readonly<Record<string, string>>;
-  legacyReviewTestFailure?: (subject: string, head: string, repairId: string) => boolean;
-  integrationStoppedBeforeSession?: (subject: string, head: string, repairId: string, revision: string | null) => boolean;
-  integrationCheckoutFailureSource?: (subject: string, head: string, repairId: string, revision: string) => DeliveryFailure | undefined;
-  reviewSourceHandoff?: (claim: Claim, proof: SourceHandoff, sources: Record<string, string>, signal: AbortSignal) => Promise<TicketSourceFinding> };
-
-function publisher(tracker: IssueTracker) {
-  return (tracker as Partial<DeliveryTracker>).delivery;
-}
-
-const stageNames = { preflight: "工单状态核对", checkout: "工作区准备", codex: "Codex 运行", dependencies: "依赖安装",
-  patch: "补丁校验与应用", tests: "隔离检查", commit: "生成本地提交", publish: "远端发布", legacy: "旧版执行", device: "设备执行" };
-const reasonNames = { unavailable: "暂无更细的失败记录", format: "替换格式无效", scope: "涉及未授权文件", redacted: "涉及已脱敏字段",
-  apply: "补丁应用失败",
-  match: "替换原文无法唯一定位", size: "文件大小超出边界", empty: "没有实际代码差异", "check-failed": "质量命令退出失败",
-  "device-failed": "执行设备已确认失败" };
-
-function workerScope(repo: string, c: Claim): WorkerFailureScope | undefined {
-  const approved = c.approval;
-  if (approved?.quality) return { repo, issue: c.number, issueRevision: approved.issueRevision,
-    plan: { flowId: approved.flowId, version: approved.version, flowDigest: approved.quality.flowDigest,
-      batchDigest: approved.quality.batchDigest } };
-}
+export type { IssueDeliveryOptions } from "./issue-dispatch-contracts.mts";
 
 function retryable(failure: DeliveryFailure | undefined) {
   return failure?.stage === "tests" && failure.reason === "check-failed"
@@ -90,16 +43,17 @@ export function createIssueDispatch(tracker: IssueTracker, store: Checkpoint<Cla
   // 持久化工作台独占数据库。进程内的认领门位于首个异步查询之前，已启动工单永久按仓库与编号去重。
   const claims = new Map<number, Claim>();
   const abort = new AbortController();
+  // 常规开发和 PR 续修共用配额，关闭时等待两条流程写完最后的记录。
   const jobs = new Set<Promise<void>>();
   const deliveries = new Set<number>();
   const reviewJobs = new Map<number, Promise<void>>();
-  const replayPreflights = new Set<number>();
   const reviewUnavailable = new Map<number, string>();
   let pending: { id: string; actor: string; task: Promise<void> } | undefined;
   let refreshing: Promise<void> | undefined;
   let startedSourceRefresh = false;
   let candidates: RemoteIssueState[] = [];
   const allowedIssues = delivery && new Set(delivery.specs.keys());
+  const connectionFor = (actor: string) => memberTrackers.get(actor) ?? tracker;
   const subject = (number: number) => `${tracker.repo}#${number}`;
   function save(c: Claim, event?: string, patchCheck?: PatchIssue) {
     const { candidatePatch: _candidatePatch, ...safeFailure } = c.failure ?? {};
@@ -132,12 +86,12 @@ export function createIssueDispatch(tracker: IssueTracker, store: Checkpoint<Cla
   const lastReview = (c: Claim, observed: string) => [...(c.deliveryReviews ?? [])].reverse().find(row => row.observed === observed);
   const activeReviewScope = (c: Claim) => c.observedIssueRevision === c.approval?.issueRevision && c.observedReviewLink === true
     && (delivery?.reviewScopeCurrent?.(c) ?? true);
-  const repairTarget = (c: Claim) => activeReviewScope(c) && canManageRepairIssues(c, memberTrackers.get(c.claimedBy) ?? tracker)
+  const repairTarget = (c: Claim) => activeReviewScope(c) && canManageRepairIssues(c, connectionFor(c.claimedBy))
     ? repairAcceptanceTarget(c, lastReview(c, reviewVersion(c))?.receipt) : undefined;
   function repairProposal(c: Claim) {
     if (!delivery?.publishRepair || !activeReviewScope(c) || !permits(c.claimedBy)) return;
-    const connection = memberTrackers.get(c.claimedBy) ?? tracker;
-    const remote = publisher(connection);
+    const connection = connectionFor(c.claimedBy);
+    const remote = issuePublisher(connection);
     if (!connection.creation || !remote?.checkoutPublished || !remote.updatePublished) return;
     const observed = reviewVersion(c);
     const receipt = lastReview(c, observed)?.receipt;
@@ -147,17 +101,16 @@ export function createIssueDispatch(tracker: IssueTracker, store: Checkpoint<Cla
     const proposal = repairProposal(c);
     return proposal && "fix" in proposal ? proposal : undefined;
   }
-  const continuations = createRepairContinuation({ ...(delivery?.inspectRepairCandidate ? { inspect: delivery.inspectRepairCandidate } : {}), signal: abort.signal,
-    current: number => claims.get(number), repair: currentRepair,
-    connection: c => (memberTrackers.get(c.claimedBy) ?? tracker) as DeliveryTracker, save,
-    track(job) { jobs.add(job); void job.then(() => jobs.delete(job), () => jobs.delete(job)); },
-    start: (fix, prepared) => startReviewFix(fix, false, undefined, prepared) });
+  const { dispatchReviewFix, confirmReviewFix } = createIssueReviewRepairs({
+    delivery, claims, jobs, maxActive, signal: abort.signal, repo: tracker.repo, connectionFor,
+    save, subject, permits, stillAssignee, activeReviewScope, currentRepair,
+  });
   function repairDecisions(actor: string) {
     return [...claims.values()].flatMap(c => {
       if (c.claimedBy !== actor || c.reviewFix?.from === c.pull?.head) return [];
       const repair = currentRepair(c);
       if (!repair || c.reviewRepairs?.some(entry => entry.head === repair.fix.head)) return [];
-      const managed = canManageRepairIssues(c, memberTrackers.get(c.claimedBy) ?? tracker);
+      const managed = canManageRepairIssues(c, connectionFor(c.claimedBy));
       return [{ repair, claim: c, managed, existing: managed ? reusableRepair(c, repair) : undefined }];
     });
   }
@@ -169,7 +122,7 @@ export function createIssueDispatch(tracker: IssueTracker, store: Checkpoint<Cla
     const next = { ...acceptance, closedIssues: [...acceptance.closedIssues, number] };
     save({ ...latest, repairAcceptance: next }, "repair-acceptance-closed-issue");
   }
-  function queueReview(c: Claim, connection: IssueTracker, remote: NonNullable<ReturnType<typeof publisher>>, retry: boolean) {
+  function queueReview(c: Claim, connection: IssueTracker, remote: NonNullable<ReturnType<typeof issuePublisher>>, retry: boolean) {
     const review = delivery?.review;
     if (!review || !remote.reviewChanges || !c.approval?.quality || !c.pull?.head || reviewJobs.size >= maxActive || reviewJobs.has(c.number)) return;
     if (!activeReviewScope(c)) return;
@@ -208,7 +161,7 @@ export function createIssueDispatch(tracker: IssueTracker, store: Checkpoint<Cla
     save({ ...c, phase: "waiting", retryCount: oldFormat ? 2 : 1, failure: c.failure ?? { stage: "legacy", reason: "unavailable" } },
       oldFormat ? "patch-recovery-queued" : "retry-queued");
   }
-  const queueWorkerRetry = (c: Claim) => queueWorkerRecovery(c, { delivery, repo: tracker.repo, workerScope, save });
+  const queueWorkerRetry = (c: Claim) => queueWorkerRecovery(c, { delivery, repo: tracker.repo, save });
   for (const claim of store.load()) {
     const recovery = restoreIssueClaim(tracker.repo, claim, delivery);
     if (recovery) save(recovery.claim, recovery.action);
@@ -216,37 +169,6 @@ export function createIssueDispatch(tracker: IssueTracker, store: Checkpoint<Cla
       claims.set(claim.number, claim);
       queueRetry(claim);
     }
-  }
-  function snapshot(canClaim: boolean) {
-    return { repo: tracker.repo, canClaim: canClaim && !delivery?.conversation, ...(delivery ? { deliveryEnabled: true, conversationEnabled: delivery.conversation === true } : {}), items: [
-      ...[...claims.values()].reverse().map(({ requestId: _id, account: _account, phase, delivery, pull, approval, failure,
-        checked: _checked, deliveryReviews: _reviews, reviewRepairs: _repairs, repairAcceptance: _repairAcceptance,
-        sourceHandoff: _sourceHandoff, sourceRefresh: _sourceRefresh,
-        observedIssueRevision: _issueRevision, observedReviewLink: _reviewLink, retriedWorkerAttempt: _retriedWorkerAttempt,
-        pendingWorkerAttempt: _pendingWorkerAttempt, recoveryDispatchAttempt: _recoveryDispatchAttempt,
-        recoveredWorkerAttempts: _recoveredWorkerAttempts,
-        interruptedDevelopment: _interruptedDevelopment, prepared: _prepared, attemptedCheckedRecovery: _attemptedCheckedRecovery,
-        reviewTestFiles: _reviewTestFiles,
-        deviceWait: _deviceWait,
-        ...item }) => ({ ...item,
-        ...(delivery ? { dependsOn: delivery.dependsOn, mode: "delivery" } : {}),
-        ...(approval ? { flowId: approval.flowId } : {}),
-        ...(failure ? { failureMessage: `${stageNames[failure.workerStage ?? failure.stage]} · ${reasonNames[failure.reason]}`,
-          ...(failure.isolation || failure.patchDiagnostics ? { failureEvidence: {
-            summary: [failure.isolation && describeIsolationEvidence(failure.isolation),
-              failure.patchDiagnostics && describePatchDiagnostics(failure.patchDiagnostics)].filter(Boolean).join("；"),
-            diagnostics: failure.isolation?.diagnostics ?? [],
-            ...(failure.candidateDigest ? { candidateDigest: failure.candidateDigest } : {}),
-            ...(failure.candidateFiles ? { candidateFiles: failure.candidateFiles.map(file => ({ path: file.path,
-              before: file.before, after: file.after, mode: file.mode })) } : {}),
-          } } : {}) } : {}),
-        pulls: pull ? [...item.pulls.filter(other => other.number !== pull.number), pull] : item.pulls,
-        progress: item.reviewFix?.state === "running" ? "Codex 正在续修 PR"
-          : item.reviewFix?.state === "publishing" ? "正在核对续修发布"
-          : item.reviewFix?.state === "failed" ? "PR 续修失败"
-          : phase === "waiting" && item.retryCount ? "等待自动重试" : issuePhases[phase] })),
-      ...candidates.filter(c => !claims.has(c.number)).map(c => ({ ...c, progress: "待认领" })),
-    ] };
   }
   async function refresh() {
     const entries = [...claims.values()];
@@ -277,7 +199,7 @@ export function createIssueDispatch(tracker: IssueTracker, store: Checkpoint<Cla
     if (claims.has(issue.number)) throw new IssueActionError(409, "Issue 已在工作台处理。");
     if (issue.state !== "OPEN" || issue.assignees.length) throw new IssueActionError(409, "Issue 已关闭或已有人负责，请刷新。");
     abort.signal.throwIfAborted();
-    if (spec && !publisher(connection)) throw new IssueActionError(503, "连接不支持工单交付。");
+    if (spec && !issuePublisher(connection)) throw new IssueActionError(503, "连接不支持工单交付。");
     let c: Claim = { ...remoteIssue(issue), requestId: id, claimedBy: actor, account, phase: "claiming",
       ...(spec ? { delivery: spec } : {}), ...(approval ? { approval } : {}) };
     save(c, "reserved");
@@ -309,419 +231,8 @@ export function createIssueDispatch(tracker: IssueTracker, store: Checkpoint<Cla
     return issue.state === "OPEN" && (!c.approval || c.approval.issueRevision === issueRevision(issue)) && issue.assignees.length === 1
       && issue.assignees[0]?.toLowerCase() === c.account.toLowerCase();
   }
-  function confirmReviewFix(c: Claim, pull: IssuePull, target: DeliveryTarget) {
-    const state = c.reviewFix;
-    const head = pull.head;
-    if (state?.state !== "publishing" || !state.pendingHead || head !== state.pendingHead
-      || !state.base || pull.baseName !== state.base || pull.number !== c.pull?.number) return;
-    const reviewRepairs = state.repairId ? c.reviewRepairs?.map(item => item.id === state.repairId ? { ...item, completedHead: head } : item) : c.reviewRepairs;
-    const { failure: _resolvedFailure, ...resolved } = c;
-    save({ ...resolved, target: { ...target, head, base: state.base }, pull, reviewFix: { ...state, state: "complete" },
-      ...(state.testFiles?.length ? { reviewTestFiles: [...new Set([...(c.reviewTestFiles ?? []), ...state.testFiles])] } : {}),
-      ...(reviewRepairs ? { reviewRepairs } : {}) }, "review-fix-published");
-  }
-  function authorizedRepair(retry: boolean) {
-    for (const claim of claims.values()) {
-      if (continuations.owns(claim)) continue;
-      const repair = currentRepair(claim);
-      const decision = repair && claim.reviewRepairs?.find(item => item.id === repair.id && item.decision === "approved");
-      if (!repair || !decision) continue;
-      const started = claim.reviewFix;
-      // 建单回执未知时只能续办同一次发布。执行开始后沿用原有的单次续修规则。
-      const recoverable = retry && started?.repairId === repair.id && started.state === "failed" && decision.issue === undefined;
-      const autoCorrection = retry && started?.repairId === repair.id && started.state === "failed" && started.testCheckFailed
-        && !started.retriedTests && !!claim.failure?.candidatePatch;
-      if (started?.from !== repair.fix.head || recoverable || autoCorrection) return { repair, decision };
-    }
-  }
-  function dispatchReviewFix(retry = false) {
-    if (!delivery?.conversation || jobs.size >= maxActive) return;
-    const integration = delivery.reviewIntegrationRetry;
-    if (integration) {
-      const claim = claims.get(integration.issue);
-      const previous = claim?.repairContinuation?.integrationRevision;
-      const checkoutFailure = claim?.failure?.stage === "checkout" && claim.failure.reason === "unavailable" && previous
-        && previous !== integration.revision && claim.reviewFix?.repairId === integration.repairId
-        ? delivery.integrationCheckoutFailureSource?.(subject(claim.number), claim.reviewFix.from, integration.repairId, previous) : undefined;
-      const candidateClaim = claim && (checkoutFailure ? { ...claim, failure: checkoutFailure } : claim);
-      const repair = claim && currentRepair(claim);
-      const early = claim && repair && earlyTestRepair(claim, repair, integration);
-      if (early && integration.testFiles) {
-        startReviewFix({ ...early.repair.fix, files: integration.testFiles }, false, undefined, undefined,
-          { ...integration, repair: early.repair, linkedIssue: early.issue, early: true });
-      }
-      const bound = candidateClaim && continuationBinding(candidateClaim, repair);
-      if (claim && bound?.repair.id === integration.repairId
-        && claim.repairContinuation?.repairId === integration.repairId && claim.repairContinuation.stopped
-        && (checkoutFailure || !previous || (previous !== integration.revision && !claim.repairContinuation.integrationPreflightRetried
-          && delivery.integrationStoppedBeforeSession?.(subject(claim.number), claim.repairContinuation.head, integration.repairId, previous)))) {
-        const files = candidateClaim?.failure?.candidateSnapshot?.files.map(file => file.path);
-        if (files?.length && files.every(path => path.startsWith("tests/") && bound.repair.fix.files.includes(path))) {
-          startReviewFix({ ...bound.repair.fix, files }, false, undefined, undefined,
-            { ...integration, repair: bound.repair, linkedIssue: bound.issue, ...(checkoutFailure ? { checkoutFailure } : {}) });
-        }
-      }
-    }
-    for (const claim of claims.values()) {
-      if (jobs.size >= maxActive) break;
-      continuations.enqueue(claim);
-    }
-    if (jobs.size >= maxActive) return;
-    const authorized = authorizedRepair(retry);
-    if (authorized) startReviewFix(authorized.repair.fix, retry, authorized);
-    const configured = delivery.reviewFixes ?? (delivery.reviewFix ? [delivery.reviewFix] : []);
-    for (const fix of configured) {
-      if (jobs.size >= maxActive) break;
-      startReviewFix(fix, retry);
-    }
-  }
-  function earlyTestRepair(c: Claim, repair: NonNullable<ReturnType<typeof currentRepair>>, integration: ReviewIntegrationRetry) {
-    const decision = c.reviewRepairs?.find(row => row.id === repair.id && row.decision === "approved");
-    if (c.reviewFix?.state !== "failed" || c.reviewFix.repairId !== integration.repairId
-      || c.reviewFix.from !== repair.fix.head || c.failure || repair.id !== integration.repairId
-      || !decision?.issue || decision.head !== repair.fix.head || decision.completedHead
-      || c.repairContinuation?.repairId === repair.id || !integration.testFiles?.length
-      || !integration.testFiles.every(path => path.startsWith("tests/") && repair.fix.files.includes(path))
-      || !delivery?.integrationStoppedBeforeSession?.(subject(c.number), repair.fix.head, repair.id,
-        c.repairContinuation?.integrationRevision ?? null)) return;
-    return { repair, issue: decision.issue };
-  }
-  function startReviewFix(fix: ApprovedReviewFix, retry: boolean, authorized?: ReturnType<typeof authorizedRepair>,
-    automatic?: PreparedRepairContinuation, integration?: ReviewIntegrationRetry & {
-      repair: NonNullable<ReturnType<typeof continuationBinding>>["repair"]; linkedIssue: number; checkoutFailure?: DeliveryFailure; early?: true }) {
-    if (!delivery) return;
-    const c = claims.get(fix.issue);
-    if (c && !automatic && !integration && continuations.owns(c)) return;
-    const target = c?.target;
-    const approved = c?.delivery;
-    const scope = c && approvedRepairFiles(c);
-    if (c?.phase !== "submitted" || !target || target.head !== fix.head || c.pull?.number !== fix.pull
-      || (target.base && target.base !== fix.base)
-      || !approved?.baseRevision || !qualityBindingCurrent(c.approval?.quality)
-      || !scope || !fix.files.every(path => scope.includes(path)) || !permits(c.claimedBy)) return;
-    const replay = automatic ?? (fix.repairId ? selectApprovedRepairReplay(c, fix, currentRepair(c)) : undefined);
-    if ((fix.repairId && !replay) || ((replay || integration) && replayPreflights.has(c.number))) return;
-    const supplemental = !authorized && !replay && fix.testFiles?.length ? repairFromApproval(tracker.repo, c, fix) : undefined;
-    if (fix.testFiles?.length && (!replay && !supplemental || !activeReviewScope(c) || !delivery.publishRepair)) return;
-    const repair = authorized?.repair ?? replay?.repair ?? supplemental ?? integration?.repair;
-    const autoCorrection = !!(authorized && retry && c.reviewFix?.repairId === repair?.id && c.reviewFix?.state === "failed"
-      && c.reviewFix?.testCheckFailed && !c.reviewFix?.retriedTests && c.failure?.candidatePatch);
-    const recorded = supplemental && c.reviewRepairs?.find(item => item.id === supplemental.id);
-    const repeatLink = retry && supplemental && c.reviewFix?.repairId === supplemental.id && c.reviewFix.state === "failed" && !recorded?.issue;
-    const priorTestFailure = !!(fix.testFailureNote && recorded?.issue && supplemental && c.reviewFix?.from === fix.head
-      && c.reviewFix.repairId === supplemental.id && c.reviewFix.state === "failed"
-      && (c.reviewFix.testCheckFailed ?? delivery.legacyReviewTestFailure?.(subject(c.number), fix.head, supplemental.id)));
-    const replayDraft = replay || priorTestFailure && c.reviewFix?.retriedTests && !c.reviewFix.replayedDraft ? fix.failedDraft : undefined;
-    const repeatTests = priorTestFailure && !c.reviewFix?.retriedTests && !fix.failedDraft;
-    if ((fix.testFailureNote && !repeatTests && !replayDraft)
-      || (!authorized && !integration && c.reviewFix?.from === fix.head && !repeatLink && !repeatTests && !replayDraft)) return;
-    const connection = memberTrackers.get(c.claimedBy) ?? tracker;
-    const remote = publisher(connection);
-    if (!remote?.checkoutPublished || !remote.updatePublished || integration && !remote.currentRevision) return;
-    const update = remote.updatePublished;
-    const state = { from: fix.head, state: "running" as const, ...(repair ? { repairId: repair.id } : {}),
-      ...(fix.testFiles ? { testFiles: fix.testFiles } : {}),
-      ...(autoCorrection && c.failure?.isolation
-        ? { retriedTests: true, testFailureNote: describeIsolationEvidence(c.failure.isolation) } : {}),
-      ...((repeatTests || replayDraft) && fix.testFailureNote ? { retriedTests: true, testFailureNote: scrubAuditText(fix.testFailureNote) } : {}),
-      ...(replay ? { replayedCandidate: { sha256: replay.candidate.sha256, digest: replay.candidate.digest, files: replay.candidate.files } } : {}),
-      ...(replayDraft ? { replayedDraft: replayDraft } : {}) };
-    if (supplemental && !recorded) save({ ...c, reviewRepairs: [...(c.reviewRepairs ?? []),
-      { id: supplemental.id, head: fix.head, decision: "approved", at: Date.now(),
-        ...(canManageRepairIssues(c, connection) ? { publication: managedRepairRound(supplemental) } : {}) }] }, "review-repair-maintainer-approved");
-    const markStarted = () => save({ ...(claims.get(c.number) ?? c), reviewFix: state,
-      ...(integration?.checkoutFailure ? { failure: integration.checkoutFailure } : {}),
-      ...(integration ? { repairContinuation: { repairId: integration.repair.id, head: fix.head, rounds: [],
-        ...(integration.early ? {} : c.repairContinuation),
-        integrationRevision: integration.revision,
-        ...(c.repairContinuation?.integrationRevision && !integration.early ? { integrationPreflightRetried: true as const } : {}) } } : {}),
-      ...(automatic ? { repairContinuation: { ...automatic.previous, rounds: [...automatic.previous.rounds,
-        { failure: automatic.failure, diagnostics: automatic.diagnostics, candidate: automatic.candidate.digest }] } } : {}) },
-      replayDraft ? "review-fix-draft-replay-started" : repeatTests ? "review-fix-test-retry-started" : "review-fix-started");
-    if (replay || integration) replayPreflights.add(c.number);
-    else markStarted();
-    const current = () => claims.get(c.number) ?? c;
-    let autoCorrectionNeeded = false;
-    const verify = async (beforePublish = false) => {
-      const [account, issue, pull] = await Promise.all([
-        connection.account(), connection.read(c.number), remote.find(target.branch, fix.head, fix.pull),
-      ]);
-      if (account.toLowerCase() !== c.account.toLowerCase() || !stillAssignee(c, issue)
-        || !issue.pulls.some(item => item.number === fix.pull) || pull?.state !== "OPEN"
-        || pull.head !== fix.head || pull.baseName !== fix.base
-        || ((authorized || replay || integration) && currentRepair(current())?.id !== repair?.id)
-        || (supplemental && !activeReviewScope(current()))) {
-        throw Error("PR 或原工单授权已变化。");
-      }
-      if (replay) {
-        const decision = current().reviewRepairs?.find(row => row.id === replay.repair.id && row.decision === "approved");
-        if (decision?.head !== fix.head || decision.issue !== replay.issue || decision.completedHead) throw Error("原修复授权已变化。");
-        await readLinkedRepair(current(), replay.repair, connection, replay.issue);
-      }
-      if (integration) {
-        if (await remote.currentRevision?.() !== integration.revision) throw Error("目标分支提交已变化。");
-        await readLinkedRepair(current(), integration.repair, connection, integration.linkedIssue);
-      }
-      if (beforePublish && repair && !replay && !integration) {
-        const latest = current();
-        const round = latest.reviewRepairs?.find(row => row.id === repair.id && row.decision === "approved");
-        if (!round?.issue) throw Error("原修复授权已变化。");
-        if (round.publication) await readLinkedRepair(latest, repair, connection, round.issue);
-      }
-      return pull.baseName;
-    };
-    const job = (async () => {
-      try {
-        const base = await verify();
-        if (replay) {
-          abort.signal.throwIfAborted();
-          // 只读预检断连尚未开工，不消耗候选；异步期间的授权与失败回执必须仍完全一致。
-          if (automatic ? failureFingerprint(current()) !== automatic.failure
-            || !isDeepStrictEqual(continuationBinding(current(), currentRepair(current())), { repair: automatic.repair, issue: automatic.issue })
-            : !isDeepStrictEqual(selectApprovedRepairReplay(current(), fix, currentRepair(current())), replay)) {
-            throw Error("固定候选恢复授权已变化。");
-          }
-          markStarted();
-        }
-        if (integration) {
-          const latest = current();
-          const candidate = integration.checkoutFailure ? { ...latest, failure: integration.checkoutFailure } : latest;
-          const repairNow = currentRepair(latest);
-          const bound = integration.early
-            ? repairNow && earlyTestRepair(latest, repairNow, integration) : continuationBinding(candidate, repairNow);
-          if (!isDeepStrictEqual(bound, { repair: integration.repair, issue: integration.linkedIssue })
-            || !isDeepStrictEqual(latest.failure, c.failure)
-            || !isDeepStrictEqual(latest.repairContinuation, c.repairContinuation)) throw Error("集成续修的原授权或失败回执已变化。");
-          abort.signal.throwIfAborted();
-          markStarted();
-        }
-        if (repair && !replay && !integration) {
-          await linkRepairRound(repair, connection, abort.signal, current, save, delivery.publishRepair);
-          await verify();
-        }
-        const prepared = await delivery.prepare({
-          number: c.number, spec: { ...approved, files: [...fix.files, ...(fix.testFiles ?? [])],
-            instructions: [`只处理本轮评审要求。\n${fix.instructions}`,
-              ...(integration ? [`已核实的失败依据：${scrubAuditText(integration.note)}`] : []),
-              ...(state.testFailureNote && !autoCorrection ? [`上次同一修订的隔离检查诊断（仅供纠正）：${state.testFailureNote}`] : [])].join("\n") },
-          ...(autoCorrection && c.failure?.candidatePatch && c.failure.candidatePatchDigest
-            ? { previousCandidate: { patch: c.failure.candidatePatch, sha256: c.failure.candidatePatchDigest } } : {}),
-          ...(autoCorrection && c.failure ? { previousFailure: c.failure } : {}),
-          branch: target.branch, upstream: [], publisher: remote, reviewTarget: { ...target, base: fix.base,
-            ...(integration ? { integrationRevision: integration.revision } : {}) },
-          beforeIntegratedModel: () => save(current(), "review-fix-model-ready"),
-          ...(replayDraft && fix.testFiles ? { failedReviewDraft: { ...replayDraft, testFiles: fix.testFiles,
-            ...(replay ? { evidence: replay.candidate } : {}) } } : {}),
-          ...(c.approval ? { flowId: c.approval.flowId, planVersion: c.approval.version } : {}),
-          repairing: diagnostic => save(current(), "patch-repair", diagnostic),
-        }, sessionId => save({ ...current(), sessionId }, "review-fix-connected"), abort.signal,
-        accountAssignment => save({ ...current(), accountAssignment }, "account-assigned"));
-        if (prepared.base !== base || await verify(true) !== base) throw Error("PR 目标已变化。");
-        abort.signal.throwIfAborted();
-        save({ ...current(), ...(prepared.checked ? { checked: prepared.checked } : {}),
-          reviewFix: { ...state, state: "publishing", pendingHead: prepared.head, base } }, "review-fix-checked");
-        const pull = await update({ workspace: prepared.workspace, branch: target.branch,
-          from: fix.head, head: prepared.head, pull: fix.pull, base,
-          ...(integration ? { integrationRevision: integration.revision } : {}) }, abort.signal);
-        confirmReviewFix(current(), pull, target);
-      } catch (error) {
-        const latest = current();
-        // 开始推送后只回读 GitHub，避免因响应丢失重复推送。
-        if (latest.reviewFix?.state === "running") {
-          const failure = error instanceof IssueDeliveryFailed ? error.failure : undefined;
-          save({ ...latest, reviewFix: { ...state, state: "failed",
-            testCheckFailed: failure?.stage === "tests" && failure.reason === "check-failed" },
-            ...(failure ? { failure } : {}) }, "review-fix-failed");
-          if (failure?.stage === "tests" && failure.reason === "check-failed" && failure.candidatePatch && (!state.retriedTests || automatic)) {
-            autoCorrectionNeeded = true;
-          }
-        }
-      }
-    })();
-    jobs.add(job);
-    void job.then(() => {
-      replayPreflights.delete(c.number);
-      jobs.delete(job);
-      if (autoCorrectionNeeded && !abort.signal.aborted) dispatchReviewFix(true);
-    }, () => { replayPreflights.delete(c.number); jobs.delete(job); });
-  }
-  async function develop(c: Claim, spec: DeliverySpec, upstream: string[], recoverCheckedHead?: string) {
-    const connection = memberTrackers.get(c.claimedBy) ?? tracker;
-    const remote = publisher(connection);
-    const current = () => claims.get(c.number) ?? c;
-    const producers = async (baseName: string, signal: AbortSignal) => {
-      signal.throwIfAborted();
-      if (!remote || !c.approval?.quality || !delivery?.reviewScopeCurrent?.(current())) throw new IssueDeliverySourcesChanged();
-      const groups = new Map<number, string[]>();
-      for (const { issue, path } of spec.sourceFrom ?? []) {
-        if (!spec.dependsOn.includes(issue) || !spec.sourcePaths?.includes(path)) throw new IssueDeliverySourcesChanged();
-        groups.set(issue, [...(groups.get(issue) ?? []), path]);
-      }
-      return Promise.all([...groups].map(async ([issue, sources]): Promise<SourceProducer> => {
-        const parent = claims.get(issue);
-        const target = parent?.target;
-        const pull = parent?.pull;
-        if (!parent?.delivery || !parent.approval || parent.requestId !== c.requestId || parent.claimedBy !== c.claimedBy
-          || parent.account !== c.account || !isDeepStrictEqual(parent.approval.quality, c.approval?.quality)
-          || parent.delivery.baseRevision !== spec.baseRevision || !target || !pull || pull.state !== "MERGED"
-          || !pull.mergeCommit || !upstream.includes(pull.mergeCommit) || pull.baseName !== baseName || pull.head !== target.head
-          || sources.some(path => !parent.delivery?.files.includes(path))) throw new IssueDeliverySourcesChanged();
-        const [livePull, liveIssue] = await Promise.all([remote.find(target.branch, target.head, pull.number), connection.read(issue)])
-          .catch(() => { throw new IssueDeliverySourcesChanged(); });
-        signal.throwIfAborted();
-        if (claims.get(issue)?.target !== target || livePull?.number !== pull.number || livePull.head !== target.head
-          || livePull.state !== "MERGED" || livePull.baseName !== baseName || livePull.mergeCommit !== pull.mergeCommit
-          || issueRevision(liveIssue) !== parent.approval.issueRevision || !liveIssue.pulls.some(item => item.number === pull.number)) {
-          throw new IssueDeliverySourcesChanged();
-        }
-        return { issue, pull: pull.number, head: target.head, merge: pull.mergeCommit, baseName, files: parent.delivery.files, sources };
-      }));
-    };
-    try {
-      if (!remote || !delivery || !permits(c.claimedBy)) throw new IssueDeliverySourcesChanged();
-      if (!c.prepared) {
-        if ((await connection.account()).toLowerCase() !== c.account.toLowerCase()) throw new IssueDeliverySourcesChanged();
-        const issue = await connection.read(c.number);
-        if (!stillAssignee(c, issue) || issue.pulls.length) throw new IssueDeliverySourcesChanged();
-      }
-      if (c.approval && delivery.reviewScopeCurrent && !delivery.reviewScopeCurrent(current())) {
-        throw new IssueDeliverySourcesChanged();
-      }
-      const scope = workerScope(connection.repo, c);
-      const branch = c.prepared?.branch ?? `feat/${c.number}-${randomUUID().replaceAll("-", "").slice(0, 12)}`;
-      const prepared = c.prepared ?? await delivery.prepare({ number: c.number, spec, branch, publisher: remote, upstream,
-        ...(c.deviceWait || c.pendingWorkerAttempt ? { requireDevice: true as const } : {}),
-        ...(recoverCheckedHead ? { recoverCheckedHead } : {}),
-        ...(c.failure && (c.retryCount || c.pendingWorkerAttempt) ? { previousFailure: c.failure } : {}),
-        ...(spec.sourceFrom?.length && delivery.reviewSourceHandoff ? { sourceHandoff: {
-          ...(c.sourceRefresh ? { refreshRevision: c.sourceRefresh.revision } : {}),
-          ...(c.pendingWorkerAttempt && c.recoveryDispatchAttempt === c.pendingWorkerAttempt && c.sourceRefresh
-            && amendmentRecoveryBound(c, c.pendingWorkerAttempt, c.sourceRefresh.revision)
-            ? { reuseApprovedRevision: true as const } : {}),
-          current: producers,
-          ready() {
-            abort.signal.throwIfAborted();
-            const latest = current();
-            if (latest.phase !== "checkingSources" || !delivery.reviewScopeCurrent?.(latest)) throw new IssueDeliverySourcesChanged();
-            const pendingAttempt = c.pendingWorkerAttempt ?? c.retriedWorkerAttempt;
-            const recoveringAttempt = !!pendingAttempt && delivery.sourceRefresh?.attemptId === pendingAttempt;
-            if (c.sourceRefresh && (latest.sourceHandoff?.finding.status !== "pass"
-              || latest.sourceHandoff.proof.execution !== c.sourceRefresh.revision
-              || (recoveringAttempt ? !delivery.hasWorkerAttempt?.(connection.repo, c.number)
-                : delivery.hasWorkerAttempt?.(connection.repo, c.number) !== false))) {
-              throw new IssueDeliverySourcesChanged();
-            }
-            if (recoveringAttempt && pendingAttempt) {
-              const scope = workerScope(connection.repo, latest);
-              if (!scope || delivery.failedWorkerAttempt?.(scope)?.id !== pendingAttempt
-                || !delivery.recoverDeviceTestAttempts?.has(pendingAttempt)) throw new IssueDeliverySourcesChanged();
-            }
-            save({ ...latest, ...(c.sourceRefresh ? { sourceRefresh: { ...c.sourceRefresh, state: "passed", woken: true } } : {}),
-              phase: c.deviceWait ? "waitingDevice" : "developing" }, recoveringAttempt ? "source-refresh-reviewed" : c.sourceRefresh?.woken ? "source-refresh-resumed" : "woken");
-          },
-          async review(proof: SourceHandoff, sources: Record<string, string>, signal: AbortSignal) {
-            const finding = await delivery.reviewSourceHandoff?.(current(), proof, sources, signal);
-            if (!finding || finding.revision !== proof.execution) throw new IssueDeliverySourcesChanged();
-            signal.throwIfAborted();
-            save({ ...current(), sourceHandoff: { proof, finding } }, `dependency-source-${finding.status}`);
-            if (finding.status !== "pass") throw new IssueDeliverySourcesChanged();
-          },
-        } } : {}),
-        repairing: diagnostic => save(current(), "patch-repair", diagnostic),
-        ...(scope ? { workerProof: scope,
-          async revalidateWorker(signal: AbortSignal) {
-            signal.throwIfAborted();
-            const latest = await connection.read(c.number);
-            const account = await connection.account();
-            if (account.toLowerCase() !== c.account.toLowerCase() || !permits(c.claimedBy) || !stillAssignee(c, latest) || latest.pulls.length
-              || (delivery.reviewScopeCurrent && !delivery.reviewScopeCurrent(current()))) {
-              throw new IssueVerificationUncertain("needs-reconciliation");
-            }
-            const claim = current();
-            if (claim.deviceWait && (delivery.executionMode !== "device"
-              || !claim.deviceWait.offered && !canWaitForDevice(connection.repo, claim, delivery)
-              || claim.deviceWait.binding !== deviceWaitBinding(connection.repo, claim))) throw new IssueDeliverySourcesChanged();
-            if (claim.pendingWorkerAttempt) {
-              const recoveryScope = workerScope(connection.repo, claim);
-              const sourceReady = claim.phase === "checkingSources" && claim.sourceRefresh?.state === "reviewing"
-                && claim.sourceHandoff?.finding.status === "pass"
-                || (claim.phase === "developing" || claim.phase === "waitingDevice" && !!claim.deviceWait)
-                  && claim.sourceRefresh?.state === "passed";
-              if (!recoveryScope || delivery.failedWorkerAttempt?.(recoveryScope)?.id !== claim.pendingWorkerAttempt
-                || !delivery.recoverDeviceTestAttempts?.has(claim.pendingWorkerAttempt)
-                || claim.deviceWait && claim.deviceWait.offered !== claim.pendingWorkerAttempt
-                || !sourceReady) throw new IssueDeliverySourcesChanged();
-            }
-            signal.throwIfAborted();
-          } } : {}),
-        ...(c.pendingWorkerAttempt ? { workerOffered: (attemptId: string) => {
-          abort.signal.throwIfAborted();
-          const pendingAttempt = c.pendingWorkerAttempt;
-          const latest = current();
-          if (!pendingAttempt || latest.pendingWorkerAttempt !== pendingAttempt
-            || (latest.phase !== "developing" && !(latest.phase === "waitingDevice" && latest.deviceWait?.offered === pendingAttempt))
-            || latest.sourceRefresh?.state !== "passed") throw new IssueDeliverySourcesChanged();
-          const { pendingWorkerAttempt: _pendingWorkerAttempt, ...confirmed } = latest;
-          // 明确批准的失败回执沿原恢复门槛消费；新 offer 与旧回执在同次保存中交接。
-          save({ ...confirmed, retriedWorkerAttempt: pendingAttempt, recoveryDispatchAttempt: attemptId,
-            ...(latest.deviceWait ? { phase: "deviceOffered", deviceWait: { ...latest.deviceWait, offered: attemptId } } : {}),
-            recoveredWorkerAttempts: [...new Set([...(latest.recoveredWorkerAttempts ?? []),
-              ...(latest.recoveryDispatchAttempt && latest.retriedWorkerAttempt ? [latest.retriedWorkerAttempt] : []), pendingAttempt])],
-            retryCount: (latest.recoveryDispatchAttempt ? latest.retryCount ?? 0 : 0) + 1 }, "worker-redispatched");
-        } } : c.deviceWait ? { workerOffered: (attemptId: string) => {
-          abort.signal.throwIfAborted();
-          const latest = current();
-          if (latest.phase !== "waitingDevice" || latest.deviceWait?.offered
-            || latest.deviceWait?.binding !== deviceWaitBinding(connection.repo, latest)) throw new IssueDeliverySourcesChanged();
-          save({ ...latest, phase: "deviceOffered", deviceWait: { ...latest.deviceWait, offered: attemptId } }, "device-offered");
-        } } : {}),
-        ...(c.approval ? { flowId: c.approval.flowId, planVersion: c.approval.version } : {}) },
-        sessionId => { if (current().sessionId !== sessionId) save({ ...current(), sessionId,
-          ...(current().deviceWait ? { phase: "developing" as const } : {}) }, "connected"); }, abort.signal,
-        accountAssignment => save({ ...current(), accountAssignment }, "account-assigned"));
-      if (!c.prepared) {
-        abort.signal.throwIfAborted();
-        if (current().phase !== "developing") throw new IssueDeliverySourcesChanged();
-        save({ ...current(), prepared, phase: "readyToPublish" }, "local-check-complete");
-      }
-      // 网络读失败时保留已经测试过的提交。重试只重新读取，仍须先写入发布目标再推送。
-      const observed = await Promise.all([connection.account(), connection.read(c.number)]).catch(() => undefined);
-      if (!observed || abort.signal.aborted) return;
-      const [account, checkedIssue] = observed;
-      if (account.toLowerCase() !== c.account.toLowerCase() || !stillAssignee(c, checkedIssue)
-        || checkedIssue.pulls.length || current().phase !== "readyToPublish") throw new IssueDeliverySourcesChanged();
-      const handoff = current().sourceHandoff;
-      if (handoff && (handoff.finding.status !== "pass" || handoff.proof.execution !== prepared.executionRevision
-        || JSON.stringify(await producers(handoff.proof.producers[0]?.baseName ?? "", abort.signal))
-          !== JSON.stringify(handoff.proof.producers))) throw new IssueDeliverySourcesChanged();
-      if (!permits(c.claimedBy) || (c.approval && delivery.reviewScopeCurrent && !delivery.reviewScopeCurrent(current()))) {
-        throw new IssueDeliverySourcesChanged();
-      }
-      abort.signal.throwIfAborted();
-      const target = { branch, head: prepared.head, base: prepared.base };
-      const { prepared: _prepared, ...local } = current();
-      save({ ...local, target, ...(prepared.checked ? { checked: prepared.checked } : {}), phase: "publishing" }, "checked");
-      const pull = await remote.publish({ ...prepared, branch, issue: c.number, title: `feat(issue): deliver #${c.number}` }, abort.signal);
-      save({ ...current(), pull, phase: "submitted" }, "published");
-    } catch (error) {
-      const last = current();
-      if (last.phase === "waitingDevice" && canWaitForDevice(connection.repo, last, delivery)
-        && (abort.signal.aborted || error instanceof IssueVerificationUncertain && error.reason === "interrupted")) return;
-      const stale = error instanceof IssueDeliverySourcesChanged;
-      const refreshingSources = last.sourceRefresh?.state === "reviewing";
-      const uncertain = stale || refreshingSources || !!last.target || abort.signal.aborted || error instanceof IssueVerificationUncertain;
-      const failure = !refreshingSources && error instanceof IssueDeliveryFailed ? error.failure
-        : { stage: last.target ? "publish" as const : "preflight" as const, reason: "unavailable" as const };
-      const stopped: Claim = { ...last, phase: uncertain ? "uncertain" : "deliveryFailed", failure };
-      if (last.sourceRefresh?.state === "reviewing" && last.sourceHandoff?.proof.execution === last.sourceRefresh.revision
-        && last.sourceHandoff.finding.status === "block") stopped.sourceRefresh = { ...last.sourceRefresh, state: "blocked" };
-      try {
-        save(stopped, stale ? "quality-source-changed" : uncertain ? "reconcile" : "failed");
-        queueRetry(stopped);
-      }
-      catch { claims.set(c.number, { ...stopped, phase: "uncertain" }); }
-    }
-  }
+  const develop = createIssueDevelopment({ delivery, claims, abortSignal: abort.signal, connectionFor,
+    save, permits, stillAssignee, queueRetry });
   function dispatchReady(retryRepairs = false) {
     if (!delivery || abort.signal.aborted) return;
     dispatchReviewFix(retryRepairs);
@@ -731,7 +242,7 @@ export function createIssueDispatch(tracker: IssueTracker, store: Checkpoint<Cla
       const c = queueWorkerRetry(item);
       if (!c.delivery || c.requestId === pending?.id) continue;
       const requestedRecoveryAttempt = delivery.sourceRefresh?.attemptId;
-      const claimTracker = memberTrackers.get(c.claimedBy) ?? tracker;
+      const claimTracker = connectionFor(c.claimedBy);
       const recoveryScope = c.pendingWorkerAttempt ? workerScope(claimTracker.repo, c) : undefined;
       const pendingRecoveryReady = !c.pendingWorkerAttempt || (!!requestedRecoveryAttempt
         && requestedRecoveryAttempt === c.pendingWorkerAttempt
@@ -800,8 +311,8 @@ export function createIssueDispatch(tracker: IssueTracker, store: Checkpoint<Cla
     for (const prior of [...claims.values()]) {
       if (!prior.target || (prior.phase !== "uncertain" && prior.phase !== "submitted")) continue;
       if (prior.reviewFix?.state === "running") continue;
-      const connection = memberTrackers.get(prior.claimedBy) ?? tracker;
-      const remote = publisher(connection);
+      const connection = connectionFor(prior.claimedBy);
+      const remote = issuePublisher(connection);
       if (!remote) continue;
       const checkIssue = delivery?.review && remote.reviewChanges && prior.approval?.quality;
       // 已合并的工单可能仍在等复核执行位，继续回读其关联。
@@ -852,10 +363,11 @@ export function createIssueDispatch(tracker: IssueTracker, store: Checkpoint<Cla
     return !memberTrackers.size || memberTrackers.has(actor);
   }
   const amendments = createPrePrAmendmentAuthorization({ claim: number => claims.get(number), save,
-    connection: actor => memberTrackers.get(actor) ?? tracker, delivery, permits, busy: number => deliveries.has(number), dispatch: dispatchReady,
+    connection: connectionFor, delivery, permits, busy: number => deliveries.has(number), dispatch: dispatchReady,
     latestFailure(c) { const scope = workerScope(tracker.repo, c); return scope && delivery?.failedWorkerAttempt?.(scope); } });
   return {
-    snapshot, permits,
+    snapshot: (canClaim: boolean) => issueDispatchSnapshot(tracker.repo, claims, candidates, canClaim, delivery),
+    permits,
     amendmentClaim(number: number) { const c = claims.get(number); return c && structuredClone(c); },
     amendmentCandidate: amendments.candidate, authorizeAmendment: amendments.authorize,
     repairCards(actor: string) {
@@ -885,7 +397,7 @@ export function createIssueDispatch(tracker: IssueTracker, store: Checkpoint<Cla
         const connection = memberTrackers.get(claim.claimedBy) ?? tracker;
         if (!claim.approval || !claim.target) return false;
         const [issue, pull] = await Promise.all([connection.read(number),
-          publisher(connection)?.find(claim.target.branch, target.head, target.pull)]);
+          issuePublisher(connection)?.find(claim.target.branch, target.head, target.pull)]);
         return !!pull && sameAcceptedPull(target, pull) && issueRevision(issue) === claim.approval.issueRevision
           && issue.pulls.some(item => item.number === target.pull);
       }, save);

@@ -34,11 +34,6 @@ export { IssueDeliveryFailed, type CheckedIssue, type DeliveryFailure, type Deli
 const exec = promisify(execFile);
 const acceptanceTestInstruction = "在获授权的测试文件里验证实际行为。测试名标注其真正验证的 AC 编号，沿用工单里的编号格式。不要给无关测试加编号。";
 
-export function isolatedCheckFailed(code: unknown) {
-  // 125–127 表示 Docker 或命令启动失败，信号终止也没有得到检查结论。
-  return typeof code === "number" && Number.isInteger(code) && code > 0 && code < 125;
-}
-
 export function passingAcceptanceTests(output: string) {
   const lines = output.split(/\r?\n/);
   const names = lines.flatMap((line, index) => {

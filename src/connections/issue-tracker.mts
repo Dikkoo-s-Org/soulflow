@@ -52,6 +52,10 @@ export type IssuePublisher = {
 
 export type DeliveryTracker = IssueTracker & { delivery: IssuePublisher };
 
+export function issuePublisher(tracker: IssueTracker): IssuePublisher | undefined {
+  return (tracker as Partial<DeliveryTracker>).delivery;
+}
+
 export function issueRevision(issue: Pick<IssueDetail, "title" | "body">) {
   return createHash("sha256").update(JSON.stringify([issue.title, issue.body])).digest("hex");
 }
