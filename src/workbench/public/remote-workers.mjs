@@ -250,21 +250,62 @@ export function createRemoteWorkers(node) {
   const feedback = document.querySelector("#remote-feedback");
   const devices = document.querySelector("#remote-devices");
   let rendered;
+  let canManage = false;
+  let generation = 0;
+  const actions = new Map();
+  const isCurrent = epoch => canManage && epoch === generation;
+
+  function clearManagement() {
+    generation += 1;
+    canManage = false;
+    enrol.hidden = enqueue.hidden = true;
+    for (const [button, request] of actions) {
+      request.abort();
+      button.disabled = false;
+    }
+    actions.clear();
+    enrol.reset();
+    enqueue.reset();
+    clearEnrollment(result);
+    feedback.textContent = "";
+  }
+
+  function invalidate() {
+    clearManagement();
+    section.hidden = true;
+    rendered = undefined;
+    selector.replaceChildren();
+    devices.replaceChildren();
+  }
 
   async function submit(button, path, body, update) {
+    const epoch = generation;
+    if (!isCurrent(epoch) || actions.has(button)) return;
+    const request = new AbortController();
+    actions.set(button, request);
     button.disabled = true;
     feedback.textContent = "";
     try {
-      update(await postDeviceAction(path, body));
+      const data = await postDeviceAction(path, body, {
+        signal: request.signal,
+        accessDenied() {
+          if (isCurrent(epoch)) invalidate();
+        },
+      });
+      if (data !== undefined && isCurrent(epoch)) update(data);
     } catch (error) {
-      feedback.textContent = error.message || "设备操作暂不可用。";
+      if (isCurrent(epoch)) feedback.textContent = error.message || "设备操作暂不可用。";
     } finally {
-      button.disabled = false;
+      if (actions.get(button) === request) {
+        actions.delete(button);
+        button.disabled = false;
+      }
     }
   }
 
   enrol.addEventListener("submit", event => {
     event.preventDefault();
+    if (!canManage) return;
     const name = new FormData(enrol).get("name").trim();
     void submit(enrol.querySelector("button"), "/api/remote/devices", { name }, data => {
       showEnrollment(result, node, data, true);
@@ -274,17 +315,23 @@ export function createRemoteWorkers(node) {
 
   enqueue.addEventListener("submit", event => {
     event.preventDefault();
+    if (!canManage) return;
     const data = new FormData(enqueue);
     void submit(enqueue.querySelector("button"), "/api/remote/jobs", { deviceId: data.get("device"), paths: data.get("paths").trim().split(/\s+/) }, () => {
       feedback.textContent = "已发出远端核验工单。";
     });
   });
 
-  return data => {
-    section.hidden = !data;
-    if (!data) return;
-    enrol.hidden = enqueue.hidden = !data.canManage;
-    const key = JSON.stringify([data.devices.map(({ id, name, status, code }) => [id, name, status, code]), data.canManage]);
+  function update(data) {
+    if (!data) {
+      invalidate();
+      return;
+    }
+    section.hidden = false;
+    if (canManage && !data.canManage) clearManagement();
+    canManage = data.canManage === true;
+    enrol.hidden = enqueue.hidden = !canManage;
+    const key = JSON.stringify([data.devices.map(({ id, name, status, code }) => [id, name, status, code]), canManage]);
     if (rendered === key) return;
     rendered = key;
     const nameById = new Map(data.devices.map(device => [device.id, device.name]));
@@ -298,16 +345,20 @@ export function createRemoteWorkers(node) {
     if (nameById.has(selection)) selector.value = selection;
     devices.replaceChildren(...data.devices.map(device => {
       const item = node("li", "monitor-meta", `${device.name} · ${device.code ? "代码设备" : deviceStatus[device.status]}`);
-      if (data.canManage) {
+      if (canManage) {
+        const epoch = generation;
         const button = node("button", "button", "撤销接入");
         button.type = "button";
         button.addEventListener("click", () => {
-          if (!confirm(`撤销 ${device.name} 的设备接入？`)) return;
+          if (!isCurrent(epoch) || !confirm(`撤销 ${device.name} 的设备接入？`)) return;
           void submit(button, `/api/remote/devices/${device.id}/revoke`, {}, () => { feedback.textContent = "已撤销设备接入。"; });
         });
         item.append(" ", button);
       }
       return item;
     }));
-  };
+  }
+
+  update.invalidate = invalidate;
+  return update;
 }
