@@ -28,7 +28,7 @@ const events = {
 };
 
 export function createAuditView(node) {
-  const session = crypto.randomUUID();
+  let session = crypto.randomUUID();
   const range = document.querySelector("#audit-range");
   const logType = document.querySelector("#audit-log-type");
   const logCount = document.querySelector("#audit-log-count");
@@ -41,35 +41,63 @@ export function createAuditView(node) {
   let latest;
 
   function send(event) {
-    const payload = JSON.stringify({ ...event, id: crypto.randomUUID(), session, elapsed: Math.floor(performance.now()) });
+    const sender = session;
+    const payload = JSON.stringify({ ...event, id: crypto.randomUUID(), session: sender, elapsed: Math.floor(performance.now()) });
     pending = pending.then(async () => {
+      if (sender !== session) return;
       try {
         const response = await fetch("/api/activity", {
           method: "POST", headers: { "Content-Type": "application/json" }, body: payload,
           keepalive: true, signal: AbortSignal.timeout(3000),
         });
-        if (!response.ok) dropped += 1;
+        if (!response.ok && sender === session) dropped += 1;
       } catch {
-        dropped += 1;
+        if (sender === session) dropped += 1;
       }
     });
+  }
+
+  function clearReport() {
+    latest = undefined;
+    for (const selector of ["#audit-totals", "#audit-clicks", "#audit-paths", "#audit-insights", "#audit-events",
+      "#audit-click-rule", "#audit-return-rule"]) {
+      document.querySelector(selector).replaceChildren();
+    }
+    logCount.textContent = "";
+    status.textContent = "";
+  }
+
+  function invalidate() {
+    revision += 1;
+    session = crypto.randomUUID();
+    pending = Promise.resolve();
+    dropped = 0;
+    clearReport();
   }
 
   async function refresh() {
     const current = ++revision;
     const days = range.value;
+    const isCurrent = () => current === revision && days === range.value;
+    if (latest?.days !== days) clearReport();
     try {
       await pending;
+      if (!isCurrent()) return;
       const response = await fetch(`/api/audit?days=${encodeURIComponent(days)}`, { signal: AbortSignal.timeout(5000) });
+      if (!isCurrent()) return;
+      if (response.status === 401 || response.status === 403) {
+        invalidate();
+        return;
+      }
       if (!response.ok) throw Error();
       const report = await response.json();
-      if (current !== revision) return;
+      if (!isCurrent()) return;
+      render(report);
+      latest = { days, report };
       status.textContent = `统计更新于 ${formatTime.format(report.generatedAt)} · 本机记录`;
       if (report.missed || dropped) status.textContent += " · 有记录写入失败，统计可能不完整";
-      latest = report;
-      render(report);
     } catch {
-      if (current === revision) status.textContent = "刷新失败，已显示的数据可能过期。";
+      if (isCurrent()) status.textContent = latest ? "刷新失败，已显示的数据可能过期。" : "无法读取当前范围的报告。";
     }
   }
 
@@ -161,10 +189,11 @@ export function createAuditView(node) {
   });
   logType.addEventListener("change", () => {
     send({ kind: "ui.click", view: "audit", control: "change-log-type" });
-    if (latest) renderLog(latest);
+    if (latest?.days === range.value) renderLog(latest.report);
   });
   return {
     refresh,
+    invalidate,
     click(view, control, subject) { send({ kind: "ui.click", view, control, ...(subject ? { subject } : {}) }); },
     navigate(view, destination) { send({ kind: "ui.navigate", view, destination }); },
   };
