@@ -3,14 +3,14 @@ import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { promisify } from "node:util";
 import { scrubAuditText } from "../audit/redaction.mts";
-import { runtimeInteger } from "../config/runtime.mts";
+import { runtimeInteger, runtimeTimeout } from "../config/runtime.mts";
 import { issueRevision, type IssueDetail, type IssueTracker, type PlanningReference } from "../connections/issue-tracker.mts";
 
 const exec = promisify(execFile);
 const sha = /^[a-f0-9]{40,64}$/;
 const planFile = /^docs\/(?:[a-z\d_-]+\/)*[a-z\d_-]+\.md$/i;
 
-const budget = { gitMs: 3000, githubMs: 6000, bytes: 64 * 1024, planChars: 16000 };
+const budget = { bytes: 64 * 1024, planChars: 16000 };
 const historyLimit = 8;
 const issueBodyLimit = 3000;
 
@@ -126,9 +126,11 @@ function parsePullRequests(text: string, repo: string): PullRequest[] {
 export function createProjectContextReader(workspace: string, { planPath, githubRepo }: ProjectSettings) {
   if (planPath && !planFile.test(planPath)) throw Error("SOULFLOW_PROJECT_PLAN 必须是 docs/ 下的相对 Markdown 路径。");
   if (githubRepo) validateGitHubRepo(githubRepo);
+  const gitMs = runtimeTimeout("SOULFLOW_PROJECT_GIT_TIMEOUT_MS");
+  const githubMs = runtimeTimeout("SOULFLOW_PROJECT_GITHUB_TIMEOUT_MS");
 
   async function git(...args: string[]) {
-    return (await exec("git", ["-C", workspace, ...args], { timeout: budget.gitMs, maxBuffer: budget.bytes })).stdout;
+    return (await exec("git", ["-C", workspace, ...args], { timeout: gitMs, maxBuffer: budget.bytes })).stdout;
   }
 
   async function readPlan(revision: string) {
@@ -146,7 +148,7 @@ export function createProjectContextReader(workspace: string, { planPath, github
     if (!await matchesGitHubOrigin(workspace, githubRepo)) return;
     const { stdout } = await exec("gh", ["pr", "list", "--repo", `github.com/${githubRepo}`, "--state", "all",
       "--limit", String(historyLimit), "--json", "number,state,title"], {
-      cwd: workspace, timeout: budget.githubMs, maxBuffer: budget.bytes,
+      cwd: workspace, timeout: githubMs, maxBuffer: budget.bytes,
       env: { ...process.env, GH_PROMPT_DISABLED: "1" },
     });
     return parsePullRequests(stdout, githubRepo);

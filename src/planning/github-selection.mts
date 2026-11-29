@@ -5,7 +5,7 @@ import { issueRevision, type IssueDetail } from "../connections/issue-tracker.mt
 import { startCodexReadOnlyTask } from "../execution/codex-command-attempt.mts";
 import { qualitySourceFileBytes } from "../connections/git-sources.mts";
 import { deliveryPath, parseDeliveryPlan } from "../delivery/plan.mts";
-import { codeEditFileBytes } from "../config/runtime.mts";
+import { codeEditFileBytes, localGitTimeoutMs } from "../config/runtime.mts";
 import { currentDevelopmentPlan, type Flow } from "./conversation-flow.mts";
 import { acceptanceCriteria, prepareVerifiedDraft, readVerification, verificationSchema, type Verification } from "./dispatch-quality.mts";
 import { snapshotIssueCandidates } from "./project-context.mts";
@@ -102,7 +102,7 @@ export function createGitHubSelector(workspace: string, options: { model?: strin
     const plan = currentDevelopmentPlan(flow);
     if (!revision || !/^[a-f0-9]{40}$/.test(revision) || !plan) throw Error("缺少冻结的仓库和计划版本。");
     const { stdout } = await exec("git", ["-C", workspace, "ls-tree", "-r", "-z", "-l", revision, "--", "src", "tests"],
-      { maxBuffer: 512 * 1024, timeout: 5000, signal });
+      { maxBuffer: 512 * 1024, timeout: localGitTimeoutMs(), signal });
     const catalog = stdout.split("\0").flatMap(entry => {
       const match = /^100(?:644|755) blob [a-f0-9]+ +([0-9]+)\t(.+)$/.exec(entry);
       const path = match?.[2];

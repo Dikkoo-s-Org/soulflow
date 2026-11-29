@@ -27,12 +27,13 @@ import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { defaultAuditThresholds, openActivityStore, readActivity } from "../audit/activity-store.mts";
 import { scrubAuditText } from "../audit/redaction.mts";
-import { defaultAnswerMaxLength, maxQuestionsPerDecision } from "../decisions/questions.mts";
+import { maxQuestionsPerDecision } from "../decisions/questions.mts";
 import { codeReviewOptions, createLocalDispatch, type Run } from "../execution/local-dispatch.mts";
 import { createDispatchMonitor, dispatchOverview } from "../execution/dispatch-monitor.mts";
 import { createRemoteHandoff, type RemoteDevice, type RemoteJob } from "../execution/remote-handoff.mts";
 import { createCodeWorkerPool, type WorkerAttempt } from "../execution/code-worker-pool.mts";
 import { loadLocalEnv, readCodeWorkerConfig, runtimeInteger } from "../config/runtime.mts";
+import { auditThresholds as readAuditThresholds, dispatchConcurrency as readDispatchConcurrency, inputLimits as readInputLimits, workbenchLimits } from "../config/workbench.mts";
 import { workerCommit, workerId } from "../execution/code-worker-protocol.mts";
 import { createRemoteWorkerIngress, readRemoteFiles, remoteWorkerNetwork, type RemoteLanConfig } from "./remote-worker-ingress.mts";
 import { createCodexAccountDispatch, readCodexProfiles, type CodexAccountDispatch } from "../execution/codex-account-dispatch.mts";
@@ -46,11 +47,9 @@ import { createMembers, type Member, type MemberKeys } from "./members.mts";
 import { bindWorkbench, lockWorkbench } from "./recovery.mts";
 
 const address = "127.0.0.1";
-const defaultLimits = { demo: 24, codex: 4 };
-const defaultDispatchConcurrency = 2;
+const defaultLimits = workbenchLimits({});
 const recentMonitorRuns = 4;
-const defaultInputLimits = { promptMaxLength: 4000, answerMaxLength: defaultAnswerMaxLength };
-const maxConfigurableInputLength = 16_000;
+const defaultInputLimits = readInputLimits({});
 const jsonMetadataBudget = 16_384;
 const files = [
   ["/", "index.html", "text/html"],
@@ -112,7 +111,7 @@ type WorkbenchOptions = {
 
 export function createWorkbenchServer(receiptDelay?: number, live?: LiveOptions, auditPath?: string, {
   limits = defaultLimits, inputLimits = defaultInputLimits, auditThresholds = defaultAuditThresholds,
-  dispatchConcurrency = defaultDispatchConcurrency, dispatchAdapters, project, members, issueTracker, verifyIssue, issueDelivery,
+  dispatchConcurrency = readDispatchConcurrency({}), dispatchAdapters, project, members, issueTracker, verifyIssue, issueDelivery,
   memberTrackers, hostName = hostname(), codexAccounts, remoteLan, codeDevices, qualityReviewer, ticketSourceReviewer, qualityModel,
   createWorkers = createCodeWorkerPool,
 }: WorkbenchOptions = {}) {
@@ -156,7 +155,11 @@ export function createWorkbenchServer(receiptDelay?: number, live?: LiveOptions,
             && claim.assignees.length === 1 && claim.assignees[0]?.toLowerCase() === claim.account.toLowerCase()
             && handoff.ownsDevice(id, claim.claimedBy);
         }) : undefined;
-      return { handoff, code, ingress: createRemoteWorkerIngress(handoff, remoteLan, code), cert: new X509Certificate(remoteLan.cert).toString() };
+      const timing = {
+        pollMs: runtimeInteger("SOULFLOW_WORKER_POLL_MS", 250, 60_000),
+        requestTimeoutMs: runtimeInteger("SOULFLOW_WORKER_REQUEST_TIMEOUT_MS", 1, 60_000),
+      };
+      return { handoff, code, timing, ingress: createRemoteWorkerIngress(handoff, remoteLan, code), cert: new X509Certificate(remoteLan.cert).toString() };
     } catch (error) {
       closeStore();
       throw error;
@@ -489,7 +492,7 @@ export function createWorkbenchServer(receiptDelay?: number, live?: LiveOptions,
           if (!endpoint) return send(503, { error: "局域网设备接口尚未启动。" });
           const result = remoteLink.handoff.addDevice((body.value as { name?: unknown } | null)?.name, actor);
           if (result.status !== 201) return send(result.status, { error: "设备名称无效、已存在或暂时无法保存。" });
-          return send(201, { ...result.bundle, endpoint, certificate: remoteLink.cert });
+          return send(201, { ...result.bundle, endpoint, certificate: remoteLink.cert, ...remoteLink.timing });
         }
         const selection = body.value as { deviceId?: unknown; paths?: unknown } | null;
         if (typeof selection?.deviceId === "string" && remoteLink.code?.permits(selection.deviceId)) {
@@ -760,16 +763,6 @@ export function createWorkbenchServer(receiptDelay?: number, live?: LiveOptions,
   return server;
 }
 
-function integerSetting(name: string, fallback: number, minimum: number, maximum = Number.MAX_SAFE_INTEGER) {
-  const value = process.env[name]?.trim();
-  if (!value) return fallback;
-  const number = Number(value);
-  if (!/^\d+$/.test(value) || !Number.isSafeInteger(number) || number < minimum || number > maximum) {
-    throw new Error(`${name} 必须为 ${minimum} 到 ${maximum} 之间的整数。`);
-  }
-  return number;
-}
-
 function stringMapSetting(name: string): Record<string, string> {
   const raw = process.env[name];
   if (!raw) return {};
@@ -784,29 +777,19 @@ function stringMapSetting(name: string): Record<string, string> {
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   loadLocalEnv();
-  const port = integerSetting("SOULFLOW_DEMO_PORT", 4173, 0, 65_535);
+  const port = runtimeInteger("SOULFLOW_DEMO_PORT", 0, 65_535);
   const live = process.argv.includes("--codex");
   const auditPath = process.env.SOULFLOW_AUDIT_DB || resolve(".souflow", live ? "codex-audit.sqlite" : "demo-audit.sqlite");
-  const limits = {
-    demo: integerSetting("SOULFLOW_DEMO_MAX_CONCURRENT", defaultLimits.demo, 1),
-    codex: integerSetting("SOULFLOW_CODEX_MAX_CONCURRENT", defaultLimits.codex, 1),
-  };
-  const inputLimits = {
-    promptMaxLength: integerSetting("SOULFLOW_PROMPT_MAX_LENGTH", defaultInputLimits.promptMaxLength, 1, maxConfigurableInputLength),
-    answerMaxLength: integerSetting("SOULFLOW_ANSWER_MAX_LENGTH", defaultInputLimits.answerMaxLength, 1, maxConfigurableInputLength),
-  };
-  const auditThresholds = {
-    repeatClickMs: integerSetting("SOULFLOW_AUDIT_REPEAT_CLICK_MS", defaultAuditThresholds.repeatClickMs, 1),
-    quickReturnMs: integerSetting("SOULFLOW_AUDIT_QUICK_RETURN_MS", defaultAuditThresholds.quickReturnMs, 1),
-    insightMinCount: integerSetting("SOULFLOW_AUDIT_INSIGHT_MIN_COUNT", defaultAuditThresholds.insightMinCount, 1),
-  };
-  const dispatchConcurrency = integerSetting("SOULFLOW_DISPATCH_MAX_CONCURRENT", defaultDispatchConcurrency, 1, 6);
+  const limits = workbenchLimits();
+  const inputLimits = readInputLimits();
+  const auditThresholds = readAuditThresholds();
+  const dispatchConcurrency = readDispatchConcurrency();
   const accountConfig = process.env.SOULFLOW_CODEX_ACCOUNTS_JSON?.trim();
   const codexAccounts = live && accountConfig ? createCodexAccountDispatch(readCodexProfiles(accountConfig), process.cwd(), {
-    refreshMs: integerSetting("SOULFLOW_CODEX_ACCOUNT_REFRESH_MS", 30_000, 1000, 300_000),
-    probeMs: integerSetting("SOULFLOW_CODEX_ACCOUNT_PROBE_MS", 10_000, 1000, 60_000),
-    waitMs: integerSetting("SOULFLOW_CODEX_ACCOUNT_WAIT_MS", 60_000, 1000, 3_600_000),
-    cooldownMs: integerSetting("SOULFLOW_CODEX_ACCOUNT_COOLDOWN_MS", 60_000, 1000, 3_600_000),
+    refreshMs: runtimeInteger("SOULFLOW_CODEX_ACCOUNT_REFRESH_MS", 1000, 300_000),
+    probeMs: runtimeInteger("SOULFLOW_CODEX_ACCOUNT_PROBE_MS", 1000, 60_000),
+    waitMs: runtimeInteger("SOULFLOW_CODEX_ACCOUNT_WAIT_MS", 1000, 3_600_000),
+    cooldownMs: runtimeInteger("SOULFLOW_CODEX_ACCOUNT_COOLDOWN_MS", 1000, 3_600_000),
   }) : undefined;
   delete process.env.SOULFLOW_CODEX_ACCOUNTS_JSON;
   const planPath = process.env.SOULFLOW_PROJECT_PLAN?.trim();
@@ -819,8 +802,8 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   const lanKey = process.env.SOULFLOW_LAN_KEY_FILE?.trim();
   const remoteLan = lanHost && lanCert && lanKey ? {
     host: lanHost,
-    port: integerSetting("SOULFLOW_LAN_PORT", 4717, 0, 65_535),
-    offlineMs: integerSetting("SOULFLOW_LAN_OFFLINE_MS", 8000, 1500, 300_000),
+    port: runtimeInteger("SOULFLOW_LAN_PORT", 0, 65_535),
+    offlineMs: runtimeInteger("SOULFLOW_LAN_OFFLINE_MS", 1500, 300_000),
     cert: await readFile(lanCert, "utf8"), key: await readFile(lanKey, "utf8"),
   } : undefined;
   if (lanHost || lanCert || lanKey) {
@@ -857,9 +840,9 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   if (sourceRefresh !== undefined && !conversationDelivery) throw Error("源码复核续派需要启用对话工单交付。");
   if (deviceWaitRecovery !== undefined && !conversationDelivery) throw Error("设备等待恢复需要启用对话工单交付。");
   if (verificationBundle !== undefined && !conversationDelivery) throw Error("运行验收证据需要启用对话工单交付。");
-  const recoverFailedIssue = process.env.SOULFLOW_GITHUB_RECOVER_FAILED_ISSUE === undefined ? undefined
-    : integerSetting("SOULFLOW_GITHUB_RECOVER_FAILED_ISSUE", 0, 1, Number.MAX_SAFE_INTEGER);
-  if (recoverFailedIssue !== undefined && !conversationDelivery) throw Error("恢复旧工单前请启用对话工单交付。");
+  const recoverySetting = process.env.SOULFLOW_GITHUB_RECOVER_FAILED_ISSUE;
+  const recoverFailedIssue = recoverySetting?.trim() ? runtimeInteger("SOULFLOW_GITHUB_RECOVER_FAILED_ISSUE", 1) : undefined;
+  if (recoverySetting !== undefined && !conversationDelivery) throw Error("恢复旧工单前请启用对话工单交付。");
   const recoveryAttemptsValue = process.env.SOULFLOW_GITHUB_RECOVER_DEVICE_ATTEMPTS
     ?? process.env.SOULFLOW_GITHUB_RECOVER_DEVICE_TEST_ATTEMPTS;
   const deviceTestAttempts = recoveryAttemptsValue?.split(",").map(id => id.trim()).filter(Boolean) ?? [];
@@ -887,7 +870,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     ...(sourceRefresh === undefined ? {} : { sourceRefresh: readApprovedSourceRefresh(sourceRefresh) }),
     ...(deviceWaitRecovery === undefined ? {} : { recoverDeviceWait: readLegacyDeviceWait(deviceWaitRecovery) }),
     ...(verificationBundle === undefined ? {} : { verificationBundle: readTrustedVerificationConfig(verificationBundle) }),
-    pollMs: integerSetting("SOULFLOW_GITHUB_POLL_MS", 20_000, 5000, 3_600_000),
+    pollMs: runtimeInteger("SOULFLOW_GITHUB_POLL_MS", 5000, 3_600_000),
     timeoutMs: runtimeInteger("SOULFLOW_GITHUB_DELIVERY_TIMEOUT_MS", 1000, 3_600_000),
   } : undefined;
   const deviceIds = process.env.SOULFLOW_CODE_DEVICE_IDS?.trim().split(",").map(id => id.trim()).filter(Boolean) ?? [];

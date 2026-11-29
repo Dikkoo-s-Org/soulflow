@@ -19,7 +19,7 @@ import { readCandidateSnapshot, type CandidateSnapshot } from "./candidate-snaps
 import type { DispatchMonitor } from "./dispatch-monitor.mts";
 import { IssueVerificationUncertain } from "./issue-verification.mts";
 import type { CodeWorkerPool } from "./code-worker-pool.mts";
-import { qualitySourceInputBytes } from "../config/runtime.mts";
+import { qualitySourceInputBytes, runtimeTimeout } from "../config/runtime.mts";
 import { contentDigest, type CodeWork, type WorkerFailureStage } from "./code-worker-protocol.mts";
 import type { PatchDiagnostic } from "./patch-diagnostics.mts";
 import { applyCheckedCodeChanges, codeResultSchema, maxCodeProposalBytes, maxEdits, type PatchIssue,
@@ -147,6 +147,7 @@ export async function checkoutReviewedIssueBase(git: (args: string[]) => Promise
 
 export async function isolatedIssueCheck(workspace: string, image: string, timeoutMs: number, signal: AbortSignal, install: boolean) {
     const name = `souflow-${randomUUID()}`;
+    const cleanupTimeout = runtimeTimeout("SOULFLOW_DOCKER_CLEANUP_TIMEOUT_MS");
     const deadline = AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]);
     const runner = fileURLToPath(new URL("./isolated-issue-check.sh", import.meta.url));
     const runnerPath = "/souflow-issue-check.sh";
@@ -167,7 +168,7 @@ export async function isolatedIssueCheck(workspace: string, image: string, timeo
       throw new IssueDeliveryFailed({ stage: install ? "dependencies" : "tests",
         reason: !install && isolation.outcome === "exit" ? "check-failed" : "unavailable", isolation });
     }
-    finally { await exec("docker", ["rm", "-f", name], { timeout: 10_000 }).catch(() => undefined); }
+    finally { await exec("docker", ["rm", "-f", name], { timeout: cleanupTimeout }).catch(() => undefined); }
 }
 
 export function createIssueDeveloper(monitor: DispatchMonitor, options: {

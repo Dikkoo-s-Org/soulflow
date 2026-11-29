@@ -1,25 +1,27 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
+import { runtimeTimeout } from "../config/runtime.mts";
 import { scrubAuditText } from "../audit/redaction.mts";
 import { createGitHubDelivery, githubPull, githubPullFields } from "./github-delivery.mts";
 import { maxIssueBodyCharacters, type DeliveryTracker, type IssueDetail, type PlanningReference } from "./issue-tracker.mts";
 
 const exec = promisify(execFile);
 const repoPattern = /^[a-z\d][a-z\d-]*\/[a-z\d_.-]+$/i;
-const limit = { timeout: 10_000, maxBuffer: 2 * 1024 * 1024 };
+const queryLimits = () => ({ timeout: runtimeTimeout("SOULFLOW_GITHUB_QUERY_TIMEOUT_MS"), maxBuffer: 2 * 1024 * 1024 });
 
 export function validateGitHubRepo(repo: string) {
   if (!repoPattern.test(repo) || repo.endsWith("/.") || repo.endsWith("/..")) throw Error("GitHub 仓库应为 owner/repository。");
 }
 
 export async function matchesGitHubOrigin(workspace: string, repo: string) {
-  const { stdout } = await exec("git", ["-C", workspace, "remote", "get-url", "origin"], limit);
+  const { stdout } = await exec("git", ["-C", workspace, "remote", "get-url", "origin"], queryLimits());
   const found = /^(?:https:\/\/github\.com\/|git@github\.com:|ssh:\/\/git@github\.com\/)([^/]+\/[^/]+)$/i.exec(stdout.trim())?.[1];
   return found?.replace(/\.git$/i, "").toLowerCase() === repo.toLowerCase();
 }
 
 export function createGitHubIssues(workspace: string, repo: string, login?: string): DeliveryTracker {
   validateGitHubRepo(repo);
+  const limit = queryLimits();
   if (login !== undefined && !/^[a-z0-9][a-z0-9-]{0,38}$/i.test(login)) throw Error("GitHub 登录名格式无效。");
   const [owner, name] = repo.split("/");
   const root = `https://github.com/${repo}`;

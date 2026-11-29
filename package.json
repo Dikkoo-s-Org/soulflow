@@ -10,6 +10,7 @@
     "dev:codex": "node --experimental-strip-types src/workbench/demo-server.mts --codex",
     "typecheck": "tsc --noEmit",
     "lint": "biome lint --error-on-warnings src tests",
+    "check:hardcoding": "node scripts/check-hardcoding.mjs",
     "test": "node --experimental-strip-types --test \"tests/**/*.test.mts\"",
     "check": "npm run typecheck && npm run lint && npm test"
   },

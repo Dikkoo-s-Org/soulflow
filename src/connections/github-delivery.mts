@@ -3,10 +3,10 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
+import { runtimeTimeout } from "../config/runtime.mts";
 import type { IssuePublisher, IssuePull } from "./issue-tracker.mts";
 
 const exec = promisify(execFile);
-const commandLimit = { timeout: 90_000, maxBuffer: 2 * 1024 * 1024 };
 const revision = /^[a-f0-9]{40}$/;
 const maxReviewDiffBytes = 160 * 1024;
 
@@ -26,6 +26,7 @@ export function githubPull(repo: string, pr: PullNode): IssuePull {
 
 export function createGitHubDelivery(repo: string, api: (args: string[]) => Promise<string>,
   credentialEnv: () => Promise<NodeJS.ProcessEnv>): IssuePublisher {
+  const commandLimit = { timeout: runtimeTimeout("SOULFLOW_GITHUB_TRANSFER_TIMEOUT_MS"), maxBuffer: 2 * 1024 * 1024 };
   const [owner, name] = repo.split("/");
   const url = `https://github.com/${repo}.git`;
   async function git(args: string[], signal: AbortSignal, env?: NodeJS.ProcessEnv) {

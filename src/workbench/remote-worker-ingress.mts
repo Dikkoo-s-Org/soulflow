@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { createServer } from "node:https";
 import { isIPv4 } from "node:net";
 import { promisify } from "node:util";
+import { localGitTimeoutMs, runtimeTimeout } from "../config/runtime.mts";
 import { scrubAuditText } from "../audit/redaction.mts";
 import type { CodeWorkerPool } from "../execution/code-worker-pool.mts";
 import { remoteMaxFileBytes, remoteMaxFiles, remotePath, type RemoteHandoff } from "../execution/remote-handoff.mts";
@@ -15,7 +16,8 @@ const lanIPv4 = /^(?:10\.|192\.168\.|172\.(?:1[6-9]|2\d|3[01])\.|127\.0\.0\.1$)/
 const sharedIPv4 = /^100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./;
 
 async function readTailscaleIPv4(): Promise<string> {
-  const { stdout } = await exec("tailscale", ["ip", "-4"], { encoding: "utf8", timeout: 3000, maxBuffer: 1024 });
+  const timeout = runtimeTimeout("SOULFLOW_TAILSCALE_PROBE_TIMEOUT_MS");
+  const { stdout } = await exec("tailscale", ["ip", "-4"], { encoding: "utf8", timeout, maxBuffer: 1024 });
   return stdout.trim();
 }
 
@@ -74,7 +76,7 @@ export async function readRemoteFiles(workspace: string, paths: unknown) {
   if (!Array.isArray(paths) || paths.length < 1 || paths.length > remoteMaxFiles || new Set(paths).size !== paths.length
     || !paths.every(path => typeof path === "string" && remotePath.test(path))) throw Error("请选择允许的 Markdown 文件。");
   const git = (args: string[]) => exec("git", ["-C", workspace, ...args],
-    { timeout: 5000, maxBuffer: remoteMaxFileBytes, env: { ...process.env, GIT_NO_REPLACE_OBJECTS: "1" } });
+    { timeout: localGitTimeoutMs(), maxBuffer: remoteMaxFileBytes, env: { ...process.env, GIT_NO_REPLACE_OBJECTS: "1" } });
   const revision = (await git(["rev-parse", "--verify", "HEAD"])).stdout.trim();
   const files = await Promise.all((paths as string[]).map(async path => {
     // Git 模式必须是普通文件，设备不会收到可执行工作树、凭据或符号链接。

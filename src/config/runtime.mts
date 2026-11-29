@@ -15,7 +15,7 @@ export function runtimeSetting(name: string, env: NodeJS.ProcessEnv = process.en
   return env[name]?.trim() || defaults[name]?.trim();
 }
 
-export function runtimeInteger(name: string, min: number, max: number, env?: NodeJS.ProcessEnv) {
+export function runtimeInteger(name: string, min: number, max = Number.MAX_SAFE_INTEGER, env?: NodeJS.ProcessEnv) {
   const raw = runtimeSetting(name, env);
   const value = Number(raw);
   if (!raw || !/^\d+$/.test(raw) || !Number.isSafeInteger(value) || value < min || value > max) {
@@ -26,6 +26,12 @@ export function runtimeInteger(name: string, min: number, max: number, env?: Nod
 
 export const dispatchTicketOutputBytes = (env?: NodeJS.ProcessEnv) =>
   runtimeInteger("SOULFLOW_DISPATCH_TICKET_OUTPUT_MAX_BYTES", 1, 2 * 1024 * 1024, env);
+
+export const runtimeTimeout = (name: string) => runtimeInteger(name, 1, 3_600_000);
+export const codexTaskTimeoutMs = () => runtimeTimeout("SOULFLOW_CODEX_TASK_TIMEOUT_MS");
+export const planningSnapshotTimeoutMs = () => runtimeTimeout("SOULFLOW_PLANNING_SNAPSHOT_TIMEOUT_MS");
+export const localGitTimeoutMs = () => runtimeTimeout("SOULFLOW_LOCAL_GIT_TIMEOUT_MS");
+export const evidenceGitTimeoutMs = () => runtimeTimeout("SOULFLOW_EVIDENCE_GIT_TIMEOUT_MS");
 
 export const qualitySourceInputBytes = (env?: NodeJS.ProcessEnv) =>
   runtimeInteger("SOULFLOW_QUALITY_SOURCE_INPUT_MAX_BYTES", 1, 512 * 1024, env);

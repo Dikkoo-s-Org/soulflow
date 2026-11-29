@@ -1,3 +1,4 @@
+import { runtimeTimeout } from "../config/runtime.mts";
 import { qualityReviewLimits, qualityReviewOutputBytes, qualityReviewSchema, ReviewFindingFormatError,
   ticketSourceReviewReferenceLimit, ticketSourceReviewSchema,
   type QualityReviewer, type TicketSourceReviewer } from "../planning/dispatch-quality.mts";
@@ -5,7 +6,7 @@ import { startCodexReadOnlyTask } from "./codex-command-attempt.mts";
 
 export { qualitySourceFileBytes, qualitySourcePath, qualitySources } from "../connections/git-sources.mts";
 
-export function createCodexQualityReviewer(workspace: string, model?: string, timeoutMs = 120_000,
+export function createCodexQualityReviewer(workspace: string, model?: string, timeoutMs = runtimeTimeout("SOULFLOW_QUALITY_REVIEW_TIMEOUT_MS"),
   startAttempt = startCodexReadOnlyTask): QualityReviewer {
   return async (packet, signal) => {
     signal.throwIfAborted();

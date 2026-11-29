@@ -1,6 +1,7 @@
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { codexTaskTimeoutMs } from "../config/runtime.mts";
 import { scrubAuditText } from "../audit/redaction.mts";
 import type { IssueDetail } from "../connections/issue-tracker.mts";
 import { startCodexReadOnlyTask } from "./codex-command-attempt.mts";
@@ -26,6 +27,7 @@ const reportSchema = {
 export function createIssueVerifier(monitor: DispatchMonitor, options: {
   startAttempt?: typeof startCodexReadOnlyTask; timeoutMs?: number; codexAccounts?: CodexAccountDispatch;
 } = {}): VerifyIssue {
+  const timeoutMs = options.timeoutMs ?? codexTaskTimeoutMs();
   return async (issue, connected, signal, assigned) => {
     const workspace = await mkdtemp(join(tmpdir(), "souflow-issue-"));
     const session = monitor.begin({ title: issue.title, task: "GitHub 工单核验", ticketId: `#${issue.number}` });
@@ -42,7 +44,7 @@ export function createIssueVerifier(monitor: DispatchMonitor, options: {
           onEvent() {}, onThread(id) { connected(id); session.connected(id); }, onModel: session.model, onAccount: session.account });
         let stopped: "interrupted" | "timeout" | undefined;
         const stop = () => { stopped = "interrupted"; attempt.close(); };
-        const timer = setTimeout(() => { stopped = "timeout"; attempt.close(); }, options.timeoutMs ?? 180_000);
+        const timer = setTimeout(() => { stopped = "timeout"; attempt.close(); }, timeoutMs);
         signal.addEventListener("abort", stop, { once: true });
         if (signal.aborted) stop();
         try {

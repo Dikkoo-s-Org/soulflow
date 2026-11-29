@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { lstatSync, readFileSync, realpathSync } from "node:fs";
 import { dirname, isAbsolute, join, relative } from "node:path";
 import { isDeepStrictEqual } from "node:util";
+import { evidenceGitTimeoutMs } from "../config/runtime.mts";
 import { scrubAuditText } from "../audit/redaction.mts";
 import { contentDigest, workerCommit, workerDigest } from "../execution/code-worker-protocol.mts";
 import { qualityBindingCurrent } from "../planning/dispatch-quality.mts";
@@ -80,7 +81,7 @@ export function loadTrustedVerification(config: TrustedVerificationConfig, works
     bundle = parseBundle(bytes);
     root = realpathSync(dirname(checkedConfig.path));
     const git = (...args: string[]) => execFileSync("git", ["-C", workspace, "-c", "core.hooksPath=/dev/null", ...args], {
-      encoding: "utf8", timeout: 10_000, maxBuffer: 4096, stdio: ["ignore", "pipe", "pipe"],
+      encoding: "utf8", timeout: evidenceGitTimeoutMs(), maxBuffer: 4096, stdio: ["ignore", "pipe", "pipe"],
       env: { ...process.env, GIT_NO_REPLACE_OBJECTS: "1" },
     }).trim();
     if (git("cat-file", "-t", bundle.head) !== "commit" || git("cat-file", "-t", bundle.integration) !== "commit") throw invalid();
