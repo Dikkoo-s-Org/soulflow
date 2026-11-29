@@ -7,7 +7,7 @@ import { currentDevelopmentPlan } from "../src/planning/conversation-flow.mts";
 import { qualityPacket, reviewQuality, type QualityTicket } from "../src/planning/dispatch-quality.mts";
 import { createConversationDelivery, type IssueProposal } from "../src/workbench/conversation-delivery.mts";
 import { createIssueDispatch, type Claim, type IssueDeliveryOptions } from "../src/workbench/issue-dispatch.mts";
-import { deviceWaitBinding } from "../src/workbench/device-wait.mts";
+import { deviceWaitBinding } from "../src/delivery/device-wait.mts";
 import { createPlannedIssuePublication } from "../src/workbench/planned-issue-publication.mts";
 import type { Checkpoint } from "../src/audit/activity-store.mts";
 import { passingQualityReview, readyQualityFlow, validation } from "./fixtures/planning-quality.mts";

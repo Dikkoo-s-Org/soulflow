@@ -6,13 +6,12 @@ import { blockingTestDiagnostic, readIsolationEvidence } from "../execution/isol
 import { RepairInspectionBlocked, type InspectRepairCandidate } from "../execution/repair-candidate-inspection.mts";
 import { issueRevision, type DeliveryTracker } from "../connections/issue-tracker.mts";
 import type { ApprovedReviewFix } from "./approved-review-fix.mts";
-import type { Claim } from "./issue-dispatch.mts";
+import type { Claim, RepairContinuation } from "../delivery/issue-state.mts";
 import type { ReviewRepair } from "./delivery-review-repair.mts";
 import { PublishedRepairChanged } from "./planned-issue-publication.mts";
 import { readLinkedRepair } from "./repair-issue-lifecycle.mts";
 
-export type RepairContinuation = { repairId: string; head: string; rounds: { failure: string; diagnostics: string[]; candidate: string }[];
-  stopped?: string; integrationRevision?: string; integrationPreflightRetried?: true };
+export type { RepairContinuation } from "../delivery/issue-state.mts";
 export type PreparedRepairContinuation = { repair: ReviewRepair; issue: number; candidate: CandidateSnapshot;
   failure: string; diagnostics: string[]; previous: RepairContinuation };
 export const failureFingerprint = (claim: Claim) => contentDigest(JSON.stringify(claim.failure));

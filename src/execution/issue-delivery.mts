@@ -6,76 +6,32 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { setTimeout as sleep } from "node:timers/promises";
 import { scrubAuditText } from "../audit/redaction.mts";
-import type { IssuePublisher } from "../connections/issue-tracker.mts";
 import { startCodexReadOnlyTask } from "./codex-command-attempt.mts";
 import { recoverCheckedWorkspace } from "./checked-issue-recovery.mts";
-import { type FailedReviewDraft, type FailedReviewDraftEvidence, restoreFailedReviewDraft } from "./failed-review-draft.mts";
-import { type AccountAssignment, type CodexAccountDispatch, withCodexAccount } from "./codex-account-dispatch.mts";
+import { restoreFailedReviewDraft } from "./failed-review-draft.mts";
+import { type CodexAccountDispatch, withCodexAccount } from "./codex-account-dispatch.mts";
 import { qualitySources } from "../connections/git-sources.mts";
 import { checkoutApprovedRefresh, IssueDeliverySourcesChanged, proveRefreshedSources, proveSourceHandoff, type SourceHandoff, type SourceProducer } from "./dependency-source-handoff.mts";
-import { diagnoseIsolationFailure, type IsolationEvidence } from "./isolation-evidence.mts";
+import { diagnoseIsolationFailure } from "./isolation-evidence.mts";
 import { verifyCandidatePatch } from "./candidate-patch-evidence.mts";
-import { readCandidateSnapshot, type CandidateSnapshot } from "./candidate-snapshot.mts";
+import { readCandidateSnapshot } from "./candidate-snapshot.mts";
 import type { DispatchMonitor } from "./dispatch-monitor.mts";
 import { IssueVerificationUncertain } from "./issue-verification.mts";
 import type { CodeWorkerPool } from "./code-worker-pool.mts";
 import { qualitySourceInputBytes, runtimeTimeout } from "../config/runtime.mts";
-import { contentDigest, type CodeWork, type WorkerFailureStage } from "./code-worker-protocol.mts";
-import type { PatchDiagnostic } from "./patch-diagnostics.mts";
-import { applyCheckedCodeChanges, codeResultSchema, maxCodeProposalBytes, maxEdits, type PatchIssue,
+import { contentDigest } from "./code-worker-protocol.mts";
+import { applyCheckedCodeChanges, codeResultSchema, maxCodeProposalBytes, maxEdits,
   PatchRejection, prepareCodeProposal, readEditableFile } from "./local-code-changes.mts";
 
 import type { DeliverySpec } from "../delivery/plan.mts";
+import { IssueDeliveryFailed, type DeliveryFailure, type PrepareIssue } from "../delivery/execution-contracts.mts";
 
 export { parseDeliveryPlan, type DeliverySpec } from "../delivery/plan.mts";
+export { IssueDeliveryFailed, type CheckedIssue, type DeliveryFailure, type DeliveryTarget, type PrepareIssue,
+  type PreparedDelivery } from "../delivery/execution-contracts.mts";
 
 const exec = promisify(execFile);
 const acceptanceTestInstruction = "在获授权的测试文件里验证实际行为。测试名标注其真正验证的 AC 编号，沿用工单里的编号格式。不要给无关测试加编号。";
-export type DeliveryTarget = { branch: string; head: string; base?: string };
-export type CheckedIssue = { head: string; passingTests: string[] };
-export type PreparedDelivery = DeliveryTarget & { workspace: string; base: string; executionRevision?: string; checked?: CheckedIssue };
-export type DeliveryFailure = {
-  stage: "preflight" | "checkout" | "codex" | "dependencies" | "patch" | "tests" | "commit" | "publish" | "legacy" | "device";
-  reason: "unavailable" | "format" | "scope" | "redacted" | "match" | "size" | "empty" | "apply" | "check-failed" | "device-failed";
-  patchIssue?: PatchIssue;
-  patchDiagnostics?: PatchDiagnostic[];
-  workerStage?: WorkerFailureStage;
-  isolation?: IsolationEvidence;
-  candidateDigest?: string;
-  candidateFiles?: import("./code-worker-protocol.mts").CandidateFile[];
-  candidatePatch?: string;
-  candidatePatchDigest?: string;
-  candidateSnapshot?: CandidateSnapshot;
-};
-export type PrepareIssue = (input: {
-  number: number; flowId?: string; planVersion?: number; spec: DeliverySpec; branch: string; upstream: string[]; publisher: IssuePublisher;
-  previousFailure?: DeliveryFailure;
-  previousCandidate?: { patch: string; sha256: string };
-  reviewTarget?: DeliveryTarget & { base: string; integrationRevision?: string };
-  beforeIntegratedModel?: () => void;
-  repairing?: (issue: PatchIssue) => void;
-  workerProof?: Pick<CodeWork, "repo" | "issueRevision" | "plan">;
-  requireDevice?: true;
-  recoverCheckedHead?: string;
-  failedReviewDraft?: FailedReviewDraft & { testFiles: readonly string[]; evidence?: FailedReviewDraftEvidence | CandidateSnapshot };
-  revalidateWorker?: (signal: AbortSignal) => Promise<void>;
-  workerOffered?: (attemptId: string) => void;
-  sourceHandoff?: {
-    refreshRevision?: string;
-    reuseApprovedRevision?: true;
-    current: (branch: string, signal: AbortSignal) => Promise<readonly SourceProducer[]>;
-    review: (handoff: SourceHandoff, sources: Record<string, string>, signal: AbortSignal) => Promise<void>;
-    ready: () => void;
-  };
-}, connected: (id: string) => void, signal: AbortSignal, assigned?: (account: AccountAssignment) => void) => Promise<PreparedDelivery>;
-
-export class IssueDeliveryFailed extends Error {
-  readonly failure: DeliveryFailure;
-  constructor(failure: DeliveryFailure) {
-    super("工单交付阶段失败。");
-    this.failure = failure;
-  }
-}
 
 export function isolatedCheckFailed(code: unknown) {
   // 125–127 表示 Docker 或命令启动失败，信号终止也没有得到检查结论。

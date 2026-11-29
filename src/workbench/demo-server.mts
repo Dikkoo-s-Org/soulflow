@@ -4,6 +4,7 @@ import { createPlannedIssuePublication, type IssuePublication } from "./planned-
 import { readFile } from "node:fs/promises";
 import { X509Certificate } from "node:crypto";
 import { createIssueDeveloper } from "../execution/issue-delivery.mts";
+import { createDeliveryRecoveryHistory } from "../delivery/recovery-history.mts";
 import { createRepairCandidateInspector } from "../execution/repair-candidate-inspection.mts";
 import { createCodexDeliveryReviewer } from "../execution/codex-delivery-review.mts";
 import { createCodexQualityReviewer, createCodexTicketSourceReviewer } from "../execution/codex-quality-review.mts";
@@ -17,7 +18,7 @@ import { createIssueDispatch, IssueActionError, type Claim, type IssueDeliveryOp
 import { createGitHubDeliveryReviewer } from "./github-delivery-review.mts";
 import { readApprovedReviewFixes, readReviewIntegrationRetry } from "./approved-review-fix.mts";
 import { readApprovedSourceRefresh } from "./approved-source-refresh.mts";
-import { readLegacyDeviceWait } from "./device-wait.mts";
+import { readLegacyDeviceWait } from "../delivery/device-wait.mts";
 import { loadTrustedVerification, readTrustedVerificationConfig, type TrustedVerificationConfig } from "./trusted-verification.mts";
 import { createPrePrAmendments, type PrePrAmendmentEvent } from "./pre-pr-amendment.mts";
 import { readFileSync } from "node:fs";
@@ -196,14 +197,11 @@ export function createWorkbenchServer(receiptDelay?: number, live?: LiveOptions,
         audit.record, dispatchConcurrency, memberTrackers, issueDelivery && {
           specs: issueDelivery.specs, pollMs: issueDelivery.pollMs, conversation: true, requireQuality: true,
           executionMode: codeDevices?.size && remoteLink?.code ? "device" : "local",
-          hasIssueExecutionHistory: audit.hasIssueExecutionHistory,
+          ...createDeliveryRecoveryHistory(audit.readBusinessDetails),
           ...(issueDelivery.recoverDeviceWait ? { recoverDeviceWait: issueDelivery.recoverDeviceWait } : {}),
           ...(issueDelivery.recoverFailedIssue ? { recoverFailedIssue: issueDelivery.recoverFailedIssue } : {}),
           ...(issueDelivery.recoverDeviceTestAttempts ? { recoverDeviceTestAttempts: issueDelivery.recoverDeviceTestAttempts } : {}),
           ...(issueDelivery.recoverCheckedHeads ? { recoverCheckedHeads: issueDelivery.recoverCheckedHeads } : {}),
-          legacyReviewTestFailure: audit.legacyReviewTestFailure,
-          integrationStoppedBeforeSession: audit.integrationStoppedBeforeSession,
-          integrationCheckoutFailureSource: audit.integrationCheckoutFailureSource,
           ...(issueDelivery.reviewFix ? { reviewFix: issueDelivery.reviewFix } : {}),
           ...(issueDelivery.reviewFixes ? { reviewFixes: issueDelivery.reviewFixes } : {}),
           ...(issueDelivery.reviewIntegrationRetry ? { reviewIntegrationRetry: issueDelivery.reviewIntegrationRetry } : {}),

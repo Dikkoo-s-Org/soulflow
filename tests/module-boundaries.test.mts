@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { registerHooks } from "node:module";
 import test from "node:test";
 
-test("规划选单、交付规则和 Git 取证可以脱离 SQLite 与交付执行器加载", async t => {
+test("规划选单、交付规则、恢复决策和 Git 取证可以脱离 SQLite 与交付执行器加载", async t => {
   const adapters = new Set([
     "node:sqlite",
     new URL("../src/execution/issue-delivery.mts", import.meta.url).href,
@@ -20,4 +20,7 @@ test("规划选单、交付规则和 Git 取证可以脱离 SQLite 与交付执�
   await import("../src/planning/delivery-review.mts");
   await import("../src/connections/git-sources.mts");
   await import("../src/delivery/plan.mts");
+  await import("../src/delivery/execution-contracts.mts");
+  await import("../src/delivery/recovery-history.mts");
+  await import("../src/delivery/issue-recovery.mts");
 });

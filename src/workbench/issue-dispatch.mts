@@ -1,43 +1,40 @@
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { scrubAuditText } from "../audit/redaction.mts";
-import type { FailedReviewDraft } from "../execution/failed-review-draft.mts";
 import type { BusinessEvent, Checkpoint } from "../audit/contracts.mts";
-import { issueRevision, type DeliveryTracker, type IssueDetail, type IssuePull, type IssueSummary, type IssueTracker } from "../connections/issue-tracker.mts";
-import type { AccountAssignment } from "../execution/codex-account-dispatch.mts";
+import { issueRevision, type DeliveryTracker, type IssueDetail, type IssuePull, type IssueTracker } from "../connections/issue-tracker.mts";
 import type { WorkerFailureScope } from "../execution/code-worker-pool.mts";
 import type { WorkerFailureStage } from "../execution/code-worker-protocol.mts";
 import { describeIsolationEvidence } from "../execution/isolation-evidence.mts";
 import { describePatchDiagnostics, type PatchDiagnostic } from "../execution/patch-diagnostics.mts";
 import type { SourceHandoff, SourceProducer } from "../execution/dependency-source-handoff.mts";
-import { IssueDeliveryFailed, IssueDeliverySourcesChanged, type CheckedIssue, type DeliveryFailure, type DeliveryTarget, type PreparedDelivery, type PrepareIssue } from "../execution/issue-delivery.mts";
+import { IssueDeliveryFailed, IssueDeliverySourcesChanged, type DeliveryFailure, type DeliveryTarget,
+  type PrepareIssue } from "../delivery/execution-contracts.mts";
+import { type Claim, issuePhases, type RemoteIssueState } from "../delivery/issue-state.mts";
+import { restoreIssueClaim } from "../delivery/issue-recovery.mts";
 import type { DeliverySpec } from "../delivery/plan.mts";
 import { IssueVerificationUncertain, type VerifyIssue } from "../execution/issue-verification.mts";
 import type { PatchIssue } from "../execution/local-code-changes.mts";
-import type { DeliveryReviewReceipt } from "../planning/delivery-review.mts";
-import { qualityBindingCurrent, type QualityBinding, type TicketSourceFinding } from "../planning/dispatch-quality.mts";
+import { qualityBindingCurrent, type TicketSourceFinding } from "../planning/dispatch-quality.mts";
 import type { ApprovedReviewFix, ReviewIntegrationRetry } from "./approved-review-fix.mts";
 import { selectApprovedRepairReplay } from "./approved-repair-replay.mts";
-import { continuationBinding, createRepairContinuation, failureFingerprint, type PreparedRepairContinuation,
-  type RepairContinuation } from "./repair-continuation.mts";
+import { continuationBinding, createRepairContinuation, failureFingerprint, type PreparedRepairContinuation } from "./repair-continuation.mts";
 import type { InspectRepairCandidate } from "../execution/repair-candidate-inspection.mts";
 import { matchesSourceRefresh, type ApprovedSourceRefresh } from "./approved-source-refresh.mts";
-import { activePrePrAmendment, amendedSpec, amendmentRecoveryBound, type ApprovedPrePrAmendment } from "./pre-pr-amendment.mts";
+import { activePrePrAmendment, amendedSpec, amendmentRecoveryBound } from "./pre-pr-amendment.mts";
 import { createPrePrAmendmentAuthorization } from "./pre-pr-amendment-authorization.mts";
 import { queueWorkerRecovery } from "./worker-recovery.mts";
-import { canWaitForDevice, deviceWaitBinding, restoreDeviceWait, type DeviceWait, type LegacyDeviceWait } from "./device-wait.mts";
+import { canWaitForDevice, deviceWaitBinding, type DeviceWaitPolicy } from "../delivery/device-wait.mts";
 import { approvedRepairFiles, readRepairDecision, repairDecisionCard, repairFromApproval, repairFromReceipt } from "./delivery-review-repair.mts";
 import type { ReviewIssueDelivery } from "./github-delivery-review.mts";
 import { type createPlannedIssuePublication, hasPublicationMarker } from "./planned-issue-publication.mts";
 import { acceptRepairDelivery, canManageRepairIssues, closeAcceptedRepairIssues, linkRepairRound, managedRepairRound,
-  readLinkedRepair, repairAcceptanceTarget, reusableRepair, sameAcceptedPull, type RepairAcceptance, type RepairRound } from "./repair-issue-lifecycle.mts";
+  readLinkedRepair, repairAcceptanceTarget, reusableRepair, sameAcceptedPull, type RepairRound } from "./repair-issue-lifecycle.mts";
 
-export type IssueDeliveryOptions = { specs: ReadonlyMap<number, DeliverySpec>; prepare: PrepareIssue; pollMs: number; conversation?: boolean;
+export type { Claim } from "../delivery/issue-state.mts";
+
+export type IssueDeliveryOptions = DeviceWaitPolicy & { specs: ReadonlyMap<number, DeliverySpec>; prepare: PrepareIssue; pollMs: number;
   inspectRepairCandidate?: InspectRepairCandidate;
-  executionMode?: "device" | "local";
-  hasAnyWorkerAttempt?: (repo: string, issue: number) => boolean;
-  hasIssueExecutionHistory?: (subject: string) => boolean;
-  recoverDeviceWait?: LegacyDeviceWait;
   requireQuality?: boolean; recoverFailedIssue?: number; reviewFix?: ApprovedReviewFix; review?: ReviewIssueDelivery;
   reviewFixes?: readonly ApprovedReviewFix[];
   reviewIntegrationRetry?: ReviewIntegrationRetry;
@@ -61,38 +58,6 @@ function publisher(tracker: IssueTracker) {
   return (tracker as Partial<DeliveryTracker>).delivery;
 }
 
-type Remote = IssueSummary & Pick<IssueDetail, "pulls"> & { syncedAt: number };
-export type Claim = Remote & {
-  requestId: string; claimedBy: string; account: string; phase: keyof typeof phases;
-  sessionId?: string; report?: string;
-  accountAssignment?: AccountAssignment;
-  delivery?: DeliverySpec; approval?: { flowId: string; planId: string; version: number; issueRevision: string; quality?: QualityBinding };
-  target?: DeliveryTarget; pull?: IssuePull; prepared?: PreparedDelivery; attemptedCheckedRecovery?: boolean;
-  checked?: CheckedIssue;
-  observedIssueRevision?: string;
-  observedReviewLink?: boolean;
-  deliveryReviews?: { observed: string; receipt: DeliveryReviewReceipt; recordedAt?: number }[];
-  claimUncertain?: boolean;
-  failure?: DeliveryFailure; retryCount?: number; retriedWorkerAttempt?: string; pendingWorkerAttempt?: string;
-  recoveryDispatchAttempt?: string; interruptedDevelopment?: boolean;
-  recoveredWorkerAttempts?: string[];
-  repairContinuation?: RepairContinuation;
-  deviceWait?: DeviceWait;
-  reviewFix?: { from: string; state: "running" | "publishing" | "complete" | "failed"; pendingHead?: string; base?: string; repairId?: string;
-    testFiles?: string[]; retriedTests?: boolean; testFailureNote?: string; testCheckFailed?: boolean; replayedDraft?: FailedReviewDraft;
-    replayedCandidate?: { sha256: string; digest: string; files: import("../execution/code-worker-protocol.mts").CandidateFile[] } };
-  reviewTestFiles?: string[];
-  reviewRepairs?: RepairRound[];
-  repairAcceptance?: RepairAcceptance;
-  sourceHandoff?: { proof: SourceHandoff; finding: TicketSourceFinding };
-  sourceRefresh?: { revision: string; state: "reviewing" | "blocked" | "passed"; woken?: true; amendmentId?: string };
-  prePrAmendments?: ApprovedPrePrAmendment[];
-};
-const phases = { claiming: "正在认领", waiting: "等待上游 PR 合并", checkingSources: "正在核对上游源码",
-  waitingDevice: "等待可用的授权设备", deviceOffered: "工单已派发，等待设备开工",
-  developing: "Codex 正在开发与测试", readyToPublish: "本地检查通过，等待 GitHub 核对",
-  publishing: "正在推送并创建 PR", submitted: "已提交 PR", deliveryFailed: "开发或测试失败",
-  running: "Codex 正在核验", done: "核验完成", conflict: "认领冲突", uncertain: "待核对", failed: "核验失败" };
 const stageNames = { preflight: "工单状态核对", checkout: "工作区准备", codex: "Codex 运行", dependencies: "依赖安装",
   patch: "补丁校验与应用", tests: "隔离检查", commit: "生成本地提交", publish: "远端发布", legacy: "旧版执行", device: "设备执行" };
 const reasonNames = { unavailable: "暂无更细的失败记录", format: "替换格式无效", scope: "涉及未授权文件", redacted: "涉及已脱敏字段",
@@ -115,7 +80,7 @@ export class IssueActionError extends Error {
   status: number;
   constructor(status: number, message: string) { super(message); this.status = status; }
 }
-function remoteIssue(item: IssueDetail): Remote {
+function remoteIssue(item: IssueDetail): RemoteIssueState {
   const { number, title, url, state, assignees, pulls } = item;
   return { number, title, url, state, assignees, pulls, syncedAt: Date.now() };
 }
@@ -133,7 +98,7 @@ export function createIssueDispatch(tracker: IssueTracker, store: Checkpoint<Cla
   let pending: { id: string; actor: string; task: Promise<void> } | undefined;
   let refreshing: Promise<void> | undefined;
   let startedSourceRefresh = false;
-  let candidates: Remote[] = [];
+  let candidates: RemoteIssueState[] = [];
   const allowedIssues = delivery && new Set(delivery.specs.keys());
   const subject = (number: number) => `${tracker.repo}#${number}`;
   function save(c: Claim, event?: string, patchCheck?: PatchIssue) {
@@ -244,26 +209,12 @@ export function createIssueDispatch(tracker: IssueTracker, store: Checkpoint<Cla
       oldFormat ? "patch-recovery-queued" : "retry-queued");
   }
   const queueWorkerRetry = (c: Claim) => queueWorkerRecovery(c, { delivery, repo: tracker.repo, workerScope, save });
-  for (const c of store.load()) {
-    const waiting = restoreDeviceWait(tracker.repo, c, delivery);
-    if (waiting) save(waiting, c.deviceWait ? "device-wait-restored" : "legacy-device-wait-restored");
-    else if (["waitingDevice", "deviceOffered"].includes(c.phase)) save({ ...c, phase: "uncertain" }, "device-wait-needs-reconciliation");
-    else if (c.reviewFix?.state === "running") save({ ...c, reviewFix: { ...c.reviewFix, state: "failed" } }, "review-fix-interrupted");
-    else if ((c.pendingWorkerAttempt || c.retryCount === 1 && c.retriedWorkerAttempt) && c.sourceRefresh && c.phase === "developing") {
-      save({ ...c, phase: "uncertain" }, "source-refresh-restarted-before-offer");
-    }
-    else if (c.sourceRefresh && c.phase === "developing" && !c.sessionId && delivery?.hasWorkerAttempt?.(tracker.repo, c.number) === false) {
-      save({ ...c, phase: "uncertain" }, "dependency-source-restarted");
-    }
-    else if (c.phase === "checkingSources") save({ ...c,
-      phase: c.sourceRefresh || c.sourceHandoff?.finding.status === "block" ? "uncertain" : "waiting" }, "dependency-source-restarted");
-    else if (["claiming", "running", "developing", "publishing"].includes(c.phase)) {
-      save({ ...c, phase: "uncertain", ...(c.phase === "claiming" ? { claimUncertain: true } : {}),
-        ...(c.phase === "developing" ? { interruptedDevelopment: true } : {}) }, "restart");
-    }
+  for (const claim of store.load()) {
+    const recovery = restoreIssueClaim(tracker.repo, claim, delivery);
+    if (recovery) save(recovery.claim, recovery.action);
     else {
-      claims.set(c.number, c);
-      queueRetry(c);
+      claims.set(claim.number, claim);
+      queueRetry(claim);
     }
   }
   function snapshot(canClaim: boolean) {
@@ -293,7 +244,7 @@ export function createIssueDispatch(tracker: IssueTracker, store: Checkpoint<Cla
         progress: item.reviewFix?.state === "running" ? "Codex 正在续修 PR"
           : item.reviewFix?.state === "publishing" ? "正在核对续修发布"
           : item.reviewFix?.state === "failed" ? "PR 续修失败"
-          : phase === "waiting" && item.retryCount ? "等待自动重试" : phases[phase] })),
+          : phase === "waiting" && item.retryCount ? "等待自动重试" : issuePhases[phase] })),
       ...candidates.filter(c => !claims.has(c.number)).map(c => ({ ...c, progress: "待认领" })),
     ] };
   }

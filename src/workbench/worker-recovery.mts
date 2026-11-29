@@ -1,7 +1,7 @@
 import { isDeepStrictEqual } from "node:util";
 import { qualityBindingCurrent } from "../planning/dispatch-quality.mts";
 import type { WorkerFailureScope } from "../execution/code-worker-pool.mts";
-import type { DeliveryFailure } from "../execution/issue-delivery.mts";
+import type { DeliveryFailure } from "../delivery/execution-contracts.mts";
 import type { Claim, IssueDeliveryOptions } from "./issue-dispatch.mts";
 import { matchesSourceRefresh } from "./approved-source-refresh.mts";
 import { activePrePrAmendment } from "./pre-pr-amendment.mts";

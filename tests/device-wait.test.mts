@@ -3,12 +3,13 @@ import { randomUUID } from "node:crypto";
 import { setImmediate } from "node:timers/promises";
 import test from "node:test";
 import { openActivityStore } from "../src/audit/activity-store.mts";
+import { createDeliveryRecoveryHistory } from "../src/delivery/recovery-history.mts";
 import { issueRevision, type DeliveryTracker, type IssueDetail } from "../src/connections/issue-tracker.mts";
 import { createCodeWorkerPool, type WorkerAttempt } from "../src/execution/code-worker-pool.mts";
 import { createIssueDeveloper } from "../src/execution/issue-delivery.mts";
 import { createDispatchMonitor } from "../src/execution/dispatch-monitor.mts";
 import { createIssueDispatch, type Claim, type IssueDeliveryOptions } from "../src/workbench/issue-dispatch.mts";
-import { deviceWaitBinding, legacyDeviceWaitDigest, readLegacyDeviceWait, restoreDeviceWait } from "../src/workbench/device-wait.mts";
+import { deviceWaitBinding, legacyDeviceWaitDigest, readLegacyDeviceWait, restoreDeviceWait } from "../src/delivery/device-wait.mts";
 
 const repo = "owner/repo", hash = "a".repeat(64), base = "b".repeat(40);
 const approval = { flowId: randomUUID(), planId: "plan", version: 1, quality: { policy: 1, flowDigest: hash, batchDigest: hash } };
@@ -74,7 +75,7 @@ test("正常批准后等待设备可跨重启；offer、实际开工、发布分
         if (scenario === "offer-save-failed" && (event?.details as { action?: string } | undefined)?.action === "device-offered") return false;
         return checkpoint.save(id, row, event);
       } }, async () => assert.fail(), () => true, 1, new Map(), {
-        ...options(), hasAnyWorkerAttempt: pool.hasAnyAttempt, hasIssueExecutionHistory: audit.hasIssueExecutionHistory,
+        ...options(), hasAnyWorkerAttempt: pool.hasAnyAttempt, ...createDeliveryRecoveryHistory(audit.readBusinessDetails),
         reviewScopeCurrent: () => scopeCurrent,
         ...(legacy ? { recoverDeviceWait: { issue: 7, claimDigest: legacyDeviceWaitDigest(original), originalMode: "device" as const } } : {}),
         prepare: async (input, connected, signal) => {
@@ -156,12 +157,13 @@ test("正常批准后等待设备可跨重启；offer、实际开工、发布分
 
 test("完整审计保留已清空的本机执行痕迹，设备要求不能落入本机模型", async () => {
   const audit = openActivityStore(":memory:");
+  const history = createDeliveryRecoveryHistory(audit.readBusinessDetails);
   try {
-    assert.equal(audit.hasIssueExecutionHistory(`${repo}#7`), false);
+    assert.equal(history.hasIssueExecutionHistory(`${repo}#7`), false);
     audit.record({ kind: "github.issue", subject: `${repo}#7`, details: { action: "dispatched", phase: "developing" } });
-    assert.equal(audit.hasIssueExecutionHistory(`${repo}#7`), false);
+    assert.equal(history.hasIssueExecutionHistory(`${repo}#7`), false);
     audit.record({ kind: "github.issue", subject: `${repo}#7`, details: { action: "connected", session: "old" } });
-    assert.equal(audit.hasIssueExecutionHistory(`${repo.toUpperCase()}#7`), true);
+    assert.equal(history.hasIssueExecutionHistory(`${repo.toUpperCase()}#7`), true);
     const developer = createIssueDeveloper(createDispatchMonitor("fixture"), { root: "unused", image: "unused", timeoutMs: 1000,
       startTask: () => assert.fail("不能回退本机模型") });
     await assert.rejects(developer({ number: 7, spec, branch: "feat/7-fixture", upstream: [], requireDevice: true,
