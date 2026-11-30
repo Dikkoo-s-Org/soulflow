@@ -132,6 +132,7 @@ export async function runWorkbenchCli(start: typeof createWorkbenchServer, addre
   const server = start(undefined, live ? [process.cwd()] : undefined, auditPath, {
     limits, inputLimits, auditThresholds, dispatchConcurrency, githubExecutionMode: readGitHubExecutionMode(),
     ...(issueDelivery ? { issueDelivery } : {}),
+    candidateDiscovery: !!issueDelivery && process.env.SOULFLOW_GITHUB_CANDIDATE_DISCOVERY === "1",
     ...(codexAccounts ? { codexAccounts } : {}),
     ...(advanced ? { qualityModel: advanced } : {}),
     ...(remoteLan ? { remoteLan } : {}),

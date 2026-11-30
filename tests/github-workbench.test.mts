@@ -5,9 +5,9 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import { openActivityStore } from "../src/audit/activity-store.mts";
-import type { IssueDetail, IssueTracker } from "../src/connections/issue-tracker.mts";
+import type { DeliveryTracker, IssueDetail, IssueTracker } from "../src/connections/issue-tracker.mts";
 import type { VerifyIssue } from "../src/execution/issue-verification.mts";
 import { currentDevelopmentPlan, type StoredFlow } from "../src/planning/conversation-flow.mts";
 import { createWorkbenchServer } from "../src/workbench/demo-server.mts";
@@ -160,6 +160,224 @@ test("GitHub 工单通过成员权限、并发去重、持久化和刷新保持�
     for (const resolve of finish.values()) resolve();
     await close();
     await rm(workspace, { recursive: true, force: true });
+  }
+});
+
+const discoveryPollMs = 25;
+
+function candidateIssue(number: number): IssueDetail {
+  return { number, title: `候选工单 ${number}`, body: "候选描述", state: "OPEN", assignees: [], pulls: [],
+    url: `https://github.com/example/repo/issues/${number}` };
+}
+
+function scanGate() {
+  let release!: () => void;
+  const ready = new Promise<void>(resolve => { release = resolve; });
+  return { ready, release };
+}
+
+async function waitForDiscovery(predicate: () => boolean | Promise<boolean>) {
+  for (let attempt = 0; attempt < 200; attempt++) {
+    if (await predicate()) return;
+    await delay(15);
+  }
+  assert.fail("等待 GitHub 后台周期超时");
+}
+
+async function discoveryWorkbench(t: TestContext, enabled?: boolean,
+  readCandidates?: (call: number) => Promise<readonly IssueDetail[]>) {
+  const workspace = await mkdtemp(join(tmpdir(), "souflow-github-discovery-"));
+  const database = join(workspace, "audit.sqlite");
+  const repo = "example/repo";
+  const checkpoint = `github-issues:${repo}`;
+  const pull = { number: 10, state: "OPEN", head: "a".repeat(40), url: `https://github.com/${repo}/pull/10` };
+  const target = { branch: "fixture-discovery", head: pull.head };
+  const trackedIssue: IssueDetail = { ...candidateIssue(1), assignees: ["fixture"], pulls: [pull] };
+  const baseline: Claim = { ...trackedIssue, pull, syncedAt: 0, requestId: "tracked", claimedBy: "personal", account: "fixture", phase: "submitted" };
+  const trackedClaim = { ...baseline, target };
+  const store = openActivityStore(database);
+  try {
+    assert.equal(store.checkpoint<typeof trackedClaim>(checkpoint).save("1", trackedClaim), true);
+  } finally { store.close(); }
+
+  const rows: IssueDetail[] = [];
+  const scans: { repo: string; excluded: number[]; numbers?: number[]; finished?: boolean }[] = [];
+  const scanEvents: ("start" | "end")[] = [];
+  const calls = { account: 0, writes: 0, verify: 0, checkout: 0, workerPool: 0 };
+  let pollReads = 0;
+  const tracker: DeliveryTracker = {
+    repo,
+    async candidates(exclude, allowed) {
+      assert.equal(allowed, undefined);
+      const scan: (typeof scans)[number] = { repo: tracker.repo, excluded: [...(exclude ?? [])] };
+      scans.push(scan);
+      scanEvents.push("start");
+      try {
+        const result = (readCandidates ? await readCandidates(scans.length) : rows).filter(row => !exclude?.has(row.number));
+        scan.numbers = result.map(row => row.number);
+        return structuredClone(result);
+      } finally {
+        scan.finished = true;
+        scanEvents.push("end");
+      }
+    },
+    async read(number) {
+      assert.equal(number, trackedIssue.number);
+      return structuredClone(trackedIssue);
+    },
+    async account() { calls.account++; return "fixture"; },
+    async assign() { calls.writes++; assert.fail("发现不得分配工单"); },
+    delivery: {
+      async checkout() { calls.checkout++; return assert.fail("发现不得准备开发工作区"); },
+      async publish() { calls.writes++; return assert.fail("发现不得发布 PR"); },
+      async find(branch, head, knownPull) {
+        assert.equal(branch, target.branch);
+        assert.equal(head, target.head);
+        assert.equal(knownPull, pull.number);
+        pollReads++;
+        return structuredClone(pull);
+      },
+    },
+  };
+  const server = createWorkbenchServer(0, [workspace], database, {
+    issueTracker: tracker,
+    issueDelivery: { specs: new Map(), image: "node:22", pollMs: discoveryPollMs, timeoutMs: 1_000, conversation: true },
+    ...(enabled === undefined ? {} : { candidateDiscovery: enabled }),
+    verifyIssue: async () => { calls.verify++; return assert.fail("发现不得触发核验"); },
+    createWorkers: () => { calls.workerPool++; return assert.fail("发现不得初始化设备执行池"); },
+  });
+  let closing: Promise<void> | undefined;
+  function close() {
+    if (!closing) {
+      closing = once(server, "workbenchClosed").then(() => {});
+      server.close();
+      server.closeAllConnections();
+    }
+    return closing;
+  }
+  t.after(async () => {
+    try { await close(); } finally { await rm(workspace, { recursive: true, force: true }); }
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const address = server.address();
+  assert.ok(address && typeof address !== "string");
+  const url = `http://127.0.0.1:${address.port}`;
+  const snapshot = async () => {
+    const response = await fetch(`${url}/api/github/issues`);
+    assert.equal(response.status, 200);
+    return await response.json() as { repo: string; items: Array<Pick<IssueDetail, "number" | "assignees" | "pulls">
+      & { progress: string; claimedBy?: string }> };
+  };
+  return {
+    repo, database, checkpoint, rows, scans, scanEvents, calls, pollReads: () => pollReads,
+    pull, close, snapshot,
+    async candidateNumbers() {
+      return (await snapshot()).items.filter(item => item.progress === "待认领").map(item => item.number);
+    },
+    async refresh() {
+      const response = await fetch(`${url}/api/github/issues/refresh`, {
+        method: "POST", headers: { origin: url, "Content-Type": "application/json" }, body: "{}",
+      });
+      assert.equal(response.status, 200);
+    },
+  };
+}
+
+test("AC-1 AC-2 AC-4 后台发现默认关闭，启用后首次打开即可只读查看新候选", { timeout: 15_000 }, async t => {
+  const disabled = await discoveryWorkbench(t);
+  await waitForDiscovery(() => disabled.pollReads() >= 3);
+  assert.equal(disabled.scans.length, 0);
+  await disabled.close();
+
+  const enabled = await discoveryWorkbench(t, true);
+  await waitForDiscovery(() => enabled.scans[0]?.numbers?.length === 0);
+  const before = { ...enabled.calls };
+  const b = candidateIssue(3);
+  const original = structuredClone(b);
+  enabled.rows.push(b);
+  await waitForDiscovery(() => enabled.scans.some(scan => scan.numbers?.includes(b.number)));
+  const scan = enabled.scans.find(row => row.numbers?.includes(b.number));
+  assert.deepEqual(scan, { repo: enabled.repo, excluded: [1], numbers: [b.number], finished: true });
+  const view = await enabled.snapshot();
+  assert.equal(view.repo, scan?.repo);
+  const found = view.items.find(item => item.number === b.number);
+  assert.ok(found);
+  assert.equal(found.progress, "待认领");
+  assert.deepEqual(found.assignees, []);
+  assert.deepEqual(found.pulls, []);
+  assert.equal(found.claimedBy, undefined);
+  assert.deepEqual(b, original);
+  await enabled.close();
+  assert.deepEqual(before, { account: 0, writes: 0, verify: 0, checkout: 0, workerPool: 0 });
+  assert.deepEqual(enabled.calls, before);
+  const audit = openActivityStore(enabled.database);
+  try {
+    assert.deepEqual([...audit.checkpoint<Claim>(enabled.checkpoint).load()].map(claim => claim.number), [1]);
+  } finally { audit.close(); }
+});
+
+test("AC-3 扫描与 PR 同步独立，失败保留候选，成功替换列表，关服等待读取", { timeout: 15_000 }, async t => {
+  const a = candidateIssue(2);
+  const b = candidateIssue(3);
+  const gates = [scanGate(), scanGate(), scanGate(), scanGate()] as const;
+  const [failed, onlyB, empty, stopping] = gates;
+  const workbench = await discoveryWorkbench(t, true, async call => {
+    switch (call) {
+      case 1: return [a];
+      case 2: await failed.ready; throw Error("夹具读取暂时失败");
+      case 3: await onlyB.ready; return [b];
+      case 4: await empty.ready; return [];
+      default: await stopping.ready; return [a];
+    }
+  });
+  try {
+    await waitForDiscovery(() => workbench.scans.length >= 2);
+    assert.deepEqual(await workbench.candidateNumbers(), [a.number]);
+    const reads = workbench.pollReads();
+    workbench.pull.state = "CLOSED";
+    await waitForDiscovery(() => workbench.pollReads() >= reads + 3);
+    const tracked = (await workbench.snapshot()).items.find(item => item.number === 1);
+    assert.equal(tracked?.pulls[0]?.state, "CLOSED");
+    assert.equal(workbench.scans.length, 2);
+    assert.equal(workbench.scans[1]?.finished, undefined);
+
+    failed.release();
+    await waitForDiscovery(() => workbench.scans.length >= 3);
+    assert.equal(workbench.scans[1]?.finished, true);
+    assert.equal(workbench.scans[1]?.numbers, undefined);
+    assert.deepEqual(await workbench.candidateNumbers(), [a.number]);
+    await workbench.refresh();
+    assert.deepEqual(await workbench.candidateNumbers(), [a.number]);
+
+    onlyB.release();
+    await waitForDiscovery(() => workbench.scans.length >= 4);
+    assert.deepEqual(await workbench.candidateNumbers(), [b.number]);
+    empty.release();
+    await waitForDiscovery(() => workbench.scans.length >= 5);
+    assert.deepEqual(await workbench.candidateNumbers(), []);
+    assert.equal(workbench.scans[4]?.finished, undefined);
+
+    const count = workbench.scans.length;
+    let closed = false;
+    const shutdown = workbench.close().then(() => { closed = true; });
+    await delay(discoveryPollMs * 3);
+    assert.equal(closed, false);
+    assert.equal(workbench.scans.length, count);
+    stopping.release();
+    await shutdown;
+    await delay(discoveryPollMs * 3);
+    assert.equal(workbench.scans.length, count);
+    let active = 0;
+    let peak = 0;
+    for (const event of workbench.scanEvents) {
+      active += event === "start" ? 1 : -1;
+      peak = Math.max(peak, active);
+    }
+    assert.equal(active, 0);
+    assert.equal(peak, 1);
+  } finally {
+    for (const gate of gates) gate.release();
   }
 });
 
