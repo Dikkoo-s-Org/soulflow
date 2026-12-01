@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { mkdir, mkdtemp, readFile } from "node:fs/promises";
-import { join } from "node:path";
+import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
+import { basename, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -25,7 +25,7 @@ import { applyCheckedCodeChanges, codeResultSchema, maxCodeProposalBytes, maxEdi
   PatchRejection, prepareCodeProposal, readEditableFile } from "./local-code-changes.mts";
 
 import type { DeliverySpec } from "../delivery/plan.mts";
-import { IssueDeliveryFailed, type DeliveryFailure, type PrepareIssue } from "../delivery/execution-contracts.mts";
+import { IssueDeliveryFailed, IssueDeviceUnavailable, type DeliveryFailure, type PrepareIssue } from "../delivery/execution-contracts.mts";
 
 export { parseDeliveryPlan, type DeliverySpec } from "../delivery/plan.mts";
 export { IssueDeliveryFailed, type CheckedIssue, type DeliveryFailure, type DeliveryTarget, type PrepareIssue,
@@ -126,10 +126,12 @@ export async function isolatedIssueCheck(workspace: string, image: string, timeo
 export function createIssueDeveloper(monitor: DispatchMonitor, options: {
   root: string; image: string; model?: string; timeoutMs: number; codexAccounts?: CodexAccountDispatch; workers?: CodeWorkerPool;
   startTask?: typeof startCodexReadOnlyTask;
+  removeDeferredWorkspace?: (path: string) => Promise<void>;
 }): PrepareIssue {
-  const { root, image, model, timeoutMs, codexAccounts, workers, startTask = startCodexReadOnlyTask } = options;
+  const { root, image, model, timeoutMs, codexAccounts, workers, startTask = startCodexReadOnlyTask,
+    removeDeferredWorkspace = path => rm(path, { recursive: true, force: true }) } = options;
   return async ({ number, flowId, planVersion, spec, branch, upstream, publisher, previousFailure, previousCandidate,
-    reviewTarget, beforeIntegratedModel, repairing, workerProof, requireDevice, revalidateWorker, workerOffered, sourceHandoff,
+    reviewTarget, beforeIntegratedModel, repairing, workerProof, requireDevice, deferIfNoDevice, revalidateWorker, workerOffered, sourceHandoff,
     recoverCheckedHead, failedReviewDraft }, connected, signal, assigned) => {
     const runOnDevice = !!(workers && workerProof && !reviewTarget);
     if (requireDevice && !runOnDevice) throw new IssueDeliverySourcesChanged();
@@ -244,7 +246,14 @@ export function createIssueDeveloper(monitor: DispatchMonitor, options: {
               patch: safeCandidatePatch } } : {}),
         }, signal, timeoutMs, connected, ensureCurrent, receipt =>
           !!receipt.candidatePatch && !!receipt.candidateFiles
-            && verifyCandidatePatch(editable, receipt.candidateFiles, receipt.candidatePatch), workerOffered);
+            && verifyCandidatePatch(editable, receipt.candidateFiles, receipt.candidatePatch), workerOffered, deferIfNoDevice)
+          .catch(async (error: unknown) => {
+            if (error instanceof IssueDeviceUnavailable) {
+              try { await removeDeferredWorkspace(target); }
+              catch { throw new IssueDeviceUnavailable(error.requiredFileBytes, basename(target)); }
+            }
+            throw error;
+          });
         if (result.phase === "failed") throw new IssueDeliveryFailed({ stage: "device", reason: "device-failed",
           ...(result.patchDiagnostics ? { patchDiagnostics: result.patchDiagnostics } : {}),
           ...(result.failureStage ? { workerStage: result.failureStage } : {}), ...(result.isolation ? { isolation: result.isolation } : {}),
@@ -347,7 +356,8 @@ export function createIssueDeveloper(monitor: DispatchMonitor, options: {
       return { workspace, base: reviewTarget?.base ?? base, executionRevision: revision, branch, head, checked: { head, passingTests } };
     } catch (error) {
       session?.finish(signal.aborted || error instanceof IssueVerificationUncertain ? "interrupted" : "failed");
-      if (signal.aborted || error instanceof IssueVerificationUncertain || error instanceof IssueDeliverySourcesChanged || error instanceof IssueDeliveryFailed) throw error;
+      if (signal.aborted || error instanceof IssueVerificationUncertain || error instanceof IssueDeliverySourcesChanged
+        || error instanceof IssueDeliveryFailed || error instanceof IssueDeviceUnavailable) throw error;
       throw new IssueDeliveryFailed(error instanceof PatchRejection
         ? { stage: "patch", reason: error.reason, patchIssue: error.issue } : { stage, reason: "unavailable" });
     }

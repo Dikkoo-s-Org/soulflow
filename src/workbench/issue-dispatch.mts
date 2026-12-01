@@ -40,13 +40,16 @@ function remoteIssue(item: Omit<IssueDetail, "body">): RemoteIssueState {
 
 export function createIssueDispatch(tracker: IssueTracker, store: Checkpoint<Claim>, verify: VerifyIssue,
   log: (event: BusinessEvent) => boolean, maxActive: number, memberTrackers: ReadonlyMap<string, IssueTracker> = new Map(),
-  delivery?: IssueDeliveryOptions, candidateDiscovery = false) {
+  delivery?: IssueDeliveryOptions, candidateDiscovery = false,
+  hasAvailableDevice?: (repo: string, issue: number, flowId: string, requiredFileBytes?: number) => boolean) {
   // 持久化工作台独占数据库。进程内的认领门位于首个异步查询之前，已启动工单永久按仓库与编号去重。
   const claims = new Map<number, Claim>();
   const abort = new AbortController();
   // 常规开发和 PR 续修共用配额，关闭时等待两条流程写完最后的记录。
   const jobs = new Set<Promise<void>>();
   const deliveries = new Set<number>();
+  const deviceFileNeeds = new Map<number, { binding: string; bytes: number }>();
+  let deviceQueueCursor: number | undefined;
   const reviewJobs = new Map<number, Promise<void>>();
   const reviewUnavailable = new Map<number, string>();
   let pending: { id: string; actor: string; task: Promise<void> } | undefined;
@@ -241,11 +244,27 @@ export function createIssueDispatch(tracker: IssueTracker, store: Checkpoint<Cla
       && issue.assignees[0]?.toLowerCase() === c.account.toLowerCase();
   }
   const develop = createIssueDevelopment({ delivery, claims, abortSignal: abort.signal, connectionFor,
-    save, permits, stillAssignee, queueRetry });
+    save, permits, stillAssignee, queueRetry,
+    recordDeferredCleanup(c, artifact) {
+      const issue = subject(c.number);
+      const action = "device-wait-cleanup-failed";
+      if (!log({ kind: "github.issue", subject: issue, flowId: c.approval?.flowId, details: { action, artifact } })) {
+        console.warn(action, issue, artifact);
+      }
+    },
+  });
   function dispatchReady(retryRepairs = false) {
     if (!delivery || abort.signal.aborted) return;
     dispatchReviewFix(retryRepairs);
-    for (const item of claims.values()) {
+    if (jobs.size >= maxActive) return;
+    // 最终选机落空后，后续轮询沿队列继续，避免多张工单轮流落空时挡住后面的工单。
+    let queue: Iterable<Claim> = claims.values();
+    if (deviceQueueCursor !== undefined) {
+      const ordered = [...queue];
+      const next = ordered.findIndex(item => item.number === deviceQueueCursor) + 1;
+      queue = [...ordered.slice(next), ...ordered.slice(0, next)];
+    }
+    for (const item of queue) {
       if (jobs.size >= maxActive) break;
       if (deliveries.has(item.number)) continue;
       const c = queueWorkerRetry(item);
@@ -290,8 +309,19 @@ export function createIssueDispatch(tracker: IssueTracker, store: Checkpoint<Cla
       if (!upstream.every(pull => pull?.state === "MERGED" && pull.mergeCommit)) continue;
       const checkSources = !!(c.delivery.sourceFrom?.length && delivery.reviewSourceHandoff);
       const amendment = activePrePrAmendment(c);
-      const deviceWait = c.deviceWait ?? (canWaitForDevice(claimTracker.repo, c, delivery)
+      const canWait = canWaitForDevice(claimTracker.repo, c, delivery);
+      const deviceWait = c.deviceWait ?? (canWait
         ? { version: 1 as const, binding: deviceWaitBinding(claimTracker.repo, c) } : undefined);
+      // 没有设备能接单时保留原审批与等待绑定，把执行位留给后续就绪工单。
+      const deferIfNoDevice = !!hasAvailableDevice && canWait && !!deviceWait && !refresh && !recoverCheckedHead
+        && (c.phase === "waiting" || c.phase === "waitingDevice");
+      const measured = deviceFileNeeds.get(c.number);
+      const requiredFileBytes = measured && measured.binding === deviceWait?.binding ? measured.bytes : undefined;
+      if (deferIfNoDevice && c.approval
+        && !hasAvailableDevice?.(claimTracker.repo, c.number, c.approval.flowId, requiredFileBytes)) {
+        if (c.phase !== "waitingDevice" || !c.deviceWait) save({ ...c, phase: "waitingDevice", deviceWait }, "waiting-device");
+        continue;
+      }
       const selected: Claim = recoverCheckedHead ? { ...c, attemptedCheckedRecovery: true, phase: "developing" }
         : c.phase === "readyToPublish" ? c : { ...c, ...(refresh ? { sourceRefresh: { ...c.sourceRefresh, revision: refresh.revision, state: "reviewing" } } : {}),
           ...(refresh && amendment ? { sourceRefresh: { ...c.sourceRefresh, revision: refresh.revision,
@@ -301,7 +331,16 @@ export function createIssueDispatch(tracker: IssueTracker, store: Checkpoint<Cla
         : c.retriedWorkerAttempt ? "worker-redispatched" : upstream.length ? "woken" : "dispatched");
       if (refresh) startedSourceRefresh = true;
       deliveries.add(c.number);
-      const job = develop(selected, amendedSpec(c) ?? c.delivery, upstream.map(pull => pull?.mergeCommit ?? ""), recoverCheckedHead);
+      if (deviceQueueCursor !== undefined) deviceQueueCursor = c.number;
+      const job = develop(selected, amendedSpec(c) ?? c.delivery, upstream.map(pull => pull?.mergeCommit ?? ""), recoverCheckedHead, deferIfNoDevice)
+        .then(bytes => {
+          if (bytes === undefined || !deviceWait) {
+            deviceFileNeeds.delete(c.number);
+            return;
+          }
+          deviceFileNeeds.set(c.number, { binding: deviceWait.binding, bytes });
+          deviceQueueCursor ??= c.number;
+        });
       jobs.add(job);
       void job.finally(() => {
         jobs.delete(job);
