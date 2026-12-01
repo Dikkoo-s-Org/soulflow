@@ -244,7 +244,15 @@ export function createIssueDispatch(tracker: IssueTracker, store: Checkpoint<Cla
       && issue.assignees[0]?.toLowerCase() === c.account.toLowerCase();
   }
   const develop = createIssueDevelopment({ delivery, claims, abortSignal: abort.signal, connectionFor,
-    save, permits, stillAssignee, queueRetry });
+    save, permits, stillAssignee, queueRetry,
+    recordDeferredCleanup(c, artifact) {
+      const issue = subject(c.number);
+      const action = "device-wait-cleanup-failed";
+      if (!log({ kind: "github.issue", subject: issue, flowId: c.approval?.flowId, details: { action, artifact } })) {
+        console.warn(action, issue, artifact);
+      }
+    },
+  });
   function dispatchReady(retryRepairs = false) {
     if (!delivery || abort.signal.aborted) return;
     dispatchReviewFix(retryRepairs);

@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -126,8 +126,10 @@ export async function isolatedIssueCheck(workspace: string, image: string, timeo
 export function createIssueDeveloper(monitor: DispatchMonitor, options: {
   root: string; image: string; model?: string; timeoutMs: number; codexAccounts?: CodexAccountDispatch; workers?: CodeWorkerPool;
   startTask?: typeof startCodexReadOnlyTask;
+  removeDeferredWorkspace?: (path: string) => Promise<void>;
 }): PrepareIssue {
-  const { root, image, model, timeoutMs, codexAccounts, workers, startTask = startCodexReadOnlyTask } = options;
+  const { root, image, model, timeoutMs, codexAccounts, workers, startTask = startCodexReadOnlyTask,
+    removeDeferredWorkspace = path => rm(path, { recursive: true, force: true }) } = options;
   return async ({ number, flowId, planVersion, spec, branch, upstream, publisher, previousFailure, previousCandidate,
     reviewTarget, beforeIntegratedModel, repairing, workerProof, requireDevice, deferIfNoDevice, revalidateWorker, workerOffered, sourceHandoff,
     recoverCheckedHead, failedReviewDraft }, connected, signal, assigned) => {
@@ -246,7 +248,10 @@ export function createIssueDeveloper(monitor: DispatchMonitor, options: {
           !!receipt.candidatePatch && !!receipt.candidateFiles
             && verifyCandidatePatch(editable, receipt.candidateFiles, receipt.candidatePatch), workerOffered, deferIfNoDevice)
           .catch(async (error: unknown) => {
-            if (error instanceof IssueDeviceUnavailable) await rm(target, { recursive: true, force: true }).catch(() => undefined);
+            if (error instanceof IssueDeviceUnavailable) {
+              try { await removeDeferredWorkspace(target); }
+              catch { throw new IssueDeviceUnavailable(error.requiredFileBytes, basename(target)); }
+            }
             throw error;
           });
         if (result.phase === "failed") throw new IssueDeliveryFailed({ stage: "device", reason: "device-failed",

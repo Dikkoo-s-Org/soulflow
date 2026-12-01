@@ -20,9 +20,11 @@ type IssueDevelopmentOptions = {
   permits: (actor: string) => boolean;
   stillAssignee: (claim: Claim, issue: IssueDetail) => boolean;
   queueRetry: (claim: Claim) => void;
+  recordDeferredCleanup: (claim: Claim, artifact: string) => void;
 };
 
-export function createIssueDevelopment({ delivery, claims, abortSignal, connectionFor, save, permits, stillAssignee, queueRetry }: IssueDevelopmentOptions) {
+export function createIssueDevelopment({ delivery, claims, abortSignal, connectionFor, save, permits, stillAssignee, queueRetry,
+  recordDeferredCleanup }: IssueDevelopmentOptions) {
   return async function develop(c: Claim, spec: DeliverySpec, upstream: string[], recoverCheckedHead?: string, deferIfNoDevice = false) {
     const connection = connectionFor(c.claimedBy);
     const remote = issuePublisher(connection);
@@ -184,9 +186,12 @@ export function createIssueDevelopment({ delivery, claims, abortSignal, connecti
       save({ ...current(), pull, phase: "submitted" }, "published");
     } catch (error) {
       const last = current();
-      if (error instanceof IssueDeviceUnavailable && deferIfNoDevice && !abortSignal.aborted && last.phase === "waitingDevice"
-        && last.deviceWait?.binding === deviceWaitBinding(connection.repo, last) && canWaitForDevice(connection.repo, last, delivery)) {
-        return error.requiredFileBytes;
+      if (error instanceof IssueDeviceUnavailable) {
+        if (error.retainedArtifact) recordDeferredCleanup(c, error.retainedArtifact);
+        if (deferIfNoDevice && !abortSignal.aborted && last.phase === "waitingDevice"
+          && last.deviceWait?.binding === deviceWaitBinding(connection.repo, last) && canWaitForDevice(connection.repo, last, delivery)) {
+          return error.requiredFileBytes;
+        }
       }
       if (last.phase === "waitingDevice" && canWaitForDevice(connection.repo, last, delivery)
         && (abortSignal.aborted || error instanceof IssueVerificationUncertain && error.reason === "interrupted")) return;

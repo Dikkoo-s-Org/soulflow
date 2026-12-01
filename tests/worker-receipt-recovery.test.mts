@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import test from "node:test";
 import { setImmediate } from "node:timers/promises";
 import { issueRevision, type DeliveryTracker, type IssueDetail, type IssuePull } from "../src/connections/issue-tracker.mts";
@@ -261,7 +261,7 @@ async function queueFixture(numbers: number[], baseRevision = base) {
       instructions: `开发 ${number}`, context: JSON.stringify({ editableFiles: [{ path: fileFor(number), text: fileText }], readOnlySources: {} }) };
   }
   function open(options: { query?: boolean; delivery?: Partial<IssueDeliveryOptions>; beforeExecute?: (issue: number) => Promise<void>;
-    beforeOffer?: (issue: number) => Promise<void>;
+    beforeOffer?: (issue: number) => Promise<void>; retainedArtifactOnDeferral?: string; rejectCleanupAudit?: boolean;
     checkout?: (request: QueuePrepare) => Promise<string> } = {}) {
     const workers = createCodeWorkerPool({ load: memory(attempts).load, save(key, row) {
       if (row.state === "accepted") accepted.push(row.id);
@@ -270,10 +270,18 @@ async function queueFixture(numbers: number[], baseRevision = base) {
     (device, repo, number, flowId) => repo === queueRepo && flowId === flow.id && grants.get(device)?.has(number) === true);
     const prepares: number[] = [];
     const starts: string[] = [];
+    const cleanupFailures: { subject: string | undefined; artifact: string | undefined }[] = [];
     const dispatch = createIssueDispatch(tracker, { load: memory(claims).load, save(key, row, event) {
       if ((event?.details as { action?: string } | undefined)?.action === "waiting-device") waiting.push(row.number);
       return memory(claims).save(key, row);
-    } }, async () => assert.fail("已认领工单走交付流程"), () => true, 1, new Map(), {
+    } }, async () => assert.fail("已认领工单走交付流程"), event => {
+      const details = event.details as { action?: string; artifact?: string } | undefined;
+      if (details?.action === "device-wait-cleanup-failed") {
+        cleanupFailures.push({ subject: event.subject, artifact: details.artifact });
+        return !options.rejectCleanupAudit;
+      }
+      return true;
+    }, 1, new Map(), {
       specs: new Map(), executionMode: "device", pollMs: 60_000, conversation: true, requireQuality: true,
       hasWorkerAttempt: workers.hasAttempt, hasAnyWorkerAttempt: workers.hasAnyAttempt,
       async prepare(request, connected, signal) {
@@ -289,12 +297,17 @@ async function queueFixture(numbers: number[], baseRevision = base) {
         }, async currentSignal => {
           await revalidateWorker(currentSignal);
           await options.beforeOffer?.(number);
-        }, undefined, workerOffered, deferIfNoDevice);
+        }, undefined, workerOffered, deferIfNoDevice).catch((error: unknown) => {
+          if (error instanceof IssueDeviceUnavailable && options.retainedArtifactOnDeferral) {
+            throw new IssueDeviceUnavailable(error.requiredFileBytes, options.retainedArtifactOnDeferral);
+          }
+          throw error;
+        });
         assert.equal(result.phase, "tested");
         return { workspace: "fixture", branch, base: "main", head: revision, executionRevision };
       }, ...options.delivery,
     }, false, options.query === false ? undefined : workers.hasAvailableDevice);
-    return { workers, dispatch, prepares, starts, async close() { workers.close(); await dispatch.close(); } };
+    return { workers, dispatch, prepares, starts, cleanupFailures, async close() { workers.close(); await dispatch.close(); } };
   }
   return { claim, claims, issues, attempts, accepted, waiting, writes, grants, work, open };
 }
@@ -447,7 +460,7 @@ test("AC-3 预检、最终选机和受理各自核对当前设备资格", async 
 });
 
 test("AC-1、AC-3 最终选机时空位消失或文件超限会让 B 先开工", async t => {
-  for (const scenario of ["slot-taken", "revalidation-slot-lost", "file-too-large"] as const) {
+  for (const scenario of ["slot-taken", "revalidation-slot-lost", "file-too-large", "cleanup-failed"] as const) {
     await t.test(scenario, async () => {
       const fixture = await queueFixture([1, 2]);
       const a = queueDevice("a", scenario === "file-too-large" ? { editFileBytes: 1 } : {});
@@ -463,7 +476,8 @@ test("AC-1、AC-3 最终选机时空位消失或文件超限会让 B 先开工",
           offerCheckStarted = true;
           await hold;
         },
-      } : { beforeExecute: async issue => { if (issue === 1) await hold; } });
+      } : { beforeExecute: async issue => { if (issue === 1) await hold; },
+        ...(scenario === "cleanup-failed" ? { retainedArtifactOnDeferral: "issue-1-retained" } : {}) });
       const { workers, dispatch, prepares } = session;
       const stop = new AbortController();
       try {
@@ -497,6 +511,8 @@ test("AC-1、AC-3 最终选机时空位消失或文件超限会让 B 先开工",
         assert.deepEqual(waiting?.approval, original.approval);
         assert.equal(waiting?.deviceWait?.offered, undefined);
         assert.equal([...fixture.attempts.values()].filter(attempt => attempt.issue === 1).length, 0);
+        assert.deepEqual(session.cleanupFailures, scenario === "cleanup-failed"
+          ? [{ subject: `${queueRepo}#1`, artifact: "issue-1-retained" }] : []);
         assert.equal(await acceptOffer(workers, b, offerB), 200);
         finishOffer(workers, b, offerB);
         await setImmediate();
@@ -531,6 +547,36 @@ test("AC-1、AC-3 最终选机时空位消失或文件超限会让 B 先开工",
   }
 });
 
+test("AC-3 关闭期间照常报告清理失败，审计写入失败时写入运行日志", async t => {
+  const fixture = await queueFixture([1]);
+  let started = false;
+  const warning = t.mock.method(console, "warn", () => {});
+  const session = fixture.open({ rejectCleanupAudit: true, delivery: {
+    async prepare(request, _connected, signal) {
+      assert.equal(request.deferIfNoDevice, true);
+      started = true;
+      await new Promise<void>(resolve => signal.addEventListener("abort", () => resolve(), { once: true }));
+      throw new IssueDeviceUnavailable(Buffer.byteLength(fileText), "issue-1-retained");
+    },
+  } });
+  const { workers, dispatch, cleanupFailures } = session;
+  const poll = workers.poll(queueDevice("a"), AbortSignal.timeout(workerTimeout));
+  try {
+    await dispatch.refresh();
+    await setImmediate();
+    assert.equal(started, true);
+    await dispatch.close();
+    assert.deepEqual(cleanupFailures, [{ subject: `${queueRepo}#1`, artifact: "issue-1-retained" }]);
+    assert.deepEqual(warning.mock.calls.map(call => call.arguments),
+      [["device-wait-cleanup-failed", `${queueRepo}#1`, "issue-1-retained"]]);
+    assert.equal(fixture.claims.get("1")?.phase, "waitingDevice");
+    assert.equal(fixture.attempts.size, 0);
+  } finally {
+    await session.close();
+    assert.deepEqual(await poll, { status: 200, offer: null });
+  }
+});
+
 test("AC-3 只清理未派发的准备目录，保留已发出派单的目录与回执", async () => {
   const root = await mkdtemp(join(tmpdir(), "souflow-queue-prepare-"));
   const fixture = await queueFixture([1]);
@@ -548,10 +594,12 @@ test("AC-3 只清理未派发的准备目录，保留已发出派单的目录与
     git("add", ".");
     git("commit", "-m", "approved base");
     const { repo, issueRevision: approvedIssueRevision, plan } = fixture.work(1);
-    const prepare = createIssueDeveloper(createDispatchMonitor("fixture"), {
+    const developerOptions = {
       root: artifactRoot, image: "node:22", timeoutMs: workerTimeout, workers: session.workers,
       startTask: () => assert.fail("设备工单不得启动本机模型"),
-    });
+    };
+    const monitor = createDispatchMonitor("fixture");
+    const prepare = createIssueDeveloper(monitor, developerOptions);
     const request: QueuePrepare = {
       number: 1, spec: { baseRevision: git("rev-parse", "HEAD"), files: [fileFor(1)], dependsOn: [], instructions: "开发 1" },
       branch: "feat/1-fixture", upstream: [], requireDevice: true, deferIfNoDevice: true,
@@ -566,6 +614,17 @@ test("AC-3 只清理未派发的准备目录，保留已发出派单的目录与
     assert.deepEqual(await readdir(artifactRoot), []);
     assert.equal(fixture.attempts.size, 0);
 
+    let retained = "";
+    const failCleanup = createIssueDeveloper(monitor, { ...developerOptions, removeDeferredWorkspace: async path => {
+      retained = basename(path);
+      throw new Error("模拟清理权限故障");
+    } });
+    await assert.rejects(failCleanup(request, () => {}, stop.signal), (error: unknown) =>
+      error instanceof IssueDeviceUnavailable && error.requiredFileBytes === Buffer.byteLength(fileText) && error.retainedArtifact === retained);
+    assert.match(retained, /^issue-1-/);
+    assert.deepEqual(await readdir(artifactRoot), [retained]);
+    assert.equal(fixture.attempts.size, 0);
+
     const device = queueDevice("a");
     const poll = session.workers.poll(device, stop.signal);
     const prepared = assert.rejects(prepare(request, () => {}, stop.signal), IssueVerificationUncertain);
@@ -574,7 +633,7 @@ test("AC-3 只清理未派发的准备目录，保留已发出派单的目录与
     stop.abort();
     await prepared;
     assert.equal(fixture.attempts.get(offer.id)?.state, "interrupted");
-    assert.equal((await readdir(artifactRoot)).length, 1);
+    assert.equal((await readdir(artifactRoot)).length, 2);
   } finally {
     stop.abort();
     await session.close();

@@ -64,9 +64,11 @@ export class IssueDeliveryFailed extends Error {
 
 export class IssueDeviceUnavailable extends Error {
   readonly requiredFileBytes: number;
-  constructor(requiredFileBytes: number) {
+  readonly retainedArtifact: string | undefined;
+  constructor(requiredFileBytes: number, retainedArtifact?: string) {
     super("当前没有可接收工单的设备空位。");
     this.requiredFileBytes = requiredFileBytes;
+    this.retainedArtifact = retainedArtifact;
   }
 }
 
