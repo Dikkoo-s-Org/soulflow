@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { mkdtemp, rm } from "node:fs/promises";
@@ -444,5 +445,50 @@ test("验收成员可读共享双维度复核，其他实施成员仍不能读�
     server.close();
     server.closeAllConnections();
     await closed;
+  }
+});
+
+test("AC-2 命令行仅在已配置对话交付且显式开启时启用候选发现", async t => {
+  const workspace = await mkdtemp(join(tmpdir(), "souflow-github-cli-"));
+  t.after(() => rm(workspace, { recursive: true, force: true }));
+  const cliUrl = new URL("../src/workbench/workbench-cli.mts", import.meta.url).href;
+  const script = `
+    const { runWorkbenchCli } = await import(process.argv[1]);
+    process.argv.push("--codex");
+    await runWorkbenchCli((_port, _roots, _auditPath, options) => {
+      process.stdout.write(JSON.stringify({
+        candidateDiscovery: options.candidateDiscovery,
+        issueDelivery: options.issueDelivery !== undefined,
+      }));
+      return { listen() {}, close() {} };
+    }, "127.0.0.1");
+  `;
+  const scenarios = [
+    { name: "开关缺省", delivery: "1", expectedDiscovery: false },
+    { name: "开关为 0", delivery: "1", discovery: "0", expectedDiscovery: false },
+    { name: "开关为 1", delivery: "1", discovery: "1", expectedDiscovery: true },
+    { name: "关闭对话交付时开关为 1", delivery: "0", discovery: "1", expectedDiscovery: false },
+  ];
+
+  for (const { name, delivery, discovery, expectedDiscovery } of scenarios) {
+    const result = spawnSync(process.execPath, ["--experimental-strip-types", "--input-type=module", "-e", script, "--", cliUrl], {
+      cwd: workspace,
+      encoding: "utf8",
+      timeout: 10_000,
+      env: {
+        SOULFLOW_PROJECT_GITHUB_REPO: "example/repo",
+        SOULFLOW_PROJECT_PLAN: "fixture-plan.md",
+        SOULFLOW_GITHUB_CHECK_IMAGE: "node:22",
+        SOULFLOW_GITHUB_CLAIMS: "1",
+        SOULFLOW_GITHUB_ACCOUNTS: JSON.stringify({ personal: "fixture" }),
+        SOULFLOW_GITHUB_CONVERSATION_DELIVERY: delivery,
+        ...(discovery === undefined ? {} : { SOULFLOW_GITHUB_CANDIDATE_DISCOVERY: discovery }),
+      },
+    });
+    assert.equal(result.status, 0, `${name}：${result.error?.message ?? result.stderr}`);
+    assert.deepEqual(JSON.parse(result.stdout), {
+      candidateDiscovery: expectedDiscovery,
+      issueDelivery: delivery === "1",
+    }, name);
   }
 });
