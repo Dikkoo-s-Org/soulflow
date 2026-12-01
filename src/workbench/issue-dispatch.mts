@@ -49,7 +49,7 @@ export function createIssueDispatch(tracker: IssueTracker, store: Checkpoint<Cla
   const jobs = new Set<Promise<void>>();
   const deliveries = new Set<number>();
   const deviceFileNeeds = new Map<number, { binding: string; bytes: number }>();
-  const deferredDevices = new Set<number>();
+  let deviceQueueCursor: number | undefined;
   const reviewJobs = new Map<number, Promise<void>>();
   const reviewUnavailable = new Map<number, string>();
   let pending: { id: string; actor: string; task: Promise<void> } | undefined;
@@ -257,10 +257,13 @@ export function createIssueDispatch(tracker: IssueTracker, store: Checkpoint<Cla
     if (!delivery || abort.signal.aborted) return;
     dispatchReviewFix(retryRepairs);
     if (jobs.size >= maxActive) return;
-    // 最终选机时失去空位的工单让出下一轮顺序，之后仍按原队列重查。
-    const queue = deferredDevices.size ? [...claims.values()].sort((a, b) =>
-      Number(deferredDevices.has(a.number)) - Number(deferredDevices.has(b.number))) : claims.values();
-    deferredDevices.clear();
+    // 最终选机落空后，后续轮询沿队列继续，避免多张工单轮流落空时挡住后面的工单。
+    let queue: Iterable<Claim> = claims.values();
+    if (deviceQueueCursor !== undefined) {
+      const ordered = [...queue];
+      const next = ordered.findIndex(item => item.number === deviceQueueCursor) + 1;
+      queue = [...ordered.slice(next), ...ordered.slice(0, next)];
+    }
     for (const item of queue) {
       if (jobs.size >= maxActive) break;
       if (deliveries.has(item.number)) continue;
@@ -328,6 +331,7 @@ export function createIssueDispatch(tracker: IssueTracker, store: Checkpoint<Cla
         : c.retriedWorkerAttempt ? "worker-redispatched" : upstream.length ? "woken" : "dispatched");
       if (refresh) startedSourceRefresh = true;
       deliveries.add(c.number);
+      if (deviceQueueCursor !== undefined) deviceQueueCursor = c.number;
       const job = develop(selected, amendedSpec(c) ?? c.delivery, upstream.map(pull => pull?.mergeCommit ?? ""), recoverCheckedHead, deferIfNoDevice)
         .then(bytes => {
           if (bytes === undefined || !deviceWait) {
@@ -335,7 +339,7 @@ export function createIssueDispatch(tracker: IssueTracker, store: Checkpoint<Cla
             return;
           }
           deviceFileNeeds.set(c.number, { binding: deviceWait.binding, bytes });
-          deferredDevices.add(c.number);
+          deviceQueueCursor ??= c.number;
         });
       jobs.add(job);
       void job.finally(() => {

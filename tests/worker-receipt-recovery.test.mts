@@ -219,12 +219,12 @@ async function queueFixture(numbers: number[], baseRevision = base) {
   const plan = currentDevelopmentPlan(flow);
   assert.ok(plan);
   const planVersion = plan.version;
-  const drafts: QualityTicket[] = [1, 2].map(number => ({ id: `T${number}`, title: `工单 ${number}`, instructions: `开发 ${number}`,
+  const drafts: QualityTicket[] = [1, 2, 3].map(number => ({ id: `T${number}`, title: `工单 ${number}`, instructions: `开发 ${number}`,
     paths: [fileFor(number)], criteria: ["AC-1"], dependsOn: [], validation }));
   const quality = await reviewQuality(qualityPacket(flow, baseRevision, id(1), drafts),
     { id: id(1), base: baseRevision, items: drafts }, passingQualityReview, new AbortController().signal);
   const binding = { policy: quality.policy, flowDigest: quality.flowDigest, batchDigest: quality.batchDigest };
-  const issues = new Map<number, IssueDetail>([1, 2].map(number => [number, {
+  const issues = new Map<number, IssueDetail>([1, 2, 3].map(number => [number, {
     number, title: `工单 ${number}`, body: `开发 ${number}`, url: `https://github.com/${queueRepo}/issues/${number}`,
     state: "OPEN", assignees: [queueOwner], pulls: [],
   }]));
@@ -544,6 +544,55 @@ test("AC-1、AC-3 最终选机时空位消失或文件超限会让 B 先开工",
         await session.close();
       }
     });
+  }
+});
+
+test("AC-1 两张工单依次让出同一执行位，持续就绪的 C 先派发", async () => {
+  const fixture = await queueFixture([1, 2, 3]);
+  fixture.grants.set("c", new Set([3]));
+  const stop = new AbortController();
+  const firstPolls = new Map([[1, new AbortController()], [2, new AbortController()]]);
+  const session = fixture.open({ async beforeExecute(issue) {
+    firstPolls.get(issue)?.abort();
+    firstPolls.delete(issue);
+  } });
+  const { workers, dispatch, prepares } = session;
+  const a = queueDevice("a"), b = queueDevice("b"), c = queueDevice("c");
+  const poll = (device: QueueDevice, signal = stop.signal) =>
+    workers.poll(device, AbortSignal.any([signal, stop.signal, AbortSignal.timeout(workerTimeout)]));
+  const initialA = poll(a, firstPolls.get(1)?.signal);
+  const initialB = poll(b, firstPolls.get(2)?.signal);
+  const pollC = poll(c);
+  try {
+    await dispatch.refresh();
+    await setImmediate();
+    assert.deepEqual(prepares, [1]);
+    assert.deepEqual(await initialA, { status: 200, offer: null });
+    const pollA = poll(a);
+    await dispatch.refresh();
+    await setImmediate();
+    assert.deepEqual(prepares, [1, 2]);
+    assert.deepEqual(await initialB, { status: 200, offer: null });
+    const pollB = poll(b);
+    await dispatch.refresh();
+    await setImmediate();
+    assert.deepEqual(prepares, [1, 2, 3]);
+    assert.deepEqual([...fixture.attempts.values()].map(attempt => attempt.issue), [3]);
+    assert.equal(fixture.claims.get("1")?.phase, "waitingDevice");
+    assert.equal(fixture.claims.get("2")?.phase, "waitingDevice");
+    for (const [number, device, pending] of [[3, c, pollC], [1, a, pollA], [2, b, pollB]] as const) {
+      const offer = await nextOffer(pending);
+      assert.deepEqual(offer.work, fixture.work(number));
+      assert.equal(await acceptOffer(workers, device, offer), 200);
+      finishOffer(workers, device, offer);
+      await setImmediate();
+      await dispatch.refresh();
+    }
+    assert.deepEqual(prepares, [1, 2, 3, 1, 2]);
+    assert.deepEqual(fixture.writes, [3, 1, 2]);
+  } finally {
+    stop.abort();
+    await session.close();
   }
 });
 
