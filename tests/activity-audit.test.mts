@@ -155,6 +155,107 @@ test("AC-5 切换成员或登录失效时立即清空审计区，迟到的成功
   }
 });
 
+async function isolatedAuditFile(t: TestContext, now: () => number) {
+  const dir = await mkdtemp(join(tmpdir(), "souflow-history-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const file = join(dir, "audit.sqlite");
+  return function withStore<T>(run: (store: ReturnType<typeof openActivityStore>) => T): T {
+    const store = openActivityStore(file, now);
+    try {
+      return run(store);
+    } finally {
+      store.close();
+    }
+  };
+}
+
+test("#190 完整历史和近期报告读取同一份重开的隔离库", async t => {
+  const reportAt = Date.UTC(2025, 0, 10, 12);
+  let clock = reportAt;
+  const withStore = await isolatedAuditFile(t, () => clock);
+  const target = "fixture-target";
+  const other = "fixture-other";
+  const expected = Array.from({ length: 62 }, (_, index) => {
+    const number = index + 1;
+    return {
+      id: number, version: 1,
+      at: number <= 2 ? reportAt - 2 * 86_400_000 : reportAt - 1000,
+      kind: number % 2 === 1 ? "phase.started" : "phase.completed",
+      flowId: target,
+      attemptId: number % 2 === 1 ? `attempt-${number}` : null,
+      subject: number % 2 === 0 ? `subject-${number}` : null,
+      details: number === 1 ? null : { number, labels: ["合成记录"] },
+    } as const;
+  });
+
+  withStore(store => {
+    for (const event of expected) {
+      clock = event.at;
+      assert.equal(store.record({
+        kind: event.kind, flowId: target,
+        ...(event.attemptId === null ? {} : { attemptId: event.attemptId }),
+        ...(event.subject === null ? {} : { subject: event.subject }),
+        ...(event.details === null ? {} : { details: event.details }),
+      }), true);
+    }
+    clock = reportAt;
+    for (let number = 1; number <= 61; number++) {
+      assert.equal(store.record({ kind: "phase.completed", flowId: other, details: { number } }), true);
+    }
+  });
+
+  const { history, missing, recent } = withStore(store => ({
+    history: store.readFlowHistory(target), missing: store.readFlowHistory("fixture-unused"),
+    recent: store.report(1).recent,
+  }));
+  await t.test("AC-1 重开后按写入顺序读回目标流程的全部八个字段", () => {
+    assert.deepEqual(history, expected);
+    assert.deepEqual(missing, []);
+  });
+  await t.test("AC-2 重开后近期报告只含第二个流程的第 61 至 2 条事件", () => {
+    assert.deepEqual(recent.map(({ flowId, details }) => ({ flowId, details })),
+      Array.from({ length: 60 }, (_, index) => ({ flowId: other, details: { number: 61 - index } })));
+  });
+});
+
+test("AC-3 详情查询按种类和对象匹配并倒序返回", async t => {
+  const withStore = await isolatedAuditFile(t, () => 1000);
+  withStore(store => {
+    for (const [index, subject] of ["Sample", "sample", "Sample"].entries()) {
+      assert.equal(store.record({ kind: "phase.started", subject, details: { number: index + 1 } }), true);
+    }
+    assert.equal(store.record({ kind: "phase.completed", subject: "Sample", details: { number: 4 } }), true);
+    assert.deepEqual([...store.readBusinessDetails("phase.started", "Sample")], [{ number: 3 }, { number: 1 }]);
+    assert.deepEqual([...store.readBusinessDetails("phase.started", "Sample", true)], [{ number: 3 }, { number: 2 }, { number: 1 }]);
+  });
+});
+
+test("AC-4 随附事件序列化失败后重开仍只见首版检查点和首次事件", async t => {
+  const withStore = await isolatedAuditFile(t, () => 1000);
+  const flowId = "fixture-checkpoint-flow";
+  const area = "fixture-checkpoints";
+  withStore(store => {
+    const checkpoint = store.checkpoint<{ revision: number }>(area);
+    const first = checkpoint.save("sample", { revision: 1 }, {
+      kind: "phase.started", flowId, details: { revision: 1 },
+    });
+    let attempted = false;
+    const second = checkpoint.save("sample", { revision: 2 }, {
+      kind: "phase.completed", flowId,
+      details: { toJSON() { attempted = true; throw new Error("合成详情序列化失败"); } },
+    });
+    assert.equal(attempted, true);
+    assert.deepEqual([first, second], [true, false]);
+  });
+  withStore(store => {
+    assert.deepEqual(store.checkpoint<{ revision: number }>(area).load(), [{ revision: 1 }]);
+    assert.deepEqual(store.readFlowHistory(flowId), [{
+      id: 1, version: 1, at: 1000, kind: "phase.started", flowId,
+      attemptId: null, subject: null, details: { revision: 1 },
+    }]);
+  });
+});
+
 test("counts retries once and measures repeats and returns within a tab", () => {
   const audit = openActivityStore(":memory:", () => 100_000);
   const session = randomUUID();

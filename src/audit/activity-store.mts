@@ -2,7 +2,7 @@ import { closeSync, constants, fchmodSync, fstatSync, mkdirSync, openSync } from
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { auditThresholds } from "../config/workbench.mts";
-import type { BusinessEvent, Checkpoint, ReadBusinessDetails } from "./contracts.mts";
+import type { BusinessEvent, Checkpoint, FlowHistoryRow, ReadBusinessDetails, ReadFlowHistory } from "./contracts.mts";
 import { credentialField, scrubAuditText } from "./redaction.mts";
 
 export type { BusinessEvent, Checkpoint, RecordBusiness } from "./contracts.mts";
@@ -53,6 +53,19 @@ export function readActivity(input: unknown): Activity | undefined {
   if (event.kind === "ui.navigate" && oneOf(event.destination, views) && view !== event.destination) {
     return { id, session, view, elapsed, kind: event.kind, destination: event.destination };
   }
+}
+
+function decodeBusinessRow(row: Record<string, unknown>): FlowHistoryRow {
+  return {
+    id: row.id as number,
+    version: row.version as number,
+    at: row.at as number,
+    kind: row.kind as BusinessEvent["kind"],
+    flowId: row.flowId as string | null,
+    attemptId: row.attemptId as string | null,
+    subject: row.subject as string | null,
+    details: typeof row.details === "string" ? JSON.parse(row.details) as unknown : null,
+  };
 }
 
 function countDispatchJobs(details: unknown) {
@@ -142,6 +155,10 @@ export function openActivityStore(path = ":memory:", now = Date.now, thresholds 
     SELECT seq AS id, schema_version AS version, recorded_at AS at, kind, flow_id AS flowId, attempt_id AS attemptId, subject, details
     FROM activity_events WHERE recorded_at >= ? AND browser_session IS NULL ORDER BY seq DESC LIMIT 60
   `);
+  const flowHistory = db.prepare(`
+    SELECT seq AS id, schema_version AS version, recorded_at AS at, kind, flow_id AS flowId, attempt_id AS attemptId, subject, details
+    FROM activity_events WHERE flow_id = ? AND browser_session IS NULL ORDER BY seq ASC
+  `);
   const recentInteractions = db.prepare(`
     SELECT seq AS id, recorded_at AS at, kind, view, destination, control, subject
     FROM activity_events WHERE recorded_at >= ? AND browser_session IS NOT NULL ORDER BY seq DESC LIMIT 60
@@ -167,6 +184,7 @@ export function openActivityStore(path = ":memory:", now = Date.now, thresholds 
     insertBusiness.run(now(), event.kind, event.flowId ?? null, event.attemptId ?? null, event.subject ?? null, details);
   }
 
+  const readFlowHistory: ReadFlowHistory = flowId => flowHistory.all(flowId).map(decodeBusinessRow);
   const readBusinessDetails: ReadBusinessDetails = function* (kind, subject, ignoreSubjectCase) {
     const query = ignoreSubjectCase ? foldedDetails : exactDetails;
     for (const row of query.iterate(kind, subject)) yield JSON.parse(String(row.details ?? "null")) as unknown;
@@ -213,6 +231,7 @@ export function openActivityStore(path = ":memory:", now = Date.now, thresholds 
       };
     },
     readBusinessDetails,
+    readFlowHistory,
     record(event: BusinessEvent) {
       if (closed) return false;
       try {
@@ -243,15 +262,9 @@ export function openActivityStore(path = ":memory:", now = Date.now, thresholds 
         clicks: clicks.all(since, thresholds.repeatClickMs), transitions: transitions.all(since, thresholds.quickReturnMs),
         interactions: recentInteractions.all(since),
         recent: recent.all(since).map(row => {
-          const kind = row.kind as BusinessEvent["kind"];
-          const details = typeof row.details === "string" ? JSON.parse(row.details) as unknown : null;
-          const jobCounts = kind === "dispatch.finished" ? countDispatchJobs(details) : undefined;
-          return {
-            id: row.id as number, version: row.version as number, at: row.at as number, kind,
-            flowId: row.flowId as string | null, attemptId: row.attemptId as string | null, subject: row.subject as string | null,
-            details,
-            ...(jobCounts ? { jobCounts } : {}),
-          };
+          const event = decodeBusinessRow(row);
+          const jobCounts = event.kind === "dispatch.finished" ? countDispatchJobs(event.details) : undefined;
+          return { ...event, ...(jobCounts ? { jobCounts } : {}) };
         }),
       };
     },
