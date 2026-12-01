@@ -11,6 +11,7 @@ import { checkoutReviewedIssueBase, createIssueDeveloper, IssueDeliveryFailed, I
 import { createCodeWorkerPool, type CodeWorkerPool, type WorkerAttempt } from "../src/execution/code-worker-pool.mts";
 import { createDispatchMonitor } from "../src/execution/dispatch-monitor.mts";
 import { IssueVerificationUncertain } from "../src/execution/issue-verification.mts";
+import { codeReviewOptions, createLocalDispatch, type Run } from "../src/execution/local-dispatch.mts";
 import { contentDigest, type CodeOffer, type CodeWork } from "../src/execution/code-worker-protocol.mts";
 import { currentDevelopmentPlan } from "../src/planning/conversation-flow.mts";
 import { qualityPacket, reviewQuality, type QualityTicket } from "../src/planning/dispatch-quality.mts";
@@ -309,7 +310,7 @@ async function queueFixture(numbers: number[], baseRevision = base) {
     }, false, options.query === false ? undefined : workers.hasAvailableDevice);
     return { workers, dispatch, prepares, starts, cleanupFailures, async close() { workers.close(); await dispatch.close(); } };
   }
-  return { claim, claims, issues, attempts, accepted, waiting, writes, grants, work, open };
+  return { flow, claim, claims, issues, attempts, accepted, waiting, writes, grants, work, open };
 }
 
 async function occupyWorker(workers: CodeWorkerPool, device: QueueDevice, work: CodeWork) {
@@ -701,20 +702,27 @@ test("AC-4 就绪设备仍须等待上游 PR 合并且源码来自默认分支�
   };
   try {
     git("init", "-b", "main");
+    const parentPath = fileFor(1);
+    const changedText = fileText.replace("false", "true");
+    await mkdir(join(workspace, "src"));
+    await writeFile(join(workspace, parentPath), fileText);
+    git("add", parentPath);
     const original = commit("approved base");
     git("switch", "--detach", original);
+    await writeFile(join(workspace, parentPath), changedText);
+    git("add", parentPath);
     const outside = commit("outside default branch");
     git("switch", "main");
     const merged = commit("inside default branch");
-    for (const scenario of ["open-pull", "local-check-only", "outside-history", "merged"] as const) {
-      await t.test(scenario, async () => {
+    for (const scenario of ["open-pull", "local-patch-approved", "outside-history", "merged"] as const) {
+      await t.test(scenario === "local-patch-approved" ? "AC-4 上游本地补丁通过审批，下游仍无派单" : scenario, async () => {
         git("switch", "--detach", merged);
         const fixture = await queueFixture([2], original);
         const parent = fixture.claim(1), child = fixture.claims.get("2");
         assert.ok(child?.delivery);
         fixture.claims.set("2", { ...child, delivery: { ...child.delivery, dependsOn: [1] } });
         const mergeCommit = scenario === "outside-history" ? outside : merged;
-        if (scenario === "local-check-only") {
+        if (scenario === "local-patch-approved") {
           fixture.claims.set("1", { ...parent, phase: "done", checked: { head: outside, passingTests: ["AC-4 fixture"] } });
         } else {
           const pull: IssuePull = { number: 11, url: `https://github.com/${queueRepo}/pull/11`, head: outside, baseName: "main",
@@ -734,6 +742,41 @@ test("AC-4 就绪设备仍须等待上游 PR 合并且源码来自默认分支�
         try {
           await session.dispatch.refresh();
           await setImmediate();
+          if (scenario === "local-patch-approved") {
+            assert.deepEqual(session.prepares, []);
+            assert.equal(fixture.claims.get("2")?.phase, "waiting");
+            assert.equal(fixture.attempts.size, 0);
+            assert.equal(session.workers.hasAvailableDevice(queueRepo, 2, fixture.flow.id), true);
+            const plan = currentDevelopmentPlan(fixture.flow);
+            assert.ok(plan);
+            const patch = git("diff", original, outside, "--", parentPath) + "\n";
+            const patchPath = join(workspace, "local-review.patch");
+            await writeFile(patchPath, patch);
+            const patchSha256 = contentDigest(patch);
+            const job = { title: "本机补丁", instructions: "更新测试文件", sources: [], criteria: ["AC-4"] };
+            const run: Run = { id: id(10), flowId: fixture.flow.id, plan, status: "paused", kind: "code", revision: original, jobs: [
+              { ...job, id: "T1", status: "ready", dependsOn: [], patchPath,
+                artifact: { id: id(11), patchSha256, upstream: [], changes: [{ path: parentPath,
+                  before: contentDigest(fileText), after: contentDigest(changedText), mode: 0o100644 }] } },
+              { ...job, id: "T2", status: "queued", dependsOn: ["T1"] },
+            ] };
+            const checkpoint = memory(new Map([[run.id, run]]));
+            const audit: unknown[] = [];
+            const local = createLocalDispatch(workspace, 1, { store: { ...checkpoint, save(key, value, event) {
+              if (event?.kind === "dispatch.reviewed") audit.push(event.details);
+              return checkpoint.save(key, value);
+            } } });
+            try {
+              assert.equal(await local.review(id(11), { review: codeReviewOptions[0] }, [fixture.flow], queueOwner), 200);
+              assert.equal(checkpoint.load()[0]?.jobs[0]?.artifact?.review, "accepted");
+              assert.deepEqual(audit, [{ jobId: "T1", artifactId: id(11), patchSha256, plan, revision: original,
+                decision: "accepted", actor: queueOwner }]);
+              assert.deepEqual(fixture.issues.get(1)?.pulls, []);
+              await session.dispatch.refresh();
+              await setImmediate();
+              assert.equal(session.workers.hasAvailableDevice(queueRepo, 2, fixture.flow.id), true);
+            } finally { await local.close(); }
+          }
           if (scenario === "merged") {
             const offer = await nextOffer(poll);
             assert.deepEqual(offer.work, fixture.work(2, merged, [merged]));
