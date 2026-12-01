@@ -40,6 +40,7 @@ export type PrepareIssue = (input: {
   repairing?: (issue: PatchIssue) => void;
   workerProof?: Pick<CodeWork, "repo" | "issueRevision" | "plan">;
   requireDevice?: true;
+  deferIfNoDevice?: true;
   recoverCheckedHead?: string;
   failedReviewDraft?: FailedReviewDraft & { testFiles: readonly string[]; evidence?: FailedReviewDraftEvidence | CandidateSnapshot };
   revalidateWorker?: (signal: AbortSignal) => Promise<void>;
@@ -58,6 +59,14 @@ export class IssueDeliveryFailed extends Error {
   constructor(failure: DeliveryFailure) {
     super("工单交付阶段失败。");
     this.failure = failure;
+  }
+}
+
+export class IssueDeviceUnavailable extends Error {
+  readonly requiredFileBytes: number;
+  constructor(requiredFileBytes: number) {
+    super("当前没有可接收工单的设备空位。");
+    this.requiredFileBytes = requiredFileBytes;
   }
 }
 

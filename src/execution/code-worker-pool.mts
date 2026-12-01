@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { Checkpoint, RecordBusiness } from "../audit/contracts.mts";
 import { legacyCodeEditFileBytes, readCodeWorkerConfig } from "../config/runtime.mts";
+import { IssueDeviceUnavailable } from "../delivery/execution-contracts.mts";
 import { contentDigest, type CandidateFile, type CodeOffer, type CodeReceipt, type CodeWork, type WorkerFailureStage, validCodeWork,
   workerProtocolVersion } from "./code-worker-protocol.mts";
 import type { IsolationEvidence } from "./isolation-evidence.mts";
@@ -24,8 +25,8 @@ type Running = { offer: CodeOffer; settled: (receipt: CodeReceipt) => void; star
   revalidate: () => Promise<void>;
   verifyCandidate?: (receipt: Extract<CodeReceipt, { phase: "failed" }>) => boolean };
 const unfinished = (state: State) => state === "offered" || state === "accepted" || state === "started";
-const supportsFiles = (device: Device, work: CodeWork) =>
-  work.files.every(file => (file.bytes ?? 0) <= (device.editFileBytes ?? legacyCodeEditFileBytes));
+const largestFileBytes = (work: CodeWork) => Math.max(0, ...work.files.map(file => file.bytes ?? 0));
+const supportsFileBytes = (device: Device, bytes: number) => bytes <= (device.editFileBytes ?? legacyCodeEditFileBytes);
 
 export function createCodeWorkerPool(store: Checkpoint<WorkerAttempt>, allowed: ReadonlySet<string>,
   config = readCodeWorkerConfig(), now = Date.now, record?: RecordBusiness,
@@ -67,10 +68,11 @@ export function createCodeWorkerPool(store: Checkpoint<WorkerAttempt>, allowed: 
     return { load: assigned.reduce((sum, row) => sum + row.weight, 0), count: assigned.length };
   }
 
-  function availableTargets(work: WorkTarget) {
+  function availableTargets(work: WorkTarget, requiredFileBytes: number) {
     const repo = work.repo.toLowerCase();
     return [...waiters.values()]
-      .filter(({ device }) => allowed.has(device.id) && device.ready && device.repo === repo && permitsWork(device.id, work))
+      .filter(({ device }) => allowed.has(device.id) && device.ready && device.repo === repo
+        && supportsFileBytes(device, requiredFileBytes) && permitsWork(device.id, work))
       .map(entry => ({ ...entry, ...capacity(entry.device) }))
       .filter(entry => entry.count < entry.device.slots);
   }
@@ -99,8 +101,8 @@ export function createCodeWorkerPool(store: Checkpoint<WorkerAttempt>, allowed: 
   return {
     config,
     permits: (id: string) => allowed.has(id),
-    hasAvailableDevice: (repo: string, issue: number, flowId: string) =>
-      !closed && availableTargets({ repo, issue, plan: { flowId } }).length > 0,
+    hasAvailableDevice: (repo: string, issue: number, flowId: string, requiredFileBytes = 0) =>
+      !closed && availableTargets({ repo, issue, plan: { flowId } }, requiredFileBytes).length > 0,
     hasAnyAttempt: (repo: string, issue: number) => [...attempts.values()].some(row =>
       row.repo.toLowerCase() === repo.toLowerCase() && row.issue === issue),
     hasAttempt: (repo: string, issue: number) => [...attempts.values()].some(row => row.state !== "cancelled"
@@ -137,7 +139,8 @@ export function createCodeWorkerPool(store: Checkpoint<WorkerAttempt>, allowed: 
       const offered = [...attempts.values()].find(row => row.device === device.id && row.instance === device.instance
         && row.repo === device.repo && row.state === "offered");
       const replay = offered && running.get(offered.id);
-      if (offered && replay && device.ready && supportsFiles(device, replay.offer.work) && permitsWork(device.id, replay.offer.work)) {
+      if (offered && replay && device.ready && supportsFileBytes(device, largestFileBytes(replay.offer.work))
+        && permitsWork(device.id, replay.offer.work)) {
         // 重发会返回完整工单，先回读 GitHub 归属。复核失败时沿用普通长轮询。
         revalidatingDevices.add(device.id);
         try {
@@ -221,24 +224,28 @@ export function createCodeWorkerPool(store: Checkpoint<WorkerAttempt>, allowed: 
     async execute(work: CodeWork, signal: AbortSignal, timeoutMs: number, started: (thread: string) => void,
       revalidate: (signal: AbortSignal) => Promise<void>,
       verifyCandidate?: (receipt: Extract<CodeReceipt, { phase: "failed" }>) => boolean,
-      offered?: (attemptId: string) => void) {
+      offered?: (attemptId: string) => void, deferIfNoDevice = false) {
       if (!validCodeWork(work, config)) throw Error("已批准的远端工单上下文无效。");
       const availabilityDeadline = AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]);
       const weight = work.files.length;
-      const pickTarget = () => availableTargets(work)
-        .filter(entry => supportsFiles(entry.device, work))
+      const requiredFileBytes = largestFileBytes(work);
+      const pickTarget = () => availableTargets(work, requiredFileBytes)
         .sort((a, b) => (a.load + weight) / a.device.slots - (b.load + weight) / b.device.slots
           || a.count - b.count || a.device.id.localeCompare(b.device.id))[0];
       // 等待设备可能跨过 Issue 改派或正文修改。只在准备发出时回读，再用最新连接分配。
       while (!availabilityDeadline.aborted && !closed) {
         if (!pickTarget()) {
+          if (deferIfNoDevice) throw new IssueDeviceUnavailable(requiredFileBytes);
           await wait(availabilityDeadline);
           continue;
         }
         await revalidate(availabilityDeadline);
         if (availabilityDeadline.aborted || closed) break;
         const target = pickTarget();
-        if (!target) continue;
+        if (!target) {
+          if (deferIfNoDevice) throw new IssueDeviceUnavailable(requiredFileBytes);
+          continue;
+        }
         const { device } = target;
         // 等待设备只消耗可用性预算；设备收到工单后重新计时，留出执行时间和回执宽限。
         const executionDeadline = AbortSignal.any([signal, AbortSignal.timeout(timeoutMs + config.receiptGraceMs)]);

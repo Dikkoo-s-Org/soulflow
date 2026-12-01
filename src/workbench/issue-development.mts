@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { issuePublisher, issueRevision, type IssueDetail, type IssueTracker } from "../connections/issue-tracker.mts";
 import { canWaitForDevice, deviceWaitBinding } from "../delivery/device-wait.mts";
-import { IssueDeliveryFailed, IssueDeliverySourcesChanged } from "../delivery/execution-contracts.mts";
+import { IssueDeliveryFailed, IssueDeliverySourcesChanged, IssueDeviceUnavailable } from "../delivery/execution-contracts.mts";
 import type { Claim } from "../delivery/issue-state.mts";
 import type { DeliverySpec } from "../delivery/plan.mts";
 import type { SourceHandoff, SourceProducer } from "../execution/dependency-source-handoff.mts";
@@ -23,7 +23,7 @@ type IssueDevelopmentOptions = {
 };
 
 export function createIssueDevelopment({ delivery, claims, abortSignal, connectionFor, save, permits, stillAssignee, queueRetry }: IssueDevelopmentOptions) {
-  return async function develop(c: Claim, spec: DeliverySpec, upstream: string[], recoverCheckedHead?: string) {
+  return async function develop(c: Claim, spec: DeliverySpec, upstream: string[], recoverCheckedHead?: string, deferIfNoDevice = false) {
     const connection = connectionFor(c.claimedBy);
     const remote = issuePublisher(connection);
     const current = () => claims.get(c.number) ?? c;
@@ -69,6 +69,7 @@ export function createIssueDevelopment({ delivery, claims, abortSignal, connecti
       const branch = c.prepared?.branch ?? `feat/${c.number}-${randomUUID().replaceAll("-", "").slice(0, 12)}`;
       const prepared = c.prepared ?? await delivery.prepare({ number: c.number, spec, branch, publisher: remote, upstream,
         ...(c.deviceWait || c.pendingWorkerAttempt ? { requireDevice: true as const } : {}),
+        ...(deferIfNoDevice ? { deferIfNoDevice: true as const } : {}),
         ...(recoverCheckedHead ? { recoverCheckedHead } : {}),
         ...(c.failure && (c.retryCount || c.pendingWorkerAttempt) ? { previousFailure: c.failure } : {}),
         ...(spec.sourceFrom?.length && delivery.reviewSourceHandoff ? { sourceHandoff: {
@@ -183,6 +184,10 @@ export function createIssueDevelopment({ delivery, claims, abortSignal, connecti
       save({ ...current(), pull, phase: "submitted" }, "published");
     } catch (error) {
       const last = current();
+      if (error instanceof IssueDeviceUnavailable && deferIfNoDevice && !abortSignal.aborted && last.phase === "waitingDevice"
+        && last.deviceWait?.binding === deviceWaitBinding(connection.repo, last) && canWaitForDevice(connection.repo, last, delivery)) {
+        return error.requiredFileBytes;
+      }
       if (last.phase === "waitingDevice" && canWaitForDevice(connection.repo, last, delivery)
         && (abortSignal.aborted || error instanceof IssueVerificationUncertain && error.reason === "interrupted")) return;
       const stale = error instanceof IssueDeliverySourcesChanged;
