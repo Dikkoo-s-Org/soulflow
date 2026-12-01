@@ -4,7 +4,9 @@ Issue 记录目标，PR 记录当前差异和验收，GitHub 回执记录合并�
 
 ## 主干保护
 
-仓库管理员先核对已有规则和 `Quality` workflow 的 `check`，再启用 [main 规则配置](../.github/rulesets/main.json)。它要求 PR、GitHub Actions 的检查、独立批准及解决讨论，并禁止强推、删除和绕过。批准对应最新可评审的提交。管理规则和自动删除分支需要仓库管理员权限。
+单维护者阶段由维护者按[贡献约定](../CONTRIBUTING.md)核对当前提交的 CI 和复核结论，并作出合并决定。需要接受遗留问题时，在 PR 记录所审阅的提交和理由。souflow 的代码质量与需求兑现复核保留各自的结论。
+
+仓库当前按上述方式合并。若决定启用 GitHub 强制检查，管理员先核对已有规则和 `Quality` workflow 的 `check`，再应用 [main 规则模板](../.github/rulesets/main.json)。模板要求 PR、当前提交的 GitHub Actions 检查和讨论解决，禁止强推、删除和绕过。单维护者阶段所需批准数为零。恢复多人维护后，再启用当前提交的独立批准规则。管理规则和自动删除分支需要仓库管理员权限。
 
 ```sh
 gh api repos/DikkooXie/souflow/rules/branches/main
@@ -18,7 +20,7 @@ gh api repos/DikkooXie/souflow --jq .delete_branch_on_merge
 
 ## 低风险合并试点
 
-先用 `python3 -B scripts/delivery.py pilot 26` 查看资格。治理配置生效后，经授权者可给调用加 `--apply`。入口只接受同仓库指向 `main` 的非草稿 PR，差异只含验收文档或追加回归测试。GitHub 必须确认最新差异已获独立批准并可合并，命令以该提交 SHA 执行 squash merge。涉及权限、调度、CI 或生产状态的代码改动仍走普通评审。
+先用 `python3 -B scripts/delivery.py pilot 26` 查看资格。主干规则生效后，经授权者可给调用加 `--apply`。入口只接受同仓库指向 `main` 的非草稿 PR，差异只含验收文档或追加回归测试。GitHub 必须确认当前提交符合已启用的合并条件，仍有要求修改的评审时停止。命令以该提交 SHA 执行 squash merge。涉及权限、调度、CI 或生产状态的代码改动仍走普通评审。
 
 试点先把批准与点击合并分开。团队如需免逐单批准，要再确定适用范围和可由平台执行的策略。已经开放的 #26 不会被预览命令合并。
 
