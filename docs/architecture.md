@@ -57,9 +57,9 @@
 
 审批展示 App Server 对该请求提供的一次性选项。`accept` 是同意本次命令，`decline` 是拒绝当前命令，`cancel` 是取消本轮。工作台应把取消本轮作为明确的操作。旧响应省略选项时，适配器保留同意和拒绝两项。
 
-连接中断时，待答审批失效，已投递且缺少回执的答复进入待核对。Codex 的 `serverRequest/resolved` 表示原请求已关闭。命令结果和整个轮次的结果分别以各自的执行事件为依据。
-
 账号状态和设备登录探测共用只读握手。其请求参数类型取自 Codex CLI `0.171.0-alpha.13.2` 的官方生成结果。升级时执行 `codex app-server generate-ts --experimental --out <临时目录>`，将 `ClientInfo.ts` 和 `v2/` 中的 `GetAccountParams.ts`、`GetAccountRateLimitsParams.ts` 原样更新到[生成类型目录](../src/execution/codex-app-server-types)，再运行账号和设备探测用例。
+
+连接中断时，待答审批失效，已投递且缺少回执的答复进入待核对。Codex 的 `serverRequest/resolved` 表示原请求已关闭。命令结果和整个轮次的结果分别以各自的执行事件为依据。
 
 在仓库根目录运行 `npm run check`。两个模拟子进程使用相同的协议请求编号，分别收到倒序投递的拒绝和同意。测试覆盖重复答复、越界请求、消息乱序、断线和旧编号失效。
 
@@ -138,6 +138,10 @@ GitHub 允许同一张 Issue 有多位负责人。在同一持久化工作台内
 工作台先按依赖顺序创建和回读 Issue，再把本批 Issue 编号交给已有认领与调度。依赖引用保留在 Issue 正文中。可独立执行的工单按执行位派发，有依赖的工单等待上游 PR 合并。审计关联原对话、批准的计划版本、工单编号和远端 Issue。
 
 GitHub 建单没有客户端幂等键。工作台在请求前保存写入意图，并在 Issue 正文加入批次与工单标记。响应丢失后，在原对话选择「核对建单并继续派发」。系统回读同一仓库和账号的唯一回执，核对正文后沿用 Issue，避免重复创建。仍无法核对时保留「待核对」，由维护者确认远端状态。
+
+已授权的现有 Issue 批次出现认领回执丢失时，可从原对话选择「核对认领并继续派发」。工作台沿用原批次和计划版本，先核对所有工单及未完成工单的负责人，再继续处理可核对的认领。已确认的认领沿用原记录。
+
+在本地 Chromium 工作台使用独立 SQLite 和模拟 GitHub，看见批次从[待核对](acceptance/issue-claim-recovery/claim-resume-before.png)变为[已派发](acceptance/issue-claim-recovery/claim-resume-after.png)，回读确认原授权保留。
 
 隔离工作台使用模拟仓库验证页面上的[建单授权](acceptance/issue-publication/01-authorization.jpg)和[回执与续办](acceptance/issue-publication/02-receipt.jpg)。真实仓库与双机派发的首版验收另见 [#67](https://github.com/DikkooXie/souflow/issues/67)。
 

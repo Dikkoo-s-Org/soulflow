@@ -82,6 +82,10 @@ function storedProposalField(value: unknown, { id }: CheckpointRow): string | un
 const approve = "授权执行并开草稿 PR";
 const approveCreation = "授权创建 Issue、执行并开草稿 PR";
 const decline = "暂不执行";
+const approvedAndUncertain = (p: IssueProposal) => p.approvedAt !== undefined && p.status === "uncertain";
+const publicationCheckMessage = (p: IssueProposal) => p.drafts
+  ? "建单或派发结果待核对。续办会核对已创建的 Issue 和认领状态。"
+  : "认领结果待核对。续办会核对原批次中各张 Issue 的负责人。";
 const valid = (p: IssueProposal, flow: Flow | undefined) => {
   const plan = flow && currentDevelopmentPlan(flow);
   return plan?.id === p.planId && plan.version === p.version;
@@ -160,8 +164,8 @@ export function createConversationDelivery(github: Pick<ReturnType<typeof create
     }
     if (p.status === "selecting" || p.status === "reviewing" || p.status === "authorizing"
       || (p.status === "pending" && (!p.quality || incompleteDrafts))) {
-      if (!save({ ...p, status: "uncertain", error: p.drafts && p.approvedAt !== undefined
-        ? "建单或派发结果待核对，可以沿用本轮授权续办。"
+      if (!save({ ...p, status: "uncertain", error: p.approvedAt !== undefined
+        ? publicationCheckMessage(p)
         : incompleteDrafts ? "旧工单缺少逐单拆分依据，请重新核对后授权。" : "请选择重新核对本轮 GitHub 工单。" })) {
         throw Error("无法恢复 GitHub 选单。");
       }
@@ -303,7 +307,7 @@ export function createConversationDelivery(github: Pick<ReturnType<typeof create
     ...proposal, drafts: drafts.map(draft => ({ id: draft.id, title: draft.title, body: draftText(proposal, draft), dependsOn: draft.dependsOn })),
   });
 
-  async function deliver(p: IssueProposal, flow: Flow | undefined, actor: string) {
+  async function deliver(p: IssueProposal, flow: Flow | undefined, actor: string, resumeClaims: boolean) {
     const quality = p.quality;
     if (!quality || !validated(p, flow)) return 409;
     const basePlanPath = flow?.project?.plan.status === "read" ? flow.project.plan.path : undefined;
@@ -342,17 +346,16 @@ export function createConversationDelivery(github: Pick<ReturnType<typeof create
       }));
       abort.signal.throwIfAborted();
       await github.claimApproved(p.id, actor, specs, { flowId: p.flowId, planId: p.planId, version: p.version,
-        quality: { policy: quality.policy, flowDigest: quality.flowDigest, batchDigest: quality.batchDigest } }, !!p.drafts);
+        quality: { policy: quality.policy, flowDigest: quality.flowDigest, batchDigest: quality.batchDigest } }, resumeClaims);
       return save({ ...publication, status: "submitted", error: "" }, actor) ? 200 : 503;
     } catch {
-      save({ ...publication, status: "uncertain",
-        ...(p.drafts ? { error: "建单或派发结果待核对。续办会核对已创建的 Issue 和认领状态。" } : {}) }, actor);
+      save({ ...publication, status: "uncertain", error: publicationCheckMessage(publication) }, actor);
       return 409;
     }
   }
 
-  async function finishPublication(p: IssueProposal, flow: Flow | undefined, actor: string) {
-    const task = deliver(p, flow, actor);
+  async function finishPublication(p: IssueProposal, flow: Flow | undefined, actor: string, resumeClaims: boolean) {
+    const task = deliver(p, flow, actor, resumeClaims);
     active.add(task);
     try { return await task; }
     finally { active.delete(task); }
@@ -437,7 +440,7 @@ export function createConversationDelivery(github: Pick<ReturnType<typeof create
     },
     publicationNeedsCheck(id: string, actor: string) {
       const p = proposals.get(id);
-      return p?.actor === actor && !!p.drafts && p.status === "uncertain" && p.approvedAt !== undefined;
+      return p?.actor === actor && approvedAndUncertain(p);
     },
     replanFeedback(flow: Flow, actor: string) {
       const p = [...proposals.values()].reverse().find(item => item.flowId === flow.id && item.actor === actor && valid(item, flow));
@@ -457,12 +460,12 @@ export function createConversationDelivery(github: Pick<ReturnType<typeof create
     locks(flowId: string) { return [...proposals.values()].some(p => p.flowId === flowId
       && p.approvedAt !== undefined); },
     async resumePublication(flow: Flow, actor: string) {
-      const p = [...proposals.values()].reverse().find(item => item.flowId === flow.id && item.actor === actor
-        && item.status === "uncertain" && item.approvedAt !== undefined && item.drafts);
-      if (!p || !github.permits(actor) || !validated(p, flow)) return 409;
+      if (flow.requestedBy !== actor || !github.permits(actor)) return 409;
+      const p = [...proposals.values()].reverse().find(item => item.flowId === flow.id && item.actor === actor && valid(item, flow));
+      if (!p || !approvedAndUncertain(p) || !validated(p, flow)) return 409;
       const resumed = { ...p, status: "authorizing" as const, error: "" };
       if (!save(resumed, actor)) return 503;
-      return finishPublication(resumed, flow, actor);
+      return finishPublication(resumed, flow, actor, true);
     },
     async answer(id: string, actor: string, input: unknown, flows: Flow[]) {
       const p = proposals.get(id);
@@ -476,7 +479,7 @@ export function createConversationDelivery(github: Pick<ReturnType<typeof create
       if (value === decline) return save({ ...p, status: "declined" }, actor) ? 200 : 503;
       const authorized = { ...p, status: "authorizing" as const, approvedAt: Date.now() };
       if (!save(authorized, actor)) return 503;
-      return finishPublication(authorized, flow, actor);
+      return finishPublication(authorized, flow, actor, !!p.drafts);
     },
     async close() { abort.abort(); await Promise.allSettled(active); },
   };

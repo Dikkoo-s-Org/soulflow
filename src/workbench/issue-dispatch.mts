@@ -543,7 +543,9 @@ export function createIssueDispatch(tracker: IssueTracker, store: Checkpoint<Cla
             if (prior.phase === "uncertain" && prior.claimUncertain && stillAssignee(prior, issue)) {
               return { issue, resume: prior, deliverySpec, authorization };
             }
-            if (["waiting", "waitingDevice", "deviceOffered", "checkingSources", "developing", "readyToPublish", "publishing", "submitted", "deliveryFailed"].includes(prior.phase)) return undefined;
+            if (prior.phase === "submitted") return undefined;
+            if (["waiting", "waitingDevice", "deviceOffered", "checkingSources", "developing", "readyToPublish", "publishing", "deliveryFailed"].includes(prior.phase)
+              && stillAssignee(prior, issue)) return undefined;
           }
           if (prior || issue.state !== "OPEN" || issue.assignees.length || issue.pulls.length) {
             throw new IssueActionError(409, "工单状态已变化，请重新规划。");

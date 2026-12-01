@@ -301,8 +301,8 @@ function render() {
 
 function workflowAction(flow, proposal) {
   if (flow?.canReplan) return { path: "replan", label: "按当前版本重新规划" };
-  if (proposal?.status === "uncertain" && proposal.approved && proposal.createsIssues) {
-    return { path: "github-publication/resume", label: "核对建单并继续派发" };
+  if (proposal?.status === "uncertain" && proposal.approved) {
+    return { path: "github-publication/resume", label: proposal.createsIssues ? "核对建单并继续派发" : "核对认领并继续派发" };
   }
   if (["uncertain", "blocked"].includes(proposal?.status) && !proposal.approved) {
     return { path: "github-selection/retry", label: "重新准备并校验工单" };
@@ -336,7 +336,9 @@ function renderConversation(flow, pending) {
     submitted: "已派发到 GitHub 工单，可查看会话、依赖和 PR 进度。",
     declined: "本轮 GitHub 工单未授权执行。",
     empty: "这轮计划暂无符合条件的未认领 GitHub 工单。",
-    uncertain: proposal?.createsIssues && proposal.approved ? "" : "GitHub 工单状态待核对。请查看工单列表。",
+    uncertain: proposal?.approved
+      ? (proposal.error ? "" : "本批次的派发结果待核对，可沿用原授权继续派发。")
+      : "GitHub 工单状态待核对，请重新准备并校验工单。",
   };
   const note = flow.status === "ready" ? [deliveryStatus[proposal?.status] ?? "项目文档已就绪。", proposal?.error, proposal?.sourceError].filter(Boolean).join(" ")
     : flow.status === "interrupted" ? "规划已中断，已完成的项目文档已保留。"
