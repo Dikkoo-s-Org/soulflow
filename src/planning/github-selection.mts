@@ -2,8 +2,6 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { scrubAuditText } from "../audit/redaction.mts";
 import { issueRevision, type IssueDetail } from "../connections/issue-tracker.mts";
-import { startCodexReadOnlyTask } from "../execution/codex-command-attempt.mts";
-import { codexDeadline } from "../execution/codex-admission.mts";
 import { deliveryPath, parseDeliveryPlan } from "../delivery/plan.mts";
 import { codeEditFileBytes, qualitySourceFileBytes, qualitySourceGitTimeoutMs } from "../config/runtime.mts";
 import { currentDevelopmentPlan, type Flow } from "./conversation-flow.mts";
@@ -95,8 +93,18 @@ export function readGitHubSelection(output: string | undefined, issues: readonly
   return selections;
 }
 
+type SelectionRequest = {
+  workspace: string;
+  admissionGroup: string;
+  model?: string;
+  outputSchema: Record<string, unknown>;
+  prompt: string;
+  untrustedContext: string;
+};
+type RunSelection = (request: SelectionRequest, signal: AbortSignal, timeoutMs: number) => Promise<string | undefined>;
+
 export function createGitHubSelector(workspace: string, options: { model?: string; timeoutMs: number; newIssues?: boolean },
-  startAttempt = startCodexReadOnlyTask) {
+  runSelection: RunSelection) {
   return async (flow: Flow, planText: string, issues: readonly IssueDetail[], signal: AbortSignal) => {
     const revision = flow.project?.repository?.revision;
     const plan = currentDevelopmentPlan(flow);
@@ -136,23 +144,13 @@ export function createGitHubSelector(workspace: string, options: { model?: strin
     let coverageGap: IssueCoverageGap | undefined;
     return prepareVerifiedDraft(async feedback => {
       signal.throwIfAborted();
-      const attempt = startAttempt({ workspace, admissionGroup: flow.id, ...(options.model ? { model: options.model } : {}), localLoginOnly: true,
-        outputSchema, onEvent() {},
+      const output = await runSelection({ workspace, admissionGroup: flow.id, ...(options.model ? { model: options.model } : {}),
+        outputSchema,
         prompt: feedback ? `${prompt}\n\n上一份选单未用于授权：${feedback}\n按相同的范围完整重写 JSON。` : prompt,
         untrustedContext: context,
-      });
-      const stop = () => attempt.close();
-      const cancelDeadline = codexDeadline(attempt, options.timeoutMs);
-      signal.addEventListener("abort", stop, { once: true });
-      if (signal.aborted) stop();
-      try {
-        if (await attempt.finished !== "completed") throw Error("Issue 选单未完成。");
-        signal.throwIfAborted();
-        return attempt.output();
-      } finally {
-        cancelDeadline();
-        signal.removeEventListener("abort", stop);
-      }
+      }, signal, options.timeoutMs);
+      signal.throwIfAborted();
+      return output;
     }, output => {
       const selected = readGitHubSelection(output, issues, files, criteria.map(item => item.id), readable);
       if (!options.newIssues) return selected;

@@ -19,12 +19,14 @@
 | 要改的行为 | 源码入口与依赖方向 |
 | --- | --- |
 | 事件、检查点与脱敏 | 业务模块依赖[事件与检查点类型](../src/audit/contracts.mts)及[脱敏函数](../src/audit/redaction.mts)。[SQLite 存储](../src/audit/activity-store.mts)实现写入和查询，由工作台或设备入口打开。 |
-| 选单与交付计划 | [GitHub 选单](../src/planning/github-selection.mts)与[交付执行器](../src/execution/issue-delivery.mts)共用[交付计划契约](../src/delivery/plan.mts)，其中定义可编辑路径、工单字段与无环依赖校验。 |
+| 选单与交付计划 | [GitHub 选单](../src/planning/github-selection.mts)与[交付执行器](../src/execution/issue-delivery.mts)共用[交付计划契约](../src/delivery/plan.mts)，其中定义可编辑路径、工单字段与无环依赖校验。工作台为选单注入只读模型调用，由执行层处理准入和单次调用超时。 |
 | 读取固定版本的源码 | [Git 源码读取器](../src/connections/git-sources.mts)从指定提交读取普通文件，执行路径、字节预算与脱敏检查。派发和复核共用它。[Codex 质量复核](../src/execution/codex-quality-review.mts)负责组装提示及解释复核结果。 |
 | 本机模型任务 | 工作台装配[共享准入队列](../src/execution/codex-admission.mts)。规划、拆单、核验、复核和本机开发共用执行位，各自保留业务状态。 |
 | 交付状态与恢复 | [交付状态](../src/delivery/issue-state.mts)描述工单记录。[重启恢复策略](../src/delivery/issue-recovery.mts)处理检查点。[审计恢复规则](../src/delivery/recovery-history.mts)解释历史证据，SQLite 提供按种类和对象读取的明细。 |
-| 工作台启动和接口 | [命令行启动](../src/workbench/workbench-cli.mts)读取本机配置和凭据，[工作台入口](../src/workbench/demo-server.mts)装配业务服务、构造状态视图并管理进程内资源，[HTTP 接口](../src/workbench/workbench-http.mts)处理本机鉴权、请求和响应。 |
+| 工作台启动和接口 | [命令行启动](../src/workbench/workbench-cli.mts)读取本机配置和凭据，[工作台入口](../src/workbench/demo-server.mts)装配业务服务、构造状态视图并管理进程内资源，[HTTP 接口](../src/workbench/workbench-http.mts)处理本机鉴权、请求和响应。[规划修订服务](../src/workbench/plan-revision.mts)负责修订权限、交付锁定、验收期限与审计。 |
 | Issue 调度 | [调度入口](../src/workbench/issue-dispatch.mts)负责认领、调度、回读和持久化，共享执行配额及关闭信号。[常规开发](../src/workbench/issue-development.mts)执行并发布草稿 PR，[续修流程](../src/workbench/issue-review-repairs.mts)核对批准、执行续修并更新原 PR。两个流程通过同一个调用入口保存工单与审计事件。 |
+
+启动时，SQLite 核对检查点存储版本和 JSON，业务模块校验对话、GitHub 认领和选单的恢复字段。每个区先校验所有记录，再按该区的恢复规则回写。损坏记录中止启动，诊断包含区、行 ID、存储版本以及可识别的字段，载荷留在数据库中。检查点和对应审计事件仍在同一个事务中写入。
 
 [模块依赖回归](../tests/module-boundaries.test.mts)在加载选单、交付规则、恢复策略及 Git 取证时检查实际依赖。引入 SQLite、完整交付执行器或 Codex 质量复核适配器会使该检查失败。
 
@@ -54,6 +56,8 @@
 首版选择本地 Codex App Server 承接运行中的人工审批。当前 TypeScript 验证适配器通过 `stdio` 启动子进程，每次尝试使用独立连接和调用方分配的工作区。适配器等 `turn/start` 回执确认轮次，再将匹配线程、轮次和工作区的普通命令审批交给调用方。每个审批使用独立的本地编号，按原连接和请求编号投递一次答复。调用方负责成员授权、工作区分配和审计持久化。 [Codex App Server 协议](https://learn.chatgpt.com/docs/app-server)
 
 审批展示 App Server 对该请求提供的一次性选项。`accept` 是同意本次命令，`decline` 是拒绝当前命令，`cancel` 是取消本轮。工作台应把取消本轮作为明确的操作。旧响应省略选项时，适配器保留同意和拒绝两项。
+
+账号状态和设备登录探测共用只读握手。其请求参数类型取自 Codex CLI `0.171.0-alpha.13.2` 的官方生成结果。升级时执行 `codex app-server generate-ts --experimental --out <临时目录>`，将 `ClientInfo.ts` 和 `v2/` 中的 `GetAccountParams.ts`、`GetAccountRateLimitsParams.ts` 原样更新到[生成类型目录](../src/execution/codex-app-server-types)，再运行账号和设备探测用例。
 
 连接中断时，待答审批失效，已投递且缺少回执的答复进入待核对。Codex 的 `serverRequest/resolved` 表示原请求已关闭。命令结果和整个轮次的结果分别以各自的执行事件为依据。
 
@@ -134,6 +138,10 @@ GitHub 允许同一张 Issue 有多位负责人。在同一持久化工作台内
 工作台先按依赖顺序创建和回读 Issue，再把本批 Issue 编号交给已有认领与调度。依赖引用保留在 Issue 正文中。可独立执行的工单按执行位派发，有依赖的工单等待上游 PR 合并。审计关联原对话、批准的计划版本、工单编号和远端 Issue。
 
 GitHub 建单没有客户端幂等键。工作台在请求前保存写入意图，并在 Issue 正文加入批次与工单标记。响应丢失后，在原对话选择「核对建单并继续派发」。系统回读同一仓库和账号的唯一回执，核对正文后沿用 Issue，避免重复创建。仍无法核对时保留「待核对」，由维护者确认远端状态。
+
+已授权的现有 Issue 批次出现认领回执丢失时，可从原对话选择「核对认领并继续派发」。工作台沿用原批次和计划版本，先核对所有工单及未完成工单的负责人，再继续处理可核对的认领。已确认的认领沿用原记录。
+
+在本地 Chromium 工作台使用独立 SQLite 和模拟 GitHub，看见批次从[待核对](acceptance/issue-claim-recovery/claim-resume-before.png)变为[已派发](acceptance/issue-claim-recovery/claim-resume-after.png)，回读确认原授权保留。
 
 隔离工作台使用模拟仓库验证页面上的[建单授权](acceptance/issue-publication/01-authorization.jpg)和[回执与续办](acceptance/issue-publication/02-receipt.jpg)。真实仓库与双机派发的首版验收另见 [#67](https://github.com/DikkooXie/souflow/issues/67)。
 

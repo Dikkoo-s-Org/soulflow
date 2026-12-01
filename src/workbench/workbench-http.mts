@@ -14,6 +14,7 @@ import type { createDecisionDemo } from "./demo-state.mts";
 import { IssueActionError, type createIssueDispatch } from "./issue-dispatch.mts";
 import type { createMembers, Member } from "./members.mts";
 import type { createPrePrAmendments } from "./pre-pr-amendment.mts";
+import type { createPlanRevision } from "./plan-revision.mts";
 import { readRemoteFiles, type createRemoteWorkerIngress } from "./remote-worker-ingress.mts";
 
 const jsonMetadataBudget = 16_384;
@@ -78,11 +79,12 @@ type WorkbenchHttpOptions = {
   snapshot: (member?: Member) => object;
   dispatchStatus: (member?: Member) => object | undefined;
   replanFeedback: (flow: Flow, actor: string, member?: Member) => Parameters<ReturnType<typeof createConversationFlows>["replan"]>[1] | undefined;
+  planRevision: ReturnType<typeof createPlanRevision>;
 };
 
 export function createWorkbenchRequestHandler({ address, getAddress, memberFor, workspace, audit, codexLimit, inputLimits,
   demo, codex, inbox, flows, dispatch, acceptance, github, issuePlanning, issueAmendments,
-  remoteLink, snapshot, dispatchStatus, replanFeedback }: WorkbenchHttpOptions) {
+  remoteLink, snapshot, dispatchStatus, replanFeedback, planRevision }: WorkbenchHttpOptions) {
   const { promptMaxLength, answerMaxLength } = inputLimits;
   // JSON 可能将每个 UTF-16 码元转义为六个字节，给包裹字段另留空间。
   const promptBodyBytes = jsonMetadataBudget + 6 * promptMaxLength;
@@ -326,25 +328,14 @@ export function createWorkbenchRequestHandler({ address, getAddress, memberFor, 
       const revisionFlow = revisionRoute?.[1];
       if (revisionFlow) {
         const isPrd = revisionRoute?.[2] === "prd";
-        const action = isPrd ? "prd.revise" : "plan.revise";
         const label = isPrd ? "PRD" : "开发计划";
-        if (!allowed("implementer", action, revisionFlow)) return;
-        const flow = flows.list().find(item => item.id === revisionFlow);
-        if (!flow) return send(404, { error: "需求对话不存在。" });
-        if (issuePlanning && flow.requestedBy && flow.requestedBy !== githubActor) {
-          audit.record({ kind: "member.denied", subject: revisionFlow, details: { actor: githubActor, action } });
-          return send(403, { error: "请由对话发起者修订 GitHub 交付文档。" });
-        }
+        const target = planRevision(revisionFlow, isPrd ? "prd" : "development-plan", githubActor, member);
+        if ("status" in target) return send(target.status, { error: target.error });
         const body = await readJson(request, jsonMetadataBudget + 6 * maxArtifactTextLength);
         if ("status" in body) return send(body.status, { error: body.error });
         const revision = readPlanRevision(body.value);
         if (!revision) return send(422, { error: `请填写有效版本和 1 到 ${maxArtifactTextLength} 字的${label}内容。` });
-        const decision = acceptance?.decision(flow, dispatch?.list() ?? []);
-        const status = issuePlanning?.locks(flow.id) || dispatch?.isRunning(flow.id) || decision === "submitted" || decision === "accepted"
-          ? 409 : flows.reviseDocument(flow, isPrd ? "prd" : "development-plan", revision);
-        if (status === 200 && member) audit.record({ kind: "member.revised", flowId: flow.id,
-          details: { actor: member.login ?? member.id, document: label, version: revision.version + 1,
-            ...(isPrd ? {} : { plan: revision.version + 1 }) } });
+        const status = target.save(revision);
         return status === 200 ? send(200, state()) : send(status, {
           ...state(),
           error: status === 409 ? "文档或引用的 PRD 版本已变更，或当前批次仍在执行、待验收或已通过。"

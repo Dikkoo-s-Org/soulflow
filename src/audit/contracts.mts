@@ -9,8 +9,10 @@ export type BusinessEvent = {
   subject?: string;
   details?: object;
 };
+export type CheckpointRow = Readonly<{ area: string; id: string; version: number }>;
 export type Checkpoint<T extends object> = {
-  load(): T[];
+  // 校验通过返回 undefined，失败只返回预定义字段名，避免把载荷写进诊断。
+  load(validate?: (payload: unknown, row: CheckpointRow) => string | undefined): T[];
   save(id: string, item: T, event?: BusinessEvent): boolean;
 };
 export type RecordBusiness = (event: BusinessEvent) => void;

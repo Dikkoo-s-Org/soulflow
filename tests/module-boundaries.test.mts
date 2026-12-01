@@ -7,6 +7,8 @@ test("规划选单、交付规则、恢复决策和 Git 取证可以脱离 SQLit
     "node:sqlite",
     new URL("../src/execution/issue-delivery.mts", import.meta.url).href,
     new URL("../src/execution/codex-quality-review.mts", import.meta.url).href,
+    new URL("../src/execution/codex-command-attempt.mts", import.meta.url).href,
+    new URL("../src/execution/codex-admission.mts", import.meta.url).href,
   ]);
   const hooks = registerHooks({
     resolve(specifier, context, next) {
