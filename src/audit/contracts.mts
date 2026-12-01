@@ -16,5 +16,17 @@ export type Checkpoint<T extends object> = {
   save(id: string, item: T, event?: BusinessEvent): boolean;
 };
 export type RecordBusiness = (event: BusinessEvent) => void;
+export type FlowHistoryRow = {
+  id: number;
+  version: number;
+  at: number;
+  kind: BusinessEvent["kind"];
+  flowId: string | null;
+  attemptId: string | null;
+  subject: string | null;
+  details: unknown;
+};
+// 完整业务历史按写入顺序返回，包括报告时间窗口之前的事件。
+export type ReadFlowHistory = (flowId: string) => FlowHistoryRow[];
 // 相同种类与对象的审计明细按写入顺序倒排。
 export type ReadBusinessDetails = (kind: BusinessEvent["kind"], subject: string, ignoreSubjectCase?: boolean) => Iterable<unknown>;
