@@ -137,6 +137,86 @@ test("AC-3 连续探测超时各自回收进程，登录恢复后才返回就绪
   assert.ok(children.every(child => child.exitCode !== null || child.signalCode !== null));
 });
 
+test("设备登录探测失败时保持未就绪", async t => {
+  await t.test("预取消", async () => {
+    const stop = new AbortController();
+    stop.abort();
+    let starts = 0;
+    const ready = await probeCodeDeviceLogin(stop.signal, () => {
+      starts++;
+      throw new Error("预取消后仍尝试启动探测进程");
+    });
+    assert.equal(ready, false);
+    assert.equal(starts, 0);
+  });
+
+  const testProtocolFailure = (name: string, code: string, expectedOutput: string) => t.test(name, async subtest => {
+    const stop = new AbortController();
+    let child: ChildProcessByStdio<Writable, Readable, null> | undefined;
+    let closed = false;
+    let output = "";
+    let timeout: ReturnType<typeof setTimeout> | undefined;
+    const deadline = new Promise<never>((_, reject) => {
+      timeout = setTimeout(() => {
+        stop.abort();
+        reject(new Error("设备登录探测触发兜底超时"));
+      }, 5000);
+    });
+
+    try {
+      const ready = await Promise.race([probeCodeDeviceLogin(stop.signal, () => {
+        const fixture = spawn(process.execPath, ["-e", code], { env: {}, stdio: ["pipe", "pipe", "ignore"] });
+        child = fixture;
+        fixture.once("close", () => { closed = true; });
+        subtest.after(async () => {
+          if (closed) return;
+          if (fixture.exitCode === null && fixture.signalCode === null) fixture.kill("SIGKILL");
+          fixture.stdin.destroy();
+          fixture.stdout.destroy();
+          if (!closed) await once(fixture, "close", { signal: AbortSignal.timeout(2000) });
+        });
+        fixture.stdout.setEncoding("utf8");
+        fixture.stdout.on("data", (chunk: string) => { output += chunk; });
+        return fixture;
+      }), deadline]);
+
+      assert.ok(child, "应启动管道夹具");
+      const observed = { ready, closed, exitCode: child.exitCode, signalCode: child.signalCode, aborted: stop.signal.aborted, output };
+      assert.equal(observed.aborted, false, "探测应在兜底取消前完成");
+      assert.equal(observed.output, expectedOutput, "夹具应发出预期的协议响应");
+      assert.equal(observed.ready, false);
+      assert.equal(observed.closed, true, "探测返回时应已收到 close");
+      assert.ok(observed.exitCode !== null || observed.signalCode !== null, "探测返回时应已有进程退出状态");
+    } finally {
+      clearTimeout(timeout);
+    }
+  });
+
+  await testProtocolFailure("损坏 JSON", String.raw`
+    setInterval(() => {}, 60_000);
+    require("node:readline").createInterface({ input: process.stdin }).on("line", line => {
+      const request = JSON.parse(line);
+      if (request.method === "initialize") process.stdout.write("{broken\n");
+    });
+  `, "{broken\n");
+
+  await testProtocolFailure("account/read 错误", String.raw`
+    setInterval(() => {}, 60_000);
+    const reply = message => process.stdout.write(JSON.stringify(message) + "\n");
+    require("node:readline").createInterface({ input: process.stdin }).on("line", line => {
+      const request = JSON.parse(line);
+      if (request.method === "initialize") reply({ id: request.id, result: {} });
+      if (request.method === "account/read") {
+        reply({ id: request.id, error: { code: -32000, message: "synthetic account/read error" } });
+      }
+    });
+  `, [
+    JSON.stringify({ id: 1, result: {} }),
+    JSON.stringify({ id: 2, error: { code: -32000, message: "synthetic account/read error" } }),
+    "",
+  ].join("\n"));
+});
+
 test("AC-3 同一设备未就绪或满载时无新任务，恢复空位后继续接单", async t => {
   const config = readCodeWorkerConfig({ SOULFLOW_CODE_WORKER_WAIT_MS: "100" });
   const { checkpoint, audit } = database();
