@@ -60,13 +60,16 @@ def pilot_reasons(pr, rules, files, expected_rules):
     reasons = []
     if pr["state"] != "OPEN" or pr["isDraft"] or pr["isCrossRepository"] or pr["baseRefName"] != "main":
         reasons.append("需要同仓库指向 main 的非草稿开放 PR")
-    if pr["mergeStateStatus"] != "CLEAN" or pr["reviewDecision"] != "APPROVED":
-        reasons.append("GitHub 仍缺最新提交的合并条件或独立批准")
+    if pr["mergeStateStatus"] != "CLEAN":
+        reasons.append("GitHub 仍缺当前提交的合并条件")
+    reviews_required = expected.get("pull_request", {}).get("required_approving_review_count", 1) > 0
+    if pr["reviewDecision"] == "CHANGES_REQUESTED" or (reviews_required and pr["reviewDecision"] != "APPROVED"):
+        reasons.append("当前提交的评审仍待处理")
     def includes(rule_type):
         return rule_type in actual and all(actual[rule_type].get(key) == value
                                            for key, value in expected[rule_type].items())
     if not all(includes(rule_type) for rule_type in expected):
-        reasons.append("main 未生效所需的检查、独立批准或保护规则")
+        reasons.append("main 未生效试点所需的检查或保护规则")
     if not files or any(
         row["status"] not in {"added", "modified"} or row["deletions"] or not row["additions"]
         or Path(row["filename"]).name in {"AGENTS.md", "AGENTS.override.md"}

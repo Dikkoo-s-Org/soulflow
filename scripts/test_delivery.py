@@ -21,7 +21,9 @@ class DeliveryTest(unittest.TestCase):
         test = {"filename": "tests/app.test.mts", "status": "modified", "additions": 2, "deletions": 0}
         self.assertEqual(pilot_reasons(PR, policy["rules"], [test], policy), [])
         self.assertTrue(pilot_reasons({**PR, "isDraft": True}, policy["rules"], [test], policy))
-        self.assertTrue(pilot_reasons({**PR, "reviewDecision": ""}, policy["rules"], [test], policy))
+        self.assertEqual(pilot_reasons({**PR, "reviewDecision": ""}, policy["rules"], [test], policy), [])
+        self.assertTrue(pilot_reasons({**PR, "reviewDecision": "CHANGES_REQUESTED"}, policy["rules"], [test], policy))
+        self.assertTrue(pilot_reasons({**PR, "mergeStateStatus": "BLOCKED"}, policy["rules"], [test], policy))
         self.assertTrue(pilot_reasons(PR, policy["rules"][:-1], [test], policy))
         for other in [{"deletions": 1}, {"filename": "docs/acceptance/AGENTS.md"}, {"filename": ".github/workflows/quality.yml"}]:
             self.assertTrue(pilot_reasons(PR, policy["rules"], [dict(test, **other)], policy))
