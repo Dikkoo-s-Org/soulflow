@@ -33,13 +33,14 @@ export class IssueActionError extends Error {
   status: number;
   constructor(status: number, message: string) { super(message); this.status = status; }
 }
-function remoteIssue(item: IssueDetail): RemoteIssueState {
+function remoteIssue(item: Omit<IssueDetail, "body">): RemoteIssueState {
   const { number, title, url, state, assignees, pulls } = item;
   return { number, title, url, state, assignees, pulls, syncedAt: Date.now() };
 }
 
 export function createIssueDispatch(tracker: IssueTracker, store: Checkpoint<Claim>, verify: VerifyIssue,
-  log: (event: BusinessEvent) => boolean, maxActive: number, memberTrackers: ReadonlyMap<string, IssueTracker> = new Map(), delivery?: IssueDeliveryOptions) {
+  log: (event: BusinessEvent) => boolean, maxActive: number, memberTrackers: ReadonlyMap<string, IssueTracker> = new Map(),
+  delivery?: IssueDeliveryOptions, candidateDiscovery = false) {
   // 持久化工作台独占数据库。进程内的认领门位于首个异步查询之前，已启动工单永久按仓库与编号去重。
   const claims = new Map<number, Claim>();
   const abort = new AbortController();
@@ -50,6 +51,7 @@ export function createIssueDispatch(tracker: IssueTracker, store: Checkpoint<Cla
   const reviewUnavailable = new Map<number, string>();
   let pending: { id: string; actor: string; task: Promise<void> } | undefined;
   let refreshing: Promise<void> | undefined;
+  let scanning: Promise<void> | undefined;
   let startedSourceRefresh = false;
   let candidates: RemoteIssueState[] = [];
   const allowedIssues = delivery && new Set(delivery.specs.keys());
@@ -172,13 +174,20 @@ export function createIssueDispatch(tracker: IssueTracker, store: Checkpoint<Cla
   }
   async function refresh() {
     const entries = [...claims.values()];
-    const available = delivery?.conversation ? [] : await tracker.candidates(new Set(claims.keys()), allowedIssues);
+    const available = delivery?.conversation ? undefined : await tracker.candidates(new Set(claims.keys()), allowedIssues);
     for (const prev of entries) {
       const observed = remoteIssue(await tracker.read(prev.number));
       const current = claims.get(prev.number);
       if (current && current.phase !== "claiming" && current.syncedAt <= prev.syncedAt) save({ ...current, ...observed });
     }
-    candidates = available.filter(c => !delivery || delivery.specs.has(c.number)).map(c => ({ ...c, pulls: [], syncedAt: Date.now() }));
+    if (available) {
+      candidates = available.filter(c => !delivery || delivery.specs.has(c.number)).map(c => ({ ...c, pulls: [], syncedAt: Date.now() }));
+    }
+  }
+  async function scanCandidates() {
+    const available = await tracker.candidates(new Set(claims.keys()));
+    if (abort.signal.aborted) return;
+    candidates = available.map(item => remoteIssue({ ...item, pulls: [] }));
   }
   async function execute(c: Claim, item: IssueDetail) {
     const current = () => claims.get(c.number) ?? c;
@@ -357,6 +366,9 @@ export function createIssueDispatch(tracker: IssueTracker, store: Checkpoint<Cla
   }
   const timer = delivery && setInterval(() => {
     void syncDelivery().catch(() => undefined);
+    if (candidateDiscovery && delivery.conversation && !scanning) {
+      scanning = scanCandidates().catch(() => undefined).finally(() => { scanning = undefined; });
+    }
   }, delivery.pollMs);
   timer?.unref();
   function permits(actor: string) {
@@ -517,7 +529,7 @@ export function createIssueDispatch(tracker: IssueTracker, store: Checkpoint<Cla
     async close() {
       abort.abort();
       clearInterval(timer);
-      await Promise.allSettled([pending?.task, refreshing, polling, ...jobs, ...reviewJobs.values(), amendments.close()]);
+      await Promise.allSettled([pending?.task, refreshing, polling, scanning, ...jobs, ...reviewJobs.values(), amendments.close()]);
     },
   };
 }

@@ -62,6 +62,7 @@ type WorkbenchOptions = {
   issueDelivery?: Omit<IssueDeliveryOptions, "prepare"> & { image: string; model?: string; planningModel?: string; timeoutMs: number;
     verificationBundle?: TrustedVerificationConfig };
   memberTrackers?: ReadonlyMap<string, IssueTracker>;
+  candidateDiscovery?: boolean;
   hostName?: string;
   codexAccounts?: CodexAccountDispatch;
   remoteLan?: RemoteLanConfig;
@@ -75,7 +76,7 @@ type WorkbenchOptions = {
 export function createWorkbenchServer(receiptDelay?: number, live?: LiveOptions, auditPath?: string, {
   limits = defaultLimits, inputLimits = defaultInputLimits, auditThresholds = defaultAuditThresholds,
   dispatchConcurrency = readDispatchConcurrency({}), githubExecutionMode = readGitHubExecutionMode({}),
-  dispatchAdapters, project, members, issueTracker, verifyIssue, issueDelivery,
+  dispatchAdapters, project, members, issueTracker, verifyIssue, issueDelivery, candidateDiscovery,
   memberTrackers, hostName = hostname(), codexAccounts, remoteLan, codeDevices, qualityReviewer, ticketSourceReviewer, qualityModel,
   createWorkers = createCodeWorkerPool,
 }: WorkbenchOptions = {}) {
@@ -185,7 +186,7 @@ export function createWorkbenchServer(receiptDelay?: number, live?: LiveOptions,
           prepare: createIssueDeveloper(monitor, { ...issueDelivery, root: `${database}.artifacts/github`, startTask: readOnly,
             ...(codexAccounts ? { codexAccounts } : {}),
             ...(deliveryWorkers ? { workers: deliveryWorkers } : {}) }),
-        }) : undefined;
+        }, candidateDiscovery) : undefined;
       const issuePlanning = live && github && issueTracker && issueDelivery?.conversation && reviewQuality
         ? createConversationDelivery(github, audit.checkpoint<IssueProposal>(`github-proposals:${issueTracker.repo.toLowerCase()}`),
           createGitHubSelector(live[0], { timeoutMs: issueDelivery.timeoutMs, newIssues: !!(dispatch && issueTracker.creation),
