@@ -287,6 +287,60 @@ test("AC-1、AC-2、AC-3 最终 tested 回执同实例原样重放返回 200，�
   });
 });
 
+test("#165 AC-1 AC-2 AC-3 首次开工通知失败后重放补偿并完成 tested", async t => {
+  const { checkpoint, audit } = database();
+  const startedSaves = new Map<string, number>();
+  const trackedCheckpoint: Checkpoint<WorkerAttempt> = {
+    load: checkpoint.load,
+    save(...args: Parameters<typeof checkpoint.save>) {
+      const [id, row] = args;
+      const saved = checkpoint.save(...args);
+      if (saved && row.state === "started") startedSaves.set(id, (startedSaves.get(id) ?? 0) + 1);
+      return saved;
+    },
+  };
+  const pool = createCodeWorkerPool(trackedCheckpoint, new Set([first.id]));
+  const stop = new AbortController();
+  t.after(() => { stop.abort(); pool.close(); });
+
+  const expectedError = Error("模拟首次开工通知失败");
+  let notificationAttempts = 0;
+  const successfulThreads: string[] = [];
+  const execution = pool.execute(work, stop.signal, 2000, thread => {
+    notificationAttempts++;
+    if (notificationAttempts === 1) throw expectedError;
+    successfulThreads.push(thread);
+  }, revalidate);
+  void execution.catch(() => {});
+
+  const delivery = await pool.poll(first, stop.signal);
+  assert.ok(delivery.status === 200 && delivery.offer);
+  const { id, digest } = delivery.offer;
+  assert.equal(pool.receipt(first, { id, digest, at: 100, phase: "accepted" }), 200);
+  const started = { id, digest, at: 101, phase: "started", thread: "start-notification-replay-thread" } as const;
+  const assertStarted = (expectedAttempts: number, expectedThreads: string[]) => {
+    assert.equal(checkpoint.load().find(attempt => attempt.id === id)?.state, "started");
+    assert.equal(startedSaves.get(id), 1);
+    assert.equal(audit.filter(event => event.attemptId === id && event.kind === "remote.code"
+      && (event.details as { action?: string } | undefined)?.action === "started").length, 1);
+    assert.equal(notificationAttempts, expectedAttempts);
+    assert.deepEqual(successfulThreads, expectedThreads);
+  };
+
+  assert.throws(() => pool.receipt(first, started), (error: unknown) => error === expectedError);
+  assertStarted(1, []);
+
+  assert.equal(pool.receipt(first, started), 200);
+  assertStarted(2, [started.thread]);
+
+  assert.equal(pool.receipt(first, started), 200);
+  assertStarted(2, [started.thread]);
+
+  assert.equal(pool.receipt(first, { id, digest, at: 102, phase: "tested",
+    output: "完成", patch: contentDigest("start-notification-replay-patch") }), 200);
+  assert.equal((await execution).phase, "tested");
+});
+
 function database() {
   const stored = new Map<string, WorkerAttempt>();
   const audit: BusinessEvent[] = [];
