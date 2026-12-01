@@ -40,7 +40,8 @@ function remoteIssue(item: Omit<IssueDetail, "body">): RemoteIssueState {
 
 export function createIssueDispatch(tracker: IssueTracker, store: Checkpoint<Claim>, verify: VerifyIssue,
   log: (event: BusinessEvent) => boolean, maxActive: number, memberTrackers: ReadonlyMap<string, IssueTracker> = new Map(),
-  delivery?: IssueDeliveryOptions, candidateDiscovery = false) {
+  delivery?: IssueDeliveryOptions, candidateDiscovery = false,
+  hasAvailableDevice?: (repo: string, issue: number, flowId: string) => boolean) {
   // 持久化工作台独占数据库。进程内的认领门位于首个异步查询之前，已启动工单永久按仓库与编号去重。
   const claims = new Map<number, Claim>();
   const abort = new AbortController();
@@ -290,8 +291,16 @@ export function createIssueDispatch(tracker: IssueTracker, store: Checkpoint<Cla
       if (!upstream.every(pull => pull?.state === "MERGED" && pull.mergeCommit)) continue;
       const checkSources = !!(c.delivery.sourceFrom?.length && delivery.reviewSourceHandoff);
       const amendment = activePrePrAmendment(c);
-      const deviceWait = c.deviceWait ?? (canWaitForDevice(claimTracker.repo, c, delivery)
+      const canWait = canWaitForDevice(claimTracker.repo, c, delivery);
+      const deviceWait = c.deviceWait ?? (canWait
         ? { version: 1 as const, binding: deviceWaitBinding(claimTracker.repo, c) } : undefined);
+      // 没有设备能接单时保留原审批与等待绑定，把执行位留给后续就绪工单。
+      if (hasAvailableDevice && canWait && deviceWait && c.approval && !refresh && !recoverCheckedHead
+        && (c.phase === "waiting" || c.phase === "waitingDevice")
+        && !hasAvailableDevice(claimTracker.repo, c.number, c.approval.flowId)) {
+        if (c.phase !== "waitingDevice" || !c.deviceWait) save({ ...c, phase: "waitingDevice", deviceWait }, "waiting-device");
+        continue;
+      }
       const selected: Claim = recoverCheckedHead ? { ...c, attemptedCheckedRecovery: true, phase: "developing" }
         : c.phase === "readyToPublish" ? c : { ...c, ...(refresh ? { sourceRefresh: { ...c.sourceRefresh, revision: refresh.revision, state: "reviewing" } } : {}),
           ...(refresh && amendment ? { sourceRefresh: { ...c.sourceRefresh, revision: refresh.revision,

@@ -186,7 +186,7 @@ export function createWorkbenchServer(receiptDelay?: number, live?: LiveOptions,
           prepare: createIssueDeveloper(monitor, { ...issueDelivery, root: `${database}.artifacts/github`, startTask: readOnly,
             ...(codexAccounts ? { codexAccounts } : {}),
             ...(deliveryWorkers ? { workers: deliveryWorkers } : {}) }),
-        }, candidateDiscovery) : undefined;
+        }, candidateDiscovery, deliveryWorkers?.hasAvailableDevice) : undefined;
       const issuePlanning = live && github && issueTracker && issueDelivery?.conversation && reviewQuality
         ? createConversationDelivery(github, audit.checkpoint<IssueProposal>(`github-proposals:${issueTracker.repo.toLowerCase()}`),
           createGitHubSelector(live[0], { timeoutMs: issueDelivery.timeoutMs, newIssues: !!(dispatch && issueTracker.creation),

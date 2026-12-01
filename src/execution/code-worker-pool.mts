@@ -19,6 +19,7 @@ export type WorkerAttempt = {
 };
 type Device = { id: string; name: string; instance: string; repo: string; slots: number; ready: boolean; local?: boolean; editFileBytes?: number };
 type Ready = { device: Device; send: (offer?: CodeOffer) => void };
+type WorkTarget = Pick<CodeWork, "repo" | "issue"> & { plan: Pick<CodeWork["plan"], "flowId"> };
 type Running = { offer: CodeOffer; settled: (receipt: CodeReceipt) => void; started: (thread: string) => void; startedReceipt?: string; interrupt: () => void;
   revalidate: () => Promise<void>;
   verifyCandidate?: (receipt: Extract<CodeReceipt, { phase: "failed" }>) => boolean };
@@ -29,7 +30,7 @@ const supportsFiles = (device: Device, work: CodeWork) =>
 export function createCodeWorkerPool(store: Checkpoint<WorkerAttempt>, allowed: ReadonlySet<string>,
   config = readCodeWorkerConfig(), now = Date.now, record?: RecordBusiness,
   authorize?: (device: string, repo: string, issue: number, flowId: string) => boolean) {
-  const permitsWork = (device: string, { repo, issue, plan }: Pick<CodeWork, "repo" | "issue" | "plan">) =>
+  const permitsWork = (device: string, { repo, issue, plan }: WorkTarget) =>
     authorize?.(device, repo, issue, plan.flowId) ?? true;
   const attempts = new Map(store.load().map(attempt => [attempt.id, attempt]));
   const waiters = new Map<string, Ready>();
@@ -66,6 +67,14 @@ export function createCodeWorkerPool(store: Checkpoint<WorkerAttempt>, allowed: 
     return { load: assigned.reduce((sum, row) => sum + row.weight, 0), count: assigned.length };
   }
 
+  function availableTargets(work: WorkTarget) {
+    const repo = work.repo.toLowerCase();
+    return [...waiters.values()]
+      .filter(({ device }) => allowed.has(device.id) && device.ready && device.repo === repo && permitsWork(device.id, work))
+      .map(entry => ({ ...entry, ...capacity(entry.device) }))
+      .filter(entry => entry.count < entry.device.slots);
+  }
+
   async function wait(signal: AbortSignal) {
     if (signal.aborted || closed) return;
     await new Promise<void>(resolve => {
@@ -90,6 +99,8 @@ export function createCodeWorkerPool(store: Checkpoint<WorkerAttempt>, allowed: 
   return {
     config,
     permits: (id: string) => allowed.has(id),
+    hasAvailableDevice: (repo: string, issue: number, flowId: string) =>
+      !closed && availableTargets({ repo, issue, plan: { flowId } }).length > 0,
     hasAnyAttempt: (repo: string, issue: number) => [...attempts.values()].some(row =>
       row.repo.toLowerCase() === repo.toLowerCase() && row.issue === issue),
     hasAttempt: (repo: string, issue: number) => [...attempts.values()].some(row => row.state !== "cancelled"
@@ -214,13 +225,10 @@ export function createCodeWorkerPool(store: Checkpoint<WorkerAttempt>, allowed: 
       if (!validCodeWork(work, config)) throw Error("已批准的远端工单上下文无效。");
       const availabilityDeadline = AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]);
       const weight = work.files.length;
-      const pickTarget = () => [...waiters.values()]
-          .filter(entry => entry.device.ready && entry.device.repo === work.repo.toLowerCase()
-            && supportsFiles(entry.device, work) && permitsWork(entry.device.id, work))
-          .map(entry => ({ ...entry, ...capacity(entry.device) }))
-          .filter(entry => entry.count < entry.device.slots)
-          .sort((a, b) => (a.load + weight) / a.device.slots - (b.load + weight) / b.device.slots
-            || a.count - b.count || a.device.id.localeCompare(b.device.id))[0];
+      const pickTarget = () => availableTargets(work)
+        .filter(entry => supportsFiles(entry.device, work))
+        .sort((a, b) => (a.load + weight) / a.device.slots - (b.load + weight) / b.device.slots
+          || a.count - b.count || a.device.id.localeCompare(b.device.id))[0];
       // 等待设备可能跨过 Issue 改派或正文修改。只在准备发出时回读，再用最新连接分配。
       while (!availabilityDeadline.aborted && !closed) {
         if (!pickTarget()) {

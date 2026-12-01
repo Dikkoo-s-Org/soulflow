@@ -1,8 +1,14 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
 import { setImmediate } from "node:timers/promises";
 import { issueRevision, type DeliveryTracker, type IssueDetail, type IssuePull } from "../src/connections/issue-tracker.mts";
-import { IssueDeliveryFailed, IssueDeliverySourcesChanged } from "../src/execution/issue-delivery.mts";
+import { checkoutReviewedIssueBase, IssueDeliveryFailed, IssueDeliverySourcesChanged } from "../src/execution/issue-delivery.mts";
+import { createCodeWorkerPool, type CodeWorkerPool, type WorkerAttempt } from "../src/execution/code-worker-pool.mts";
+import { contentDigest, type CodeOffer, type CodeWork } from "../src/execution/code-worker-protocol.mts";
 import { currentDevelopmentPlan } from "../src/planning/conversation-flow.mts";
 import { qualityPacket, reviewQuality, type QualityTicket } from "../src/planning/dispatch-quality.mts";
 import { createConversationDelivery, type IssueProposal } from "../src/workbench/conversation-delivery.mts";
@@ -120,7 +126,8 @@ test("已修订工单的每个明确失败回执仅续派一次，保留原 4+2 
         if (action === "worker-redispatched" && refuseOfferSave) { refuseOfferSave = false; return false; }
         if (action) events.push(action);
         return memory(records).save(key, value);
-      } }, async () => assert.fail("不改走只读核验"), () => true, 2, new Map(), options);
+      } }, async () => assert.fail("不改走只读核验"), () => true, 2, new Map(), options, false,
+        () => assert.fail("显式失败恢复沿用自己的派发入口"));
       conversation = createConversationDelivery(dispatch, memory(proposals), async () => [], passingQualityReview, async () => ({}), {
         draft: async () => assert.fail("不改原草稿"), publish: createPlannedIssuePublication(memory()), connection: () => tracker,
         sourceReview: { concurrency: 1, reviewer: async packet => {
@@ -168,6 +175,380 @@ test("已修订工单的每个明确失败回执仅续派一次，保留原 4+2 
       assert.deepEqual(records.get("2")?.recoveredWorkerAttempts, expected === 2 ? [id(2), id(4), id(5)] : [id(2), id(4)]);
       assert.equal(records.get("2")?.pendingWorkerAttempt, undefined);
     }
+    });
+  }
+});
+
+const queueRepo = "a/b";
+const queueOwner = "member";
+const workerTimeout = 5_000;
+const fileFor = (number: number) => `src/queue-${number}.mts`;
+const fileText = "export const ready = false;\n";
+type QueueDevice = Parameters<CodeWorkerPool["poll"]>[0];
+type QueuePrepare = Parameters<IssueDeliveryOptions["prepare"]>[0];
+
+function queueDevice(id: string, overrides: Partial<QueueDevice> = {}): QueueDevice {
+  return { id, instance: id, name: id, repo: queueRepo, slots: 1, ready: true, ...overrides };
+}
+
+async function nextOffer(poll: ReturnType<CodeWorkerPool["poll"]>) {
+  const response = await poll;
+  assert.ok(response.status === 200 && response.offer, "设备应收到工单");
+  return response.offer;
+}
+
+async function acceptOffer(workers: CodeWorkerPool, device: QueueDevice, offer: CodeOffer) {
+  const receipt = { id: offer.id, digest: offer.digest, at: 1, phase: "accepted" } as const;
+  const status = await workers.revalidateAcceptance(device, receipt);
+  return status === 200 ? workers.receipt(device, receipt) : status;
+}
+
+function finishOffer(workers: CodeWorkerPool, device: QueueDevice, offer: CodeOffer) {
+  const receipt = { id: offer.id, digest: offer.digest };
+  assert.equal(workers.receipt(device, { ...receipt, at: 2, phase: "started", thread: `thread-${offer.id}` }), 200);
+  const output = JSON.stringify({ report: "测试候选补丁", edits: [{ path: fileFor(offer.work.issue), before: "false", after: "true" }] });
+  assert.equal(workers.receipt(device, { ...receipt, at: 3, phase: "tested", patch: contentDigest(output), output }), 200);
+}
+
+async function queueFixture(numbers: number[], baseRevision = base) {
+  const flow = await readyQualityFlow();
+  flow.project = { repository: { revision: baseRevision, commits: [] }, plan: { status: "read" }, github: { status: "read" } };
+  const plan = currentDevelopmentPlan(flow);
+  assert.ok(plan);
+  const planVersion = plan.version;
+  const drafts: QualityTicket[] = [1, 2].map(number => ({ id: `T${number}`, title: `工单 ${number}`, instructions: `开发 ${number}`,
+    paths: [fileFor(number)], criteria: ["AC-1"], dependsOn: [], validation }));
+  const quality = await reviewQuality(qualityPacket(flow, baseRevision, id(1), drafts),
+    { id: id(1), base: baseRevision, items: drafts }, passingQualityReview, new AbortController().signal);
+  const binding = { policy: quality.policy, flowDigest: quality.flowDigest, batchDigest: quality.batchDigest };
+  const issues = new Map<number, IssueDetail>([1, 2].map(number => [number, {
+    number, title: `工单 ${number}`, body: `开发 ${number}`, url: `https://github.com/${queueRepo}/issues/${number}`,
+    state: "OPEN", assignees: [queueOwner], pulls: [],
+  }]));
+  const read = (number: number) => {
+    const issue = issues.get(number);
+    assert.ok(issue);
+    return issue;
+  };
+  const claim = (number: number): Claim => ({ ...read(number), requestId: id(1), claimedBy: queueOwner, account: queueOwner, syncedAt: 0,
+    phase: "waiting", approval: { flowId: flow.id, planId: plan.id, version: plan.version, quality: binding, issueRevision: issueRevision(read(number)) },
+    delivery: { baseRevision, files: [fileFor(number)], dependsOn: [], instructions: `开发 ${number}` } });
+  const claims = new Map(numbers.map(number => [String(number), claim(number)]));
+  const attempts = new Map<string, WorkerAttempt>();
+  const accepted: string[] = [];
+  const waiting: number[] = [];
+  const writes: number[] = [];
+  const grants = new Map<string, ReadonlySet<number>>([["a", new Set([1])], ["b", new Set([2])]]);
+  const tracker: DeliveryTracker = { repo: queueRepo, account: async () => queueOwner, candidates: async () => [],
+    read: async number => read(number), assign: async () => assert.fail("已认领工单无需写入负责人"),
+    delivery: { checkout: async () => assert.fail("由测试 prepare 提供固定源码"),
+      find: async (_branch, head, number) => [...issues.values()].flatMap(issue => issue.pulls)
+        .find(pull => pull.head === head && (number === undefined || pull.number === number)),
+      publish: async prepared => {
+        writes.push(prepared.issue);
+        const pull: IssuePull = { number: prepared.issue + 10, url: `https://github.com/${queueRepo}/pull/${prepared.issue + 10}`,
+          head: prepared.head, state: "OPEN", baseName: "main" };
+        issues.set(prepared.issue, { ...read(prepared.issue), pulls: [pull] });
+        return pull;
+      } } };
+  function work(number: number, executionRevision = baseRevision, upstream: string[] = []): CodeWork {
+    return { repo: queueRepo, issue: number, issueRevision: issueRevision(read(number)), revision: executionRevision, upstream,
+      plan: { flowId: flow.id, version: planVersion, flowDigest: binding.flowDigest, batchDigest: binding.batchDigest },
+      files: [{ path: fileFor(number), sha256: contentDigest(fileText), bytes: Buffer.byteLength(fileText) }],
+      instructions: `开发 ${number}`, context: JSON.stringify({ editableFiles: [{ path: fileFor(number), text: fileText }], readOnlySources: {} }) };
+  }
+  function open(options: { query?: boolean; delivery?: Partial<IssueDeliveryOptions>; beforeExecute?: () => Promise<void>;
+    checkout?: (request: QueuePrepare) => Promise<string> } = {}) {
+    const workers = createCodeWorkerPool({ load: memory(attempts).load, save(key, row) {
+      if (row.state === "accepted") accepted.push(row.id);
+      return memory(attempts).save(key, row);
+    } }, new Set(grants.keys()), undefined, Date.now, undefined,
+    (device, repo, number, flowId) => repo === queueRepo && flowId === flow.id && grants.get(device)?.has(number) === true);
+    const prepares: number[] = [];
+    const starts: string[] = [];
+    const dispatch = createIssueDispatch(tracker, { load: memory(claims).load, save(key, row, event) {
+      if ((event?.details as { action?: string } | undefined)?.action === "waiting-device") waiting.push(row.number);
+      return memory(claims).save(key, row);
+    } }, async () => assert.fail("已认领工单走交付流程"), () => true, 1, new Map(), {
+      specs: new Map(), executionMode: "device", pollMs: 60_000, conversation: true, requireQuality: true,
+      hasWorkerAttempt: workers.hasAttempt, hasAnyWorkerAttempt: workers.hasAnyAttempt,
+      async prepare(request, connected, signal) {
+        const { number, spec, branch, upstream, workerProof, workerOffered, revalidateWorker } = request;
+        prepares.push(number);
+        await options.beforeExecute?.();
+        const executionRevision = options.checkout ? await options.checkout(request) : baseRevision;
+        assert.ok(workerProof && revalidateWorker);
+        const codeWork = { ...work(number, executionRevision, upstream), ...workerProof, instructions: spec.instructions };
+        const result = await workers.execute(codeWork, signal, workerTimeout, thread => {
+          connected(thread);
+          starts.push(thread);
+        }, revalidateWorker, undefined, workerOffered);
+        assert.equal(result.phase, "tested");
+        return { workspace: "fixture", branch, base: "main", head: revision, executionRevision };
+      }, ...options.delivery,
+    }, false, options.query === false ? undefined : workers.hasAvailableDevice);
+    return { workers, dispatch, prepares, starts, async close() { workers.close(); await dispatch.close(); } };
+  }
+  return { claim, claims, issues, attempts, accepted, waiting, writes, grants, work, open };
+}
+
+async function occupyWorker(workers: CodeWorkerPool, device: QueueDevice, work: CodeWork) {
+  const signal = AbortSignal.timeout(workerTimeout);
+  const poll = workers.poll(device, signal);
+  const result = workers.execute(work, signal, workerTimeout, () => undefined, async () => undefined).catch(() => undefined);
+  const offer = await nextOffer(poll);
+  assert.equal(await acceptOffer(workers, device, offer), 200);
+  return { offer, result };
+}
+
+test("AC-1、AC-2 单执行位跳过等待中的 A，重启及回执重放保留 A 的一次派发", async t => {
+  for (const numbers of [[2], [1, 2]]) {
+    await t.test(numbers.length === 1 ? "仅有 B" : "A 排在 B 前面", async () => {
+      const fixture = await queueFixture(numbers);
+      const a = queueDevice("a"), b = queueDevice("b");
+      const original = fixture.claims.get("1");
+      let session = fixture.open();
+      try {
+        const poll = session.workers.poll(b, AbortSignal.timeout(workerTimeout));
+        await session.dispatch.refresh();
+        const offer = await nextOffer(poll);
+        assert.deepEqual(session.prepares, [2]);
+        assert.deepEqual(offer.work, fixture.work(2));
+        assert.equal(fixture.attempts.get(offer.id)?.device, b.id);
+        assert.equal(fixture.attempts.size, 1);
+        assert.deepEqual(fixture.writes, []);
+        const saved = fixture.claims.get("1");
+        if (original) {
+          assert.ok(saved?.deviceWait);
+          assert.equal(saved.phase, "waitingDevice");
+          assert.deepEqual(saved.deviceWait, { version: 1, binding: deviceWaitBinding(queueRepo, original) });
+          await session.dispatch.refresh();
+          await session.dispatch.refresh();
+          assert.deepEqual(session.prepares, [2]);
+          assert.deepEqual(fixture.waiting, [1]);
+        }
+        assert.equal(await acceptOffer(session.workers, b, offer), 200);
+        finishOffer(session.workers, b, offer);
+        await setImmediate();
+        assert.deepEqual(fixture.writes, [2]);
+        if (!original || !saved) return;
+
+        await session.close();
+        session = fixture.open();
+        await session.dispatch.refresh();
+        const restored = fixture.claims.get("1");
+        assert.ok(restored);
+        assert.equal(restored.phase, "waitingDevice");
+        assert.equal(restored.account, original.account);
+        assert.equal(restored.claimedBy, original.claimedBy);
+        assert.deepEqual(restored.approval, original.approval);
+        assert.deepEqual(restored.delivery, original.delivery);
+        assert.deepEqual(restored.deviceWait, saved.deviceWait);
+        assert.deepEqual(session.prepares, []);
+
+        const laterPoll = session.workers.poll(a, AbortSignal.timeout(workerTimeout));
+        await session.dispatch.refresh();
+        const laterOffer = await nextOffer(laterPoll);
+        assert.deepEqual(laterOffer.work, fixture.work(1));
+        assert.deepEqual(session.prepares, [1]);
+        assert.equal(fixture.claims.get("1")?.deviceWait?.offered, laterOffer.id);
+        const replay = await nextOffer(session.workers.poll(a, AbortSignal.timeout(workerTimeout)));
+        assert.deepEqual(replay, laterOffer);
+        assert.equal(await acceptOffer(session.workers, a, replay), 200);
+        assert.equal(await acceptOffer(session.workers, a, replay), 200);
+        const repeat = new AbortController();
+        const repeatedPoll = session.workers.poll(a, repeat.signal);
+        await session.dispatch.refresh();
+        repeat.abort();
+        assert.deepEqual(await repeatedPoll, { status: 200, offer: null });
+
+        await session.close();
+        session = fixture.open();
+        const afterRestart = new AbortController();
+        const restartedPoll = session.workers.poll(a, afterRestart.signal);
+        await session.dispatch.refresh();
+        afterRestart.abort();
+        assert.deepEqual(await restartedPoll, { status: 200, offer: null });
+        assert.equal(await acceptOffer(session.workers, a, replay), 410);
+        assert.deepEqual([...fixture.attempts.values()].filter(row => row.issue === 1).map(row => row.id), [laterOffer.id]);
+        assert.deepEqual(fixture.accepted, [offer.id, laterOffer.id]);
+        assert.deepEqual(session.prepares, []);
+        assert.deepEqual(fixture.writes, [2]);
+      } finally { await session.close(); }
+    });
+  }
+});
+
+test("AC-3 预检、最终选机和受理各自核对当前设备资格", async t => {
+  for (const scenario of ["not-ready", "wrong-repo", "not-permitted", "full", "slot-taken", "file-too-large", "device-revoked", "issue-reassigned"]) {
+    await t.test(scenario, async () => {
+      const fixture = await queueFixture([1]);
+      const a = queueDevice(scenario === "not-permitted" ? "b" : "a", {
+        ready: scenario !== "not-ready", repo: scenario === "wrong-repo" ? "a/other" : queueRepo,
+        ...(scenario === "file-too-large" ? { editFileBytes: 1 } : {}),
+      });
+      if (scenario === "full" || scenario === "slot-taken") fixture.grants.set(a.id, new Set([1, 2]));
+      let release = () => {};
+      const hold = new Promise<void>(resolve => { release = resolve; });
+      const session = fixture.open(scenario === "slot-taken" ? { beforeExecute: () => hold } : {});
+      const { workers, dispatch, prepares, starts } = session;
+      const polling = new AbortController();
+      try {
+        if (scenario === "slot-taken") {
+          const firstPoll = workers.poll(a, polling.signal);
+          await dispatch.refresh();
+          await setImmediate();
+          assert.deepEqual(prepares, [1]);
+          polling.abort();
+          assert.deepEqual(await firstPoll, { status: 200, offer: null });
+        }
+        const busy = scenario === "full" || scenario === "slot-taken" ? await occupyWorker(workers, a, fixture.work(2)) : undefined;
+        const secondPoll = new AbortController();
+        const poll = workers.poll(a, secondPoll.signal);
+        try {
+          release();
+          await dispatch.refresh();
+          await setImmediate();
+          if (scenario === "device-revoked" || scenario === "issue-reassigned") {
+            const offer = await nextOffer(poll);
+            if (scenario === "device-revoked") fixture.grants.delete(a.id);
+            else {
+              const issue = fixture.issues.get(1);
+              assert.ok(issue);
+              fixture.issues.set(1, { ...issue, assignees: ["other"] });
+            }
+            assert.equal(await acceptOffer(workers, a, offer), 403);
+            assert.equal(fixture.attempts.get(offer.id)?.state, "offered");
+            assert.deepEqual(fixture.accepted, []);
+            assert.deepEqual(starts, []);
+          } else {
+            assert.deepEqual(prepares, scenario === "slot-taken" || scenario === "file-too-large" ? [1] : []);
+            assert.equal(fixture.claims.get("1")?.phase, "waitingDevice");
+            assert.equal([...fixture.attempts.values()].filter(row => row.issue === 1).length, 0);
+            secondPoll.abort();
+            assert.deepEqual(await poll, { status: 200, offer: null });
+          }
+        } finally { secondPoll.abort(); }
+        if (busy) {
+          finishOffer(workers, a, busy.offer);
+          assert.equal((await busy.result)?.phase, "tested");
+        }
+        assert.deepEqual(fixture.writes, []);
+      } finally { polling.abort(); release(); await session.close(); }
+    });
+  }
+});
+
+test("AC-4 就绪设备仍须等待上游 PR 合并且源码来自默认分支历史", async t => {
+  const workspace = await mkdtemp(join(tmpdir(), "souflow-queue-"));
+  const git = (...args: string[]) => execFileSync("git", ["-C", workspace, "-c", "core.hooksPath=/dev/null",
+    "-c", "user.name=Queue Fixture", "-c", "user.email=queue@example.invalid", "-c", "commit.gpgsign=false", ...args],
+  { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+  const commit = (message: string) => {
+    git("commit", "--allow-empty", "-m", message);
+    return git("rev-parse", "HEAD");
+  };
+  try {
+    git("init", "-b", "main");
+    const original = commit("approved base");
+    git("switch", "--detach", original);
+    const outside = commit("outside default branch");
+    git("switch", "main");
+    const merged = commit("inside default branch");
+    for (const scenario of ["open-pull", "local-check-only", "outside-history", "merged"] as const) {
+      await t.test(scenario, async () => {
+        git("switch", "--detach", merged);
+        const fixture = await queueFixture([2], original);
+        const parent = fixture.claim(1), child = fixture.claims.get("2");
+        assert.ok(child?.delivery);
+        fixture.claims.set("2", { ...child, delivery: { ...child.delivery, dependsOn: [1] } });
+        const mergeCommit = scenario === "outside-history" ? outside : merged;
+        if (scenario === "local-check-only") {
+          fixture.claims.set("1", { ...parent, phase: "done", checked: { head: outside, passingTests: ["AC-4 fixture"] } });
+        } else {
+          const pull: IssuePull = { number: 11, url: `https://github.com/${queueRepo}/pull/11`, head: outside, baseName: "main",
+            ...(scenario === "open-pull" ? { state: "OPEN" } : { state: "MERGED", mergeCommit }) };
+          fixture.claims.set("1", { ...parent, phase: "submitted", target: { branch: "feat/parent", head: outside }, pull, pulls: [pull] });
+          const issue = fixture.issues.get(1);
+          assert.ok(issue);
+          fixture.issues.set(1, { ...issue, pulls: [pull] });
+        }
+        const session = fixture.open({ async checkout(request) {
+          await checkoutReviewedIssueBase(async args => git(...args), request.spec, request.upstream);
+          return git("rev-parse", "HEAD");
+        } });
+        const device = queueDevice("b");
+        const polling = new AbortController();
+        const poll = session.workers.poll(device, polling.signal);
+        try {
+          await session.dispatch.refresh();
+          await setImmediate();
+          if (scenario === "merged") {
+            const offer = await nextOffer(poll);
+            assert.deepEqual(offer.work, fixture.work(2, merged, [merged]));
+            assert.equal(await acceptOffer(session.workers, device, offer), 200);
+            finishOffer(session.workers, device, offer);
+            await setImmediate();
+            assert.deepEqual(fixture.accepted, [offer.id]);
+            assert.deepEqual(fixture.writes, [2]);
+            assert.equal(fixture.attempts.size, 1);
+          } else {
+            assert.deepEqual(session.prepares, scenario === "outside-history" ? [2] : []);
+            assert.equal(fixture.claims.get("2")?.phase, scenario === "outside-history" ? "deliveryFailed" : "waiting");
+            assert.equal(fixture.attempts.size, 0);
+            assert.deepEqual(fixture.writes, []);
+            polling.abort();
+            assert.deepEqual(await poll, { status: 200, offer: null });
+          }
+        } finally { polling.abort(); await session.close(); }
+      });
+    }
+  } finally { await rm(workspace, { recursive: true, force: true }); }
+});
+
+test("AC-4 本机、旧调用方、普通重试和待发布工单沿用原入口", async t => {
+  for (const scenario of ["local", "missing-query", "retry", "prepared"] as const) {
+    await t.test(scenario, async () => {
+      const fixture = await queueFixture([2]);
+      const claim = fixture.claims.get("2");
+      assert.ok(claim);
+      if (scenario === "retry") {
+        fixture.claims.set("2", { ...claim, phase: "deliveryFailed", failure: { stage: "tests", reason: "check-failed" } });
+      }
+      if (scenario === "prepared") {
+        fixture.claims.set("2", { ...claim, phase: "readyToPublish", prepared: {
+          workspace: "saved-workspace", branch: "feat/saved", head: revision, base: "main", executionRevision: base,
+        } });
+      }
+      const session = fixture.open({ query: scenario !== "missing-query",
+        ...(scenario === "prepared" ? { delivery: { prepare: async () => assert.fail("待发布工单复用原产物") } } : {}),
+        ...(scenario === "local" ? { delivery: { executionMode: "local" as const, async prepare(request: QueuePrepare) {
+          assert.equal(request.requireDevice, undefined);
+          return { workspace: "local-workspace", branch: request.branch, head: revision, base: "main", executionRevision: base };
+        } } } : {}),
+      });
+      try {
+        await session.dispatch.refresh();
+        await setImmediate();
+        if (scenario === "missing-query" || scenario === "retry") {
+          assert.deepEqual(session.prepares, [2]);
+          assert.equal(fixture.claims.get("2")?.phase, scenario === "retry" ? "developing" : "waitingDevice");
+          if (scenario === "retry") assert.equal(fixture.claims.get("2")?.retryCount, 1);
+          assert.equal(fixture.attempts.size, 0);
+          const device = queueDevice("b");
+          const offer = await nextOffer(session.workers.poll(device, AbortSignal.timeout(workerTimeout)));
+          assert.deepEqual(offer.work, fixture.work(2));
+          assert.equal(await acceptOffer(session.workers, device, offer), 200);
+          finishOffer(session.workers, device, offer);
+          await setImmediate();
+          assert.equal(fixture.attempts.size, 1);
+        } else {
+          assert.equal(fixture.attempts.size, 0);
+          if (scenario === "prepared") assert.deepEqual(fixture.claims.get("2")?.target, { branch: "feat/saved", head: revision, base: "main" });
+        }
+        assert.deepEqual(fixture.writes, [2]);
+        assert.deepEqual(fixture.waiting, []);
+      } finally { await session.close(); }
     });
   }
 });
