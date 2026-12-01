@@ -149,7 +149,9 @@ export function openActivityStore(path = ":memory:", now = Date.now, thresholds 
   let missed = 0;
   let closed = false;
 
-  const load = db.prepare("SELECT version, payload FROM workbench_checkpoints WHERE area = ? ORDER BY rowid");
+  const load = db.prepare("SELECT id, version, payload FROM workbench_checkpoints WHERE area = ? ORDER BY rowid");
+  // 保留 SQLite INTEGER 的完整范围，使不支持的版本也能定位到原行。
+  load.setReadBigInts(true);
   const exactDetails = db.prepare("SELECT details FROM activity_events WHERE kind = ? AND subject = ? ORDER BY seq DESC");
   const foldedDetails = db.prepare("SELECT details FROM activity_events WHERE kind = ? AND lower(subject) = lower(?) ORDER BY seq DESC");
   const save = db.prepare(`
@@ -172,11 +174,21 @@ export function openActivityStore(path = ":memory:", now = Date.now, thresholds 
   return {
     checkpoint<T extends object>(area: string): Checkpoint<T> {
       return {
-        load() {
-          return load.all(area).map(({ version, payload }) => {
-            if (version !== 1 || typeof payload !== "string") throw Error("工作台状态版本不兼容。");
-            const item: unknown = JSON.parse(payload);
-            if (!item || typeof item !== "object" || Array.isArray(item)) throw Error("无法读取工作台状态。");
+        load(validate) {
+          return load.all(area).map(({ id, version, payload }) => {
+            const location = `area=${JSON.stringify(area)} id=${JSON.stringify(id)} version=${version}`;
+            if (version !== 1n) throw Error(`工作台状态版本不兼容。${location}`);
+            const invalidPayload = () => Error(`无法读取工作台状态。${location} field=payload`);
+            if (typeof payload !== "string") throw invalidPayload();
+            let item: unknown;
+            try {
+              item = JSON.parse(payload);
+            } catch {
+              throw invalidPayload();
+            }
+            if (!item || typeof item !== "object" || Array.isArray(item)) throw invalidPayload();
+            const field = validate?.(item, { area, id: id as string, version: 1 });
+            if (field !== undefined) throw Error(`无法读取工作台状态。${location} field=${field}`);
             return item as T;
           });
         },

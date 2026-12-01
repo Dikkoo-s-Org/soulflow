@@ -1,10 +1,11 @@
 import { isDeepStrictEqual } from "node:util";
-import type { BusinessEvent, Checkpoint } from "../audit/contracts.mts";
+import { isListOf, isPositiveInteger, isRecord, isText } from "../audit/checkpoint-validation.mts";
+import type { BusinessEvent, Checkpoint, CheckpointRow } from "../audit/contracts.mts";
 import { issuePublisher, issueRevision, type IssueDetail, type IssueTracker } from "../connections/issue-tracker.mts";
 import { canWaitForDevice, deviceWaitBinding } from "../delivery/device-wait.mts";
 import type { DeliveryFailure } from "../delivery/execution-contracts.mts";
 import { restoreIssueClaim } from "../delivery/issue-recovery.mts";
-import type { Claim, RemoteIssueState } from "../delivery/issue-state.mts";
+import { issuePhases, type Claim, type RemoteIssueState } from "../delivery/issue-state.mts";
 import type { DeliverySpec } from "../delivery/plan.mts";
 import { IssueVerificationUncertain, type VerifyIssue } from "../execution/issue-verification.mts";
 import type { PatchIssue } from "../execution/local-code-changes.mts";
@@ -36,6 +37,36 @@ export class IssueActionError extends Error {
 function remoteIssue(item: Omit<IssueDetail, "body">): RemoteIssueState {
   const { number, title, url, state, assignees, pulls } = item;
   return { number, title, url, state, assignees, pulls, syncedAt: Date.now() };
+}
+
+function isStoredPull(value: unknown) {
+  return isRecord(value) && isPositiveInteger(value.number) && isText(value.state) && isText(value.url);
+}
+
+function storedClaimField(value: unknown, { id }: CheckpointRow): string | undefined {
+  if (!isRecord(value)) return "claim";
+  if (!isPositiveInteger(value.number) || String(value.number) !== id) return "number";
+  for (const field of ["requestId", "claimedBy", "account", "title", "url", "state"] as const) {
+    if (!isText(value[field])) return field;
+  }
+  if (!isText(value.phase) || !Object.hasOwn(issuePhases, value.phase)) return "phase";
+  if (typeof value.syncedAt !== "number" || !Number.isFinite(value.syncedAt)) return "syncedAt";
+  if (!isListOf(value.assignees, isText)) return "assignees";
+  if (!isListOf(value.pulls, isStoredPull)) return "pulls";
+  if (value.pull !== undefined && !isStoredPull(value.pull)) return "pull";
+  const approval = value.approval;
+  if (approval !== undefined && (!isRecord(approval) || !isText(approval.flowId) || !approval.flowId
+    || !isText(approval.planId) || !approval.planId || !isPositiveInteger(approval.version) || !isText(approval.issueRevision))) return "approval";
+  const delivery = value.delivery;
+  if (delivery !== undefined && (!isRecord(delivery) || !isText(delivery.instructions) || !isListOf(delivery.files, isText)
+    || !isListOf(delivery.dependsOn, isPositiveInteger) || (delivery.sourcePaths !== undefined && !isListOf(delivery.sourcePaths, isText))
+    || (delivery.sourceFrom !== undefined && !isListOf(delivery.sourceFrom, source => isRecord(source)
+      && isText(source.path) && isPositiveInteger(source.issue))))) return "delivery";
+  for (const field of ["prePrAmendments", "reviewRepairs", "deliveryReviews"] as const) {
+    if (value[field] !== undefined && !isListOf(value[field], isRecord)) return field;
+  }
+  if (value.sourceHandoff !== undefined && (!isRecord(value.sourceHandoff) || !isRecord(value.sourceHandoff.finding))) return "sourceHandoff";
+  return undefined;
 }
 
 export function createIssueDispatch(tracker: IssueTracker, store: Checkpoint<Claim>, verify: VerifyIssue,
@@ -167,7 +198,7 @@ export function createIssueDispatch(tracker: IssueTracker, store: Checkpoint<Cla
       oldFormat ? "patch-recovery-queued" : "retry-queued");
   }
   const queueWorkerRetry = (c: Claim) => queueWorkerRecovery(c, { delivery, repo: tracker.repo, save });
-  for (const claim of store.load()) {
+  for (const claim of store.load(storedClaimField)) {
     const recovery = restoreIssueClaim(tracker.repo, claim, delivery);
     if (recovery) save(recovery.claim, recovery.action);
     else {

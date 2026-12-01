@@ -26,6 +26,8 @@
 | 工作台启动和接口 | [命令行启动](../src/workbench/workbench-cli.mts)读取本机配置和凭据，[工作台入口](../src/workbench/demo-server.mts)装配业务服务、构造状态视图并管理进程内资源，[HTTP 接口](../src/workbench/workbench-http.mts)处理本机鉴权、请求和响应。[规划修订服务](../src/workbench/plan-revision.mts)负责修订权限、交付锁定、验收期限与审计。 |
 | Issue 调度 | [调度入口](../src/workbench/issue-dispatch.mts)负责认领、调度、回读和持久化，共享执行配额及关闭信号。[常规开发](../src/workbench/issue-development.mts)执行并发布草稿 PR，[续修流程](../src/workbench/issue-review-repairs.mts)核对批准、执行续修并更新原 PR。两个流程通过同一个调用入口保存工单与审计事件。 |
 
+启动时，SQLite 核对检查点存储版本和 JSON，业务模块校验对话、GitHub 认领和选单的恢复字段。每个区先校验所有记录，再按该区的恢复规则回写。损坏记录中止启动，诊断包含区、行 ID、存储版本以及可识别的字段，载荷留在数据库中。检查点和对应审计事件仍在同一个事务中写入。
+
 [模块依赖回归](../tests/module-boundaries.test.mts)在加载选单、交付规则、恢复策略及 Git 取证时检查实际依赖。引入 SQLite、完整交付执行器或 Codex 质量复核适配器会使该检查失败。
 
 ### 复用现有实现

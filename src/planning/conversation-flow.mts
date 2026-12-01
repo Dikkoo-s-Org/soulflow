@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
-import type { BusinessEvent, Checkpoint, RecordBusiness } from "../audit/contracts.mts";
+import { isListOf, isPositiveInteger, isRecord, isText } from "../audit/checkpoint-validation.mts";
+import type { BusinessEvent, Checkpoint, CheckpointRow, RecordBusiness } from "../audit/contracts.mts";
 import { scrubAuditText } from "../audit/redaction.mts";
 import type { ProjectContext, ProjectEvidence } from "./project-context.mts";
 
@@ -64,6 +65,91 @@ export type Flow = {
 };
 
 export type StoredFlow = { flow: Flow; planText?: string };
+
+function optionalText(value: unknown) {
+  return value === undefined || isText(value);
+}
+
+function isVersionRef(value: unknown) {
+  return isRecord(value) && isText(value.id) && value.id.length > 0
+    && isPositiveInteger(value.version);
+}
+
+function isClarificationLink(value: unknown) {
+  return isRecord(value) && isText(value.cardId) && isText(value.questionId);
+}
+
+function isStoredArtifact(value: unknown) {
+  return isRecord(value) && isVersionRef(value) && isText(value.kind) && Object.hasOwn(definitions, value.kind)
+    && isListOf(value.upstream, isVersionRef) && (value.replaces === undefined || isVersionRef(value.replaces))
+    && isListOf(value.sections, section => isRecord(section) && isText(section.title) && isText(section.text))
+    && (value.clarificationInputs === undefined || isListOf(value.clarificationInputs, isClarificationLink));
+}
+
+function isStoredClarification(value: unknown) {
+  if (!isRecord(value) || !isClarificationLink(value) || !isText(value.question) || !isText(value.answer)) return false;
+  const origin = value.origin;
+  return origin === undefined || (isRecord(origin) && isText(origin.phase) && isVersionRef(origin.request)
+    && (origin.requirements === undefined || isVersionRef(origin.requirements)) && optionalText(origin.revision));
+}
+
+function isProjectPull(value: unknown) {
+  return isRecord(value) && isPositiveInteger(value.number) && isText(value.title) && isText(value.url)
+    && (value.state === "OPEN" || value.state === "CLOSED" || value.state === "MERGED");
+}
+
+function isProjectIssueSource(value: unknown) {
+  return isRecord(value) && isPositiveInteger(value.number) && isText(value.title)
+    && optionalText(value.body) && optionalText(value.revision)
+    && (value.truncated === undefined || typeof value.truncated === "boolean");
+}
+
+function storedProjectField(project: unknown): string | undefined {
+  if (!isRecord(project)) return "flow.project";
+  const { plan, github, repository, planningSources, issueCandidates, relatedIssues, relatedPullRequests, relatedIssueOmissions } = project;
+  if (!isRecord(plan) || (plan.status !== "unconfigured" && plan.status !== "unavailable" && plan.status !== "read")
+    || !optionalText(plan.path)) return "flow.project.plan";
+  if (!isRecord(github) || (github.status !== "unconfigured" && github.status !== "unavailable" && github.status !== "read")
+    || !optionalText(github.repo) || (github.pullRequests !== undefined && !isListOf(github.pullRequests, isProjectPull))) return "flow.project.github";
+  if (repository !== undefined && (!isRecord(repository) || !isText(repository.revision)
+    || !isListOf(repository.commits, commit => isRecord(commit) && isText(commit.revision) && isText(commit.subject)))) return "flow.project.repository";
+  if (planningSources !== undefined && (!isRecord(planningSources) || typeof planningSources.omitted !== "number"
+    || !isListOf(planningSources.files, file => isRecord(file) && isText(file.path) && (file.status === "unavailable"
+      || file.status === "read" && typeof file.bytes === "number" && isText(file.sha256))))) return "flow.project.planningSources";
+  if (issueCandidates !== undefined && !isListOf(issueCandidates, isProjectIssueSource)) return "flow.project.issueCandidates";
+  if (relatedIssues !== undefined && !isListOf(relatedIssues, issue => isRecord(issue) && isPositiveInteger(issue.number) && isText(issue.url)
+    && (issue.status === "unavailable" || issue.status === "read" && (issue.state === "OPEN" || issue.state === "CLOSED")
+      && typeof issue.assigned === "boolean" && isProjectIssueSource(issue.source)))) return "flow.project.relatedIssues";
+  if (relatedPullRequests !== undefined && !isListOf(relatedPullRequests, pull => isRecord(pull) && isProjectPull(pull)
+    && isText(pull.head) && optionalText(pull.mergeCommit) && isProjectIssueSource(pull.source))) return "flow.project.relatedPullRequests";
+  if (relatedIssueOmissions !== undefined && (!isRecord(relatedIssueOmissions) || typeof relatedIssueOmissions.count !== "number"
+    || !isListOf(relatedIssueOmissions.examples, isPositiveInteger))) return "flow.project.relatedIssueOmissions";
+  return undefined;
+}
+
+function storedFlowField(payload: unknown, row: CheckpointRow): string | undefined {
+  if (!isRecord(payload) || !isRecord(payload.flow)) return "flow";
+  const flow = payload.flow;
+  if (!row.id.length || flow.id !== row.id) return "flow.id";
+  if (!isText(flow.prompt)) return "flow.prompt";
+  if (!isText(flow.title)) return "flow.title";
+  if (!optionalText(flow.requestedBy)) return "flow.requestedBy";
+  if (flow.status !== "running" && flow.status !== "interrupted" && flow.status !== "ready" && flow.status !== "failed") return "flow.status";
+  const source = flow.source;
+  if (!isRecord(source) || source.kind !== "request" || !isVersionRef(source) || !isListOf(source.upstream, isVersionRef)) return "flow.source";
+  if (!isListOf(flow.outputs, output => isRecord(output) && isText(output.title) && isListOf(output.artifacts, isStoredArtifact))) return "flow.outputs";
+  if (flow.planHistory !== undefined && !isListOf(flow.planHistory, isStoredArtifact)) return "flow.planHistory";
+  if (flow.clarifications !== undefined && !isListOf(flow.clarifications, isStoredClarification)) return "flow.clarifications";
+  if (flow.project !== undefined) {
+    const field = storedProjectField(flow.project);
+    if (field) return field;
+  }
+  const replan = flow.replan;
+  if (replan !== undefined && (!isRecord(replan) || !isText(replan.batchId) || !isText(replan.findings)
+    || !optionalText(replan.previousRevision) || (replan.sourcePaths !== undefined && !isListOf(replan.sourcePaths, isText)))) return "flow.replan";
+  if (!optionalText(payload.planText)) return "planText";
+  return undefined;
+}
 
 type RunPhase = (flow: Flow, phase: Phase, targets: readonly PhaseTarget[], planText?: string) => Promise<readonly string[] | "interrupted" | undefined>;
 
@@ -138,7 +224,9 @@ export function createConversationFlows(runPhase: RunPhase, limit: number, recor
     return true;
   }
 
-  for (const { flow, planText } of store?.load() ?? []) {
+  // 先读完并校验整区，避免后面的坏行导致前面的运行中对话被部分改写。
+  const storedFlows = store?.load(storedFlowField) ?? [];
+  for (const { flow, planText } of storedFlows) {
     if (planText) planTexts.set(flow.id, planText);
     if (flow.status === "running") {
       flow.status = "interrupted";
