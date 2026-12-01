@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { Ajv } from "ajv";
 import { scrubAuditText } from "../audit/redaction.mts";
 import type { QualityBinding, Quote, Verification } from "./dispatch-quality.mts";
 
@@ -49,6 +50,12 @@ export function deliveryReviewSchema(axis: DeliveryReviewAxis) {
   });
 }
 
+const ajv = new Ajv({ coerceTypes: false, removeAdditional: false, useDefaults: false });
+const reviewValidators = {
+  implementation: ajv.compile<Record<string, unknown>>(deliveryReviewSchema("implementation")),
+  requirements: ajv.compile<Record<string, unknown>>(deliveryReviewSchema("requirements")),
+};
+
 function object(value: unknown): Record<string, unknown> {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw Error("复核记录格式无效。");
   return value as Record<string, unknown>;
@@ -76,7 +83,9 @@ function parseFinding(value: Record<string, unknown>, references: ReadonlyMap<st
 function parseReview(axis: "implementation", raw: string | undefined, packet: DeliveryReviewPacket): ImplementationReview;
 function parseReview(axis: "requirements", raw: string | undefined, packet: DeliveryReviewPacket): RequirementsReview;
 function parseReview(axis: DeliveryReviewAxis, raw: string | undefined, packet: DeliveryReviewPacket) {
-  const value = object(JSON.parse(raw ?? "null"));
+  const value: unknown = JSON.parse(raw ?? "null");
+  const validate = reviewValidators[axis];
+  if (!validate(value)) throw Error("复核记录格式无效。");
   const facts = new Map(packet.evidence.map(item => [item.id, item.text]));
   if (axis === "implementation") {
     const finding = parseFinding(value, facts);
