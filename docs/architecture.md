@@ -57,6 +57,8 @@
 
 连接中断时，待答审批失效，已投递且缺少回执的答复进入待核对。Codex 的 `serverRequest/resolved` 表示原请求已关闭。命令结果和整个轮次的结果分别以各自的执行事件为依据。
 
+账号状态和设备登录探测共用只读握手。其请求参数类型取自 Codex CLI `0.171.0-alpha.13.2` 的官方生成结果。升级时执行 `codex app-server generate-ts --experimental --out <临时目录>`，将 `ClientInfo.ts` 和 `v2/` 中的 `GetAccountParams.ts`、`GetAccountRateLimitsParams.ts` 原样更新到[生成类型目录](../src/execution/codex-app-server-types)，再运行账号和设备探测用例。
+
 在仓库根目录运行 `npm run check`。两个模拟子进程使用相同的协议请求编号，分别收到倒序投递的拒绝和同意。测试覆盖重复答复、越界请求、消息乱序、断线和旧编号失效。
 
 ### 使用真实 App Server 复验审批

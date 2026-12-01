@@ -1,6 +1,10 @@
 import { spawn } from "node:child_process";
 import { createHmac, randomBytes } from "node:crypto";
 import { createInterface } from "node:readline";
+import type { Readable, Writable } from "node:stream";
+import type { ClientInfo } from "./codex-app-server-types/ClientInfo.ts";
+import type { GetAccountParams } from "./codex-app-server-types/GetAccountParams.ts";
+import type { GetAccountRateLimitsParams } from "./codex-app-server-types/GetAccountRateLimitsParams.ts";
 
 const identitySalt = randomBytes(32);
 const localEnvironment = new Set(["HOME", "PATH", "CODEX_HOME", "TMPDIR", "LANG", "LC_ALL", "XDG_CONFIG_HOME",
@@ -15,6 +19,73 @@ export type CodexAccountStatus = CodexIdentity & { remaining?: number; limited?:
 function object(value: unknown) {
   return typeof value === "object" && value !== null && !Array.isArray(value)
     ? value as Record<string, unknown> : undefined;
+}
+
+// 保留旧对端接受的最小初始化报文。请求 ID 由每次本地探测分配。
+type WireClientInfo = Pick<ClientInfo, "name" | "version"> & Partial<Pick<ClientInfo, "title">>;
+type ProbeRequest =
+  | { id: 1; method: "initialize"; params: { clientInfo: WireClientInfo } }
+  | { id: 2 | 4; method: "account/read"; params: GetAccountParams }
+  | { id: 3; method: "account/rateLimits/read"; params: GetAccountRateLimitsParams };
+type AcceptResult = (result: Record<string, unknown>) => void;
+
+export function createCodexProbe(input: Readable, output: Writable, accountParams: GetAccountParams) {
+  const lines = createInterface({ input });
+  let pending: { id: ProbeRequest["id"]; accept: AcceptResult; unavailable?: () => void } | undefined;
+  let closed = false;
+
+  function close() {
+    if (closed) return;
+    closed = true;
+    pending = undefined;
+    lines.close();
+  }
+
+  function send(message: ProbeRequest | { method: "initialized" }) {
+    output.write(`${JSON.stringify(message)}\n`);
+  }
+
+  function request(message: ProbeRequest, accept: AcceptResult, unavailable?: () => void) {
+    pending = { id: message.id, accept, ...(unavailable ? { unavailable } : {}) };
+    send(message);
+  }
+
+  function readAccount(id: 2 | 4, accept: AcceptResult) {
+    request({ id, method: "account/read", params: accountParams }, accept);
+  }
+
+  function start(clientInfo: ClientInfo, acceptAccount: AcceptResult, onFailure: () => void) {
+    function fail() {
+      if (closed) return;
+      close();
+      onFailure();
+    }
+    lines.once("close", fail);
+    lines.on("line", line => {
+      if (!pending) return;
+      let decoded: unknown;
+      try { decoded = JSON.parse(line); } catch { fail(); return; }
+      const reply = object(decoded);
+      if (!reply || "method" in reply || reply.id !== pending.id) return;
+      const { accept, unavailable } = pending;
+      pending = undefined;
+      const result = object(reply.result);
+      if ("error" in reply || !result) (unavailable ?? fail)();
+      else accept(result);
+    });
+    const { name, title, version } = clientInfo;
+    request({ id: 1, method: "initialize", params: { clientInfo: { name, version, ...(title === null ? {} : { title }) } } }, () => {
+      send({ method: "initialized" });
+      readAccount(2, acceptAccount);
+    });
+  }
+
+  function readLimits(accept: (result: unknown) => void) {
+    request({ id: 3, method: "account/rateLimits/read", params: { excludeResetCreditDetails: true } }, accept,
+      () => accept(undefined));
+  }
+
+  return { start, readLimits, confirmAccount: (accept: AcceptResult) => readAccount(4, accept), close };
 }
 
 export function codexLoginEnvironment(directory?: string): NodeJS.ProcessEnv {
@@ -49,49 +120,39 @@ export function codexAllowance(rateResult: unknown) {
 export async function probeCodexAccount(directory: string, workspace: string, timeoutMs: number): Promise<CodexAccountStatus | undefined> {
   const child = spawn("codex", ["--disable", "apps", "--disable", "plugins", "--disable", "hooks", "app-server", "--listen", "stdio://"],
     { cwd: workspace, env: codexLoginEnvironment(directory), stdio: ["pipe", "pipe", "ignore"] });
-  const lines = createInterface({ input: child.stdout });
   let identity: CodexIdentity | undefined;
   let allowance: ReturnType<typeof codexAllowance> | undefined;
-  const send = (message: object) => child.stdin.write(`${JSON.stringify(message)}\n`);
-  const read = (id: number) => send({ id, method: "account/read", params: { refreshToken: false } });
+  const probe = createCodexProbe(child.stdout, child.stdin, { refreshToken: false });
   try {
     return await new Promise<CodexAccountStatus | undefined>(resolve => {
-      const timer = setTimeout(() => finish(allowance ? undefined : identity), timeoutMs);
-      function finish(result?: CodexAccountStatus) { clearTimeout(timer); resolve(result); }
-      child.once("error", () => finish());
-      child.stdin.once("error", () => finish());
-      lines.once("close", () => finish());
-      lines.on("line", line => {
-        let message: Record<string, unknown> | undefined;
-        try { message = object(JSON.parse(line)); } catch { finish(); return; }
-        if (!message || typeof message.method === "string") return;
-        switch (message.id) {
-          case 1:
-            if (message.error) return finish();
-            send({ method: "initialized" });
-            read(2);
-            break;
-          case 2:
-            identity = codexIdentity(message.result);
-            if (!identity) return finish();
-            send({ id: 3, method: "account/rateLimits/read", params: { excludeResetCreditDetails: true } });
-            break;
-          case 3:
-            allowance = codexAllowance(message.result);
-            read(4);
-            break;
-          case 4: {
-            const confirmed = codexIdentity(message.result);
-            finish(confirmed && identity && confirmed.ref === identity.ref ? { ...confirmed, ...allowance } : undefined);
-            break;
-          }
-        }
-      });
-      send({ id: 1, method: "initialize", params: { clientInfo: { name: "soulflow-account-status", version: "0.1.0" } } });
+      const timer = setTimeout(() => finish(allowance === undefined ? identity : undefined), timeoutMs);
+      function finish(result?: CodexAccountStatus) {
+        clearTimeout(timer);
+        probe.close();
+        resolve(result);
+      }
+      function confirmIdentity(result: unknown) {
+        const confirmed = codexIdentity(result);
+        finish(confirmed && confirmed.ref === identity?.ref ? { ...confirmed, ...allowance } : undefined);
+      }
+      function observeLimits(result: unknown) {
+        allowance = codexAllowance(result);
+        probe.confirmAccount(confirmIdentity);
+      }
+      function observeIdentity(result: unknown) {
+        identity = codexIdentity(result);
+        if (!identity) return finish();
+        probe.readLimits(observeLimits);
+      }
+      const fail = () => finish();
+      child.once("error", fail);
+      child.stdin.once("error", fail);
+      child.stdout.once("error", fail);
+      probe.start({ name: "soulflow-account-status", title: null, version: "0.1.0" }, observeIdentity, fail);
     });
   } finally {
+    probe.close();
     child.stdin.destroy();
-    lines.close();
     child.kill();
   }
 }
