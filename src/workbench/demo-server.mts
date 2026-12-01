@@ -30,6 +30,7 @@ import { readCodeWorkerConfig, runtimeInteger } from "../config/runtime.mts";
 import { dispatchConcurrency as readDispatchConcurrency,
   githubExecutionMode as readGitHubExecutionMode, inputLimits as readInputLimits, workbenchLimits } from "../config/workbench.mts";
 import { createLocalCodexRuntime } from "./local-codex-runtime.mts";
+import { codexDeadline } from "../execution/codex-admission.mts";
 import { createRemoteWorkerIngress, type RemoteLanConfig } from "./remote-worker-ingress.mts";
 import type { CodexAccountDispatch } from "../execution/codex-account-dispatch.mts";
 import { createConversationFlows, currentDevelopmentPlan, maxArtifactTextLength, phases, type Flow, type StoredFlow } from "../planning/conversation-flow.mts";
@@ -41,6 +42,7 @@ import { createAcceptance, maxAcceptanceNote, type StoredAcceptance } from "./ac
 import { createMembers, type Member, type MemberKeys } from "./members.mts";
 import { bindWorkbench, lockWorkbench } from "./recovery.mts";
 import { createWorkbenchRequestHandler } from "./workbench-http.mts";
+import { createPlanRevision } from "./plan-revision.mts";
 
 const address = "127.0.0.1";
 const recentMonitorRuns = 4;
@@ -190,7 +192,21 @@ export function createWorkbenchServer(receiptDelay?: number, live?: LiveOptions,
       const issuePlanning = live && github && issueTracker && issueDelivery?.conversation && reviewQuality
         ? createConversationDelivery(github, audit.checkpoint<IssueProposal>(`github-proposals:${issueTracker.repo.toLowerCase()}`),
           createGitHubSelector(live[0], { timeoutMs: issueDelivery.timeoutMs, newIssues: !!(dispatch && issueTracker.creation),
-            ...(issueDelivery.planningModel ? { model: issueDelivery.planningModel } : {}) }, readOnly), reviewQuality,
+            ...(issueDelivery.planningModel ? { model: issueDelivery.planningModel } : {}) }, async (input, signal, timeoutMs) => {
+            const attempt = readOnly({ ...input, localLoginOnly: true, onEvent() {} });
+            const stop = () => attempt.close();
+            const cancelDeadline = codexDeadline(attempt, timeoutMs);
+            signal.addEventListener("abort", stop, { once: true });
+            if (signal.aborted) stop();
+            try {
+              if (await attempt.finished !== "completed") throw Error("Issue 选单未完成。");
+              signal.throwIfAborted();
+              return attempt.output();
+            } finally {
+              cancelDeadline();
+              signal.removeEventListener("abort", stop);
+            }
+          }), reviewQuality,
           (revision, paths, signal) => qualitySources(live[0], revision, paths, signal),
           dispatch && publishIssues ? {
             draft: dispatch.planGitHub,
@@ -340,10 +356,11 @@ export function createWorkbenchServer(receiptDelay?: number, live?: LiveOptions,
       ...(code ? { codeWorkers: code.snapshot() } : {}),
     } : {}) };
   }
+  const planRevision = createPlanRevision({ flows, dispatch, acceptance, issuePlanning, record: audit.record });
   const server: Server = createServer(createWorkbenchRequestHandler({
     address, getAddress: () => server.address(), memberFor, workspace: live?.[0], audit, codexLimit: limits.codex,
     inputLimits, demo, codex, inbox, flows, dispatch, acceptance, github,
-    issuePlanning, issueAmendments, remoteLink, snapshot, dispatchStatus, replanFeedback,
+    issuePlanning, issueAmendments, remoteLink, snapshot, dispatchStatus, replanFeedback, planRevision,
   }));
   if (remoteLink) server.once("listening", remoteLink.ingress.start);
   server.on("close", () => {

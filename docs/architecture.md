@@ -19,11 +19,11 @@
 | 要改的行为 | 源码入口与依赖方向 |
 | --- | --- |
 | 事件、检查点与脱敏 | 业务模块依赖[事件与检查点类型](../src/audit/contracts.mts)及[脱敏函数](../src/audit/redaction.mts)。[SQLite 存储](../src/audit/activity-store.mts)实现写入和查询，由工作台或设备入口打开。 |
-| 选单与交付计划 | [GitHub 选单](../src/planning/github-selection.mts)与[交付执行器](../src/execution/issue-delivery.mts)共用[交付计划契约](../src/delivery/plan.mts)，其中定义可编辑路径、工单字段与无环依赖校验。 |
+| 选单与交付计划 | [GitHub 选单](../src/planning/github-selection.mts)与[交付执行器](../src/execution/issue-delivery.mts)共用[交付计划契约](../src/delivery/plan.mts)，其中定义可编辑路径、工单字段与无环依赖校验。工作台为选单注入只读模型调用，由执行层处理准入和单次调用超时。 |
 | 读取固定版本的源码 | [Git 源码读取器](../src/connections/git-sources.mts)从指定提交读取普通文件，执行路径、字节预算与脱敏检查。派发和复核共用它。[Codex 质量复核](../src/execution/codex-quality-review.mts)负责组装提示及解释复核结果。 |
 | 本机模型任务 | 工作台装配[共享准入队列](../src/execution/codex-admission.mts)。规划、拆单、核验、复核和本机开发共用执行位，各自保留业务状态。 |
 | 交付状态与恢复 | [交付状态](../src/delivery/issue-state.mts)描述工单记录。[重启恢复策略](../src/delivery/issue-recovery.mts)处理检查点。[审计恢复规则](../src/delivery/recovery-history.mts)解释历史证据，SQLite 提供按种类和对象读取的明细。 |
-| 工作台启动和接口 | [命令行启动](../src/workbench/workbench-cli.mts)读取本机配置和凭据，[工作台入口](../src/workbench/demo-server.mts)装配业务服务、构造状态视图并管理进程内资源，[HTTP 接口](../src/workbench/workbench-http.mts)处理本机鉴权、请求和响应。 |
+| 工作台启动和接口 | [命令行启动](../src/workbench/workbench-cli.mts)读取本机配置和凭据，[工作台入口](../src/workbench/demo-server.mts)装配业务服务、构造状态视图并管理进程内资源，[HTTP 接口](../src/workbench/workbench-http.mts)处理本机鉴权、请求和响应。[规划修订服务](../src/workbench/plan-revision.mts)负责修订权限、交付锁定、验收期限与审计。 |
 | Issue 调度 | [调度入口](../src/workbench/issue-dispatch.mts)负责认领、调度、回读和持久化，共享执行配额及关闭信号。[常规开发](../src/workbench/issue-development.mts)执行并发布草稿 PR，[续修流程](../src/workbench/issue-review-repairs.mts)核对批准、执行续修并更新原 PR。两个流程通过同一个调用入口保存工单与审计事件。 |
 
 [模块依赖回归](../tests/module-boundaries.test.mts)在加载选单、交付规则、恢复策略及 Git 取证时检查实际依赖。引入 SQLite、完整交付执行器或 Codex 质量复核适配器会使该检查失败。

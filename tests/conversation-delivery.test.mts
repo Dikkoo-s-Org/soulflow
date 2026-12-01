@@ -103,11 +103,12 @@ test("GitHub 选单验收映射错误时，在同一冻结资料内只修正一�
   const issue = makeIssue(1);
   async function select(second: typeof up, first: typeof up = { ...up, validation: [] }) {
     const calls: { prompt: string; context?: string }[] = [];
-    const selector = createGitHubSelector(repo, { timeoutMs: 2000, newIssues: true }, options => {
+    const selector = createGitHubSelector(repo, { timeoutMs: 2000, newIssues: true }, async (options, suppliedSignal, timeoutMs) => {
+      assert.equal(suppliedSignal, signal);
+      assert.equal(timeoutMs, 2000);
       calls.push({ prompt: options.prompt, ...(options.untrustedContext ? { context: options.untrustedContext } : {}) });
       const candidate = calls.length === 1 ? first : second;
-      return { finished: Promise.resolve("completed"), output: () => JSON.stringify({ intent: "existing", issues: [candidate] }),
-        close() {}, answerQuestions: () => false };
+      return JSON.stringify({ intent: "existing", issues: [candidate] });
     });
     const result = await selector(flow, "已冻结的计划正文", [issue], signal).catch((error: unknown) => error);
     return { result, calls };
@@ -150,10 +151,10 @@ test("GitHub 选单验收映射错误时，在同一冻结资料内只修正一�
       [{ intent: "none", issues: [] }, "blocked"],
     ] as const) {
       const calls: Parameters<NonNullable<Parameters<typeof createGitHubSelector>[2]>>[0][] = [];
-      const selector = createGitHubSelector(repo, { timeoutMs: 2000, newIssues: true }, options => {
+      const selector = createGitHubSelector(repo, { timeoutMs: 2000, newIssues: true }, async options => {
         calls.push(options);
         const reply = calls.length === 1 ? incomplete : second;
-        return { finished: Promise.resolve("completed"), output: () => JSON.stringify(reply), close() {}, answerQuestions: () => false };
+        return JSON.stringify(reply);
       });
       const selected = await selector(flow, "已冻结的计划正文", [issue], signal).catch((error: unknown) => error);
       assert.equal(calls.length, 2);
