@@ -27,10 +27,11 @@ export type CodeWork = {
 export type CodeOffer = { version: number; id: string; digest: string; work: CodeWork };
 export type WorkerFailureStage = "checkout" | "codex" | "patch" | "dependencies" | "tests";
 export type CandidateFile = { path: string; before: string; after: string; mode: 0o100644 | 0o100755 };
+export type CodexTiming = { attemptId: string; thread: string; startedAt: number; finishedAt: number };
 export type CodeReceipt = { id: string; digest: string } & (
   | { phase: "accepted"; at: number }
   | { phase: "started"; at: number; thread: string }
-  | { phase: "tested"; at: number; output: string; patch: string; patchDiagnostics?: PatchDiagnostic[] }
+  | { phase: "tested"; at: number; output: string; patch: string; patchDiagnostics?: PatchDiagnostic[]; codexTiming?: CodexTiming }
   | { phase: "declined" | "interrupted"; at: number }
   | { phase: "failed"; at: number; failureStage?: WorkerFailureStage; failureReason?: "receipt-too-large";
       isolation?: IsolationEvidence; patchDiagnostics?: PatchDiagnostic[];
@@ -54,6 +55,16 @@ function object(input: unknown): Record<string, unknown> | undefined {
 const matches = (value: unknown, format: RegExp): value is string => typeof value === "string" && format.test(value);
 const positive = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value) && value > 0;
 const repoPattern = /^[a-z\d][a-z\d-]{0,38}\/[a-z\d_.-]{1,100}$/i;
+const threadPattern = /^[a-z0-9_-]{1,128}$/i;
+
+export function readCodexTiming(input: unknown, id: string, at: number): CodexTiming | undefined {
+  const timing = object(input);
+  if (!timing || Object.keys(timing).length !== 4) return;
+  const { attemptId, thread, startedAt, finishedAt } = timing;
+  if (attemptId !== id || !matches(thread, threadPattern) || !positive(startedAt) || !positive(finishedAt)
+    || !positive(at) || startedAt > finishedAt || finishedAt > at || !Number.isFinite(new Date(finishedAt).getTime())) return;
+  return { attemptId, thread, startedAt, finishedAt };
+}
 
 export function readWorkerCapacity(input: unknown, maxSlots: number) {
   const value = object(input);
@@ -149,10 +160,14 @@ export function readCodeReceipt(input: unknown, config = readCodeWorkerConfig())
         ...(typeof candidatePatch === "string" ? { candidatePatch, candidatePatchDigest: candidatePatchDigest as string } : {}) };
     }
   }
-  if (phase === "started" && typeof value.thread === "string" && /^[a-z0-9_-]{1,128}$/i.test(value.thread)) {
+  if (phase === "started" && matches(value.thread, threadPattern)) {
     return { ...fields, phase, thread: value.thread };
   }
   if (phase === "tested" && typeof value.output === "string" && Buffer.byteLength(value.output) <= maxCodeProposalBytes
-      && matches(value.patch, workerDigest)) return { ...fields, phase, output: value.output, patch: value.patch,
-        ...(patchDiagnostics ? { patchDiagnostics } : {}) };
+      && matches(value.patch, workerDigest)) {
+    const codexTiming = readCodexTiming(value.codexTiming, fields.id, fields.at);
+    if (value.codexTiming !== undefined && !codexTiming) return;
+    return { ...fields, phase, output: value.output, patch: value.patch,
+      ...(patchDiagnostics ? { patchDiagnostics } : {}), ...(codexTiming ? { codexTiming } : {}) };
+  }
 }

@@ -347,6 +347,9 @@ test("AC-1、AC-2、AC-3 最终 tested 回执同实例原样重放返回 200，�
   const terminal = checkpoint.load().find(attempt => attempt.id === id);
   assert.ok(terminal);
   assert.equal(terminal.state, "tested");
+  assert.deepEqual(readCodeReceipt(tested, pool.config), tested);
+  assert.equal(terminal.receipt?.codexTiming, undefined);
+  assert.equal(pool.snapshot().attempts[0]?.receipt?.codexTiming, undefined);
   const baseline = structuredClone(terminal);
   const assertTerminalUnchanged = () => {
     assert.deepEqual(checkpoint.load().find(attempt => attempt.id === id), baseline);
@@ -365,6 +368,82 @@ test("AC-1、AC-2、AC-3 最终 tested 回执同实例原样重放返回 200，�
     assert.equal(pool.receipt({ ...first, instance: `${first.instance}-different` }, tested), 409);
     assertTerminalUnchanged();
   });
+});
+
+test("设备会话时点须匹配开工回执，落库后可回读并原样重放", async t => {
+  const { checkpoint, audit } = database();
+  let testedWrites = 0;
+  const tracked: Checkpoint<WorkerAttempt> = {
+    load: checkpoint.load,
+    save(id, row, event) {
+      if (row.state === "tested") testedWrites++;
+      return checkpoint.save(id, row, event);
+    },
+  };
+  const allowed = new Set([first.id]);
+  const pool = createCodeWorkerPool(tracked, allowed);
+  t.after(pool.close);
+  const signal = new AbortController().signal;
+  const execution = pool.execute(work, signal, 2000, () => {}, revalidate);
+  void execution.catch(() => {});
+  const delivery = await pool.poll(first, signal);
+  assert.ok(delivery.status === 200 && delivery.offer);
+  const { id, digest } = delivery.offer;
+  const codexTiming = { attemptId: id, thread: "timed-thread", startedAt: 101, finishedAt: 120 };
+  const tested = { id, digest, at: 140, phase: "tested", output: "完成", patch: contentDigest("timed-patch"), codexTiming } as const;
+  const receipt = readCodeReceipt({ ...tested, futureField: true }, pool.config);
+  assert.deepEqual(receipt, tested);
+  assert.ok(receipt?.phase === "tested");
+
+  assert.equal(pool.receipt(first, { id, digest, at: 100, phase: "accepted" }), 200);
+  assert.equal(pool.receipt(first, receipt), 409);
+  assert.equal(pool.receipt(first, { id, digest, at: codexTiming.startedAt, phase: "started", thread: codexTiming.thread }), 200);
+  assert.equal(pool.receipt(first, { ...receipt, id: randomUUID() }), 409);
+  assert.equal(pool.receipt({ ...first, instance: second.instance }, receipt), 409);
+
+  const otherAttempt = { ...codexTiming, attemptId: randomUUID() };
+  for (const timing of [otherAttempt, { ...codexTiming, finishedAt: undefined }, { ...codexTiming, finishedAt: 100 },
+    { ...codexTiming, finishedAt: 141 }, { ...codexTiming, durationMs: 19 }]) {
+    assert.equal(readCodeReceipt({ ...tested, codexTiming: timing }, pool.config), undefined);
+  }
+  for (const timing of [otherAttempt, { ...codexTiming, thread: "other-thread" }, { ...codexTiming, startedAt: 102 }]) {
+    assert.equal(pool.receipt(first, { ...receipt, codexTiming: timing }), 422);
+  }
+  const failed = { id, digest, at: 140, phase: "failed" } as const;
+  assert.deepEqual(readCodeReceipt({ ...failed, codexTiming }, pool.config), failed);
+  assert.equal(checkpoint.load()[0]?.state, "started");
+  assert.equal(testedWrites, 0);
+
+  assert.equal(pool.receipt(first, receipt), 200);
+  assert.deepEqual(await execution, receipt);
+  assert.deepEqual(checkpoint.load()[0]?.receipt?.codexTiming, codexTiming);
+  assert.deepEqual(pool.snapshot().attempts[0]?.receipt?.codexTiming, codexTiming);
+  const saved = structuredClone(checkpoint.load()[0]);
+  const { codexTiming: _timing, ...withoutTiming } = receipt;
+  assert.ok(saved?.receipt);
+  assert.equal(saved.receipt.digest, contentDigest(JSON.stringify(withoutTiming)));
+  assert.equal(pool.receipt(first, receipt), 200);
+  assert.equal(pool.receipt(first, withoutTiming), 200);
+  assert.equal(pool.receipt(first, { ...receipt, codexTiming: { ...codexTiming, finishedAt: 121 } }), 409);
+  pool.close();
+
+  const restarted = createCodeWorkerPool(tracked, allowed);
+  t.after(restarted.close);
+  assert.deepEqual(restarted.snapshot().attempts[0]?.receipt?.codexTiming, codexTiming);
+  assert.equal(restarted.receipt(first, receipt), 200);
+  assert.deepEqual(checkpoint.load()[0], saved);
+
+  const old = database().checkpoint;
+  const { codexTiming: _storedTiming, ...oldReceipt } = saved.receipt;
+  assert.equal(old.save(id, { ...saved, receipt: oldReceipt }), true);
+  const upgraded = createCodeWorkerPool(old, allowed);
+  t.after(upgraded.close);
+  assert.equal(upgraded.receipt(first, receipt), 200);
+  assert.deepEqual(old.load()[0]?.receipt, oldReceipt);
+
+  assert.equal(testedWrites, 1);
+  assert.equal(audit.filter(event => event.attemptId === id
+    && (event.details as { action?: string } | undefined)?.action === "tested").length, 1);
 });
 
 test("#165 AC-1 AC-2 AC-3 首次开工通知失败后重放补偿并完成 tested", async t => {

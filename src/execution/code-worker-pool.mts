@@ -1,9 +1,10 @@
 import { randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import type { Checkpoint, RecordBusiness } from "../audit/contracts.mts";
 import { legacyCodeEditFileBytes, readCodeWorkerConfig } from "../config/runtime.mts";
 import { IssueDeviceUnavailable } from "../delivery/execution-contracts.mts";
-import { contentDigest, type CandidateFile, type CodeOffer, type CodeReceipt, type CodeWork, type WorkerFailureStage, validCodeWork,
-  workerProtocolVersion } from "./code-worker-protocol.mts";
+import { contentDigest, type CandidateFile, type CodeOffer, type CodeReceipt, type CodeWork, type CodexTiming,
+  readCodexTiming, type WorkerFailureStage, validCodeWork, workerProtocolVersion } from "./code-worker-protocol.mts";
 import type { IsolationEvidence } from "./isolation-evidence.mts";
 import { IssueVerificationUncertain } from "./issue-verification.mts";
 import { describePatchDiagnostics, type PatchDiagnostic } from "./patch-diagnostics.mts";
@@ -17,6 +18,7 @@ export type WorkerAttempt = {
   receipt?: { digest: string; at: number; thread?: string; patch?: string; failureStage?: WorkerFailureStage;
     failureReason?: Extract<CodeReceipt, { phase: "failed" }>["failureReason"];
     patchDiagnostics?: PatchDiagnostic[];
+    codexTiming?: CodexTiming;
     isolation?: IsolationEvidence; candidateDigest?: string; candidateFiles?: CandidateFile[]; candidatePatch?: string; candidatePatchDigest?: string };
 };
 type Device = { id: string; name: string; instance: string; repo: string; slots: number; ready: boolean; local?: boolean; editFileBytes?: number };
@@ -183,9 +185,14 @@ export function createCodeWorkerPool(store: Checkpoint<WorkerAttempt>, allowed: 
             repo: attempt.repo, issue: attempt.issue, at: now() } });
         return 403;
       }
-      // 旧主机忽略精简回执的原因字段。保持重放摘要相同，丢回执后跨版本重试仍会收到确认。
-      const receiptIdentity = receipt.phase === "failed" && receipt.failureReason
-        ? { id: receipt.id, digest: receipt.digest, at: receipt.at, phase: receipt.phase } : receipt;
+      // 两种附加证据都会被旧主机省略，重放摘要沿用原协议字段。
+      let receiptIdentity = receipt;
+      if (receipt.phase === "failed" && receipt.failureReason) {
+        receiptIdentity = { id: receipt.id, digest: receipt.digest, at: receipt.at, phase: receipt.phase };
+      } else if (receipt.phase === "tested") {
+        const { codexTiming: _codexTiming, ...tested } = receipt;
+        receiptIdentity = tested;
+      }
       const digest = contentDigest(JSON.stringify(receiptIdentity));
       const active = running.get(attempt.id);
       const notifyStarted = () => {
@@ -195,6 +202,8 @@ export function createCodeWorkerPool(store: Checkpoint<WorkerAttempt>, allowed: 
         active.startedReceipt = digest;
       };
       if (attempt.receipt?.digest === digest) {
+        if (receipt.phase === "tested" && receipt.codexTiming && attempt.receipt.codexTiming
+          && !isDeepStrictEqual(receipt.codexTiming, attempt.receipt.codexTiming)) return 409;
         notifyStarted();
         return 200;
       }
@@ -202,6 +211,13 @@ export function createCodeWorkerPool(store: Checkpoint<WorkerAttempt>, allowed: 
         : attempt.state === "accepted" ? ["started", "declined", "failed", "interrupted"]
           : attempt.state === "started" ? ["tested", "failed", "interrupted"] : [];
       if (!permitted.includes(receipt.phase) || (attempt.receipt && receipt.at < attempt.receipt.at)) return 409;
+      let codexTiming: CodexTiming | undefined;
+      if (receipt.phase === "tested" && receipt.codexTiming !== undefined) {
+        // 开始时间必须与同一派发已确认的开工回执一致，两者均使用设备时钟。
+        codexTiming = readCodexTiming(receipt.codexTiming, attempt.id, receipt.at);
+        if (!codexTiming || codexTiming.thread !== attempt.receipt?.thread
+          || codexTiming.startedAt !== attempt.receipt?.at) return 422;
+      }
       if (receipt.phase === "failed" && receipt.candidateFiles) {
         const approved = new Map((attempt.files ?? []).map(file => [file.path, file.sha256]));
         if (receipt.candidateFiles.some(file => approved.get(file.path) !== file.before)) return 422;
@@ -212,6 +228,7 @@ export function createCodeWorkerPool(store: Checkpoint<WorkerAttempt>, allowed: 
         ...("thread" in receipt ? { thread: receipt.thread } : attempt.receipt?.thread
           ? { thread: attempt.receipt.thread } : {}),
         ...("patch" in receipt ? { patch: receipt.patch } : {}),
+        ...(codexTiming ? { codexTiming } : {}),
         ...("patchDiagnostics" in receipt && receipt.patchDiagnostics ? { patchDiagnostics: receipt.patchDiagnostics } : {}),
         ...(receipt.phase === "failed" && receipt.failureStage ? { failureStage: receipt.failureStage } : {}),
         ...(receipt.phase === "failed" && receipt.failureReason ? { failureReason: receipt.failureReason } : {}),
@@ -328,8 +345,11 @@ export function createCodeWorkerPool(store: Checkpoint<WorkerAttempt>, allowed: 
         attempts: rows.filter((attempt, index) => unfinished(attempt.state) || index >= rows.length - config.recentAttempts)
           .map(({ instance: _instance, ...attempt }) => {
             if (!attempt.receipt) return { ...attempt, patchDiagnosticSummary: undefined };
-            const { candidatePatch: _candidatePatch, ...receipt } = attempt.receipt;
-            return { ...attempt, receipt,
+            const { candidatePatch: _candidatePatch, codexTiming: storedTiming, ...receipt } = attempt.receipt;
+            const timing = attempt.state === "tested" ? readCodexTiming(storedTiming, attempt.id, receipt.at) : undefined;
+            return { ...attempt, receipt: {
+              ...receipt, ...(timing && timing.thread === receipt.thread ? { codexTiming: timing } : {}),
+            },
               ...(receipt.patchDiagnostics ? { patchDiagnosticSummary: describePatchDiagnostics(receipt.patchDiagnostics) } : {}) };
           }),
       };
