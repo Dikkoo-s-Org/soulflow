@@ -11,7 +11,7 @@ import { createConversationFlows, type StoredFlow } from "../src/planning/conver
 import { snapshotIssueCandidates } from "../src/planning/project-context.mts";
 import { createConversationDelivery, type IssueProposal } from "../src/workbench/conversation-delivery.mts";
 import { createWorkbenchServer } from "../src/workbench/demo-server.mts";
-import { configuredIssueNumbers, planDiscoveredIssues } from "../src/workbench/discovered-issue-planning.mts";
+import { planDiscoveredIssues, readCandidatePlanningScope } from "../src/workbench/discovered-issue-planning.mts";
 import { readyQualityFlow } from "./fixtures/planning-quality.mts";
 
 const repo = "example/repo";
@@ -24,9 +24,10 @@ test("发现后使用原持久化受理队列，配置外候选和重复扫描�
   const workspace = await mkdtemp(join(tmpdir(), "souflow-auto-plan-"));
   t.after(() => rm(workspace, { recursive: true, force: true }));
   const database = join(workspace, "audit.sqlite");
-  const enabled = configuredIssueNumbers(" 42,42 ");
+  const enabled = readCandidatePlanningScope(" 42,42 ");
+  assert.ok(enabled && enabled !== "all");
   assert.deepEqual([...enabled], [42]);
-  for (const invalid of ["1,,2", "1e3", "2147483648"]) assert.throws(() => configuredIssueNumbers(invalid));
+  for (const invalid of ["1,,2", "1e3", "2147483648"]) assert.throws(() => readCandidatePlanningScope(invalid));
   const candidates = [issue(41), issue(42)];
   let flowId: string | undefined;
   const actors = [[repo, "personal"], [repo, "personal"], [repo.toUpperCase(), "implementer"]] as const;
@@ -37,8 +38,8 @@ test("发现后使用原持久化受理队列，配置外候选和重复扫描�
         undefined, audit.checkpoint<StoredFlow>("flows"));
       const plan = planDiscoveredIssues({ repo: connectedRepo, async candidates() { return candidates; } }, actor, enabled, flows);
       const signal = new AbortController().signal;
-      await plan(() => false, signal);
-      await plan(() => false, signal);
+      await plan(new Map(), signal);
+      await plan(new Map(), signal);
       assert.equal(flows.list().length, 1);
       const [flow] = flows.list();
       assert.ok(flow);
@@ -50,6 +51,31 @@ test("发现后使用原持久化受理队列，配置外候选和重复扫描�
       assert.equal(admissions.length, 1);
     } finally { audit.close(); }
   }
+});
+
+test("仓库级自动规划跳过已认领和已受理工单，下一轮继续发现新工单", async () => {
+  const scope = readCandidatePlanningScope(" all ");
+  assert.equal(scope, "all");
+  const claims = new Map([[21, true]]);
+  const candidates = [21, 22, 23].map(issue);
+  const reads: number[][] = [];
+  const audit = openActivityStore();
+  const flows = createConversationFlows(async () => assert.fail("未开启队列"), 1, audit.record,
+    undefined, audit.checkpoint<StoredFlow>("flows"));
+  const plan = planDiscoveredIssues({ repo, async candidates(exclude, allowed) {
+    assert.equal(allowed, undefined);
+    reads.push([...(exclude ?? [])]);
+    return candidates.filter(item => !exclude?.has(item.number)).slice(0, 1);
+  } }, "personal", scope, flows);
+  const signal = new AbortController().signal;
+  try {
+    await plan(claims, signal);
+    await plan(claims, signal);
+    candidates.push(issue(24));
+    await plan(claims, signal);
+    assert.deepEqual(reads, [[21], [21, 22], [21, 22, 23]]);
+    assert.deepEqual(flows.list().map(flow => flow.discoveredIssue?.number), [22, 23, 24]);
+  } finally { audit.close(); }
 });
 
 test("后台发现经工作台接线把配置内工单写入受理记录", { timeout: 15_000 }, async t => {
