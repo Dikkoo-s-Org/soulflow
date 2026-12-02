@@ -11,6 +11,15 @@ import test, { type TestContext } from "node:test";
 import { setImmediate } from "node:timers/promises";
 import { issueRevision, type DeliveryTracker, type IssueDetail } from "../src/connections/issue-tracker.mts";
 import { openActivityStore } from "../src/audit/activity-store.mts";
+import type { BusinessEvent } from "../src/audit/contracts.mts";
+import { readCodeWorkerConfig } from "../src/config/runtime.mts";
+import type { PrepareIssue } from "../src/delivery/execution-contracts.mts";
+import { createCodeWorkerPool, type WorkerAttempt } from "../src/execution/code-worker-pool.mts";
+import { contentDigest } from "../src/execution/code-worker-protocol.mts";
+import { proveSourceHandoff } from "../src/execution/dependency-source-handoff.mts";
+import { applyLocalCodeChanges, readEditableFile } from "../src/execution/local-code-changes.mts";
+import { codeReviewOptions, createLocalDispatch, type Run } from "../src/execution/local-dispatch.mts";
+import { createRemoteHandoff, type RemoteDevice, type RemoteJob } from "../src/execution/remote-handoff.mts";
 import { createConversationFlows, currentDevelopmentPlan, type StoredFlow } from "../src/planning/conversation-flow.mts";
 import { createGitHubSelector, readGitHubSelection } from "../src/planning/github-selection.mts";
 import { type BatchAcceptance, type PlannedTicket, qualityPacket, reviewQuality } from "../src/planning/dispatch-quality.mts";
@@ -796,18 +805,49 @@ test("批次复核先读取逐单源码证据，技术拦截只在同版修订�
 
 test("从新需求复核和授权，创建 Issue 后认领派发，重启后能找回丢失的建单回执", t => exerciseNewIssuePublication(t));
 
-test("从 HTTP 受理回执重开故障环境，按原需求核对建单标记和开工次数", async t => {
+test("从 HTTP 受理回执重开故障环境，按原需求核对建单标记和开工次数", { timeout: 30_000 }, async t => {
   const directory = await mkdtemp(join(tmpdir(), "souflow-admission-recovery-"));
   t.after(() => rm(directory, { recursive: true, force: true }));
   await exerciseNewIssuePublication(t, directory);
 });
 
 async function exerciseNewIssuePublication(t: TestContext, directory?: string) {
+  const sourceRepo = directory && join(directory, "source");
+  const git = (...args: string[]) => execFileSync("git", ["-c", "core.hooksPath=/dev/null", ...args],
+    { cwd: sourceRepo, encoding: "utf8", timeout: 10_000 }).trim();
+  const sourceText = "合并后的真实接口夹具";
+  let revision = "a".repeat(40);
+  let merge = "b".repeat(40);
+  let head = "c".repeat(40);
+  if (sourceRepo) {
+    await mkdir(sourceRepo);
+    git("init", "--quiet", "--initial-branch=main");
+    git("config", "user.name", "fixture");
+    git("config", "user.email", "fixture@example.test");
+    for (const path of [...up.files, ...down.files]) {
+      await mkdir(dirname(join(sourceRepo, path)), { recursive: true });
+      await writeFile(join(sourceRepo, path), up.files.includes(path) ? "冻结的源码" : sourceText);
+    }
+    git("add", ".");
+    git("commit", "--quiet", "-m", "freeze approved sources");
+    revision = git("rev-parse", "HEAD");
+    git("switch", "--quiet", "-c", "fixture-upstream");
+    const [upstreamSource] = up.files;
+    assert.ok(upstreamSource);
+    await writeFile(join(sourceRepo, upstreamSource), sourceText);
+    git("commit", "--quiet", "-am", "change upstream source");
+    head = git("rev-parse", "HEAD");
+    git("switch", "--quiet", "-c", "fixture-integration", revision);
+    git("merge", "--quiet", "--no-ff", "--no-edit", "fixture-upstream");
+    merge = git("rev-parse", "HEAD");
+    // 上游回执可提前宣告合并，默认分支仍保留在受理时的提交。
+    git("switch", "--quiet", "main");
+  }
   let flow = await readyQualityFlow("实现一个尚未建单的新需求。");
   const existing = { ...makeIssue(3, "支持 Markdown 预览并保持原文。"), state: "CLOSED" as const };
   const [source] = snapshotIssueCandidates([existing]);
   assert.ok(source);
-  flow.project = { repository: { revision: "a".repeat(40), commits: [] }, plan: { status: "read" }, github: { status: "read" },
+  flow.project = { repository: { revision, commits: [] }, plan: { status: "read" }, github: { status: "read" },
     relatedIssues: [{ number: existing.number, url: existing.url, status: "read", state: existing.state, assigned: false, source }] };
   const acceptance = flow.outputs.flatMap(output => output.artifacts).find(artifact => artifact.kind === "requirements")
     ?.sections.find(section => section.title === "验收条件");
@@ -855,10 +895,9 @@ async function exerciseNewIssuePublication(t: TestContext, directory?: string) {
   const blockedStarts: Record<string, number> = {};
   let visible = false;
   let merged = false;
-  const merge = "b".repeat(40);
-  const head = "c".repeat(40);
   let liveService: ReturnType<typeof createConversationDelivery> | undefined;
   let sourceFailure: unknown;
+  let historyFailure: unknown;
   const reviewedRevisions: string[] = [];
   function upstreamPull(isMerged: boolean) {
     return { number: 110, url: "https://github.com/a/b/pull/110", head, baseName: "main",
@@ -906,8 +945,8 @@ async function exerciseNewIssuePublication(t: TestContext, directory?: string) {
     const checkpoint = activity?.checkpoint<T>(name);
     return {
       load: () => checkpoint?.load() ?? structuredClone([...rows.values()]),
-      save(id: string, value: T) {
-        if (checkpoint && !checkpoint.save(id, value)) return false;
+      save(id: string, value: T, event?: BusinessEvent) {
+        if (checkpoint && !checkpoint.save(id, value, event)) return false;
         rows.set(id, structuredClone(value));
         persist(name, [...rows]);
         return true;
@@ -915,15 +954,27 @@ async function exerciseNewIssuePublication(t: TestContext, directory?: string) {
     };
   }
   const makeDispatcher = (claimStore: Parameters<typeof createIssueDispatch>[1] = store(claims, "claims"),
-    reviewFlow = () => flow, connection = tracker) => createIssueDispatch(connection, claimStore,
+    reviewFlow = () => flow, connection = tracker, currentClaim = (id: string) => claims.get(id),
+    device?: { pool: ReturnType<typeof createCodeWorkerPool>; blocker: number;
+      execute: (input: Parameters<PrepareIssue>[0], connected: (id: string) => void, signal: AbortSignal) => Promise<void>;
+      reviewScopeCurrent: (claim: Claim) => boolean }) => createIssueDispatch(connection, claimStore,
     async () => assert.fail("不得进入只读核验"), () => true, 2,
     new Map([["member", connection]]), { specs: new Map(), conversation: true, requireQuality: true, pollMs: 60_000,
-      reviewScopeCurrent: claim => !!liveService?.reviewScope(claim, reviewFlow()),
+      ...(device ? {
+        executionMode: "device", hasWorkerAttempt: device.pool.hasAttempt, hasAnyWorkerAttempt: device.pool.hasAnyAttempt,
+      } : {}),
+      reviewScopeCurrent: device?.reviewScopeCurrent ?? (claim => !!liveService?.reviewScope(claim, reviewFlow())),
       async reviewSourceHandoff(claim, proof, sources, signal) {
         assert.ok(liveService);
         return liveService.reviewHandoff(claim, reviewFlow(), proof, sources, signal);
       },
-      prepare: async ({ number, branch, upstream, spec, sourceHandoff }, _connected, signal) => {
+      prepare: async (input, connected, signal) => {
+        const { number, branch, upstream, spec, sourceHandoff } = input;
+        if (device?.blocker === number) {
+          assert.deepEqual(upstream, []);
+          await device.execute(input, connected, signal);
+          return { workspace: "fixture", branch, base: "main", head };
+        }
         preparationAttempts.push(number);
         assert.deepEqual(upstream, number === 11 ? [merge] : []);
         if (number === 11) {
@@ -932,28 +983,35 @@ async function exerciseNewIssuePublication(t: TestContext, directory?: string) {
           const parent = read(10);
           const approvedBody = parent.body;
           parent.body = "未经授权的上游范围";
-          await assert.rejects(sourceHandoff.current("main", signal), /依赖合并改变了已校验的源码/);
-          assert.equal(claims.get("11")?.phase, "checkingSources");
-          parent.body = approvedBody;
+          try {
+            await assert.rejects(sourceHandoff.current("main", signal), /依赖合并改变了已校验的源码/);
+            assert.equal(currentClaim("11")?.phase, "checkingSources");
+          } finally { parent.body = approvedBody; }
           const producers = await sourceHandoff.current("main", signal).catch(error => { sourceFailure = error; throw error; });
           assert.deepEqual(producers.map(item => [item.issue, item.pull, item.merge]), [[10, 110, merge]]);
           const paths = [...down.files, ...up.files];
-          await sourceHandoff.review({ original: "a".repeat(40), execution: merge, producers, changedPaths: up.files,
-            blobs: paths.map(path => ({ path, mode: "100644", sha: "d".repeat(40) })) },
-          Object.fromEntries(paths.map(path => [path, "合并后的真实接口夹具"])), signal).catch(error => { sourceFailure = error; throw error; });
-          assert.equal(claims.get("11")?.sourceHandoff?.finding.status, "pass");
-          assert.equal(claims.get("11")?.phase, "checkingSources");
+          // 从实际默认分支取 HEAD。已合并回执指向的旁支提交不能作为执行基线。
+          const proof = sourceRepo ? await proveSourceHandoff(async args => git(...args), revision, git("rev-parse", "main"), down.files, up.files, producers)
+            .catch(error => { historyFailure = error; throw error; })
+            : { original: revision, execution: merge, producers, changedPaths: up.files,
+              blobs: paths.map(path => ({ path, mode: "100644" as const, sha: "d".repeat(40) })) };
+          assert.ok(proof);
+          const sources = Object.fromEntries(paths.map(path => [path, sourceRepo ? git("show", `${merge}:${path}`) : sourceText]));
+          await sourceHandoff.review(proof, sources, signal)
+            .catch(error => { sourceFailure = error; throw error; });
+          assert.equal(currentClaim("11")?.sourceHandoff?.finding.status, "pass");
+          assert.equal(currentClaim("11")?.phase, "checkingSources");
           sourceHandoff.ready();
         }
+        if (device) await device.execute(input, connected, signal);
         writes.push(`开发 ${number}`);
         if (directory) {
-          const revision = number === 11 ? merge : "a".repeat(40);
-          starts.push({ issue: number, executor: "隔离设备", branch, revision, head });
+          starts.push({ issue: number, executor: "隔离设备", branch, revision: number === 11 ? merge : revision, head });
           persist("execution", starts);
         }
         return { workspace: "fixture", branch, base: "main", head, ...(number === 11 ? { executionRevision: merge } : {}) };
       },
-    });
+    }, false, device?.pool.hasAvailableDevice);
   let github = makeDispatcher();
   const makeService = () => createConversationDelivery(github, store(proposals, "proposals"), async () => "new", passingQualityReview,
     async (_revision, paths) => Object.fromEntries(paths.map(path => [path, "冻结的源码"])), {
@@ -961,8 +1019,8 @@ async function exerciseNewIssuePublication(t: TestContext, directory?: string) {
         const [ref, quote] = Object.entries(packet.references)[0] ?? [];
         assert.ok(ref && quote);
         if (packet.handoff) {
-          assert.equal(packet.handoff.original, "a".repeat(40));
-          assert.equal(quote, "合并后的真实接口夹具");
+          assert.equal(packet.handoff.original, revision);
+          assert.equal(quote, sourceText);
           reviewedRevisions.push(packet.revision);
           assert.deepEqual(packet.handoff.changedPaths, up.files);
           if (!correction) return JSON.stringify({ status: "pass", summary: "漏引了实际改变的路径", evidence: [{ ref, quote }] });
@@ -1048,11 +1106,214 @@ async function exerciseNewIssuePublication(t: TestContext, directory?: string) {
     assert.equal(response.status, 200, JSON.stringify(payload));
     await setImmediate();
   }
-  function checkBlockedStart(condition: string) {
-    assert.deepEqual(preparationAttempts, [10]);
+  function checkBlockedStart(condition: string, preparation: number[] = [10]) {
+    assert.deepEqual(preparationAttempts, preparation);
     const downstreamStarts = starts.filter(item => item.issue === 11).length;
     assert.equal(downstreamStarts, 0);
     blockedStarts[condition] = downstreamStarts;
+  }
+  async function approveLocalPatch() {
+    const plan = currentDevelopmentPlan(flow);
+    const path = up.files[0];
+    assert.ok(directory && plan && path);
+    const target = join(directory, "local-approval");
+    const source = join(target, "source");
+    await mkdir(dirname(join(source, path)), { recursive: true });
+    await writeFile(join(source, path), "冻结的源码\n");
+    const editable = new Map([[path, await readEditableFile(source, path)]]);
+    const { patchPath, files: _files, ...patch } = await applyLocalCodeChanges(target, source, editable,
+      [{ path, before: "冻结的源码", after: sourceText }]);
+    const artifact = { ...patch, id: randomUUID(), upstream: [] };
+    let run: Run = {
+      id: randomUUID(), flowId, plan: { id: plan.id, version: plan.version }, revision, kind: "code", status: "paused",
+      jobs: [
+        { id: "T1", title: "本地上游补丁", instructions: "确认本地改动", criteria: up.criteria,
+          dependsOn: [], sources: [], editPaths: up.files, status: "ready", artifact, patchPath },
+        { id: "T2", title: "本地后续工单", instructions: "沿用本地补丁", criteria: down.criteria,
+          dependsOn: ["T1"], sources: [], editPaths: down.files, status: "queued" },
+      ],
+    };
+    const local = createLocalDispatch(source, 1, { store: {
+      load: () => [structuredClone(run)], save(_id, next) { run = structuredClone(next); return true; },
+    } });
+    try {
+      assert.equal(local.reviews()[0]?.artifact.id, artifact.id);
+      assert.equal(await local.review(artifact.id, { review: codeReviewOptions[0] }, [flow], "member"), 200);
+      assert.equal(run.jobs[0]?.artifact?.review, "accepted");
+    } finally { await local.close(); }
+  }
+  async function exerciseDeviceDispatch(workbench: Awaited<ReturnType<typeof openHttp>>, issuePlanning: ReturnType<typeof makeService>) {
+    await workbench.close();
+    http = undefined;
+    await github.close();
+
+    const blocker = makeIssue(90);
+    const blockerFlow = await readyQualityFlow("占用隔离调度执行位");
+    blockerFlow.project = { repository: { revision, commits: [] }, plan: { status: "read" },
+      github: { status: "read", repo: tracker.repo }, issueCandidates: snapshotIssueCandidates([blocker]) };
+    const connection: DeliveryTracker = { ...tracker,
+      candidates: async () => [structuredClone(blocker)],
+      read: async number => number === blocker.number ? structuredClone(blocker) : tracker.read(number),
+      async assign(number, account) {
+        if (number === blocker.number) blocker.assignees = [account];
+        else await tracker.assign(number, account);
+      },
+      delivery: { ...tracker.delivery, async publish(input, signal) {
+        if (input.issue !== blocker.number) return tracker.delivery.publish(input, signal);
+        const pull = { number: 190, url: "https://github.com/a/b/pull/190", state: "OPEN", head, baseName: "main" };
+        blocker.pulls.push(pull);
+        return pull;
+      } },
+    };
+    const deviceState = new Map<string, RemoteDevice>();
+    const devices = createRemoteHandoff(store(deviceState, "test-devices"), {
+      load: (): RemoteJob[] => [], save: () => true,
+    }, 1000);
+    const pairing = devices.startPairing("隔离设备", "member");
+    assert.equal(pairing.status, 201);
+    const enrolled = devices.confirmPairing(pairing.code, "member");
+    assert.equal(enrolled.status, 201);
+    const deviceId = enrolled.bundle.id;
+    const grants = new Map([[flowId, 11], [blockerFlow.id, blocker.number]]);
+    const workerAttempts = store(new Map<string, WorkerAttempt>(), "worker-attempts");
+    const pool = createCodeWorkerPool(workerAttempts, new Set([deviceId]), { ...readCodeWorkerConfig(), waitMs: 60_000 }, Date.now, undefined,
+      (device, repo, issue, requestedFlow) => repo === tracker.repo && grants.get(requestedFlow) === issue
+        && devices.ownsDevice(device, claims.get(String(issue))?.claimedBy ?? ""));
+    const connectionInfo = { id: deviceId, instance: randomUUID(), name: "隔离设备", repo: tracker.repo, slots: 1, ready: true };
+    const pollSignal = new AbortController();
+    const takeOffer = () => pool.poll(connectionInfo, pollSignal.signal);
+    let polling = takeOffer();
+    function checkpointReached() {
+      let resolve = () => {};
+      const promise = new Promise<void>(done => { resolve = done; });
+      return { promise, resolve };
+    }
+    const blockerStarted = checkpointReached();
+    const occupied = checkpointReached();
+    const blockerPublished = checkpointReached();
+    const downstreamPublished = checkpointReached();
+    const claimStore = store(claims, "claims");
+    async function executeDevice(input: Parameters<PrepareIssue>[0], connected: (id: string) => void, signal: AbortSignal) {
+      const { number, spec, workerProof, workerOffered, revalidateWorker } = input;
+      assert.ok(input.requireDevice && workerProof && workerOffered && revalidateWorker);
+      const execution = pool.execute({ ...workerProof, issue: number, upstream: input.upstream,
+        revision: number === 11 ? merge : revision, files: spec.files.map(path => ({ path, sha256: contentDigest(sourceText) })),
+        instructions: spec.instructions, context: JSON.stringify({ editableFiles: [] }),
+      }, signal, 5000, connected, revalidateWorker, undefined, workerOffered, input.deferIfNoDevice);
+      // 测试设备只模拟传输和实际代码执行。offer、受理和回执都进生产设备池。
+      const consumed = await polling;
+      assert.equal(consumed.status, 200);
+      assert.ok(consumed.offer);
+      assert.equal(consumed.offer.work.issue, number);
+      const binding = { id: consumed.offer.id, digest: consumed.offer.digest };
+      const accepted = { ...binding, at: Date.now(), phase: "accepted" as const };
+      assert.equal(await pool.revalidateAcceptance(connectionInfo, accepted), 200);
+      assert.equal(pool.receipt(connectionInfo, accepted), 200);
+      assert.equal(pool.receipt(connectionInfo, { ...binding, at: Date.now(), phase: "started", thread: `fixture-thread-${number}` }), 200);
+      polling = takeOffer();
+      if (number === blocker.number) {
+        blockerStarted.resolve();
+        await occupied.promise;
+      }
+      const output = "隔离测试通过";
+      const tested = { ...binding, at: Date.now(), phase: "tested" as const, output, patch: contentDigest(output) };
+      assert.equal(pool.receipt(connectionInfo, tested), 200);
+      assert.equal(pool.receipt(connectionInfo, tested), 200);
+      assert.equal((await execution).phase, "tested");
+    }
+    let blockerPlanning: ReturnType<typeof createConversationDelivery> | undefined;
+    try {
+      github = makeDispatcher({
+        ...claimStore,
+        save(id, value, event) {
+          if (!claimStore.save(id, value, event)) return false;
+          if (value.phase === "submitted" && value.number === blocker.number) blockerPublished.resolve();
+          if (value.phase === "submitted" && value.number === 11) downstreamPublished.resolve();
+          return true;
+        },
+      }, () => flow, connection, id => claims.get(id), {
+        pool, blocker: blocker.number, execute: executeDevice,
+        reviewScopeCurrent: claim => claim.number === blocker.number ? !!blockerPlanning?.reviewScope(claim, blockerFlow)
+          : !!issuePlanning.reviewScope(claim, flow),
+      });
+      const dispatchHttp = await openHttp(issuePlanning);
+      http = dispatchHttp;
+      const availableToDownstream = () => pool.hasAvailableDevice(tracker.repo, 11, flowId);
+      await t.test("本地补丁获批且设备可用时，原 GitHub 下游仍等待上游 PR", async () => {
+        assert.equal(availableToDownstream(), true);
+        const before = [...writes];
+        await approveLocalPatch();
+        await wake(dispatchHttp);
+        assert.equal(claims.get("10")?.pull?.state, "OPEN");
+        assert.equal(claims.get("11")?.phase, "waiting");
+        assert.deepEqual(writes, before);
+        checkBlockedStart("仅批准本地补丁", [10, 11]);
+      });
+
+      merged = true;
+      grants.delete(flowId);
+      await t.test("上游已合并，设备缺少本工单许可时保持等待", async () => {
+        assert.equal(availableToDownstream(), false);
+        assert.equal(pool.snapshot().devices[0]?.count, 0);
+        assert.equal(devices.ownsDevice(deviceId, "member"), true);
+        await wake(dispatchHttp);
+        assert.equal(claims.get("10")?.pull?.mergeCommit, merge);
+        assert.equal(claims.get("11")?.phase, "waitingDevice");
+        assert.equal(claims.get("11")?.deviceWait?.offered, undefined);
+        checkBlockedStart("设备未许可", [10, 11]);
+      });
+
+      await t.test("设备许可恢复但唯一设备执行位已被占用时，下游不启动", async () => {
+        const blockerRows = new Map<string, IssueProposal>();
+        const planning = createConversationDelivery(github, {
+          load: () => [...blockerRows.values()], save(id, value) { blockerRows.set(id, structuredClone(value)); return true; },
+        }, async (_flow, _plan, candidates) => readGitHubSelection(
+          JSON.stringify({ issues: [{ ...up, number: blocker.number }] }), candidates, available, up.criteria, readable),
+        passingQualityReview, async (_revision, paths) => Object.fromEntries(paths.map(path => [path, `固定源码 ${path}`])));
+        blockerPlanning = planning;
+        assert.equal(planning.begin(blockerFlow, "占用执行位"), true);
+        await setImmediate();
+        const card = planning.cards([blockerFlow], "member")[0];
+        const choice = card?.questions[0]?.options[0]?.label;
+        assert.ok(card && choice);
+        assert.equal(await planning.answer(card.id, "member", { authorization: choice }, [blockerFlow]), 200);
+        await blockerStarted.promise;
+        assert.equal(claims.get(String(blocker.number))?.phase, "developing");
+        assert.equal(claims.get(String(blocker.number))?.sessionId, "fixture-thread-90");
+        grants.set(flowId, 11);
+        assert.equal(pool.snapshot().devices[0]?.count, 1);
+        assert.equal(availableToDownstream(), false);
+        await wake(dispatchHttp);
+        assert.equal(claims.get(String(blocker.number))?.phase, "developing");
+        assert.equal(claims.get("11")?.phase, "waitingDevice");
+        assert.equal(claims.get("11")?.deviceWait?.offered, undefined);
+        checkBlockedStart("调度执行位已占用", [10, 11]);
+      });
+
+      occupied.resolve();
+      await blockerPublished.promise;
+      assert.equal(claims.get(String(blocker.number))?.phase, "submitted");
+      await Promise.all([wake(dispatchHttp), wake(dispatchHttp)]);
+      await downstreamPublished.promise;
+      assert.ok(claims.get("11")?.deviceWait?.offered);
+      assert.equal(claims.get("11")?.sessionId, "fixture-thread-11");
+      assert.equal(claims.get("11")?.pull?.number, 111);
+      assert.equal(starts.filter(item => item.issue === 11).length, 1);
+      const attempts = workerAttempts.load().filter(attempt => attempt.issue === 11);
+      assert.equal(attempts.length, 1);
+      assert.equal(attempts[0]?.id, claims.get("11")?.deviceWait?.offered);
+      assert.equal(attempts[0]?.flowId, flowId);
+      assert.equal(attempts[0]?.state, "tested");
+      assert.ok(attempts[0]?.receipt?.digest);
+      assert.ok(activity);
+      const history = activity.readFlowHistory(flowId).filter(event => event.kind === "remote.code" && event.attemptId === attempts[0]?.id);
+      assert.deepEqual(history.map(event => (event.details as { action?: string }).action), ["offered", "accepted", "started", "tested"]);
+    } finally {
+      occupied.resolve();
+      pollSignal.abort();
+      pool.close();
+      await Promise.all([polling, blockerPlanning?.close()]);
+    }
   }
   try {
     if (directory) {
@@ -1143,6 +1404,27 @@ async function exerciseNewIssuePublication(t: TestContext, directory?: string) {
     if (http) {
       const workbench = http;
       const issuePlanning = restarted;
+      async function withMergedSnapshot(readReviewFlow: () => typeof flow, verify: (snapshot: ReadonlyMap<string, Claim>) => void) {
+        const original = structuredClone([...claims]);
+        const isolated = new Map(structuredClone(original));
+        const connection: DeliveryTracker = { ...tracker, delivery: { ...tracker.delivery,
+          find: async (_branch, _head, knownPull) => knownPull === 110 ? upstreamPull(true) : undefined,
+        } };
+        const dispatcher = makeDispatcher({
+          load: () => [...isolated.values()],
+          save(id, claim) { isolated.set(id, structuredClone(claim)); return true; },
+        }, readReviewFlow, connection, id => isolated.get(id));
+        let isolatedHttp: Awaited<ReturnType<typeof openHttp>> | undefined;
+        try {
+          isolatedHttp = await openHttp(issuePlanning, dispatcher);
+          await wake(isolatedHttp);
+          assert.equal(isolated.get("10")?.pull?.mergeCommit, merge);
+          verify(isolated);
+          assert.deepEqual([...claims], original);
+        } finally {
+          await Promise.all([isolatedHttp?.close(), dispatcher.close()]);
+        }
+      }
       await t.test("上游 PR 开放时，从原受理对话刷新仍保持下游等待", async () => {
         await wake(workbench);
         assert.equal(claims.get("10")?.pull?.state, "OPEN");
@@ -1159,30 +1441,26 @@ async function exerciseNewIssuePublication(t: TestContext, directory?: string) {
           artifacts: output.artifacts.map(artifact => artifact === plan ? { ...artifact, version: plan.version + 1 } : artifact),
         })) };
         assert.equal(currentDevelopmentPlan(revised)?.version, plan.version + 1);
-        // 版本冲突会留下待核对状态，使用同一批次的独立检查点验证这一分支。
-        const baseline = structuredClone([...claims]);
-        const isolated = new Map(structuredClone(baseline));
-        const mergedConnection: DeliveryTracker = { ...tracker, delivery: { ...tracker.delivery,
-          find: async (_branch, _head, knownPull) => knownPull === 110 ? upstreamPull(true) : undefined,
-        } };
         let scopeReads = 0;
-        const dispatcher = makeDispatcher({
-          load: () => [...isolated.values()],
-          save(id, claim) { isolated.set(id, structuredClone(claim)); return true; },
-        }, () => { scopeReads++; return revised; }, mergedConnection);
-        let isolatedHttp: Awaited<ReturnType<typeof openHttp>> | undefined;
-        try {
-          isolatedHttp = await openHttp(issuePlanning, dispatcher);
-          await wake(isolatedHttp);
-          assert.equal(isolated.get("10")?.pull?.mergeCommit, merge);
+        await withMergedSnapshot(() => { scopeReads++; return revised; }, isolated => {
           assert.ok(scopeReads > 0);
           assert.equal(isolated.get("11")?.phase, "uncertain");
           assert.deepEqual(isolated.get("11")?.approval, queued.approval);
-          assert.deepEqual([...claims], baseline);
           checkBlockedStart("计划授权过期");
-        } finally {
-          await Promise.all([isolatedHttp?.close(), dispatcher.close()]);
-        }
+        });
+      });
+      await t.test("回读已合并但默认分支还没有该提交时，下游不进入源码复核或开工", async () => {
+        assert.equal(git("rev-parse", "main"), revision);
+        assert.equal(git("rev-parse", "fixture-integration"), merge);
+        await withMergedSnapshot(() => flow, isolated => {
+          assert.equal(isolated.get("11")?.phase, "uncertain");
+          assert.equal(isolated.get("11")?.sourceHandoff, undefined);
+          assert.match(String(historyFailure), /依赖合并改变了已校验的源码/);
+          assert.deepEqual(reviewedRevisions, []);
+          checkBlockedStart("合并提交尚未进入默认分支", [10, 11]);
+        });
+        git("merge", "--quiet", "--ff-only", "fixture-integration");
+        assert.equal(git("rev-parse", "main"), merge);
       });
     } else await github.refresh();
     assert.equal(writes.includes("开发 11"), false);
@@ -1193,9 +1471,11 @@ async function exerciseNewIssuePublication(t: TestContext, directory?: string) {
       assert.deepEqual(await tracker.creation.findCreated(marker, "login", new Date(0).toISOString()), [10]);
       assert.equal(writes.filter(write => write === "创建 10").length, 1);
     }
-    merged = true;
-    if (http) await Promise.all([wake(http), wake(http)]);
-    else await github.refresh();
+    if (http && restarted) await exerciseDeviceDispatch(http, restarted);
+    else {
+      merged = true;
+      await github.refresh();
+    }
     await setImmediate();
     assert.ifError(sourceFailure);
     assert.deepEqual(writes.slice(-2), ["开发 10", "开发 11"]);
@@ -1203,7 +1483,7 @@ async function exerciseNewIssuePublication(t: TestContext, directory?: string) {
     assert.deepEqual(reviewedRevisions, [merge, merge]);
     if (http) await wake(http);
     else await github.refresh();
-    assert.deepEqual(preparationAttempts, [10, 11]);
+    assert.deepEqual(preparationAttempts, directory ? [10, 11, 11] : [10, 11]);
     assert.equal(writes.filter(write => write === "开发 11").length, 1);
     if (directory) {
       assert.ok(restarted);
