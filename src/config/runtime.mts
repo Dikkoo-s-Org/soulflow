@@ -45,7 +45,7 @@ export const githubPrDiffMaxBytes = (env?: NodeJS.ProcessEnv) =>
   runtimeInteger("SOULFLOW_GITHUB_PR_DIFF_MAX_BYTES", 1, 2 * 1024 * 1024, env);
 
 // 设备协议按此上限核对编辑能力与文件快照。
-export const codeEditFileHardLimit = 65_536;
+export const codeEditFileHardLimit = 128 * 1024;
 export const legacyCodeEditFileBytes = 36_000;
 export const codeEditFileBytes = (env?: NodeJS.ProcessEnv) =>
   runtimeInteger("SOULFLOW_CODE_EDIT_FILE_MAX_BYTES", 1, codeEditFileHardLimit, env);

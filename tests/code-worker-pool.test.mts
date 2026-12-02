@@ -6,7 +6,7 @@ import { createServer } from "node:http";
 import type { Readable, Writable } from "node:stream";
 import test from "node:test";
 import type { BusinessEvent, Checkpoint } from "../src/audit/activity-store.mts";
-import { codeEditFileBytes, legacyCodeEditFileBytes, readCodeWorkerConfig } from "../src/config/runtime.mts";
+import { codeEditFileHardLimit, legacyCodeEditFileBytes, readCodeWorkerConfig } from "../src/config/runtime.mts";
 import { createCodeWorkerPool, type WorkerAttempt } from "../src/execution/code-worker-pool.mts";
 import { probeCodeDeviceLogin } from "../src/execution/code-device-login.mts";
 import { contentDigest, readCodeOffer, readCodeReceipt, readWorkerCapacity, workerProtocolVersion, type CodeOffer, type CodeWork } from "../src/execution/code-worker-protocol.mts";
@@ -720,15 +720,17 @@ test("需要较大文件的工单只派给能力足够的设备，已有连接�
   t.after(pool.close);
   const signal = new AbortController();
   const older = pool.poll(first, signal.signal);
-  const capacity = readWorkerCapacity({ ...second, version: 1, editFileBytes: codeEditFileBytes({}) }, pool.config.maxSlots);
+  const bytes = 64 * 1024 + 1;
+  const capacity = readWorkerCapacity({ ...second, version: 1, editFileBytes: bytes }, pool.config.maxSlots);
   assert.ok(capacity);
+  assert.equal(readWorkerCapacity({ ...second, version: 1, editFileBytes: codeEditFileHardLimit + 1 }, pool.config.maxSlots), undefined);
   const newer = pool.poll({ ...second, ...capacity }, signal.signal);
-  const delivered = pool.execute({ ...work, files: [{ path: "src/worker.mts", sha256: digest, bytes: legacyCodeEditFileBytes + 1 }] },
+  const delivered = pool.execute({ ...work, files: [{ path: "src/worker.mts", sha256: digest, bytes }] },
     signal.signal, 1000, () => {}, revalidate);
   const result = await newer;
   assert.ok(result.status === 200 && result.offer);
   assert.equal(pool.snapshot().attempts[0]?.device, second.id);
-  assert.equal(readCodeOffer(result.offer)?.work.files[0]?.bytes, legacyCodeEditFileBytes + 1);
+  assert.equal(readCodeOffer(result.offer)?.work.files[0]?.bytes, bytes);
   assert.equal(readCodeOffer({ ...result.offer, work: { ...work,
     files: [{ path: "src/worker.mts", sha256: digest, bytes: legacyCodeEditFileBytes }] } }), undefined);
   const lowered = new AbortController();
