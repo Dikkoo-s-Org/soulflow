@@ -9,6 +9,10 @@ const labels = {
   invalid: "补丁已失效", preparing: "正在分配", finalizing: "正在整理产物", dependencies: "等待前置",
 };
 const clock = new Intl.DateTimeFormat("zh-CN", { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+const codeSessionClock = new Intl.DateTimeFormat("zh-CN", {
+  year: "numeric", month: "2-digit", day: "2-digit",
+  hour: "2-digit", minute: "2-digit", second: "2-digit", fractionalSecondDigits: 3,
+});
 const pollMs = 1500;
 // 最近通信覆盖两个调度状态轮询周期，避免一次刷新间隔就让连线停下。
 const remoteActivityMs = 2 * pollMs;
@@ -163,6 +167,17 @@ export function createMonitorView(node, selectFlow, onViewChange) {
           node("p", "monitor-meta", `${item.name} · 分配时 ${item.slots} 个执行位，已有 ${item.assignedLoad} 个修改文件的工作量`),
           node("p", "monitor-meta", `计划 v${item.plan.version} · 提交 ${item.revision.slice(0, 8)} · 上下文 ${item.digest.slice(0, 8)}`));
         if (item.receipt?.thread) row.append(node("p", "monitor-meta", `Codex 会话 …${item.receipt.thread.slice(-8)}`));
+        const timing = item.state === "tested" ? item.receipt?.codexTiming : undefined;
+        if (timing) {
+          const meta = node("p", "monitor-meta", "Codex 会话时间（设备回执）");
+          for (const [label, at] of [["开始", timing.startedAt], ["结束", timing.finishedAt]]) {
+            const date = new Date(at);
+            const stamp = node("time", "", codeSessionClock.format(date));
+            stamp.dateTime = date.toISOString();
+            meta.append(` · ${label} `, stamp);
+          }
+          row.append(meta);
+        }
         if (item.patchDiagnosticSummary) row.append(node("p", "monitor-meta", item.patchDiagnosticSummary));
         return row;
       }));

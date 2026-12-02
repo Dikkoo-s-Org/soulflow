@@ -10,7 +10,7 @@ import { codeEditFileBytes, type CodeWorkerConfig, loadLocalEnv, readCodeWorkerC
 import { probeCodeDeviceLogin } from "../execution/code-device-login.mts";
 import { startCodexReadOnlyTask } from "../execution/codex-command-attempt.mts";
 import { compactCodeFailure, contentDigest, readCodeOffer, readWorkerCapacity, workerDigest, workerId,
-  workerProtocolVersion, type CodeOffer, type CodeReceipt, type WorkerFailureStage } from "../execution/code-worker-protocol.mts";
+  workerProtocolVersion, type CodeOffer, type CodeReceipt, type CodexTiming, type WorkerFailureStage } from "../execution/code-worker-protocol.mts";
 import { isolatedIssueCheck, IssueDeliveryFailed } from "../execution/issue-delivery.mts";
 import { applyCheckedCodeChanges, codeResultSchema, maxCodeProposalBytes, maxEdits, prepareCodeProposal,
   readEditableFile } from "../execution/local-code-changes.mts";
@@ -57,7 +57,7 @@ function connector(endpoint: URL, config: { id: string; key: string; certificate
 }
 
 async function doWork(offer: CodeOffer, root: string, image: string, timeoutMs: number, signal: AbortSignal,
-  publish: (receipt: ReceiptContent) => Promise<void>, enter: (stage: WorkerFailureStage) => void,
+  publish: (receipt: ReceiptContent, at: number) => Promise<void>, enter: (stage: WorkerFailureStage) => void,
   patchState: { diagnostics: PatchDiagnostic[]; attempt: 1 | 2; applying: boolean }) {
   const work = offer.work;
   const target = await mkdtemp(join(root, "issue-"));
@@ -82,8 +82,10 @@ async function doWork(offer: CodeOffer, root: string, image: string, timeoutMs: 
     })));
     let output: string | undefined;
     let started: Promise<void> | undefined;
+    let codexTiming: CodexTiming | undefined;
     const checked = await prepareCodeProposal(target, sources, async issue => {
       patchState.attempt = issue ? 2 : 1;
+      let codexStart: Pick<CodexTiming, "thread" | "startedAt"> | undefined;
       enter("codex");
       signal.throwIfAborted();
       const outputGuard = createPatchOutputGuard();
@@ -96,7 +98,9 @@ async function doWork(offer: CodeOffer, root: string, image: string, timeoutMs: 
         onEvent() {},
         onThread(thread) {
           if (!started) {
-            started = publish({ phase: "started", thread });
+            const startedAt = Date.now();
+            codexStart = { thread, startedAt };
+            started = publish({ phase: "started", thread }, startedAt);
             void started.catch(() => attempt.close());
           }
         },
@@ -114,6 +118,10 @@ async function doWork(offer: CodeOffer, root: string, image: string, timeoutMs: 
       if (signal.aborted) stop();
       try {
         if (await attempt.finished !== "completed") throw Error("设备上的 Codex 未完成。");
+        const finishedAt = Date.now();
+        if (codexStart && finishedAt >= codexStart.startedAt) {
+          codexTiming = { attemptId: offer.id, ...codexStart, finishedAt };
+        }
         if (!started) throw Error("没有收到 Codex 会话确认。");
         await started;
         output = attempt.output();
@@ -140,7 +148,9 @@ async function doWork(offer: CodeOffer, root: string, image: string, timeoutMs: 
     }
     if (output === undefined) throw Error("设备未生成补丁。");
     return { phase: "tested", output, patch: contentDigest(JSON.stringify(checked.changes)),
-      ...(patchState.diagnostics.length ? { patchDiagnostics: patchState.diagnostics } : {}) } as const;
+      ...(patchState.diagnostics.length ? { patchDiagnostics: patchState.diagnostics } : {}),
+      // 自动重跑会产生另一场会话，只有首场补丁直接通过时才能附上单场时点。
+      ...(patchState.attempt === 1 && codexTiming ? { codexTiming } : {}) } as const;
   } finally {
     await rm(target, { recursive: true, force: true });
   }
@@ -227,10 +237,16 @@ async function main() {
       };
       save();
       const send = connector(config.endpoint, config, limits);
-      const publish = async (job: Pending, detail: ReceiptContent) => {
-        const base = { id: job.id, digest: job.digest, at: Date.now() };
+      const publish = async (job: Pending, detail: ReceiptContent, at = Date.now()) => {
+        const base = { id: job.id, digest: job.digest, at };
         let receipt: CodeReceipt = { ...base, ...detail };
         const instance = state.instance;
+        // 设备时钟倒退或增加时点后超过消息上限时，仍可回传原有检查结果。
+        if (receipt.phase === "tested" && receipt.codexTiming
+          && (receipt.codexTiming.finishedAt > at || Buffer.byteLength(JSON.stringify({ instance, receipt })) > limits.messageBytes)) {
+          const { codexTiming: _codexTiming, ...tested } = receipt;
+          receipt = tested;
+        }
         // 超限是确定性失败，回报简短状态，避免在断线重试循环里反复发送。
         if (Buffer.byteLength(JSON.stringify({ instance, receipt })) > limits.messageBytes) {
           receipt = compactCodeFailure(receipt);
@@ -262,7 +278,7 @@ async function main() {
         try {
           const deadline = AbortSignal.any([stop.signal, AbortSignal.timeout(timeoutMs)]);
           completed = await doWork(offer, root, checkImage, timeoutMs, deadline,
-            async detail => { await publish(offer, detail); }, stage => { state.failureStage = stage; }, patchState);
+            async (detail, at) => { await publish(offer, detail, at); }, stage => { state.failureStage = stage; }, patchState);
         } catch (error) {
           stop.signal.throwIfAborted();
           if (state.failureStage === "patch") patchState.diagnostics.push(patchFailureDiagnostic(error, patchState.attempt, patchState.applying));
