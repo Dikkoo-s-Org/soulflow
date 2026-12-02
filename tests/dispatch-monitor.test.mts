@@ -1,5 +1,9 @@
 import assert from "node:assert/strict";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
+import { openActivityStore } from "../src/audit/activity-store.mts";
 import { createDispatchMonitor, dispatchOverview } from "../src/execution/dispatch-monitor.mts";
 
 test("概览按状态与时间合并本机和远端工单，保留最新完成的工单", () => {
@@ -40,6 +44,47 @@ test("修改快照内的活动和历史记录不会改写监视器状态", () =>
   assert.ok(recent);
   recent.status = "failed";
   assert.equal(monitor.snapshot().hosts[0]?.recent[0]?.status, "completed");
+});
+
+test("监视器重开 SQLite 保留近期完成记录，旧活跃会话只进入中断历史", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "souflow-monitor-history-"));
+  const database = join(directory, "monitor.sqlite");
+  let clock = 1;
+  try {
+    const before = openActivityStore(database);
+    try {
+      const monitor = createDispatchMonitor("本机", () => clock++, before.checkpoint("dispatch-monitor"));
+      assert.deepEqual(monitor.snapshot().hosts[0]?.recent, []);
+      for (let index = 1; index <= 26; index++) {
+        monitor.begin({ title: "调度验证", task: `结束会话 ${index}` }).finish("completed");
+      }
+      const pending = monitor.begin({ title: "调度验证", task: "等待用户" });
+      pending.connected("fixture-thread");
+      pending.waiting(true);
+    } finally {
+      before.close();
+    }
+    for (let restart = 0; restart < 2; restart++) {
+      const after = openActivityStore(database);
+      try {
+        const restored = createDispatchMonitor("本机", () => clock++, after.checkpoint("dispatch-monitor"));
+        const host = restored.snapshot().hosts[0];
+        assert.deepEqual(host?.active, []);
+        assert.equal(host?.recent.length, 24);
+        assert.equal(host?.recent[0]?.task, "等待用户");
+        assert.equal(host?.recent[0]?.status, "interrupted");
+        assert.equal(host?.recent[0]?.threadId, "fixture-thread");
+        assert.equal(host?.recent[0]?.finishedAt, undefined);
+        assert.equal(host?.recent[1]?.task, "结束会话 26");
+        assert.equal(host?.recent[1]?.status, "completed");
+        assert.equal(host?.recent[23]?.task, "结束会话 4");
+      } finally {
+        after.close();
+      }
+    }
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
 });
 
 test("远端核验工单按目标设备展示，同一工单保留回执进度并在完成后进入近期概览", async () => {

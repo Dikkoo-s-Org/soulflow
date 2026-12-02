@@ -20,6 +20,7 @@ const codeActive = new Set(["offered", "accepted", "started"]);
 const jobKey = item => item.ticketId ? `${item.batchId}/${item.ticketId}` : undefined;
 
 function stageFor(job, session) {
+  if (session?.status === "interrupted" && session.finishedAt === undefined) return "interrupted";
   if (job?.status === "ready") {
     if (job.reviewing) return "reviewing";
     return job.review === "rejected" || job.review === "invalid" ? job.review : "ready";
