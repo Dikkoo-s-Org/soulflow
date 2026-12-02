@@ -36,7 +36,7 @@ export function queueWorkerRecovery(c: Claim, { delivery, repo, save }: Recovery
   const scope = workerScope(repo, c);
   const attempt = scope && delivery.failedWorkerAttempt(scope);
   if (!attempt) return c;
-  const failure: DeliveryFailure = { stage: "device", reason: "device-failed",
+  const failure: DeliveryFailure = { stage: "device", reason: attempt.failureReason ?? "device-failed",
     ...(attempt.patchDiagnostics ? { patchDiagnostics: attempt.patchDiagnostics } : {}),
     ...(attempt.failureStage ? { workerStage: attempt.failureStage } : {}), ...(attempt.isolation ? { isolation: attempt.isolation } : {}),
     ...(attempt.candidateDigest ? { candidateDigest: attempt.candidateDigest, candidateFiles: attempt.candidateFiles } : {}),

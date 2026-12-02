@@ -8,7 +8,7 @@ const stageNames = { preflight: "工单状态核对", checkout: "工作区准备
 const reasonNames = { unavailable: "暂无更细的失败记录", format: "替换格式无效", scope: "涉及未授权文件", redacted: "涉及已脱敏字段",
   apply: "补丁应用失败",
   match: "替换原文无法唯一定位", size: "文件大小超出边界", empty: "没有实际代码差异", "check-failed": "质量命令退出失败",
-  "device-failed": "执行设备已确认失败" };
+  "device-failed": "执行设备已确认失败", "receipt-too-large": "设备本机检查已通过，但回执超过大小限制" };
 
 export function issueDispatchSnapshot(repo: string, claims: ReadonlyMap<number, Claim>, candidates: readonly RemoteIssueState[],
   canClaim: boolean, delivery?: Pick<IssueDeliveryOptions, "conversation">) {
@@ -38,6 +38,7 @@ export function issueDispatchSnapshot(repo: string, claims: ReadonlyMap<number, 
       progress: item.reviewFix?.state === "running" ? "Codex 正在续修 PR"
         : item.reviewFix?.state === "publishing" ? "正在核对续修发布"
         : item.reviewFix?.state === "failed" ? "PR 续修失败"
+        : phase === "deliveryFailed" && failure?.reason === "receipt-too-large" ? "回执超限，交付未完成"
         : phase === "waiting" && item.retryCount ? "等待自动重试" : issuePhases[phase] })),
     ...candidates.filter(c => !claims.has(c.number)).map(c => ({ ...c, progress: "待认领" })),
   ] };

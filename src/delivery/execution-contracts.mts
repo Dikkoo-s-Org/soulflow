@@ -20,7 +20,7 @@ export type CheckedIssue = { head: string; passingTests: string[] };
 export type PreparedDelivery = DeliveryTarget & { workspace: string; base: string; executionRevision?: string; checked?: CheckedIssue };
 export type DeliveryFailure = {
   stage: "preflight" | "checkout" | "codex" | "dependencies" | "patch" | "tests" | "commit" | "publish" | "legacy" | "device";
-  reason: "unavailable" | "format" | "scope" | "redacted" | "match" | "size" | "empty" | "apply" | "check-failed" | "device-failed";
+  reason: "unavailable" | "format" | "scope" | "redacted" | "match" | "size" | "empty" | "apply" | "check-failed" | "device-failed" | "receipt-too-large";
   patchIssue?: PatchIssue;
   patchDiagnostics?: PatchDiagnostic[];
   workerStage?: WorkerFailureStage;

@@ -32,15 +32,19 @@ export type CodeReceipt = { id: string; digest: string } & (
   | { phase: "started"; at: number; thread: string }
   | { phase: "tested"; at: number; output: string; patch: string; patchDiagnostics?: PatchDiagnostic[] }
   | { phase: "declined" | "interrupted"; at: number }
-  | { phase: "failed"; at: number; failureStage?: WorkerFailureStage; isolation?: IsolationEvidence; patchDiagnostics?: PatchDiagnostic[];
+  | { phase: "failed"; at: number; failureStage?: WorkerFailureStage; failureReason?: "receipt-too-large";
+      isolation?: IsolationEvidence; patchDiagnostics?: PatchDiagnostic[];
       candidateDigest?: string; candidateFiles?: CandidateFile[]; candidatePatch?: string; candidatePatchDigest?: string }
 );
 
 export function compactCodeFailure(receipt: CodeReceipt): CodeReceipt {
-  return { id: receipt.id, digest: receipt.digest, at: receipt.at, phase: "failed",
-    ...(receipt.phase === "tested" ? { failureStage: "patch" }
-      : receipt.phase === "failed" && receipt.failureStage ? { failureStage: receipt.failureStage } : {}),
-    ...("patchDiagnostics" in receipt && receipt.patchDiagnostics ? { patchDiagnostics: receipt.patchDiagnostics } : {}) };
+  const compact = { id: receipt.id, digest: receipt.digest, at: receipt.at, phase: "failed" } as const;
+  // 旧主机仍能接受省略阶段的失败回执。已通过检查的回执无需携带此前已修正的补丁诊断。
+  if (receipt.phase === "tested") return { ...compact, failureReason: "receipt-too-large" };
+  if (receipt.phase !== "failed") return compact;
+  return { ...compact, ...(receipt.failureStage ? { failureStage: receipt.failureStage } : {}),
+    ...(receipt.failureReason ? { failureReason: receipt.failureReason } : {}),
+    ...(receipt.patchDiagnostics ? { patchDiagnostics: receipt.patchDiagnostics } : {}) };
 }
 
 function object(input: unknown): Record<string, unknown> | undefined {
@@ -133,6 +137,10 @@ export function readCodeReceipt(input: unknown, config = readCodeWorkerConfig())
         || Buffer.byteLength(candidatePatch) > maxCodeProposalBytes || !candidatePatch.startsWith("diff --git ")
         || !matches(candidatePatchDigest, workerDigest) || contentDigest(candidatePatch) !== candidatePatchDigest
         || !candidateDigest || !candidateFiles)) return;
+    if (value.failureReason !== undefined) {
+      if (value.failureReason !== "receipt-too-large" || stage !== undefined || patchDiagnostics) return;
+      return { ...fields, phase, failureReason: value.failureReason };
+    }
     if (stage === undefined) return patchDiagnostics ? undefined : { ...fields, phase };
     if (stage === "checkout" || stage === "codex" || stage === "patch" || stage === "dependencies" || stage === "tests") {
       return { ...fields, phase, failureStage: stage, ...(isolation ? { isolation } : {}),

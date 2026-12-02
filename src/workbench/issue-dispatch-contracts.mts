@@ -2,7 +2,7 @@ import type { DeviceWaitPolicy } from "../delivery/device-wait.mts";
 import type { DeliveryFailure, PrepareIssue } from "../delivery/execution-contracts.mts";
 import type { Claim } from "../delivery/issue-state.mts";
 import type { DeliverySpec } from "../delivery/plan.mts";
-import type { WorkerFailureScope } from "../execution/code-worker-pool.mts";
+import type { WorkerAttempt, WorkerFailureScope } from "../execution/code-worker-pool.mts";
 import type { CandidateFile, WorkerFailureStage } from "../execution/code-worker-protocol.mts";
 import type { SourceHandoff } from "../execution/dependency-source-handoff.mts";
 import type { IsolationEvidence } from "../execution/isolation-evidence.mts";
@@ -27,6 +27,7 @@ export type IssueDeliveryOptions = DeviceWaitPolicy & { specs: ReadonlyMap<numbe
   publishRepair?: ReturnType<typeof createPlannedIssuePublication>;
   reviewScopeCurrent?: (claim: Claim) => boolean;
   failedWorkerAttempt?: (scope: WorkerFailureScope) => { id: string; failureStage?: WorkerFailureStage;
+    failureReason?: NonNullable<WorkerAttempt["receipt"]>["failureReason"];
     patchDiagnostics?: PatchDiagnostic[];
     isolation?: IsolationEvidence; candidateDigest?: string;
     candidateFiles?: CandidateFile[]; candidatePatch?: string;
