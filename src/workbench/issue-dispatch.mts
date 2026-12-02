@@ -475,7 +475,7 @@ export function createIssueDispatch(tracker: IssueTracker, store: Checkpoint<Cla
     connection: connectionFor, delivery, permits, busy: number => deliveries.has(number), dispatch: dispatchReady,
     latestFailure(c) { const scope = workerScope(tracker.repo, c); return scope && delivery?.failedWorkerAttempt?.(scope); } });
   return {
-    snapshot: (canClaim: boolean) => issueDispatchSnapshot(tracker.repo, claims, candidates, canClaim, delivery),
+    snapshot: (canClaim: boolean, actor?: string) => issueDispatchSnapshot(tracker.repo, claims, candidates, canClaim, delivery, actor),
     enableCandidatePlanning(plan: NonNullable<typeof planCandidates>) { planCandidates = plan; },
     permits,
     amendmentClaim(number: number) { const c = claims.get(number); return c && structuredClone(c); },

@@ -144,7 +144,7 @@ export function createWorkbenchRequestHandler({ address, getAddress, memberFor, 
         const identity = githubActor === member.label ? member.label : `${member.label}（${githubActor}）`;
         return send(200, { identity, devices });
       }
-      if (path === "/api/github/issues" && github) return send(200, github.snapshot(canClaim));
+      if (path === "/api/github/issues" && github) return send(200, github.snapshot(canClaim, githubActor));
       if (path === "/api/decisions") return send(200, state());
       const historyId = /^\/api\/workflows\/([^/]+)\/history$/.exec(path)?.[1];
       if (historyId !== undefined) {
