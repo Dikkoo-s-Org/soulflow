@@ -25,6 +25,7 @@ const files = [
   ["/github-issues.mjs", "github-issues.mjs", "text/javascript"],
   ["/app.mjs", "app.mjs", "text/javascript"],
   ["/archive.mjs", "archive.mjs", "text/javascript"],
+  ["/archive-references.mjs", "archive-references.mjs", "text/javascript"],
   ["/document-markdown.mjs", "document-markdown.mjs", "text/javascript"],
   ["/dispatch.mjs", "dispatch.mjs", "text/javascript"],
   ["/quality-details.mjs", "quality-details.mjs", "text/javascript"],

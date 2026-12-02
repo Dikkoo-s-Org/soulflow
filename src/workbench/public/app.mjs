@@ -1,4 +1,5 @@
 import { createArchive } from "./archive.mjs";
+import { createArchiveReferences } from "./archive-references.mjs";
 import { createAuditView } from "./audit.mjs";
 import { createDispatchPanel } from "./dispatch.mjs";
 import { createMonitorView } from "./dispatch-monitor.mjs";
@@ -59,7 +60,9 @@ const boardViews = {
 };
 const workspace = document.querySelector("#workspace");
 const audit = createAuditView(node);
-const archive = createArchive(node, reportView, post);
+const archive = createArchive(node, reportView, post, entry => archiveReferences.register(entry));
+const archiveReferences = createArchiveReferences(node, actionButton, archive,
+  () => ({ memberReadState, flows, requests, selectedFlow }));
 const dispatch = createDispatchPanel(node, post, openDecisions);
 const monitor = createMonitorView(node, selectFlow, reportView);
 const github = createGithubPanel(node, reportView);
@@ -302,6 +305,8 @@ function pendingDecisions() {
 }
 
 function render() {
+  const reference = archiveReferences.current();
+  if (reference) selectedFlow = reference.source.flow.id;
   renderPage();
   reportView();
   decisionSaveWarning.hidden = !requests.some(card => card.terminalSavePending);
@@ -315,6 +320,7 @@ function render() {
   const canEdit = member?.id !== "reviewer" && !issuePlans.some(plan => plan.flowId === flow?.id && plan.approved) && !dispatches.some(run => run.flowId === flow?.id
     && ["submitted", "accepted"].includes(run.acceptance?.at(-1)?.decision));
   archive.update(flow, planMaxLength, canEdit);
+  archiveReferences.render(reference);
   dispatch.update(flow, dispatches, live, pending.some(item => item.kind === "code-review" && item.flowId === flow?.id),
     member, acceptanceNoteMaxLength);
   // 另一会话收到回执时，保留当前会话表单的焦点及正在输入的文字。
@@ -597,6 +603,7 @@ function acceptResponse(requestId) {
 }
 
 function clearMemberState() {
+  archiveReferences.clearMemberState();
   audit.invalidate?.();
   monitor.setActive?.(false);
   monitor.invalidate?.();
@@ -612,7 +619,7 @@ function clearMemberState() {
 
 function rejectAuthentication(requestId, fromPoll = false) {
   if (!acceptResponse(requestId)) return;
-  // 已失效成员的在途响应不能恢复旧状态，后发的另一成员仍可用自己的快照登录。
+  // 只丢弃身份失效前已发出的同一成员快照，其他成员可用自己的快照进入。
   if (fromPoll) rejectedPoll = { through: requestNumber, member: member?.login ?? member?.id ?? rejectedPoll?.member };
   else cycle += 1;
   clearMemberState();
@@ -633,9 +640,14 @@ function rejectAuthentication(requestId, fromPoll = false) {
 function applySnapshot(snapshot) {
   if (snapshot.requests) {
     const nextMember = snapshot.member;
-    if (memberReadState === "ready" && (member?.login !== nextMember?.login || member?.id !== nextMember?.id)) clearMemberState();
+    if (memberReadState === "ready" && (member?.login !== nextMember?.login || member?.id !== nextMember?.id)) {
+      rejectedPoll = { through: requestNumber, member: member?.login ?? member?.id };
+      clearMemberState();
+    } else {
+      // 已应用的新快照提高了响应序号，先前的同成员快照仍会被序号拦下。
+      rejectedPoll = undefined;
+    }
     member = nextMember;
-    rejectedPoll = undefined;
     memberReadState = "ready";
     promptBox.maxLength = snapshot.inputLimits.promptMaxLength;
     answerMaxLength = snapshot.inputLimits.answerMaxLength;
@@ -757,6 +769,7 @@ window.addEventListener("hashchange", () => {
   const personalOpen = location.hash === personalHash;
   if (personalOpen) {
     if (compactLayout.matches) showSidebar(false);
+    archiveReferences.leavePersonalView();
     auditOpen = false;
   }
   render();

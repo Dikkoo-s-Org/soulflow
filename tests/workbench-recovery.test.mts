@@ -17,6 +17,43 @@ import { createWorkbenchServer } from "../src/workbench/demo-server.mts";
 import type { DecisionCard } from "../src/workbench/demo-state.mts";
 import { createIssueDispatch, type Claim } from "../src/workbench/issue-dispatch.mts";
 
+test("生成版的仓库来源固定在产物本身并跨两次重规划和重启", async t => {
+  const directory = await mkdtemp(join(tmpdir(), "souflow-artifact-provenance-"));
+  t.after(() => rm(directory, { force: true, recursive: true }));
+  const file = join(directory, "workbench.sqlite");
+  const roots = [
+    { repo: "fixture/first", revision: "a".repeat(40) },
+    { repo: "fixture/second", revision: "b".repeat(40) },
+    { repo: "fixture/third", revision: "c".repeat(40) },
+  ];
+  let baseline = roots[0];
+  const open = (audit: ReturnType<typeof openActivityStore>) => createConversationFlows(
+    async (_flow, phase) => phase.fields.map(field => field), 1, audit.record, async () => ({
+      evidence: { plan: { status: "read" }, github: { status: "read", ...(baseline ? { repo: baseline.repo } : {}) },
+        ...(baseline ? { repository: { revision: baseline.revision, commits: [] } } : {}) },
+    }), audit.checkpoint<StoredFlow>("flows"));
+  const audit = openActivityStore(file);
+  const flows = open(audit);
+  try {
+    const flow = flows.begin("核对基线来源", "implementer");
+    assert.ok(flow);
+    await flows.settled();
+    for (const next of roots.slice(1)) {
+      baseline = next;
+      assert.equal(flows.replan(flow, { batchId: randomUUID(), findings: "重新核对范围" }, "implementer"), 200);
+      await flows.settled();
+    }
+  } finally { audit.close(); }
+  const reopened = openActivityStore(file);
+  try {
+    const [flow] = open(reopened).list();
+    assert.ok(flow);
+    const versions = [...(flow.planHistory ?? []), ...flow.outputs.flatMap(output => output.artifacts)]
+      .filter(artifact => artifact.kind === "requirements").map(artifact => artifact.repositorySource);
+    assert.deepEqual(versions, roots);
+  } finally { reopened.close(); }
+});
+
 test("损坏的对话状态能定位到 SQLite 行，且整区校验前不回写旧记录", async () => {
   const directory = await mkdtemp(join(tmpdir(), "souflow-invalid-checkpoint-"));
   const database = join(directory, "workbench.sqlite");
@@ -238,7 +275,7 @@ test("重启后存储仍不可写时，从最后保存的答复意图显示待�
   }
 });
 
-test("restores interrupted planning and receipt state without redelivering a stale answer", { timeout: 12000 }, async () => {
+test("restores interrupted planning and receipt state without redelivering a stale answer", { timeout: 12000 }, async t => {
   const workspace = await mkdtemp(join(tmpdir(), "souflow-recovery-"));
   const database = join(workspace, "existing.sqlite");
   const members = { implementer: "a".repeat(32), reviewer: "b".repeat(32) };
@@ -254,6 +291,7 @@ test("restores interrupted planning and receipt state without redelivering a sta
       if (!clarify) return finish("completed");
       const event: CodexAttemptEvent = { kind: "question-requested", requestId, questions: [
         { id: "scope", title: "范围", prompt: "请选择范围。", allowCustom: true, options: [] },
+        { id: "mode", title: "演示模式", prompt: "请选择演示模式。", allowCustom: true, options: [] },
       ] };
       options.onEvent(event);
       disconnect = () => {
@@ -326,7 +364,8 @@ test("restores interrupted planning and receipt state without redelivering a sta
     assert.equal(initial.status, 200);
     const { flowId } = await initial.json() as { flowId: string };
     const path = `/api/workflows/${flowId}/resume`;
-    const answer = (id: string, scope: string) => post(`/api/decisions/${id}/answer`, { scope });
+    const mode = "选择本机演示";
+    const answer = (id: string, scope: string) => post(`/api/decisions/${id}/answer`, { scope, mode });
     const first = await until(snapshot => snapshot.requests.find(card => card.status === "pending"));
     const request = { id: `${flowId}/request`, version: 1 };
     const requirements = { id: `${flowId}/requirements`, version: 1 };
@@ -370,13 +409,111 @@ test("restores interrupted planning and receipt state without redelivering a sta
     assert.equal((await answer(third.id, "新会话的确认")).status, 200);
     const ready = await until(snapshot => snapshot.flows.find(flow => flow.status === "ready"));
     assert.deepEqual(ready.outputs[0], original);
-    assert.deepEqual(ready.clarifications, [{ cardId: third.id, questionId: "scope", question: "请选择范围。",
-      answer: "新会话的确认", origin: source }]);
+    assert.deepEqual(ready.clarifications, [
+      { cardId: third.id, questionId: "scope", question: "请选择范围。", answer: "新会话的确认", origin: source },
+      { cardId: third.id, questionId: "mode", question: "请选择演示模式。", answer: mode, origin: source },
+    ]);
     for (const artifact of ready.outputs.slice(1).flatMap(output => output.artifacts)) {
-      assert.deepEqual(artifact.clarificationInputs, [{ cardId: third.id, questionId: "scope" }]);
+      assert.deepEqual(artifact.clarificationInputs, [
+        { cardId: third.id, questionId: "scope" }, { cardId: third.id, questionId: "mode" },
+      ]);
     }
     assert.deepEqual(phases, ["output", "clarify", "clarify", "clarify", "output", "output", "output"]);
-    assert.deepEqual(delivered, [{ scope: "已发出但无回执" }, { scope: "新会话的确认" }]);
+    assert.deepEqual(delivered, [{ scope: "已发出但无回执", mode }, { scope: "新会话的确认", mode }]);
+
+    await t.test("归档只读引用拒绝错误目标和身份变化前的迟到快照", async () => {
+      const { readFile } = await import("node:fs/promises");
+      const { createContext, runInContext } = await import("node:vm");
+      const fetchSnapshot = (role: keyof typeof members) => fetch(`${origin}/api/decisions`, {
+        headers: { Authorization: identity(role) },
+      });
+      const authenticated = await fetchSnapshot("implementer");
+      const reviewer = await fetchSnapshot("reviewer");
+      assert.equal(authenticated.status, 200);
+      assert.equal(reviewer.status, 200);
+      const snapshot = await authenticated.clone().json() as Awaited<ReturnType<typeof read>>;
+      const reviewed = await reviewer.clone().json() as typeof snapshot;
+      const card = snapshot.requests.find(entry => entry.id === third.id);
+      assert.equal(card?.status, "closed");
+      assert.deepEqual(card?.answers, { scope: "新会话的确认", mode });
+      assert.deepEqual(reviewed.requests.find(entry => entry.id === third.id), card);
+      const pendingCount = snapshot.requests.filter(entry => entry.status === "pending").length;
+
+      // 使用真实 HTTP 快照驱动前端轮询。这里只替换归档视图及浏览器 DOM。
+      function element() {
+        return {
+          open: false, hidden: false, dataset: {}, children: [] as unknown[],
+          append(...children: unknown[]) { this.children.push(...children); },
+          replaceChildren(...children: unknown[]) { this.children = children; },
+          showModal() { this.open = true; }, close() { this.open = false; },
+          querySelector() { return element(); }, querySelectorAll() { return []; },
+          after() {}, addEventListener() {}, setAttribute() {}, removeAttribute() {},
+        };
+      }
+      const route = (questionId: string, version = requirements.version) => `#reference=${encodeURIComponent(JSON.stringify([
+        [flowId, requirements.id, version, 0, 0], ["clarification", third.id, questionId],
+      ]))}`;
+      const location = { hash: route("mode") };
+      let nextRead = () => Promise.resolve(authenticated);
+      const browser = createContext({
+        location, AbortSignal, fetch: () => nextRead(), setTimeout: () => 0, clearTimeout: () => {},
+        document: { ...element(), body: element(), createElement: element }, window: element(), matchMedia: element,
+        createArchive: () => ({ show() {} }), createAuditView: () => ({}), createDispatchPanel: () => ({}),
+        createMonitorView: () => ({}), createGithubPanel: () => ({ setAvailable() {} }),
+      });
+      const script = await readFile(new URL("../src/workbench/public/app.mjs", import.meta.url), "utf8");
+      const references = await readFile(new URL("../src/workbench/public/archive-references.mjs", import.meta.url), "utf8");
+      runInContext(references.replace(/^export /, "") + "\n"
+        + script.replace(/^(?:import [^\n]+\n)+/, "").replace(/\nrenderPage\(\);\nvoid refresh\(\);\s*$/, ""), browser);
+      runInContext("render = () => archiveReferences.render(archiveReferences.current());", browser);
+      const poll = (): Promise<void> => runInContext("refresh()", browser);
+      const contents = (): string => runInContext("document.body.children[0].children[1].children.map(node => node.textContent).join('\\n')", browser);
+      const renderedMember = (): string | undefined => runInContext("member?.id", browser);
+      const reroute = (hash: string) => { location.hash = hash; runInContext("render()", browser); };
+      function holdPoll() {
+        let release!: (response: Response) => void;
+        nextRead = () => new Promise(resolve => { release = resolve; });
+        const finished = poll();
+        return async (response: Response) => { release(response); await finished; };
+      }
+
+      await poll();
+      assert.match(contents(), /需求说明 v1\n请选择演示模式。\n选择本机演示/);
+      assert.doesNotMatch(contents(), /新会话的确认/);
+      reroute(route("不存在的问题"));
+      assert.equal(contents(), "此引用当前不可查看");
+      reroute(route("mode", requirements.version + 1));
+      assert.equal(contents(), "此引用当前不可查看");
+      reroute(route("mode"));
+      assert.match(contents(), /选择本机演示/);
+
+      const staleOwner = await fetchSnapshot("implementer");
+      const switchMember = holdPoll();
+      const releaseOwner = holdPoll();
+      await switchMember(reviewer);
+      assert.equal(renderedMember(), "reviewer");
+      assert.match(contents(), /选择本机演示/);
+      const confirmReviewer = holdPoll();
+      await confirmReviewer(await fetchSnapshot("reviewer"));
+      await releaseOwner(staleOwner);
+      assert.equal(renderedMember(), "reviewer");
+      assert.match(contents(), /选择本机演示/);
+
+      const staleReviewer = await fetchSnapshot("reviewer");
+      const unauthorized = await fetch(`${origin}/api/decisions`);
+      assert.equal(unauthorized.status, 401);
+      const expireMember = holdPoll();
+      const releaseReviewer = holdPoll();
+      await expireMember(unauthorized);
+      assert.equal(contents(), "此引用当前不可查看");
+      await releaseReviewer(staleReviewer);
+      assert.equal(renderedMember(), undefined);
+      assert.equal(contents(), "此引用当前不可查看");
+      nextRead = () => fetchSnapshot("implementer");
+      await poll();
+      assert.match(contents(), /选择本机演示/);
+      assert.equal((await read()).requests.filter(entry => entry.status === "pending").length, pendingCount);
+    });
   } finally {
     await close();
     await rm(workspace, { recursive: true, force: true });

@@ -176,6 +176,7 @@ async function loadWorkbenchPage(hash = "") {
     document: Object.assign(element(), { querySelector: get, createElement: element }),
     window: new EventTarget(), location: { hash }, matchMedia: () => new EventTarget(), AbortSignal,
     createArchive: panel, createAuditView: panel, createDispatchPanel: panel,
+    createArchiveReferences: () => ({ current() {}, render() {}, clearMemberState() {}, leavePersonalView() {} }),
     createMonitorView: panel, createGithubPanel: panel, renderDeliveryReviews() {}, renderQualityDetails() {},
     setTimeout(callback: () => void) { tick = callback; },
     clearTimeout() { tick = undefined; },
