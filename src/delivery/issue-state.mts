@@ -15,7 +15,8 @@ export type PrePrAmendment = {
 };
 export type ApprovedPrePrAmendment = PrePrAmendment & { approvedAt: number };
 export type RepairContinuation = { repairId: string; head: string; rounds: { failure: string; diagnostics: string[]; candidate: string }[];
-  stopped?: string; integrationRevision?: string; integrationPreflightRetried?: true };
+  stopped?: string; integrationRevision?: string; integrationPreflightRetried?: true;
+  integrationAssertionRetry?: { failure: string; candidate: string; tree: string } };
 export type RepairRound = {
   id: string; head: string; decision: "approved" | "declined"; at: number;
   issue?: number; completedHead?: string;

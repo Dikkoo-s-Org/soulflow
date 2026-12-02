@@ -87,8 +87,12 @@ test("正常派发入口从原批准修复单自动检查候选，有限修正�
   for (const scenario of ["different", "repeat", "prior-repeat", "budget", "configured-budget", "transient", "revoked", "changed-link", "changed-head", "outside", "info", "incomplete",
     "managed-root", "managed-reused", "managed-changed-comment",
     "restart-started", "restart-preflight", "concurrent", "save-failed", "integrated", "integrated-base-moved", "integrated-bad-repair",
-    "integrated-restart", "integrated-checkout-interrupted", "integrated-early", "integrated-early-model-ready", "integrated-early-outside"] as const) await t.test(scenario, async () => {
+    "integrated-restart", "integrated-checkout-interrupted", "integrated-early", "integrated-early-model-ready", "integrated-early-outside",
+    "integrated-assertion", "integrated-assertion-again", "integrated-assertion-base-moved", "integrated-assertion-outside",
+    "integrated-assertion-candidate-mismatch", "integrated-assertion-pr-mismatch", "integrated-assertion-save-failed",
+    "integrated-assertion-interrupted", "integrated-assertion-base-moved-before-push", "integrated-assertion-revoked-before-push"] as const) await t.test(scenario, async () => {
     const integrated = scenario.startsWith("integrated");
+    const integratedAssertion = scenario.startsWith("integrated-assertion");
     const early = scenario.startsWith("integrated-early");
     const baseRevision = "d".repeat(40);
     process.env.SOULFLOW_GITHUB_REPAIR_MAX_ROUNDS = scenario === "configured-budget" ? "2" : "3";
@@ -118,7 +122,10 @@ test("正常派发入口从原批准修复单自动检查候选，有限修正�
     let linked: IssueDetail | undefined;
     let published = false;
     let remotePull = { ...pull };
-    let inspections = 0, starts = 0, pushes = 0, scopeCurrent = true, rejectSave = scenario === "save-failed";
+    let inspections = 0, starts = 0, pushes = 0, scopeCurrent = true;
+    let rejectSave = scenario === "save-failed" || scenario === "integrated-assertion-save-failed", rejectedSaves = 0;
+    const integrationTree = "e".repeat(40);
+    let integrationFailure: DeliveryFailure | undefined;
     let release = () => {};
     const held = new Promise<void>(resolve => { release = resolve; });
     const events: object[] = [];
@@ -128,10 +135,13 @@ test("正常派发入口从原批准修复单自动检查候选，有限修正�
         assert.equal(number, 7); return { ...issue, pulls: [remotePull] };
       }, creation: { create: async ({ title, body }) => { linked = { ...issue, number: 9, title, body, pulls: [] }; return 9; }, findCreated: async () => [] },
       delivery: { find: async () => scenario === "changed-head" ? { ...remotePull, head: next } : remotePull,
-        currentRevision: async () => scenario === "integrated-base-moved" ? next : baseRevision,
+        currentRevision: async () => scenario === "integrated-base-moved"
+          || (scenario === "integrated-assertion-base-moved" && starts > 0)
+          || (scenario === "integrated-assertion-base-moved-before-push" && starts > 1) ? next : baseRevision,
         checkout: async () => assert.fail(), checkoutPublished: async () => {}, publish: async () => assert.fail(),
         updatePublished: async input => { assert.equal(input.pull, 8); assert.equal(input.from, head);
           assert.equal(input.integrationRevision, integrated ? baseRevision : undefined);
+          assert.equal(input.base, "main");
           pushes++;
           remotePull = { ...pull, head: next }; return remotePull; } } };
     const round: RepairRound = { id: repair.id, head, decision: "approved", at: 1, issue: 9 };
@@ -190,7 +200,9 @@ test("正常派发入口从原批准修复单自动检查候选，有限修正�
     }
     for (let restart = 0; restart < 3; restart++) {
       const dispatch = createIssueDispatch(tracker, { load: () => [stored], save(_key, value, event) {
-        if ((event?.details as { action?: string } | undefined)?.action === "review-fix-draft-replay-started" && rejectSave) { rejectSave = false; return false; }
+        if ((event?.details as { action?: string } | undefined)?.action === "review-fix-draft-replay-started" && rejectSave) {
+          rejectSave = false; rejectedSaves++; return false;
+        }
         if (event) events.push(event); stored = structuredClone(value); return true;
       } }, async () => assert.fail(), () => true, 2, new Map(), { specs: new Map(), conversation: true, pollMs: 60_000,
         reviewScopeCurrent: () => scopeCurrent, publishRepair: async () => assert.fail("只能回读原修复单"),
@@ -219,9 +231,57 @@ test("正常派发入口从原批准修复单自动检查候选，有限修正�
           starts++;
           if (integrated) {
             assert.equal(input.reviewTarget?.integrationRevision, baseRevision);
-            assert.deepEqual(input.spec.files, ["tests/main.test.mts"]);
-            assert.match(input.spec.instructions, /断言失败/);
             assert.equal(stored.repairContinuation?.integrationRevision, baseRevision);
+            if (integratedAssertion) {
+              if (starts === 1) {
+                assert.deepEqual(input.spec.files, ["tests/main.test.mts"]);
+                assert.equal(input.reviewTarget.integrationTree, undefined);
+                assert.equal(stored.repairContinuation?.integrationAssertionRetry, undefined);
+                assert.ok(input.beforeIntegratedModel);
+                input.beforeIntegratedModel();
+                const candidate = snapshot(1);
+                candidate.head = "f".repeat(40);
+                candidate.files = candidate.files.filter(file => file.path === "tests/main.test.mts");
+                candidate.digest = contentDigest(JSON.stringify(candidate.files));
+                integrationFailure = { stage: "tests", reason: "check-failed", candidateSnapshot: candidate, isolation: {
+                  step: "quality", outcome: "exit", exitCode: 1,
+                  diagnostics: [scenario === "integrated-assertion-outside" ? "tests/unapproved.test.mts:3:1 TEST:ERR_ASSERTION"
+                    : "tests/main.test.mts:3:1 TEST:ERR_ASSERTION"],
+                  reviewCheckout: { head: scenario === "integrated-assertion-pr-mismatch" ? next : head,
+                    base: "main", tree: integrationTree, integrationRevision: baseRevision,
+                    candidateHead: scenario === "integrated-assertion-candidate-mismatch" ? head : candidate.head },
+                } };
+                throw new IssueDeliveryFailed(integrationFailure);
+              }
+              assert.equal(starts, 2, "固定集成只允许额外纠正一次");
+              assert.ok(integrationFailure?.candidateSnapshot);
+              assert.equal(input.reviewTarget.integrationTree, integrationTree);
+              assert.deepEqual(input.failedReviewDraft, { artifact: integrationFailure.candidateSnapshot.artifact,
+                sha256: integrationFailure.candidateSnapshot.sha256, evidence: integrationFailure.candidateSnapshot,
+                testFiles: ["tests/main.test.mts"] });
+              assert.match(input.spec.instructions, /tests\/main\.test\.mts:3:1 TEST:ERR_ASSERTION/);
+              assert.deepEqual(stored.repairContinuation?.integrationAssertionRetry, {
+                failure: contentDigest(JSON.stringify(stored.failure)), candidate: integrationFailure.candidateSnapshot.digest, tree: integrationTree,
+              }, "重试许可必须在第二次 prepare 前持久化");
+              assert.equal(stored.reviewFix?.state, "running");
+              assert.ok(input.beforeIntegratedModel);
+              input.beforeIntegratedModel();
+              if (scenario === "integrated-assertion-interrupted") throw Error("已开工模型中断，不能再开工");
+              if (scenario === "integrated-assertion-revoked-before-push") scopeCurrent = false;
+              if (scenario === "integrated-assertion-again") {
+                const candidate = snapshot(2);
+                candidate.head = "9".repeat(40);
+                const failure: DeliveryFailure = { stage: "tests", reason: "check-failed", candidateSnapshot: candidate, isolation: {
+                  step: "quality", outcome: "exit", exitCode: 1, diagnostics: ["tests/other.test.mts:7:1 TEST:ERR_ASSERTION"],
+                  reviewCheckout: { head, base: "main", tree: integrationTree, integrationRevision: baseRevision, candidateHead: candidate.head },
+                } };
+                assert.notEqual(contentDigest(JSON.stringify(failure)), contentDigest(JSON.stringify(integrationFailure)));
+                throw new IssueDeliveryFailed(failure);
+              }
+            } else {
+              assert.deepEqual(input.spec.files, ["tests/main.test.mts"]);
+              assert.match(input.spec.instructions, /断言失败/);
+            }
             if (scenario === "integrated-restart") throw Error("集成开工后中断");
             return { workspace: "fixture", branch: input.branch, head: next, base: "main" };
           }
@@ -248,12 +308,28 @@ test("正常派发入口从原批准修复单自动检查候选，有限修正�
         }
       } finally { await dispatch.close(); }
     }
-    const expected = ["different", "configured-budget"].includes(scenario) ? 2 : scenario === "budget" ? 3
+    const expected = ["different", "configured-budget", "integrated-assertion", "integrated-assertion-again",
+      "integrated-assertion-save-failed", "integrated-assertion-interrupted",
+      "integrated-assertion-base-moved-before-push", "integrated-assertion-revoked-before-push"].includes(scenario) ? 2 : scenario === "budget" ? 3
       : ["repeat", "transient", "restart-started", "restart-preflight", "concurrent", "save-failed", "managed-root", "managed-reused", "integrated", "integrated-restart",
-        "integrated-checkout-interrupted", "integrated-early"].includes(scenario) ? 1 : 0;
+        "integrated-checkout-interrupted", "integrated-early", "integrated-assertion-base-moved", "integrated-assertion-outside",
+        "integrated-assertion-candidate-mismatch", "integrated-assertion-pr-mismatch"].includes(scenario) ? 1 : 0;
     assert.equal(starts, expected, JSON.stringify(events.map(event => (event as { details?: { action?: string } }).details?.action)));
     assert.equal(pushes, ["different", "transient", "restart-preflight", "concurrent", "save-failed", "managed-root", "managed-reused", "integrated",
-      "integrated-checkout-interrupted", "integrated-early"].includes(scenario) ? 1 : 0);
+      "integrated-checkout-interrupted", "integrated-early", "integrated-assertion", "integrated-assertion-save-failed"].includes(scenario) ? 1 : 0);
+    if (integratedAssertion) {
+      assert.equal(inspections, 0, "集成候选使用固定失败证据，不退回普通 PR 诊断");
+      assert.equal(events.filter(event => (event as { details?: { action?: string } }).details?.action === "review-fix-model-ready").length, expected);
+      assert.equal(events.filter(event => (event as { details?: { action?: string } }).details?.action === "review-fix-draft-replay-started").length,
+        expected === 2 ? 1 : 0);
+      assert.equal(rejectedSaves, scenario === "integrated-assertion-save-failed" ? 1 : 0);
+      if (expected === 2) assert.ok(stored.repairContinuation?.integrationAssertionRetry);
+      else assert.equal(stored.repairContinuation?.integrationAssertionRetry, undefined);
+      if (scenario === "integrated-assertion-again") {
+        assert.equal(stored.reviewFix?.state, "failed");
+        assert.deepEqual(stored.failure?.isolation?.diagnostics, ["tests/other.test.mts:7:1 TEST:ERR_ASSERTION"]);
+      }
+    }
     assert.equal(stored.reviewRepairs?.[0]?.issue, 9);
     assert.deepEqual(stored.approval, approval);
     assert.ok(!JSON.stringify(events).includes("PRIVATE PATCH"));

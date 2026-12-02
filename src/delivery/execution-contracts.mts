@@ -38,7 +38,7 @@ export type PrepareIssue = (input: {
   number: number; flowId?: string; planVersion?: number; spec: DeliverySpec; branch: string; upstream: string[]; publisher: IssuePublisher;
   previousFailure?: DeliveryFailure;
   previousCandidate?: { patch: string; sha256: string };
-  reviewTarget?: DeliveryTarget & { base: string; integrationRevision?: string };
+  reviewTarget?: DeliveryTarget & { base: string; integrationRevision?: string; integrationTree?: string };
   beforeIntegratedModel?: () => void;
   repairing?: (issue: PatchIssue) => void;
   workerProof?: Pick<CodeWork, "repo" | "issueRevision" | "plan">;

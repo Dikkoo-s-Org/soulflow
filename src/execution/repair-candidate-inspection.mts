@@ -3,8 +3,8 @@ import { join } from "node:path";
 import type { IssuePublisher } from "../connections/issue-tracker.mts";
 import { locateFailedCandidate, readCandidateSnapshot, type CandidateParent, type CandidateSnapshot } from "./candidate-snapshot.mts";
 import { restoreFailedReviewDraft } from "./failed-review-draft.mts";
-import { IssueDeliveryFailed, isolatedIssueCheck, type DeliveryFailure } from "./issue-delivery.mts";
-import type { IsolationEvidence } from "./isolation-evidence.mts";
+import { IssueDeliveryFailed, isolatedIssueCheck, isolatedTestAssertionDiagnostics, type DeliveryFailure } from "./issue-delivery.mts";
+import { readIsolationEvidence, type IsolationEvidence } from "./isolation-evidence.mts";
 
 export class RepairInspectionBlocked extends Error {}
 export type InspectRepairCandidate = (input: { issue: number; head: string; branch: string; base: string; files: readonly string[];
@@ -31,7 +31,12 @@ export function createRepairCandidateInspector(options: { root: string; image: s
     try { await check(workspace, image, timeoutMs, signal, false); }
     catch (error) {
       if (!(error instanceof IssueDeliveryFailed) || error.failure.stage !== "tests" || error.failure.reason !== "check-failed") throw error;
-      isolation = error.failure.isolation;
+      isolation = readIsolationEvidence(error.failure.isolation);
+      if (isolation?.step === "quality" && isolation.outcome === "exit" && isolation.exitCode === 1
+        && !isolation.diagnostics?.length && !isolation.diagnosticsIncomplete) {
+        const diagnostics = await isolatedTestAssertionDiagnostics(workspace, image, timeoutMs, signal, input.head, input.files);
+        if (diagnostics) isolation = { ...isolation, diagnostics };
+      }
     }
     const checked = await readCandidateSnapshot(workspace, input.head, input.files, signal);
     if (checked.sha256 !== candidate.sha256 || checked.digest !== candidate.digest) throw new RepairInspectionBlocked("隔离检查改变了候选。");

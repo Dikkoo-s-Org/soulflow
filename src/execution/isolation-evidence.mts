@@ -7,9 +7,11 @@ export type IsolationEvidence = {
   exitCode?: number;
   diagnostics?: readonly string[];
   diagnosticsIncomplete?: true;
+  reviewCheckout?: { head: string; base: string; tree: string; integrationRevision?: string; candidateHead?: string };
 };
 
-const diagnosticCode = /^(src\/[^\s]+|tests\/[^\s]+):(\d+):(\d+) (TS\d{4,5}|BIOME:(?:error|warning|info):lint\/[a-zA-Z0-9/]+)$/;
+const assertionCode = "TEST:ERR_ASSERTION";
+const diagnosticCode = /^(src\/[^\s]+|tests\/[^\s]+):(\d+):(\d+) (TS\d{4,5}|BIOME:(?:error|warning|info):lint\/[a-zA-Z0-9/]+|TEST:ERR_ASSERTION)$/;
 
 export function blockingTestDiagnostic(value: string) {
   const match = diagnosticCode.exec(value);
@@ -39,20 +41,52 @@ function record(value: unknown): Record<string, unknown> {
   return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
 }
 
+export function readAssertionDiagnostics(output: string, approvedFiles: readonly string[],
+  maxBytes = readCodeWorkerConfig().diagnosticMaxBytes): string[] | undefined {
+  if (Buffer.byteLength(output) > maxBytes) return;
+  let rows: unknown;
+  try { rows = JSON.parse(output); } catch { return; }
+  if (!Array.isArray(rows) || !rows.length || rows.length > 16) return;
+  const diagnostics = new Set<string>();
+  for (const row of rows) {
+    const { path, line, column } = record(row);
+    if (typeof path !== "string" || !approvedFiles.includes(path)
+      || typeof line !== "number" || typeof column !== "number"
+      || !Number.isSafeInteger(line) || !Number.isSafeInteger(column)) return;
+    const diagnostic = `${path}:${line}:${column} ${assertionCode}`;
+    if (blockingTestDiagnostic(diagnostic)?.path !== path) return;
+    diagnostics.add(diagnostic);
+  }
+  const result = [...diagnostics];
+  if (Buffer.byteLength(JSON.stringify(result)) <= maxBytes) return result;
+}
+
+function readReviewCheckout(value: unknown): IsolationEvidence["reviewCheckout"] {
+  const { head, base, tree, integrationRevision, candidateHead } = record(value);
+  const sha = (value: unknown): value is string => typeof value === "string" && /^[a-f0-9]{40}$/.test(value);
+  if (!sha(head) || !sha(tree) || typeof base !== "string" || !base || base.length > 255 || /\s/.test(base)
+    || (integrationRevision !== undefined && !sha(integrationRevision))
+    || (candidateHead !== undefined && (!sha(candidateHead) || integrationRevision === undefined))) return;
+  return { head, base, tree, ...(integrationRevision === undefined ? {} : { integrationRevision }),
+    ...(candidateHead === undefined ? {} : { candidateHead }) };
+}
+
 export function readIsolationEvidence(value: unknown, maxBytes = readCodeWorkerConfig().diagnosticMaxBytes): IsolationEvidence | undefined {
-  const { step, outcome, exitCode, diagnostics, diagnosticsIncomplete } = record(value);
+  const { step, outcome, exitCode, diagnostics, diagnosticsIncomplete, reviewCheckout } = record(value);
+  const checkout = readReviewCheckout(reviewCheckout);
   if ((step !== "dependencies" && step !== "quality")
     || (outcome !== "exit" && outcome !== "timeout" && outcome !== "cancelled" && outcome !== "infrastructure")
     || (exitCode !== undefined && (typeof exitCode !== "number" || !Number.isInteger(exitCode) || exitCode < 1 || exitCode > 255))
     || (outcome === "exit" && (exitCode === undefined || exitCode >= 125))
     || (exitCode !== undefined && outcome !== "exit" && outcome !== "infrastructure")
     || (diagnosticsIncomplete !== undefined && diagnosticsIncomplete !== true)
+    || (reviewCheckout !== undefined && (step !== "quality" || !checkout))
     || (diagnostics !== undefined && (step !== "quality" || outcome !== "exit" || !Array.isArray(diagnostics)
       || diagnostics.length < 1 || diagnostics.length > 16 || new Set(diagnostics).size !== diagnostics.length
       || !diagnostics.every(line => typeof line === "string" && Buffer.byteLength(line) <= maxBytes && validDiagnostic(line))
       || Buffer.byteLength(JSON.stringify(diagnostics)) > maxBytes))) return;
   return { step, outcome, ...(exitCode === undefined ? {} : { exitCode }), ...(diagnostics ? { diagnostics: [...diagnostics] as string[] } : {}),
-    ...(diagnosticsIncomplete ? { diagnosticsIncomplete: true } : {}) };
+    ...(diagnosticsIncomplete ? { diagnosticsIncomplete: true } : {}), ...(checkout ? { reviewCheckout: checkout } : {}) };
 }
 
 export function diagnoseIsolationFailure(error: unknown, install: boolean, signal: AbortSignal,
@@ -73,7 +107,8 @@ export function diagnoseIsolationFailure(error: unknown, install: boolean, signa
       if (raw === "SOUFLOW_DIAGNOSTICS_INCOMPLETE") incomplete = true;
       const safe = normalizedDiagnostic(raw.trim());
       const structured = raw.startsWith("SOUFLOW_DIAGNOSTIC ") ? raw.slice("SOUFLOW_DIAGNOSTIC ".length) : undefined;
-      const selected = safe ?? (structured && validDiagnostic(structured) && !structured.includes(" BIOME:info:") ? structured : undefined);
+      const selected = safe ?? (structured && validDiagnostic(structured) && !structured.includes(" BIOME:info:")
+        && !structured.endsWith(` ${assertionCode}`) ? structured : undefined);
       if (!selected || lines.has(selected)) continue;
       if (lines.size >= 16 || Buffer.byteLength(JSON.stringify([...lines, selected])) > maxBytes) { incomplete = true; continue; }
       lines.add(selected);

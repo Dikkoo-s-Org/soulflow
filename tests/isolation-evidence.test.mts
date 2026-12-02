@@ -62,3 +62,15 @@ test("AC-3 单条诊断超上限时继续保留后续合规诊断", () => {
   const evidence = diagnoseIsolationFailure(error, false, new AbortController().signal, 256);
   assert.deepEqual(evidence.diagnostics, ["src/valid.mts:2:3 TS2345"]);
 });
+
+test("集成检查回执绑定原 PR 与实际候选头，兼容没有候选头的旧回执", () => {
+  const reviewCheckout = { head: "a".repeat(40), base: "main", tree: "b".repeat(40), integrationRevision: "c".repeat(40) };
+  const evidence = { step: "quality", outcome: "exit", exitCode: 1, reviewCheckout };
+  assert.deepEqual(readIsolationEvidence(evidence), evidence);
+  const candidateHead = "d".repeat(40);
+  const integrated = { ...evidence, reviewCheckout: { ...reviewCheckout, candidateHead } };
+  assert.deepEqual(readIsolationEvidence(integrated), integrated);
+  assert.equal(readIsolationEvidence({ ...evidence, reviewCheckout: { ...reviewCheckout, candidateHead: "invalid" } }), undefined);
+  assert.equal(readIsolationEvidence({ ...evidence,
+    reviewCheckout: { ...reviewCheckout, integrationRevision: undefined, candidateHead } }), undefined);
+});
