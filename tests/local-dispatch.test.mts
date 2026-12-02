@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { setImmediate, setTimeout as delay } from "node:timers/promises";
 import test from "node:test";
 import { promisify } from "node:util";
-import { codeEditFileBytes, dispatchTicketOutputBytes, legacyCodeEditFileBytes, qualitySourceFileBytes, qualitySourceInputBytes } from "../src/config/runtime.mts";
+import { codeEditFileBytes, codeEditFileHardLimit, dispatchTicketOutputBytes, legacyCodeEditFileBytes, qualitySourceFileBytes, qualitySourceInputBytes } from "../src/config/runtime.mts";
 import { createLocalDispatch, readDispatchTickets, runLocalJobs } from "../src/execution/local-dispatch.mts";
 import { applyLocalCodeChanges, readEditableFile, replayLocalCodePatch } from "../src/execution/local-code-changes.mts";
 import type { Flow } from "../src/planning/conversation-flow.mts";
@@ -310,7 +310,7 @@ test("编辑器按配置处理超过旧限制的普通文件", async t => {
   const dir = await mkdtemp(join(tmpdir(), "souflow-edit-file-limit-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const path = "source.mts";
-  const content = "a".repeat(legacyCodeEditFileBytes + 1);
+  const content = "a".repeat(64 * 1024 + 1);
   await writeFile(join(dir, path), content);
   const module = new URL("../src/execution/local-code-changes.mts", import.meta.url).href;
   const args = ["--experimental-strip-types", "--input-type=module", "--eval", `
@@ -322,6 +322,8 @@ test("编辑器按配置处理超过旧限制的普通文件", async t => {
   assert.equal((await exec(process.execPath, args, { cwd: dir, env: enabled })).stdout, String(Buffer.byteLength(content)));
   await assert.rejects(exec(process.execPath, args, { cwd: dir,
     env: { ...enabled, SOULFLOW_CODE_EDIT_FILE_MAX_BYTES: String(legacyCodeEditFileBytes) } }), /普通文本文件/);
+  await assert.rejects(exec(process.execPath, args, { cwd: dir,
+    env: { ...enabled, SOULFLOW_CODE_EDIT_FILE_MAX_BYTES: String(codeEditFileHardLimit + 1) } }), /SOULFLOW_CODE_EDIT_FILE_MAX_BYTES/);
 });
 
 test("code edits validate every path and anchor before changing a snapshot and emit an applicable patch", async t => {
