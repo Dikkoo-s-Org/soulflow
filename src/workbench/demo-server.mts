@@ -31,6 +31,7 @@ import { dispatchConcurrency as readDispatchConcurrency,
   githubExecutionMode as readGitHubExecutionMode, inputLimits as readInputLimits, workbenchLimits } from "../config/workbench.mts";
 import { createLocalCodexRuntime } from "./local-codex-runtime.mts";
 import { codexDeadline } from "../execution/codex-admission.mts";
+import { startCodexQuestionAttempt } from "../execution/codex-command-attempt.mts";
 import { createRemoteWorkerIngress, type RemoteLanConfig } from "./remote-worker-ingress.mts";
 import type { CodexAccountDispatch } from "../execution/codex-account-dispatch.mts";
 import { createConversationFlows, currentDevelopmentPlan, maxArtifactTextLength, phases, type Flow, type StoredFlow } from "../planning/conversation-flow.mts";
@@ -130,13 +131,37 @@ export function createWorkbenchServer(receiptDelay?: number, live?: LiveOptions,
       throw error;
     }
   })();
+  let queueFlows: ReturnType<typeof createConversationFlows> | undefined;
   const { codex, inbox, flows, dispatch, acceptance, github, issuePlanning, issueAmendments } = (() => {
     try {
       const readOnly = localCodex.readOnly();
       const deliveryWorkers = githubExecutionMode === "auto" && codeDevices?.size ? remoteLink?.code : undefined;
       if (database) bindWorkbench(audit, live ? resolve(live[0]) : "", !!memberFor);
+      const startQuestion = live?.[1] ?? startCodexQuestionAttempt;
       const codex = live ? createCodexInbox(live[0], {
-        limit: limits.codex, answerMaxLength, startAttempt: localCodex.questions(live[1]), record: audit.record,
+        limit: limits.codex, answerMaxLength,
+        record(event) {
+          if (event.kind === "attempt.started" && event.flowId && queueFlows?.managesAdmission(event.flowId)) {
+            audit.record({ ...event, details: { ...event.details, status: "slot-assigned" } });
+          } else audit.record(event);
+        },
+        startAttempt: localCodex.questions(options => {
+          const flowId = options.admissionGroup;
+          const queued = flowId && queueFlows?.managesAdmission(flowId) ? queueFlows : undefined;
+          const attemptId = flowId && queued?.claimAdmission(flowId);
+          if (queued && !attemptId) throw Error("无法持久化规划领取。");
+          // 共享执行位分配后才领取，Codex 确认实际启动后再记录开工。
+          let confirmed = false;
+          const attempt = startQuestion(flowId && queued && attemptId ? { ...options, onThread: thread => {
+            if (confirmed) return;
+            if (!queued.confirmAdmissionStart(flowId, attemptId)) throw Error("无法持久化规划启动回执。");
+            confirmed = true;
+            options.onThread?.(thread);
+          } } : options);
+          const wake = () => { setImmediate(() => queueFlows?.wakeQueued()); };
+          void attempt.finished.then(wake, wake);
+          return attempt;
+        }),
         ...(monitor ? { monitor } : {}),
         ...(recovery ? { store: audit.checkpoint<DecisionCard>("decisions") } : {}),
       }) : undefined;
@@ -260,7 +285,9 @@ export function createWorkbenchServer(receiptDelay?: number, live?: LiveOptions,
           scope: claim => issuePlanning.reviewScope(claim, flows.list().find(flow => flow.id === claim.approval?.flowId)),
           authorize: github.authorizeAmendment,
         }) : undefined;
+      queueFlows = flows;
       flows.reopenReady();
+      if (codex && recovery) flows.openQueue(codex.canBegin);
       return { codex, inbox, flows, dispatch, acceptance, github, issuePlanning, issueAmendments };
     } catch (error) {
       closeStore();
@@ -364,6 +391,7 @@ export function createWorkbenchServer(receiptDelay?: number, live?: LiveOptions,
   }));
   if (remoteLink) server.once("listening", remoteLink.ingress.start);
   server.on("close", () => {
+    flows.closeQueue();
     remoteLink?.code?.close();
     remoteLink?.ingress.close();
     const attempts = inbox.close();

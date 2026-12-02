@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { isListOf, isPositiveInteger, isRecord, isText } from "../audit/checkpoint-validation.mts";
 import type { BusinessEvent, Checkpoint, CheckpointRow, RecordBusiness } from "../audit/contracts.mts";
 import { scrubAuditText } from "../audit/redaction.mts";
@@ -56,7 +56,7 @@ export type Flow = {
   title: string;
   requestedBy?: string;
   source: ArtifactTrace<"request">;
-  status: "running" | "ready" | "failed" | "interrupted";
+  status: "queued" | "running" | "ready" | "failed" | "interrupted";
   outputs: { title: string; artifacts: readonly Artifact[] }[];
   planHistory?: readonly Artifact[];
   project?: ProjectEvidence;
@@ -64,7 +64,20 @@ export type Flow = {
   clarifications?: readonly (ClarificationLink & { question: string; answer: string; origin?: ClarificationOrigin })[];
 };
 
-export type StoredFlow = { flow: Flow; planText?: string };
+type AdmissionAttempt = {
+  id: string;
+  phaseOrdinal: number;
+  requestVersion: number;
+  targetVersion: number;
+  started: boolean;
+};
+type WorkflowAdmission = { memberId: string; requestId: string; promptSha256: string; attempt?: AdmissionAttempt };
+export type StoredFlow = { flow: Flow; planText?: string; admission?: WorkflowAdmission };
+
+export function isWorkflowRequestId(value: unknown): value is string {
+  return typeof value === "string" && value.length === 36
+    && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(value);
+}
 
 function optionalText(value: unknown) {
   return value === undefined || isText(value);
@@ -134,10 +147,22 @@ function storedFlowField(payload: unknown, row: CheckpointRow): string | undefin
   if (!isText(flow.prompt)) return "flow.prompt";
   if (!isText(flow.title)) return "flow.title";
   if (!optionalText(flow.requestedBy)) return "flow.requestedBy";
-  if (flow.status !== "running" && flow.status !== "interrupted" && flow.status !== "ready" && flow.status !== "failed") return "flow.status";
+  if (flow.status !== "queued" && flow.status !== "running" && flow.status !== "interrupted"
+    && flow.status !== "ready" && flow.status !== "failed") return "flow.status";
+  const admission = payload.admission;
+  if (flow.status === "queued" && admission === undefined) return "admission";
+  if (admission !== undefined && (!isRecord(admission) || !isText(admission.memberId) || !admission.memberId.length
+    || admission.memberId !== flow.requestedBy || !isWorkflowRequestId(admission.requestId) || !isText(admission.promptSha256)
+    || !/^[a-f0-9]{64}$/.test(admission.promptSha256))) return "admission";
   const source = flow.source;
   if (!isRecord(source) || source.kind !== "request" || !isVersionRef(source) || !isListOf(source.upstream, isVersionRef)) return "flow.source";
-  if (!isListOf(flow.outputs, output => isRecord(output) && isText(output.title) && isListOf(output.artifacts, isStoredArtifact))) return "flow.outputs";
+  const outputs = flow.outputs;
+  if (!Array.isArray(outputs) || !isListOf(outputs, output => isRecord(output) && isText(output.title) && isListOf(output.artifacts, isStoredArtifact))) return "flow.outputs";
+  const attempt = isRecord(admission) ? admission.attempt : undefined;
+  if (attempt !== undefined && (!isRecord(attempt) || !isWorkflowRequestId(attempt.id) || flow.status === "queued"
+    || attempt.phaseOrdinal !== outputs.length || !phases[outputs.length]
+    || attempt.requestVersion !== source.version || !isPositiveInteger(attempt.targetVersion)
+    || typeof attempt.started !== "boolean")) return "admission.attempt";
   if (flow.planHistory !== undefined && !isListOf(flow.planHistory, isStoredArtifact)) return "flow.planHistory";
   if (flow.clarifications !== undefined && !isListOf(flow.clarifications, isStoredClarification)) return "flow.clarifications";
   if (flow.project !== undefined) {
@@ -214,11 +239,12 @@ export function createConversationFlows(runPhase: RunPhase, limit: number, recor
   const flows: Flow[] = [];
   const planTexts = new Map<string, string>();
   const running = new Set<Promise<void>>();
+  const admissions = new Map<string, { flow: Flow; admission: WorkflowAdmission }>();
 
-  function save(flow: Flow, event: BusinessEvent) {
+  function save(flow: Flow, event: BusinessEvent, admission = admissions.get(flow.id)?.admission) {
     if (store) {
       const planText = planTexts.get(flow.id);
-      return store.save(flow.id, { flow, ...(planText ? { planText } : {}) }, event);
+      return store.save(flow.id, { flow, ...(planText ? { planText } : {}), ...(admission ? { admission } : {}) }, event);
     }
     record?.(event);
     return true;
@@ -226,18 +252,56 @@ export function createConversationFlows(runPhase: RunPhase, limit: number, recor
 
   // 先读完并校验整区，避免后面的坏行导致前面的运行中对话被部分改写。
   const storedFlows = store?.load(storedFlowField) ?? [];
-  for (const { flow, planText } of storedFlows) {
+  for (const { flow, planText, admission } of storedFlows) {
+    if (admission) admissions.set(flow.id, { flow, admission });
     if (planText) planTexts.set(flow.id, planText);
     if (flow.status === "running") {
       flow.status = "interrupted";
-      if (!save(flow, { kind: "flow.finished", flowId: flow.id, details: { status: flow.status, reason: "restart" } })) {
+      const attempt = admission?.attempt;
+      if (!save(flow, { kind: "flow.finished", flowId: flow.id, attemptId: attempt?.id,
+        details: { status: flow.status, reason: "restart",
+          ...(attempt && !attempt.started ? { reconciliation: "start-unconfirmed" } : {}) } })) {
         throw Error("无法恢复规划状态。");
       }
     }
     flows.push(flow);
   }
 
-  async function run(flow: Flow) {
+  function claimAdmission(flowId: string) {
+    const entry = admissions.get(flowId);
+    if (entry?.flow.status !== "queued" || entry.admission.attempt) return;
+    const { flow, admission } = entry;
+    const phaseOrdinal = flow.outputs.length;
+    const phase = phases[phaseOrdinal];
+    const target = phase && nextTargets(flow, phase)[0];
+    if (!phase || !target) return;
+    const attempt = { id: randomUUID(), phaseOrdinal, requestVersion: flow.source.version,
+      targetVersion: target.version, started: false };
+    const details = { action: "admission-claimed", phaseOrdinal, requestVersion: attempt.requestVersion,
+      targetVersion: attempt.targetVersion };
+    const updated = { ...admission, attempt };
+    if (!save({ ...flow, status: "running" }, { kind: "flow.resumed", flowId, attemptId: attempt.id,
+      subject: phase.title, details }, updated)) return;
+    flow.status = "running";
+    entry.admission = updated;
+    return attempt.id;
+  }
+
+  function confirmAdmissionStart(flowId: string, attemptId: string) {
+    const entry = admissions.get(flowId);
+    const attempt = entry?.admission.attempt;
+    if (entry?.flow.status !== "running" || !attempt || attempt.id !== attemptId || attempt.started) return false;
+    const { phaseOrdinal, requestVersion, targetVersion } = attempt;
+    const phase = phases[phaseOrdinal];
+    if (!phase || phaseOrdinal !== entry.flow.outputs.length || requestVersion !== entry.flow.source.version) return false;
+    const updated = { ...entry.admission, attempt: { ...attempt, started: true } };
+    if (!save(entry.flow, { kind: "phase.started", flowId, attemptId, subject: phase.title,
+      details: { phaseOrdinal, requestVersion, targetVersion } }, updated)) return false;
+    entry.admission = updated;
+    return true;
+  }
+
+  async function run(flow: Flow, admitted = false) {
     let phaseTitle: string | undefined;
     try {
       if (loadProject && !flow.project) {
@@ -251,10 +315,13 @@ export function createConversationFlows(runPhase: RunPhase, limit: number, recor
         const answers = readClarifications?.(flow.id);
         if (answers?.length) flow.clarifications = answers;
         const targets = nextTargets(flow, phase);
-        if (!save(flow, { kind: "phase.started", flowId: flow.id, subject: phase.title })) throw Error();
+        if (!admitted && !save(flow, { kind: "phase.started", flowId: flow.id, subject: phase.title })) throw Error();
         const result = await runPhase(flow, phase, targets, planTexts.get(flow.id));
         if (!flows.includes(flow)) return;
-        if (result === "interrupted") {
+        const entry = admitted ? admissions.get(flow.id) : undefined;
+        const attempt = entry?.admission.attempt;
+        if (admitted && !attempt) return;
+        if ((attempt && !attempt.started) || result === "interrupted") {
           flow.status = "interrupted";
           return;
         }
@@ -271,59 +338,169 @@ export function createConversationFlows(runPhase: RunPhase, limit: number, recor
           ...target, ...(clarificationInputs.length ? { clarificationInputs } : {}),
           sections: definitions[target.kind].fields.map(title => ({ title, text: content.get(title) ?? "" })),
         })) };
-        if (!save({ ...flow, outputs: [...flow.outputs, output] }, {
-          kind: "phase.completed", flowId: flow.id, subject: phase.title,
+        const next = { ...flow, outputs: [...flow.outputs, output] };
+        const admission = entry?.admission;
+        if (admission) next.status = "queued";
+        const savedAdmission = admission && {
+          memberId: admission.memberId, requestId: admission.requestId, promptSha256: admission.promptSha256,
+        };
+        if (!save(next, {
+          kind: "phase.completed", flowId: flow.id, attemptId: attempt?.id, subject: phase.title,
           details: { artifacts: targets, ...(clarificationInputs.length ? { clarificationInputs } : {}) },
-        })) throw Error();
-        flow.outputs.push(output);
+        }, savedAdmission)) throw Error();
+        if (entry && savedAdmission) entry.admission = savedAdmission;
+        Object.assign(flow, next);
       }
       const clarifications = readClarifications?.(flow.id);
       if (clarifications?.length) flow.clarifications = clarifications;
       flow.status = "ready";
     } catch {
-      flow.status = "interrupted";
+      if (!admitted || flow.status !== "queued") flow.status = "interrupted";
     } finally {
-      if (flows.includes(flow) && !save(flow, { kind: "flow.finished", flowId: flow.id, details: { status: flow.status, phase: phaseTitle } })) {
-        flow.status = "interrupted";
-      }
+      const attempt = admitted ? admissions.get(flow.id)?.admission.attempt : undefined;
+      if (flows.includes(flow) && flow.status !== "queued" && !save(flow, {
+        kind: "flow.finished", flowId: flow.id, attemptId: attempt?.id,
+        details: { status: flow.status, phase: phaseTitle,
+          ...(attempt && !attempt.started ? { reconciliation: "start-unconfirmed" } : {}) },
+      })) flow.status = "interrupted";
       if (flow.status === "ready") onReady?.(flow, planTexts.get(flow.id));
     }
   }
 
-  function launch(flow: Flow) {
-    const operation = run(flow);
-    running.add(operation);
-    void operation.then(() => running.delete(operation));
+  const launching = new Set<string>();
+  const managedLaunches = new Set<string>();
+  const retryCounts = new Map<string, number>();
+  const retryTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  let allowQueuedLaunch: (() => boolean) | undefined;
+  let drainScheduled = false;
+
+  function wakeQueued() {
+    if (!allowQueuedLaunch || drainScheduled) return;
+    drainScheduled = true;
+    queueMicrotask(() => {
+      drainScheduled = false;
+      if (!allowQueuedLaunch) return;
+      for (const flow of flows) {
+        if (launching.size >= limit || !allowQueuedLaunch()) break;
+        if (flow.status === "queued" && !launching.has(flow.id) && !retryTimers.has(flow.id)) launch(flow, true);
+      }
+    });
   }
 
-  const atLimit = () => flows.filter(flow => flow.status === "running").length >= limit;
+  function retryBeforeClaim(flow: Flow) {
+    const count = (retryCounts.get(flow.id) ?? 0) + 1;
+    if (count < 3) {
+      retryCounts.set(flow.id, count);
+      retryTimers.set(flow.id, setTimeout(() => {
+        retryTimers.delete(flow.id);
+        wakeQueued();
+      }, count * 250));
+      return;
+    }
+    // 尚未领取，手动重试仍须经过共享执行位和持久化领取。
+    retryCounts.delete(flow.id);
+    const updated = { ...flow, status: "interrupted" as const };
+    try {
+      save(updated, { kind: "flow.finished", flowId: flow.id,
+        details: { status: updated.status, reason: "before-claim-failed" } });
+    } finally {
+      flow.status = updated.status;
+      wakeQueued();
+    }
+  }
+
+  function launch(flow: Flow, admitted = false) {
+    launching.add(flow.id);
+    if (admitted) managedLaunches.add(flow.id);
+    const operation = run(flow, admitted);
+    running.add(operation);
+    const settled = () => {
+      running.delete(operation);
+      launching.delete(flow.id);
+      managedLaunches.delete(flow.id);
+      if (flow.status !== "queued") {
+        retryCounts.delete(flow.id);
+        wakeQueued();
+      } else if (allowQueuedLaunch?.() && flows.includes(flow)) retryBeforeClaim(flow);
+    };
+    void operation.then(settled, settled);
+  }
+
+  function newFlow(input: string, status: "queued" | "running", requestedBy?: string): Flow {
+    const prompt = store ? scrubAuditText(input) : input;
+    const id = randomUUID();
+    return {
+      id, prompt, title: [...(prompt.split("\n")[0] ?? prompt)].slice(0, 32).join(""),
+      source: { id: `${id}/request`, version: 1, kind: "request", upstream: [] },
+      status, outputs: [], ...(requestedBy ? { requestedBy } : {}),
+    };
+  }
+
+  const atLimit = () => launching.size >= limit;
 
   return {
     list: () => flows,
+    managesAdmission: (id: string) => managedLaunches.has(id),
+    claimAdmission,
+    confirmAdmissionStart,
+    wakeQueued,
+    openQueue(canLaunch: () => boolean) {
+      allowQueuedLaunch = canLaunch;
+      wakeQueued();
+    },
+    closeQueue() {
+      allowQueuedLaunch = undefined;
+      for (const timer of retryTimers.values()) clearTimeout(timer);
+      retryTimers.clear();
+      retryCounts.clear();
+    },
     retryIssueSelection(flow: Flow) { return flow.status === "ready" && onReady?.(flow, planTexts.get(flow.id), true); },
     reopenReady() {
       for (const flow of flows) if (flow.status === "ready") onReady?.(flow, planTexts.get(flow.id));
     },
     begin(input: string, requestedBy?: string) {
       if (atLimit()) return;
-      const prompt = store ? scrubAuditText(input) : input;
-      const id = randomUUID();
-      const flow: Flow = {
-        id, prompt, title: [...(prompt.split("\n")[0] ?? prompt)].slice(0, 32).join(""),
-        source: { id: `${id}/request`, version: 1, kind: "request", upstream: [] },
-        status: "running", outputs: [], ...(requestedBy ? { requestedBy } : {}),
-      };
-      if (!save(flow, { kind: "request.submitted", flowId: flow.id, subject: flow.source.id, details: { text: prompt } })) return null;
+      const flow = newFlow(input, "running", requestedBy);
+      if (!save(flow, { kind: "request.submitted", flowId: flow.id, subject: flow.source.id, details: { text: flow.prompt } })) return null;
       flows.push(flow);
       launch(flow);
       return flow;
     },
-    resume(flow: Flow): 200 | 409 | 503 {
-      if (atLimit() || flow.status !== "interrupted") return 409;
-      if (!save({ ...flow, status: "running" }, { kind: "flow.resumed", flowId: flow.id,
+    admit(input: string, memberId: string, requestId: string):
+      { status: 202; receipt: { flowId: string; status: Flow["status"] } } | { status: 409 | 503 } {
+      if (!store) return { status: 503 };
+      // 保留原文的 UTF-16 码元，避免脱敏或编码替换让不同请求得到同一摘要。
+      const promptSha256 = createHash("sha256").update(input, "utf16le").digest("hex");
+      for (const { flow, admission } of admissions.values()) {
+        if (admission.memberId !== memberId || admission.requestId !== requestId) continue;
+        if (admission.promptSha256 !== promptSha256) return { status: 409 };
+        wakeQueued();
+        return { status: 202, receipt: { flowId: flow.id, status: flow.status } };
+      }
+
+      const flow = newFlow(input, "queued", memberId);
+      const admission = { memberId, requestId, promptSha256 };
+      try {
+        if (!save(flow, { kind: "request.submitted", flowId: flow.id, subject: flow.source.id,
+          details: { text: flow.prompt, status: flow.status } }, admission)) return { status: 503 };
+      } catch {
+        return { status: 503 };
+      }
+      admissions.set(flow.id, { flow, admission });
+      flows.push(flow);
+      wakeQueued();
+      return { status: 202, receipt: { flowId: flow.id, status: flow.status } };
+    },
+    resume(flow: Flow, actor?: string): 200 | 409 | 503 {
+      if (flow.status !== "interrupted") return 409;
+      const admission = admissions.get(flow.id)?.admission;
+      if (admission ? admission.memberId !== actor || admission.attempt : atLimit()) return 409;
+      const status = admission ? "queued" : "running";
+      if (!save({ ...flow, status }, { kind: "flow.resumed", flowId: flow.id,
         details: { completedPhases: flow.outputs.length } })) return 503;
-      flow.status = "running";
-      launch(flow);
+      flow.status = status;
+      if (admission) wakeQueued();
+      else launch(flow);
       return 200;
     },
     replan(flow: Flow, feedback: ReplanFeedback, actor?: string): 200 | 409 | 503 {
@@ -384,6 +561,7 @@ export function createConversationFlows(runPhase: RunPhase, limit: number, recor
         if (flow.status === "running") record?.({ kind: "flow.finished", flowId: flow.id, details: { status: "reset" } });
       }
       flows.length = 0;
+      admissions.clear();
       planTexts.clear();
     },
     settled: () => Promise.allSettled(running),
