@@ -13,6 +13,7 @@ import { qualityBindingCurrent } from "../planning/dispatch-quality.mts";
 import { matchesSourceRefresh } from "./approved-source-refresh.mts";
 import { readRepairDecision, repairDecisionCard, repairFromReceipt } from "./delivery-review-repair.mts";
 import { createIssueDevelopment } from "./issue-development.mts";
+import type { ClaimedIssueNumbers } from "./discovered-issue-planning.mts";
 import type { IssueDeliveryOptions } from "./issue-dispatch-contracts.mts";
 import { issueDispatchSnapshot } from "./issue-dispatch-view.mts";
 import { createIssueReviewRepairs } from "./issue-review-repairs.mts";
@@ -88,7 +89,7 @@ export function createIssueDispatch(tracker: IssueTracker, store: Checkpoint<Cla
   let scanning: Promise<void> | undefined;
   let reconciling: Promise<void> | undefined;
   let autoScanning: Promise<void> | undefined;
-  let planCandidates: ((isClaimed: (number: number) => boolean, signal: AbortSignal) => Promise<void>) | undefined;
+  let planCandidates: ((claims: ClaimedIssueNumbers, signal: AbortSignal) => Promise<void>) | undefined;
   let startedSourceRefresh = false;
   let candidates: RemoteIssueState[] = [];
   const allowedIssues = delivery && new Set(delivery.specs.keys());
@@ -462,7 +463,7 @@ export function createIssueDispatch(tracker: IssueTracker, store: Checkpoint<Cla
     }
     if (candidateDiscovery && delivery.conversation) {
       scanning ??= scanCandidates().catch(() => undefined).finally(() => { scanning = undefined; });
-      autoScanning ??= planCandidates?.(number => claims.has(number), abort.signal)
+      autoScanning ??= planCandidates?.(claims, abort.signal)
         .catch(() => undefined).finally(() => { autoScanning = undefined; });
     }
   }, delivery.pollMs);

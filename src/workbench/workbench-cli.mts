@@ -13,7 +13,7 @@ import { readApprovedSourceRefresh } from "./approved-source-refresh.mts";
 import type { createWorkbenchServer } from "./demo-server.mts";
 import { remoteWorkerNetwork } from "./remote-worker-ingress.mts";
 import { readTrustedVerificationConfig } from "./trusted-verification.mts";
-import { configuredIssueNumbers } from "./discovered-issue-planning.mts";
+import { readCandidatePlanningScope } from "./discovered-issue-planning.mts";
 
 function stringMapSetting(name: string): Record<string, string> {
   const raw = process.env[name];
@@ -126,7 +126,7 @@ export async function runWorkbenchCli(start: typeof createWorkbenchServer, addre
     timeoutMs: runtimeInteger("SOULFLOW_GITHUB_DELIVERY_TIMEOUT_MS", 1000, 3_600_000),
   } : undefined;
   const deviceIds = process.env.SOULFLOW_CODE_DEVICE_IDS?.trim().split(",").map(id => id.trim()).filter(Boolean) ?? [];
-  const autoPlanIssues = configuredIssueNumbers(process.env.SOULFLOW_GITHUB_AUTO_PLAN_ISSUES);
+  const autoPlanIssues = readCandidatePlanningScope(process.env.SOULFLOW_GITHUB_AUTO_PLAN_ISSUES);
   if (deviceIds.some(id => !workerId.test(id))) throw Error("代码设备配置必须使用已登记的设备 ID。");
   // 成员凭据只用于工作台登录，子进程沿用清理后的环境。
   delete process.env.SOULFLOW_MEMBER_IMPLEMENTER_KEY;
@@ -135,7 +135,7 @@ export async function runWorkbenchCli(start: typeof createWorkbenchServer, addre
     limits, inputLimits, auditThresholds, dispatchConcurrency, githubExecutionMode: readGitHubExecutionMode(),
     ...(issueDelivery ? { issueDelivery } : {}),
     candidateDiscovery: !!issueDelivery && process.env.SOULFLOW_GITHUB_CANDIDATE_DISCOVERY === "1",
-    ...(autoPlanIssues.size ? { autoPlanIssues } : {}),
+    ...(autoPlanIssues ? { autoPlanIssues } : {}),
     ...(codexAccounts ? { codexAccounts } : {}),
     ...(advanced ? { qualityModel: advanced } : {}),
     ...(remoteLan ? { remoteLan } : {}),

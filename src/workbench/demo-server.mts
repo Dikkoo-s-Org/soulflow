@@ -44,7 +44,7 @@ import { createMembers, type Member, type MemberKeys } from "./members.mts";
 import { bindWorkbench, lockWorkbench } from "./recovery.mts";
 import { createWorkbenchRequestHandler } from "./workbench-http.mts";
 import { createPlanRevision } from "./plan-revision.mts";
-import { planDiscoveredIssues } from "./discovered-issue-planning.mts";
+import { type CandidatePlanningScope, planDiscoveredIssues } from "./discovered-issue-planning.mts";
 
 const address = "127.0.0.1";
 const recentMonitorRuns = 4;
@@ -67,7 +67,7 @@ type WorkbenchOptions = {
     verificationBundle?: TrustedVerificationConfig };
   memberTrackers?: ReadonlyMap<string, IssueTracker>;
   candidateDiscovery?: boolean;
-  autoPlanIssues?: ReadonlySet<number>;
+  autoPlanIssues?: CandidatePlanningScope;
   hostName?: string;
   codexAccounts?: CodexAccountDispatch;
   remoteLan?: RemoteLanConfig;
@@ -92,7 +92,7 @@ export function createWorkbenchServer(receiptDelay?: number, live?: LiveOptions,
   if (memberFor && !live) throw Error("两位成员模式需要 Codex 工作台。");
   const loadProject = live && project ? createProjectContextReader(live[0], project) : undefined;
   const discoveryActor = memberFor ? "implementer" : "personal";
-  if (autoPlanIssues?.size && (!candidateDiscovery || !issueDelivery?.conversation || !issueTracker
+  if (autoPlanIssues && (!candidateDiscovery || !issueDelivery?.conversation || !issueTracker
     || !project?.planPath || project.githubRepo?.toLowerCase() !== issueTracker.repo.toLowerCase()
     || !memberTrackers?.has(discoveryActor) || !auditPath || auditPath === ":memory:")) {
     throw Error("自动规划需要持久化、匹配仓库的项目计划和已绑定 GitHub 的默认实施成员，并开启后台发现。");
@@ -304,7 +304,7 @@ export function createWorkbenchServer(receiptDelay?: number, live?: LiveOptions,
           authorize: github.authorizeAmendment,
         }) : undefined;
       queueFlows = flows;
-      if (autoPlanIssues?.size && issueTracker && issuePlanning && github) {
+      if (autoPlanIssues && issueTracker && issuePlanning && github) {
         github.enableCandidatePlanning(planDiscoveredIssues(issueTracker, discoveryActor, autoPlanIssues, flows));
       }
       flows.reopenReady();
