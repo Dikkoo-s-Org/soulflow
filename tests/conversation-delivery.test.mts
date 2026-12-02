@@ -11,6 +11,7 @@ import test, { type TestContext } from "node:test";
 import { setImmediate } from "node:timers/promises";
 import { issueRevision, type DeliveryTracker, type IssueDetail } from "../src/connections/issue-tracker.mts";
 import { openActivityStore } from "../src/audit/activity-store.mts";
+import { proveSourceHandoff } from "../src/execution/dependency-source-handoff.mts";
 import { createConversationFlows, currentDevelopmentPlan, type StoredFlow } from "../src/planning/conversation-flow.mts";
 import { createGitHubSelector, readGitHubSelection } from "../src/planning/github-selection.mts";
 import { type BatchAcceptance, type PlannedTicket, qualityPacket, reviewQuality } from "../src/planning/dispatch-quality.mts";
@@ -803,11 +804,42 @@ test("从 HTTP 受理回执重开故障环境，按原需求核对建单标记�
 });
 
 async function exerciseNewIssuePublication(t: TestContext, directory?: string) {
+  const sourceRepo = directory && join(directory, "source");
+  const git = (...args: string[]) => execFileSync("git", ["-c", "core.hooksPath=/dev/null", ...args],
+    { cwd: sourceRepo, encoding: "utf8", timeout: 10_000 }).trim();
+  const sourceText = "合并后的真实接口夹具";
+  let revision = "a".repeat(40);
+  let merge = "b".repeat(40);
+  let head = "c".repeat(40);
+  if (sourceRepo) {
+    await mkdir(sourceRepo);
+    git("init", "--quiet", "--initial-branch=main");
+    git("config", "user.name", "fixture");
+    git("config", "user.email", "fixture@example.test");
+    for (const path of [...up.files, ...down.files]) {
+      await mkdir(dirname(join(sourceRepo, path)), { recursive: true });
+      await writeFile(join(sourceRepo, path), up.files.includes(path) ? "冻结的源码" : sourceText);
+    }
+    git("add", ".");
+    git("commit", "--quiet", "-m", "freeze approved sources");
+    revision = git("rev-parse", "HEAD");
+    git("switch", "--quiet", "-c", "fixture-upstream");
+    const [upstreamSource] = up.files;
+    assert.ok(upstreamSource);
+    await writeFile(join(sourceRepo, upstreamSource), sourceText);
+    git("commit", "--quiet", "-am", "change upstream source");
+    head = git("rev-parse", "HEAD");
+    git("switch", "--quiet", "-c", "fixture-integration", revision);
+    git("merge", "--quiet", "--no-ff", "--no-edit", "fixture-upstream");
+    merge = git("rev-parse", "HEAD");
+    // 上游回执可提前宣告合并，默认分支仍保留在受理时的提交。
+    git("switch", "--quiet", "main");
+  }
   let flow = await readyQualityFlow("实现一个尚未建单的新需求。");
   const existing = { ...makeIssue(3, "支持 Markdown 预览并保持原文。"), state: "CLOSED" as const };
   const [source] = snapshotIssueCandidates([existing]);
   assert.ok(source);
-  flow.project = { repository: { revision: "a".repeat(40), commits: [] }, plan: { status: "read" }, github: { status: "read" },
+  flow.project = { repository: { revision, commits: [] }, plan: { status: "read" }, github: { status: "read" },
     relatedIssues: [{ number: existing.number, url: existing.url, status: "read", state: existing.state, assigned: false, source }] };
   const acceptance = flow.outputs.flatMap(output => output.artifacts).find(artifact => artifact.kind === "requirements")
     ?.sections.find(section => section.title === "验收条件");
@@ -855,10 +887,9 @@ async function exerciseNewIssuePublication(t: TestContext, directory?: string) {
   const blockedStarts: Record<string, number> = {};
   let visible = false;
   let merged = false;
-  const merge = "b".repeat(40);
-  const head = "c".repeat(40);
   let liveService: ReturnType<typeof createConversationDelivery> | undefined;
   let sourceFailure: unknown;
+  let historyFailure: unknown;
   const reviewedRevisions: string[] = [];
   function upstreamPull(isMerged: boolean) {
     return { number: 110, url: "https://github.com/a/b/pull/110", head, baseName: "main",
@@ -915,7 +946,7 @@ async function exerciseNewIssuePublication(t: TestContext, directory?: string) {
     };
   }
   const makeDispatcher = (claimStore: Parameters<typeof createIssueDispatch>[1] = store(claims, "claims"),
-    reviewFlow = () => flow, connection = tracker) => createIssueDispatch(connection, claimStore,
+    reviewFlow = () => flow, connection = tracker, currentClaim = (id: string) => claims.get(id)) => createIssueDispatch(connection, claimStore,
     async () => assert.fail("不得进入只读核验"), () => true, 2,
     new Map([["member", connection]]), { specs: new Map(), conversation: true, requireQuality: true, pollMs: 60_000,
       reviewScopeCurrent: claim => !!liveService?.reviewScope(claim, reviewFlow()),
@@ -933,22 +964,26 @@ async function exerciseNewIssuePublication(t: TestContext, directory?: string) {
           const approvedBody = parent.body;
           parent.body = "未经授权的上游范围";
           await assert.rejects(sourceHandoff.current("main", signal), /依赖合并改变了已校验的源码/);
-          assert.equal(claims.get("11")?.phase, "checkingSources");
+          assert.equal(currentClaim("11")?.phase, "checkingSources");
           parent.body = approvedBody;
           const producers = await sourceHandoff.current("main", signal).catch(error => { sourceFailure = error; throw error; });
           assert.deepEqual(producers.map(item => [item.issue, item.pull, item.merge]), [[10, 110, merge]]);
           const paths = [...down.files, ...up.files];
-          await sourceHandoff.review({ original: "a".repeat(40), execution: merge, producers, changedPaths: up.files,
-            blobs: paths.map(path => ({ path, mode: "100644", sha: "d".repeat(40) })) },
-          Object.fromEntries(paths.map(path => [path, "合并后的真实接口夹具"])), signal).catch(error => { sourceFailure = error; throw error; });
-          assert.equal(claims.get("11")?.sourceHandoff?.finding.status, "pass");
-          assert.equal(claims.get("11")?.phase, "checkingSources");
+          const proof = sourceRepo ? await proveSourceHandoff(async args => git(...args), revision, merge, down.files, up.files, producers)
+            .catch(error => { historyFailure = error; throw error; })
+            : { original: revision, execution: merge, producers, changedPaths: up.files,
+              blobs: paths.map(path => ({ path, mode: "100644" as const, sha: "d".repeat(40) })) };
+          assert.ok(proof);
+          const sources = Object.fromEntries(paths.map(path => [path, sourceRepo ? git("show", `${merge}:${path}`) : sourceText]));
+          await sourceHandoff.review(proof, sources, signal)
+            .catch(error => { sourceFailure = error; throw error; });
+          assert.equal(currentClaim("11")?.sourceHandoff?.finding.status, "pass");
+          assert.equal(currentClaim("11")?.phase, "checkingSources");
           sourceHandoff.ready();
         }
         writes.push(`开发 ${number}`);
         if (directory) {
-          const revision = number === 11 ? merge : "a".repeat(40);
-          starts.push({ issue: number, executor: "隔离设备", branch, revision, head });
+          starts.push({ issue: number, executor: "隔离设备", branch, revision: number === 11 ? merge : revision, head });
           persist("execution", starts);
         }
         return { workspace: "fixture", branch, base: "main", head, ...(number === 11 ? { executionRevision: merge } : {}) };
@@ -961,8 +996,8 @@ async function exerciseNewIssuePublication(t: TestContext, directory?: string) {
         const [ref, quote] = Object.entries(packet.references)[0] ?? [];
         assert.ok(ref && quote);
         if (packet.handoff) {
-          assert.equal(packet.handoff.original, "a".repeat(40));
-          assert.equal(quote, "合并后的真实接口夹具");
+          assert.equal(packet.handoff.original, revision);
+          assert.equal(quote, sourceText);
           reviewedRevisions.push(packet.revision);
           assert.deepEqual(packet.handoff.changedPaths, up.files);
           if (!correction) return JSON.stringify({ status: "pass", summary: "漏引了实际改变的路径", evidence: [{ ref, quote }] });
@@ -1048,8 +1083,8 @@ async function exerciseNewIssuePublication(t: TestContext, directory?: string) {
     assert.equal(response.status, 200, JSON.stringify(payload));
     await setImmediate();
   }
-  function checkBlockedStart(condition: string) {
-    assert.deepEqual(preparationAttempts, [10]);
+  function checkBlockedStart(condition: string, preparation: number[] = [10]) {
+    assert.deepEqual(preparationAttempts, preparation);
     const downstreamStarts = starts.filter(item => item.issue === 11).length;
     assert.equal(downstreamStarts, 0);
     blockedStarts[condition] = downstreamStarts;
@@ -1143,6 +1178,27 @@ async function exerciseNewIssuePublication(t: TestContext, directory?: string) {
     if (http) {
       const workbench = http;
       const issuePlanning = restarted;
+      async function withMergedSnapshot(readReviewFlow: () => typeof flow, verify: (snapshot: ReadonlyMap<string, Claim>) => void) {
+        const original = structuredClone([...claims]);
+        const isolated = new Map(structuredClone(original));
+        const connection: DeliveryTracker = { ...tracker, delivery: { ...tracker.delivery,
+          find: async (_branch, _head, knownPull) => knownPull === 110 ? upstreamPull(true) : undefined,
+        } };
+        const dispatcher = makeDispatcher({
+          load: () => [...isolated.values()],
+          save(id, claim) { isolated.set(id, structuredClone(claim)); return true; },
+        }, readReviewFlow, connection, id => isolated.get(id));
+        let isolatedHttp: Awaited<ReturnType<typeof openHttp>> | undefined;
+        try {
+          isolatedHttp = await openHttp(issuePlanning, dispatcher);
+          await wake(isolatedHttp);
+          assert.equal(isolated.get("10")?.pull?.mergeCommit, merge);
+          verify(isolated);
+          assert.deepEqual([...claims], original);
+        } finally {
+          await Promise.all([isolatedHttp?.close(), dispatcher.close()]);
+        }
+      }
       await t.test("上游 PR 开放时，从原受理对话刷新仍保持下游等待", async () => {
         await wake(workbench);
         assert.equal(claims.get("10")?.pull?.state, "OPEN");
@@ -1159,30 +1215,26 @@ async function exerciseNewIssuePublication(t: TestContext, directory?: string) {
           artifacts: output.artifacts.map(artifact => artifact === plan ? { ...artifact, version: plan.version + 1 } : artifact),
         })) };
         assert.equal(currentDevelopmentPlan(revised)?.version, plan.version + 1);
-        // 版本冲突会留下待核对状态，使用同一批次的独立检查点验证这一分支。
-        const baseline = structuredClone([...claims]);
-        const isolated = new Map(structuredClone(baseline));
-        const mergedConnection: DeliveryTracker = { ...tracker, delivery: { ...tracker.delivery,
-          find: async (_branch, _head, knownPull) => knownPull === 110 ? upstreamPull(true) : undefined,
-        } };
         let scopeReads = 0;
-        const dispatcher = makeDispatcher({
-          load: () => [...isolated.values()],
-          save(id, claim) { isolated.set(id, structuredClone(claim)); return true; },
-        }, () => { scopeReads++; return revised; }, mergedConnection);
-        let isolatedHttp: Awaited<ReturnType<typeof openHttp>> | undefined;
-        try {
-          isolatedHttp = await openHttp(issuePlanning, dispatcher);
-          await wake(isolatedHttp);
-          assert.equal(isolated.get("10")?.pull?.mergeCommit, merge);
+        await withMergedSnapshot(() => { scopeReads++; return revised; }, isolated => {
           assert.ok(scopeReads > 0);
           assert.equal(isolated.get("11")?.phase, "uncertain");
           assert.deepEqual(isolated.get("11")?.approval, queued.approval);
-          assert.deepEqual([...claims], baseline);
           checkBlockedStart("计划授权过期");
-        } finally {
-          await Promise.all([isolatedHttp?.close(), dispatcher.close()]);
-        }
+        });
+      });
+      await t.test("回读已合并但默认分支还没有该提交时，下游不进入源码复核或开工", async () => {
+        assert.equal(git("rev-parse", "main"), revision);
+        assert.equal(git("rev-parse", "fixture-integration"), merge);
+        await withMergedSnapshot(() => flow, isolated => {
+          assert.equal(isolated.get("11")?.phase, "uncertain");
+          assert.equal(isolated.get("11")?.sourceHandoff, undefined);
+          assert.match(String(historyFailure), /依赖合并改变了已校验的源码/);
+          assert.deepEqual(reviewedRevisions, []);
+          checkBlockedStart("合并提交尚未进入默认分支", [10, 11]);
+        });
+        git("merge", "--quiet", "--ff-only", "fixture-integration");
+        assert.equal(git("rev-parse", "main"), merge);
       });
     } else await github.refresh();
     assert.equal(writes.includes("开发 11"), false);
@@ -1203,7 +1255,7 @@ async function exerciseNewIssuePublication(t: TestContext, directory?: string) {
     assert.deepEqual(reviewedRevisions, [merge, merge]);
     if (http) await wake(http);
     else await github.refresh();
-    assert.deepEqual(preparationAttempts, [10, 11]);
+    assert.deepEqual(preparationAttempts, directory ? [10, 11, 11] : [10, 11]);
     assert.equal(writes.filter(write => write === "开发 11").length, 1);
     if (directory) {
       assert.ok(restarted);
