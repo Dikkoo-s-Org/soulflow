@@ -1,18 +1,24 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { once } from "node:events";
+import { readFileSync, writeFileSync } from "node:fs";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import { setImmediate } from "node:timers/promises";
 import { issueRevision, type DeliveryTracker, type IssueDetail } from "../src/connections/issue-tracker.mts";
-import { currentDevelopmentPlan } from "../src/planning/conversation-flow.mts";
+import { openActivityStore } from "../src/audit/activity-store.mts";
+import { createConversationFlows, currentDevelopmentPlan, type StoredFlow } from "../src/planning/conversation-flow.mts";
 import { createGitHubSelector, readGitHubSelection } from "../src/planning/github-selection.mts";
 import { type BatchAcceptance, type PlannedTicket, qualityPacket, reviewQuality } from "../src/planning/dispatch-quality.mts";
 import { snapshotIssueCandidates } from "../src/planning/project-context.mts";
 import { createConversationDelivery, type IssueProposal } from "../src/workbench/conversation-delivery.mts";
 import { type Claim, createIssueDispatch } from "../src/workbench/issue-dispatch.mts";
 import { createPlannedIssuePublication, type IssuePublication } from "../src/workbench/planned-issue-publication.mts";
+import { createWorkbenchRequestHandler } from "../src/workbench/workbench-http.mts";
 import { passingQualityReview, qualityReviewOutput, readyQualityFlow, validation } from "./fixtures/planning-quality.mts";
 
 const makeIssue = (number: number, body = "实施并验证。"): IssueDetail => ({
@@ -788,8 +794,16 @@ test("批次复核先读取逐单源码证据，技术拦截只在同版修订�
   });
 });
 
-test("从新需求复核和授权，创建 Issue 后认领派发，重启后能找回丢失的建单回执", async () => {
-  const flow = await readyQualityFlow("实现一个尚未建单的新需求。");
+test("从新需求复核和授权，创建 Issue 后认领派发，重启后能找回丢失的建单回执", t => exerciseNewIssuePublication(t));
+
+test("从 HTTP 受理回执重开故障环境，按原需求核对建单标记和开工次数", async t => {
+  const directory = await mkdtemp(join(tmpdir(), "souflow-admission-recovery-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  await exerciseNewIssuePublication(t, directory);
+});
+
+async function exerciseNewIssuePublication(t: TestContext, directory?: string) {
+  let flow = await readyQualityFlow("实现一个尚未建单的新需求。");
   const existing = { ...makeIssue(3, "支持 Markdown 预览并保持原文。"), state: "CLOSED" as const };
   const [source] = snapshotIssueCandidates([existing]);
   assert.ok(source);
@@ -804,11 +818,39 @@ test("从新需求复核和授权，创建 Issue 后认领派发，重启后能�
     { criterion: "AC-3", owner: "related-issue", issue: 3, basis: "支持 Markdown 预览并保持原文。",
       procedure: "打开已交付的 Markdown 预览", expected: "格式正确，原文不变" },
   ];
-  const proposals = new Map<string, IssueProposal>();
-  const receipts = new Map<string, IssuePublication>();
-  const claims = new Map<string, Claim>();
-  const remote = new Map<number, IssueDetail>();
+  const planned = structuredClone(flow);
+  const flowDatabase = directory && join(directory, "workbench.sqlite");
+  let activity = flowDatabase ? openActivityStore(flowDatabase) : undefined;
+  const authorization = `Basic ${Buffer.from(`member:${randomUUID()}`).toString("base64")}`;
+  let workflow: ReturnType<typeof createConversationFlows> | undefined;
+  function openWorkflow() {
+    assert.ok(activity && planned.project);
+    const evidence = planned.project;
+    const service = createConversationFlows(async (current, phase) => {
+      const attempt = service.claimAdmission(current.id);
+      assert.ok(attempt && service.confirmAdmissionStart(current.id, attempt));
+      const output = planned.outputs.find(item => item.title === phase.title);
+      assert.ok(output);
+      const sections = output.artifacts.flatMap(artifact => artifact.sections);
+      return phase.fields.map(field => sections.find(section => section.title === field)?.text ?? "");
+    }, 2, activity.record, async () => ({ evidence }), activity.checkpoint<StoredFlow>("flows"));
+    service.openQueue(() => true);
+    return service;
+  }
+  let proposals = new Map<string, IssueProposal>();
+  let receipts = new Map<string, IssuePublication>();
+  let claims = new Map<string, Claim>();
+  let remote = new Map<number, IssueDetail>();
+  function persist(name: string, value: unknown) {
+    if (directory) writeFileSync(join(directory, `${name}.json`), JSON.stringify(value));
+  }
+  function restore<T>(name: string): T {
+    assert.ok(directory);
+    return JSON.parse(readFileSync(join(directory, `${name}.json`), "utf8")) as T;
+  }
+  for (const name of ["proposals", "receipts", "claims", "remote"]) persist(name, []);
   const writes: string[] = [];
+  const starts: { issue: number; executor: string; branch: string; revision: string; head: string }[] = [];
   let visible = false;
   let merged = false;
   const merge = "b".repeat(40);
@@ -828,12 +870,14 @@ test("从新需求复核和授权，创建 Issue 后认领派发，重启后能�
       assert.equal(remote.size, 2);
       writes.push(`认领 ${number}`);
       read(number).assignees = [account];
+      persist("remote", [...remote]);
     },
     creation: {
       async create({ title, body }) {
         const number = 10 + remote.size;
         writes.push(`创建 ${number}`);
         remote.set(number, { ...makeIssue(number, body), title });
+        persist("remote", [...remote]);
         if (number === 10) throw Error("GitHub 已写入，响应断开。");
         return number;
       },
@@ -846,16 +890,26 @@ test("从新需求复核和授权，创建 Issue 后认领派发，重启后能�
       async publish({ issue }) {
         const pull = { number: 100 + issue, url: `https://github.com/a/b/pull/${100 + issue}`, state: "OPEN", head, baseName: "main" };
         read(issue).pulls.push(pull);
+        persist("remote", [...remote]);
         return pull;
       },
       find: async (_branch, _head, knownPull) => knownPull === 110 ? { number: 110, url: "https://github.com/a/b/pull/110", head, baseName: "main",
         state: merged ? "MERGED" : "OPEN", ...(merged ? { mergeCommit: merge } : {}) } : undefined,
     },
   };
-  const store = <T extends object>(rows: Map<string, T>) => ({
-    load: () => [...rows.values()], save(id: string, value: T) { rows.set(id, structuredClone(value)); return true; },
-  });
-  const github = createIssueDispatch(tracker, store(claims), async () => assert.fail("不得进入只读核验"), () => true, 2,
+  function store<T extends object>(rows: Map<string, T>, name: string) {
+    const checkpoint = activity?.checkpoint<T>(name);
+    return {
+      load: () => checkpoint?.load() ?? structuredClone([...rows.values()]),
+      save(id: string, value: T) {
+        if (checkpoint && !checkpoint.save(id, value)) return false;
+        rows.set(id, structuredClone(value));
+        persist(name, [...rows]);
+        return true;
+      },
+    };
+  }
+  const makeDispatcher = () => createIssueDispatch(tracker, store(claims, "claims"), async () => assert.fail("不得进入只读核验"), () => true, 2,
     new Map([["member", tracker]]), { specs: new Map(), conversation: true, requireQuality: true, pollMs: 60_000,
       reviewScopeCurrent: claim => !!liveService?.reviewScope(claim, flow),
       async reviewSourceHandoff(claim, proof, sources, signal) {
@@ -884,10 +938,16 @@ test("从新需求复核和授权，创建 Issue 后认领派发，重启后能�
           sourceHandoff.ready();
         }
         writes.push(`开发 ${number}`);
+        if (directory) {
+          const revision = number === 11 ? merge : "a".repeat(40);
+          starts.push({ issue: number, executor: "隔离设备", branch, revision, head });
+          persist("execution", starts);
+        }
         return { workspace: "fixture", branch, base: "main", head, ...(number === 11 ? { executionRevision: merge } : {}) };
       },
     });
-  const makeService = () => createConversationDelivery(github, store(proposals), async () => "new", passingQualityReview,
+  let github = makeDispatcher();
+  const makeService = () => createConversationDelivery(github, store(proposals, "proposals"), async () => "new", passingQualityReview,
     async (_revision, paths) => Object.fromEntries(paths.map(path => [path, "冻结的源码"])), {
       sourceReview: { concurrency: 2, async reviewer(packet, _signal, correction) {
         const [ref, quote] = Object.entries(packet.references)[0] ?? [];
@@ -911,12 +971,88 @@ test("从新需求复核和授权，创建 Issue 后认领派发，重启后能�
           delivery: { outcome: "用户反复确认仍只收到一条待办", priorityReason: "复用上游确认入口",
             prerequisites: [{ ticket: "T1", reason: "需要上游合并后的确认操作入口" }] } },
       ] }),
-      publish: createPlannedIssuePublication(store(receipts)), connection: actor => actor === "member" ? tracker : undefined,
+      publish: createPlannedIssuePublication(store(receipts, "receipts")), connection: actor => actor === "member" ? tracker : undefined,
     });
+  async function openHttp(issuePlanning: ReturnType<typeof makeService>) {
+    assert.ok(directory && activity && workflow);
+    const server = createServer();
+    const address = "127.0.0.1";
+    const flows = workflow;
+    const options = {
+      address, getAddress: () => server.address(),
+      memberFor: (header: string | undefined) => header === authorization
+        ? { id: "implementer", login: "member", label: "实施成员" } : undefined,
+      inputLimits: { promptMaxLength: 2_000, answerMaxLength: 2_000 },
+      flows, audit: activity,
+      issuePlanning,
+      snapshot: () => ({ flows: flows.list(), publication: issuePlanning.statuses(flows.list(), "member") }),
+    } as unknown as Parameters<typeof createWorkbenchRequestHandler>[0];
+    server.on("request", createWorkbenchRequestHandler(options));
+    server.listen(0, address);
+    await once(server, "listening");
+    const endpoint = server.address();
+    assert.ok(endpoint && typeof endpoint !== "string");
+    const origin = `http://${address}:${endpoint.port}`;
+    return {
+      request: (path: string, body?: object) => fetch(origin + path, body === undefined ? { headers: { authorization } } : {
+        method: "POST", headers: { origin, authorization, "content-type": "application/json" }, body: JSON.stringify(body),
+      }),
+      close: () => new Promise<void>((resolve, reject) => {
+        server.close(error => error ? reject(error) : resolve());
+      }),
+    };
+  }
   const initial = makeService();
   liveService = initial;
   let restarted: ReturnType<typeof makeService> | undefined;
+  let http: Awaited<ReturnType<typeof openHttp>> | undefined;
+  let flowId = flow.id;
+  async function reopen() {
+    assert.ok(flowDatabase && activity && workflow);
+    workflow.closeQueue();
+    await workflow.settled();
+    await github.close();
+    activity.close();
+    activity = openActivityStore(flowDatabase);
+    workflow = openWorkflow();
+    const persisted = workflow.list().find(item => item.id === flowId);
+    assert.ok(persisted);
+    flow = persisted;
+    proposals = new Map(restore<[string, IssueProposal][]>("proposals"));
+    receipts = new Map(restore<[string, IssuePublication][]>("receipts"));
+    claims = new Map(restore<[string, Claim][]>("claims"));
+    remote = new Map(restore<[number, IssueDetail][]>("remote"));
+    github = makeDispatcher();
+    restarted = makeService();
+    liveService = restarted;
+    return restarted;
+  }
+  async function resume() {
+    assert.ok(restarted);
+    if (!http) return restarted.resumePublication(flow, "member");
+    const response = await http.request(`/api/workflows/${flowId}/github-publication/resume`, {});
+    await response.json();
+    return response.status;
+  }
   try {
+    if (directory) {
+      workflow = openWorkflow();
+      http = await openHttp(initial);
+      assert.equal(remote.size, 0);
+      const requestId = randomUUID();
+      const response = await http.request("/api/workflows", { prompt: flow.prompt, requestId });
+      assert.equal(response.status, 202);
+      const receipt = await response.json() as { flowId: string };
+      flowId = receipt.flowId;
+      assert.notEqual(flowId, requestId);
+      await workflow.settled();
+      const admitted = workflow.list().find(item => item.id === flowId);
+      assert.ok(admitted);
+      assert.equal(admitted.status, "ready");
+      assert.equal(admitted.prompt, flow.prompt);
+      assert.equal(admitted.requestedBy, "member");
+      flow = admitted;
+    }
     assert.equal(initial.begin(flow, "首版"), true);
     await setImmediate();
     const card = initial.cards([flow], "member")[0];
@@ -935,18 +1071,46 @@ test("从新需求复核和授权，创建 Issue 后认领派发，重启后能�
     assert.equal(await initial.answer(card.id, "other", answer, [flow]), 404);
     assert.equal(await initial.answer(card.id, "member", { authorization: "授权执行并开草稿 PR" }, [flow]), 422);
     assert.equal(writes.length, 0);
-    assert.equal(await initial.answer(card.id, "member", answer, [flow]), 409);
+    if (http) {
+      const response = await http.request(`/api/decisions/${card.id}/answer`, answer);
+      assert.equal(response.status, 409);
+      assert.match((await response.json() as { error: string }).error, /授权已记录/);
+      await http.close();
+      http = undefined;
+    } else {
+      assert.equal(await initial.answer(card.id, "member", answer, [flow]), 409);
+    }
     assert.deepEqual(writes, ["创建 10"]);
     assert.deepEqual(await github.suggest(), []);
     await initial.close();
-    restarted = makeService();
-    liveService = restarted;
+    if (directory) {
+      restarted = await reopen();
+      http = await openHttp(restarted);
+    } else {
+      restarted = makeService();
+      liveService = restarted;
+    }
     assert.equal(await restarted.resumePublication(flow, "other"), 409);
-    assert.equal(await restarted.resumePublication(flow, "member"), 409);
+    assert.equal(await resume(), 409);
     assert.deepEqual(writes, ["创建 10"]);
 
     visible = true;
-    assert.equal(await restarted.resumePublication(flow, "member"), 200);
+    if (directory) {
+      const approved = proposals.get(card.id);
+      assert.ok(approved?.approvedAt !== undefined);
+      const plan = currentDevelopmentPlan(flow);
+      assert.ok(plan);
+      const revised = { ...flow, outputs: flow.outputs.map(output => ({ ...output,
+        artifacts: output.artifacts.map(item => item === plan ? { ...item, version: item.version + 1 } : item),
+      })) };
+      assert.equal(currentDevelopmentPlan(revised)?.version, approved.version + 1);
+      const before = starts.length;
+      assert.equal(await restarted.resumePublication(revised, "member"), 409);
+      assert.deepEqual(writes, ["创建 10"]);
+      assert.equal(starts.length, before);
+      assert.equal(proposals.get(card.id)?.approvedAt, approved.approvedAt);
+    }
+    assert.equal(await resume(), 200);
     await setImmediate();
     assert.deepEqual(writes, ["创建 10", "创建 11", "认领 10", "认领 11", "开发 10"]);
     assert.match(read(11).body, /^依赖 #10$/m);
@@ -955,11 +1119,19 @@ test("从新需求复核和授权，创建 Issue 后认领派发，重启后能�
     assert.equal(claims.get("11")?.phase, "waiting");
     assert.deepEqual(restarted.statuses([flow], "member")[0]?.issues, [10, 11]);
     assert.deepEqual(restarted.statuses([flow], "member")[0]?.batchAcceptance, batchAcceptance);
-    assert.equal(await restarted.resumePublication(flow, "member"), 409);
+    assert.equal(await resume(), 409);
     await github.refresh();
     assert.equal(writes.includes("开发 11"), false);
+    if (directory) {
+      const marker = read(10).body.split("\n").find(line => /^<!-- souflow-issue:[a-f0-9]{64} -->$/.test(line));
+      assert.ok(marker);
+      assert.ok(tracker.creation);
+      assert.deepEqual(await tracker.creation.findCreated(marker, "login", new Date(0).toISOString()), [10]);
+      assert.equal(writes.filter(write => write === "创建 10").length, 1);
+    }
     merged = true;
-    await github.refresh();
+    if (directory) await Promise.all([github.refresh(), github.refresh()]);
+    else await github.refresh();
     await setImmediate();
     assert.ifError(sourceFailure);
     assert.deepEqual(writes.slice(-2), ["开发 10", "开发 11"]);
@@ -967,10 +1139,42 @@ test("从新需求复核和授权，创建 Issue 后认领派发，重启后能�
     assert.deepEqual(reviewedRevisions, [merge, merge]);
     await github.refresh();
     assert.equal(writes.filter(write => write === "开发 11").length, 1);
+    if (directory) {
+      assert.ok(restarted);
+      assert.ok(http);
+      const response = await http.request("/api/decisions");
+      assert.equal(response.status, 200);
+      const state = await response.json() as {
+        flows: (typeof flow)[];
+        publication: ReturnType<typeof restarted.statuses>;
+      };
+      const [recovered] = state.flows;
+      assert.equal(recovered?.id, flowId);
+      assert.ok(recovered);
+      const approved = proposals.get(card.id);
+      assert.ok(approved?.quality);
+      assert.equal(approved.flowId, flowId);
+      assert.equal(currentDevelopmentPlan(recovered)?.version, approved.version);
+      assert.deepEqual(state.publication[0]?.issues, [10, 11]);
+      assert.equal(claims.get("10")?.requestId, approved.id);
+      assert.equal(claims.get("11")?.requestId, approved.id);
+      const execution = restore<typeof starts>("execution");
+      assert.deepEqual(execution.map(attempt => attempt.issue), [10, 11]);
+      const receipt = execution[1];
+      assert.ok(receipt?.branch);
+      assert.equal(receipt.revision, merge);
+      assert.equal(claims.get("11")?.pull?.head, receipt.head);
+      t.diagnostic(JSON.stringify({ 模式: "故障模拟", flowId, planVersion: approved.version,
+        batchId: approved.id, recoveredIssue: 10, downstreamIssue: 11,
+        execution, pull: claims.get("11")?.pull?.number }));
+    }
   } finally {
-    await Promise.all([initial.close(), restarted?.close(), github.close()]);
+    await Promise.all([http?.close(), initial.close(), restarted?.close(), github.close()]);
+    workflow?.closeQueue();
+    await workflow?.settled();
+    activity?.close();
   }
-});
+}
 
 test("认领已写入但回读失败时，重启后续办不会重复指派", async () => {
   const item = makeIssue(10);
