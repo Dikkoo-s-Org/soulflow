@@ -6,7 +6,7 @@ const documentNames = {
   prd: "PRD", "development-plan": "开发计划", "ticket-drafts": "工单草稿",
 };
 
-export function createArchive(node, reportView, post) {
+export function createArchive(node, reportView, post, onSection) {
   const dialog = document.querySelector("#archive-dialog");
   const project = document.querySelector("#archive-project");
   const list = document.querySelector("#archive-list");
@@ -25,14 +25,58 @@ export function createArchive(node, reportView, post) {
     return body;
   }
 
-  function render(flow) {
-    displayedFlow = flow;
+  function readingText(flow, artifact, text) {
+    const parentKinds = {
+      research: "request",
+      requirements: "research",
+      technology: "requirements",
+      "ticket-drafts": "development-plan",
+    };
+    if (!Object.hasOwn(parentKinds, artifact.kind) || artifact.id !== `${flow.id}/${artifact.kind}`) return text;
+
+    const parentKind = parentKinds[artifact.kind];
+    const parentId = `${flow.id}/${parentKind}`;
+    const parents = [flow.source, ...flow.outputs.flatMap(output => output.artifacts), ...(flow.planHistory ?? [])];
+    const hasParent = parents.some(parent => parent?.kind === parentKind && parent.id === parentId && parent.version != null
+      && artifact.upstream?.some(reference => reference.id === parent.id && reference.version === parent.version));
+    if (!hasParent) return text;
+
+    const openingTag = "<proposed_plan>";
+    const closingTag = "</proposed_plan>";
+    const lines = text.split(/(\r\n|\n|\r)/);
+    if (lines[0] !== openingTag || lines.at(-1) !== closingTag) return text;
+
+    const content = lines.slice(2, -2);
+    if (content.includes(openingTag) || content.includes(closingTag)) return text;
+    return content.join("");
+  }
+
+  function render(flow, location) {
     const current = flow?.outputs.flatMap(output => output.artifacts) ?? [];
     const archived = (flow?.planHistory ?? []).toReversed();
     if (!current.length && !archived.length) return false;
     const artifacts = [...current, ...archived];
+
+    let target = selection;
+    if (location !== undefined) {
+      if (!location || location.flowId !== flow.id || location.version == null
+        || !Number.isInteger(location.sectionIndex) || location.sectionIndex < 0
+        || !Number.isFinite(location.offset)) return false;
+      target = { id: location.artifactId, version: location.version, flowId: location.flowId };
+    }
+    const pinned = target?.flowId !== undefined;
+    if (pinned && target.flowId !== flow.id) return false;
+    let selectedEntries = target?.version === undefined ? current : archived;
+    if (pinned) selectedEntries = artifacts;
+    const selected = selectedEntries.find(entry => entry.id === target?.id
+      && (target?.version === undefined || entry.version === target.version));
+    if (pinned && !selected) return false;
+    if (location && !selected?.sections[location.sectionIndex]) return false;
+    const artifact = selected ?? current.find(entry => entry.kind === "prd") ?? current[0] ?? archived[0];
+
+    displayedFlow = flow;
     if (project.textContent !== flow.title) project.textContent = flow.title;
-    const key = artifacts.map(versionKey).join(",");
+    const key = `${flow.id}:${current.length}:${artifacts.map(versionKey).join(",")}`;
     if (list.dataset.key !== key) {
       list.dataset.key = key;
       const focusedKey = list.contains(document.activeElement) ? document.activeElement.dataset.key : undefined;
@@ -54,17 +98,14 @@ export function createArchive(node, reportView, post) {
       }));
       if (focusedKey) [...list.querySelectorAll("button")].find(button => button.dataset.key === focusedKey)?.focus({ preventScroll: true });
     }
-    const selectedEntries = selection?.version === undefined ? current : archived;
-    const artifact = selectedEntries.find(entry => entry.id === selection?.id && (selection?.version === undefined || entry.version === selection.version))
-      ?? current.find(entry => entry.kind === "prd") ?? current[0] ?? archived[0];
     const historical = archived.includes(artifact);
     const prd = current.find(entry => entry.kind === "prd");
     const isPlan = artifact.kind === "development-plan";
     const isMarkdown = isPlan || artifact.kind === "prd";
     const basisVersion = isPlan && !historical ? prd?.version : undefined;
     const outdated = basisVersion !== undefined && !artifact.upstream.some(parent => parent.id === prd.id && parent.version === basisVersion);
-    selection = { id: artifact.id, version: historical ? artifact.version : undefined };
-    const documentKey = `${versionKey(artifact)}:${historical}:${flow.status}:${canEdit}:${basisVersion ?? ""}`;
+    selection = pinned ? target : { id: artifact.id, version: historical ? artifact.version : undefined };
+    const documentKey = `${flow.id}:${versionKey(artifact)}:${historical}:${flow.status}:${canEdit}:${basisVersion ?? ""}`;
     for (const button of list.querySelectorAll("button")) {
       if (button.dataset.key === versionKey(artifact)) button.setAttribute("aria-current", "true");
       else button.removeAttribute("aria-current");
@@ -98,9 +139,12 @@ export function createArchive(node, reportView, post) {
       }
       reader.append(tools);
     }
-    for (const section of artifact.sections) {
+    for (const [sectionIndex, section] of artifact.sections.entries()) {
       if (section.title !== title) reader.append(node("h4", "", section.title));
-      reader.append(isMarkdown ? preview(section.text) : node("p", "archive-text", section.text));
+      const body = preview(readingText(flow, artifact, section.text));
+      body.dataset.sectionIndex = sectionIndex;
+      reader.append(body);
+      onSection?.({ artifact, section, sectionIndex, node: body });
     }
     reader.scrollTop = 0;
     return true;
@@ -180,12 +224,18 @@ export function createArchive(node, reportView, post) {
   dialog.addEventListener("close", reportView);
   return {
     get visible() { return dialog.open; },
-    show(flow) {
-      selection = undefined;
-      if (render(flow)) {
-        dialog.showModal();
-        reportView();
+    show(flow, location) {
+      if (location === undefined) selection = undefined;
+      if (!render(flow, location)) return;
+      if (!dialog.open) dialog.showModal();
+      if (location) {
+        const section = reader.querySelector(`:scope > [data-section-index="${location.sectionIndex}"]`);
+        if (section) {
+          const top = section.getBoundingClientRect().top - reader.getBoundingClientRect().top - reader.clientTop;
+          reader.scrollTop += top + location.offset;
+        }
       }
+      reportView();
     },
     update(flow, maxLength, allowEdit) {
       planMaxLength = maxLength;
