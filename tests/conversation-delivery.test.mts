@@ -851,6 +851,8 @@ async function exerciseNewIssuePublication(t: TestContext, directory?: string) {
   for (const name of ["proposals", "receipts", "claims", "remote"]) persist(name, []);
   const writes: string[] = [];
   const starts: { issue: number; executor: string; branch: string; revision: string; head: string }[] = [];
+  const preparationAttempts: number[] = [];
+  const blockedStarts: Record<string, number> = {};
   let visible = false;
   let merged = false;
   const merge = "b".repeat(40);
@@ -858,6 +860,10 @@ async function exerciseNewIssuePublication(t: TestContext, directory?: string) {
   let liveService: ReturnType<typeof createConversationDelivery> | undefined;
   let sourceFailure: unknown;
   const reviewedRevisions: string[] = [];
+  function upstreamPull(isMerged: boolean) {
+    return { number: 110, url: "https://github.com/a/b/pull/110", head, baseName: "main",
+      state: isMerged ? "MERGED" : "OPEN", ...(isMerged ? { mergeCommit: merge } : {}) } as const;
+  }
   function read(number: number) {
     const issue = remote.get(number);
     assert.ok(issue);
@@ -893,8 +899,7 @@ async function exerciseNewIssuePublication(t: TestContext, directory?: string) {
         persist("remote", [...remote]);
         return pull;
       },
-      find: async (_branch, _head, knownPull) => knownPull === 110 ? { number: 110, url: "https://github.com/a/b/pull/110", head, baseName: "main",
-        state: merged ? "MERGED" : "OPEN", ...(merged ? { mergeCommit: merge } : {}) } : undefined,
+      find: async (_branch, _head, knownPull) => knownPull === 110 ? upstreamPull(merged) : undefined,
     },
   };
   function store<T extends object>(rows: Map<string, T>, name: string) {
@@ -909,14 +914,17 @@ async function exerciseNewIssuePublication(t: TestContext, directory?: string) {
       },
     };
   }
-  const makeDispatcher = () => createIssueDispatch(tracker, store(claims, "claims"), async () => assert.fail("不得进入只读核验"), () => true, 2,
-    new Map([["member", tracker]]), { specs: new Map(), conversation: true, requireQuality: true, pollMs: 60_000,
-      reviewScopeCurrent: claim => !!liveService?.reviewScope(claim, flow),
+  const makeDispatcher = (claimStore: Parameters<typeof createIssueDispatch>[1] = store(claims, "claims"),
+    reviewFlow = () => flow, connection = tracker) => createIssueDispatch(connection, claimStore,
+    async () => assert.fail("不得进入只读核验"), () => true, 2,
+    new Map([["member", connection]]), { specs: new Map(), conversation: true, requireQuality: true, pollMs: 60_000,
+      reviewScopeCurrent: claim => !!liveService?.reviewScope(claim, reviewFlow()),
       async reviewSourceHandoff(claim, proof, sources, signal) {
         assert.ok(liveService);
-        return liveService.reviewHandoff(claim, flow, proof, sources, signal);
+        return liveService.reviewHandoff(claim, reviewFlow(), proof, sources, signal);
       },
       prepare: async ({ number, branch, upstream, spec, sourceHandoff }, _connected, signal) => {
+        preparationAttempts.push(number);
         assert.deepEqual(upstream, number === 11 ? [merge] : []);
         if (number === 11) {
           assert.ok(sourceHandoff);
@@ -973,7 +981,7 @@ async function exerciseNewIssuePublication(t: TestContext, directory?: string) {
       ] }),
       publish: createPlannedIssuePublication(store(receipts, "receipts")), connection: actor => actor === "member" ? tracker : undefined,
     });
-  async function openHttp(issuePlanning: ReturnType<typeof makeService>) {
+  async function openHttp(issuePlanning: ReturnType<typeof makeService>, dispatcher = github) {
     assert.ok(directory && activity && workflow);
     const server = createServer();
     const address = "127.0.0.1";
@@ -984,7 +992,7 @@ async function exerciseNewIssuePublication(t: TestContext, directory?: string) {
         ? { id: "implementer", login: "member", label: "实施成员" } : undefined,
       inputLimits: { promptMaxLength: 2_000, answerMaxLength: 2_000 },
       flows, audit: activity,
-      issuePlanning,
+      github: dispatcher, issuePlanning,
       snapshot: () => ({ flows: flows.list(), publication: issuePlanning.statuses(flows.list(), "member") }),
     } as unknown as Parameters<typeof createWorkbenchRequestHandler>[0];
     server.on("request", createWorkbenchRequestHandler(options));
@@ -1033,6 +1041,18 @@ async function exerciseNewIssuePublication(t: TestContext, directory?: string) {
     const response = await http.request(`/api/workflows/${flowId}/github-publication/resume`, {});
     await response.json();
     return response.status;
+  }
+  async function wake(workbench: Awaited<ReturnType<typeof openHttp>>) {
+    const response = await workbench.request("/api/github/issues/refresh", {});
+    const payload = await response.json();
+    assert.equal(response.status, 200, JSON.stringify(payload));
+    await setImmediate();
+  }
+  function checkBlockedStart(condition: string) {
+    assert.deepEqual(preparationAttempts, [10]);
+    const downstreamStarts = starts.filter(item => item.issue === 11).length;
+    assert.equal(downstreamStarts, 0);
+    blockedStarts[condition] = downstreamStarts;
   }
   try {
     if (directory) {
@@ -1120,7 +1140,51 @@ async function exerciseNewIssuePublication(t: TestContext, directory?: string) {
     assert.deepEqual(restarted.statuses([flow], "member")[0]?.issues, [10, 11]);
     assert.deepEqual(restarted.statuses([flow], "member")[0]?.batchAcceptance, batchAcceptance);
     assert.equal(await resume(), 409);
-    await github.refresh();
+    if (http) {
+      const workbench = http;
+      const issuePlanning = restarted;
+      await t.test("上游 PR 开放时，从原受理对话刷新仍保持下游等待", async () => {
+        await wake(workbench);
+        assert.equal(claims.get("10")?.pull?.state, "OPEN");
+        assert.equal(claims.get("11")?.phase, "waiting");
+        checkBlockedStart("上游 PR 开放");
+      });
+      await t.test("上游已合并时，原授权与当前计划版本不符仍拦截开工", async () => {
+        const plan = currentDevelopmentPlan(flow);
+        const queued = claims.get("11");
+        assert.ok(plan && queued?.approval && queued.phase === "waiting");
+        assert.equal(queued.approval.flowId, flowId);
+        assert.equal(queued.approval.version, plan.version);
+        const revised = { ...flow, outputs: flow.outputs.map(output => ({ ...output,
+          artifacts: output.artifacts.map(artifact => artifact === plan ? { ...artifact, version: plan.version + 1 } : artifact),
+        })) };
+        assert.equal(currentDevelopmentPlan(revised)?.version, plan.version + 1);
+        // 版本冲突会留下待核对状态，使用同一批次的独立检查点验证这一分支。
+        const baseline = structuredClone([...claims]);
+        const isolated = new Map(structuredClone(baseline));
+        const mergedConnection: DeliveryTracker = { ...tracker, delivery: { ...tracker.delivery,
+          find: async (_branch, _head, knownPull) => knownPull === 110 ? upstreamPull(true) : undefined,
+        } };
+        let scopeReads = 0;
+        const dispatcher = makeDispatcher({
+          load: () => [...isolated.values()],
+          save(id, claim) { isolated.set(id, structuredClone(claim)); return true; },
+        }, () => { scopeReads++; return revised; }, mergedConnection);
+        let isolatedHttp: Awaited<ReturnType<typeof openHttp>> | undefined;
+        try {
+          isolatedHttp = await openHttp(issuePlanning, dispatcher);
+          await wake(isolatedHttp);
+          assert.equal(isolated.get("10")?.pull?.mergeCommit, merge);
+          assert.ok(scopeReads > 0);
+          assert.equal(isolated.get("11")?.phase, "uncertain");
+          assert.deepEqual(isolated.get("11")?.approval, queued.approval);
+          assert.deepEqual([...claims], baseline);
+          checkBlockedStart("计划授权过期");
+        } finally {
+          await Promise.all([isolatedHttp?.close(), dispatcher.close()]);
+        }
+      });
+    } else await github.refresh();
     assert.equal(writes.includes("开发 11"), false);
     if (directory) {
       const marker = read(10).body.split("\n").find(line => /^<!-- souflow-issue:[a-f0-9]{64} -->$/.test(line));
@@ -1130,14 +1194,16 @@ async function exerciseNewIssuePublication(t: TestContext, directory?: string) {
       assert.equal(writes.filter(write => write === "创建 10").length, 1);
     }
     merged = true;
-    if (directory) await Promise.all([github.refresh(), github.refresh()]);
+    if (http) await Promise.all([wake(http), wake(http)]);
     else await github.refresh();
     await setImmediate();
     assert.ifError(sourceFailure);
     assert.deepEqual(writes.slice(-2), ["开发 10", "开发 11"]);
     assert.equal(claims.get("11")?.pull?.number, 111);
     assert.deepEqual(reviewedRevisions, [merge, merge]);
-    await github.refresh();
+    if (http) await wake(http);
+    else await github.refresh();
+    assert.deepEqual(preparationAttempts, [10, 11]);
     assert.equal(writes.filter(write => write === "开发 11").length, 1);
     if (directory) {
       assert.ok(restarted);
@@ -1166,7 +1232,7 @@ async function exerciseNewIssuePublication(t: TestContext, directory?: string) {
       assert.equal(claims.get("11")?.pull?.head, receipt.head);
       t.diagnostic(JSON.stringify({ 模式: "故障模拟", flowId, planVersion: approved.version,
         batchId: approved.id, recoveredIssue: 10, downstreamIssue: 11,
-        execution, pull: claims.get("11")?.pull?.number }));
+        blockedStarts, preparationAttempts, execution, pull: claims.get("11")?.pull?.number }));
     }
   } finally {
     await Promise.all([http?.close(), initial.close(), restarted?.close(), github.close()]);
