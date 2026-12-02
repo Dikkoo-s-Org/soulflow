@@ -1,9 +1,14 @@
-body:has(#monitor-dialog[open]) { overflow: hidden; }
+.board-tabs { display: flex; flex-wrap: wrap; gap: 8px; margin-block: 16px; border-bottom: 1px solid var(--line); }
+.board-tabs[hidden] { display: none; }
+.board-tabs > button { padding: 9px 15px; border: 1px solid transparent; border-radius: 8px 8px 0 0; background: transparent; color: var(--muted); font-weight: 650; }
+.board-tabs > button[aria-selected="true"] { border-color: var(--line); border-bottom-color: var(--accent); color: var(--accent-dark); background: var(--surface); }
+.board-tabs > button:focus-visible, #audit [role="tabpanel"]:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+#board-optimize .audit-controls { flex-wrap: wrap; }
 .monitor-dialog, .monitor-node-dialog {
   --monitor-waiting: #805315;
   --monitor-failed: #912c56;
 }
-.monitor-dialog { width: min(1080px, calc(100% - 36px)); height: min(640px, calc(100dvh - 64px)); }
+.monitor-dialog { min-width: 0; }
 .monitor-node-dialog {
   position: fixed;
   inset: 0 0 0 auto;
@@ -24,7 +29,7 @@ body:has(#monitor-dialog[open]) { overflow: hidden; }
 .monitor-node-body { padding: 20px 24px; overflow: auto; }
 .monitor-node-dialog #monitor-node-kind { margin: 0 0 3px; color: var(--accent-dark); }
 .monitor-node-dialog #monitor-node-title { overflow-wrap: anywhere; }
-.monitor-body { overflow: auto; padding: 18px 24px 28px; }
+.monitor-body { min-width: 0; padding-block: 2px 28px; }
 .remote-workers { margin-top: 16px; padding: 12px; border: 1px solid var(--line); border-radius: 10px; }
 .remote-workers > summary { color: var(--accent-dark); cursor: pointer; }
 .remote-workers form { display: flex; align-items: end; flex-wrap: wrap; gap: 10px; margin-block: 12px; }
@@ -156,18 +161,8 @@ body:has(#monitor-dialog[open]) { overflow: hidden; }
   .monitor-work { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 @media (max-width: 680px) {
-  .monitor-body { padding-inline: 15px; }
-  .monitor-dialog { width: 100%; height: 100dvh; }
   .monitor-node-body { padding: 15px; }
 }
 @media (max-width: 480px) {
   .monitor-work { grid-template-columns: minmax(0, 1fr); }
-  body:has(#open-monitor:not([hidden])) { --topbar-height: 88px; }
-  .topbar:has(#open-monitor:not([hidden])) {
-    flex-direction: column;
-    justify-content: center;
-    align-items: stretch;
-    gap: 4px;
-  }
-  .topbar:has(#open-monitor:not([hidden])) .topbar-actions { justify-content: flex-end; }
 }
