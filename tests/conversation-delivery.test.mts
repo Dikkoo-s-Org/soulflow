@@ -11,7 +11,11 @@ import test, { type TestContext } from "node:test";
 import { setImmediate } from "node:timers/promises";
 import { issueRevision, type DeliveryTracker, type IssueDetail } from "../src/connections/issue-tracker.mts";
 import { openActivityStore } from "../src/audit/activity-store.mts";
+import { readCodeWorkerConfig } from "../src/config/runtime.mts";
+import { createCodeWorkerPool } from "../src/execution/code-worker-pool.mts";
 import { proveSourceHandoff } from "../src/execution/dependency-source-handoff.mts";
+import { applyLocalCodeChanges, readEditableFile } from "../src/execution/local-code-changes.mts";
+import { codeReviewOptions, createLocalDispatch, type Run } from "../src/execution/local-dispatch.mts";
 import { createConversationFlows, currentDevelopmentPlan, type StoredFlow } from "../src/planning/conversation-flow.mts";
 import { createGitHubSelector, readGitHubSelection } from "../src/planning/github-selection.mts";
 import { type BatchAcceptance, type PlannedTicket, qualityPacket, reviewQuality } from "../src/planning/dispatch-quality.mts";
@@ -946,15 +950,31 @@ async function exerciseNewIssuePublication(t: TestContext, directory?: string) {
     };
   }
   const makeDispatcher = (claimStore: Parameters<typeof createIssueDispatch>[1] = store(claims, "claims"),
-    reviewFlow = () => flow, connection = tracker, currentClaim = (id: string) => claims.get(id)) => createIssueDispatch(connection, claimStore,
-    async () => assert.fail("不得进入只读核验"), () => true, 2,
+    reviewFlow = () => flow, connection = tracker, currentClaim = (id: string) => claims.get(id),
+    device?: { pool: ReturnType<typeof createCodeWorkerPool>; blocker: number; hold: () => Promise<void>;
+      reviewScopeCurrent: (claim: Claim) => boolean }) => createIssueDispatch(connection, claimStore,
+    async () => assert.fail("不得进入只读核验"), () => true, device ? 1 : 2,
     new Map([["member", connection]]), { specs: new Map(), conversation: true, requireQuality: true, pollMs: 60_000,
-      reviewScopeCurrent: claim => !!liveService?.reviewScope(claim, reviewFlow()),
+      ...(device ? {
+        executionMode: "device", hasWorkerAttempt: device.pool.hasAttempt, hasAnyWorkerAttempt: device.pool.hasAnyAttempt,
+      } : {}),
+      reviewScopeCurrent: device?.reviewScopeCurrent ?? (claim => !!liveService?.reviewScope(claim, reviewFlow())),
       async reviewSourceHandoff(claim, proof, sources, signal) {
         assert.ok(liveService);
         return liveService.reviewHandoff(claim, reviewFlow(), proof, sources, signal);
       },
-      prepare: async ({ number, branch, upstream, spec, sourceHandoff }, _connected, signal) => {
+      prepare: async ({ number, branch, upstream, spec, sourceHandoff, requireDevice, workerOffered }, connected, signal) => {
+        const startFixtureDevice = () => {
+          assert.ok(requireDevice && workerOffered);
+          workerOffered(randomUUID());
+          connected(`fixture-thread-${number}`);
+        };
+        if (device?.blocker === number) {
+          assert.deepEqual(upstream, []);
+          startFixtureDevice();
+          await device.hold();
+          return { workspace: "fixture", branch, base: "main", head };
+        }
         preparationAttempts.push(number);
         assert.deepEqual(upstream, number === 11 ? [merge] : []);
         if (number === 11) {
@@ -981,6 +1001,7 @@ async function exerciseNewIssuePublication(t: TestContext, directory?: string) {
           assert.equal(currentClaim("11")?.phase, "checkingSources");
           sourceHandoff.ready();
         }
+        if (device) startFixtureDevice();
         writes.push(`开发 ${number}`);
         if (directory) {
           starts.push({ issue: number, executor: "隔离设备", branch, revision: number === 11 ? merge : revision, head });
@@ -988,7 +1009,7 @@ async function exerciseNewIssuePublication(t: TestContext, directory?: string) {
         }
         return { workspace: "fixture", branch, base: "main", head, ...(number === 11 ? { executionRevision: merge } : {}) };
       },
-    });
+    }, false, device?.pool.hasAvailableDevice);
   let github = makeDispatcher();
   const makeService = () => createConversationDelivery(github, store(proposals, "proposals"), async () => "new", passingQualityReview,
     async (_revision, paths) => Object.fromEntries(paths.map(path => [path, "冻结的源码"])), {
@@ -1088,6 +1109,141 @@ async function exerciseNewIssuePublication(t: TestContext, directory?: string) {
     const downstreamStarts = starts.filter(item => item.issue === 11).length;
     assert.equal(downstreamStarts, 0);
     blockedStarts[condition] = downstreamStarts;
+  }
+  async function approveLocalPatch() {
+    const plan = currentDevelopmentPlan(flow);
+    const path = up.files[0];
+    assert.ok(directory && plan && path);
+    const target = join(directory, "local-approval");
+    const source = join(target, "source");
+    await mkdir(dirname(join(source, path)), { recursive: true });
+    await writeFile(join(source, path), "冻结的源码\n");
+    const editable = new Map([[path, await readEditableFile(source, path)]]);
+    const { patchPath, files: _files, ...patch } = await applyLocalCodeChanges(target, source, editable,
+      [{ path, before: "冻结的源码", after: sourceText }]);
+    const artifact = { ...patch, id: randomUUID(), upstream: [] };
+    let run: Run = {
+      id: randomUUID(), flowId, plan: { id: plan.id, version: plan.version }, revision, kind: "code", status: "paused",
+      jobs: [
+        { id: "T1", title: "本地上游补丁", instructions: "确认本地改动", criteria: up.criteria,
+          dependsOn: [], sources: [], editPaths: up.files, status: "ready", artifact, patchPath },
+        { id: "T2", title: "本地后续工单", instructions: "沿用本地补丁", criteria: down.criteria,
+          dependsOn: ["T1"], sources: [], editPaths: down.files, status: "queued" },
+      ],
+    };
+    const local = createLocalDispatch(source, 1, { store: {
+      load: () => [structuredClone(run)], save(_id, next) { run = structuredClone(next); return true; },
+    } });
+    try {
+      assert.equal(local.reviews()[0]?.artifact.id, artifact.id);
+      assert.equal(await local.review(artifact.id, { review: codeReviewOptions[0] }, [flow], "member"), 200);
+      assert.equal(run.jobs[0]?.artifact?.review, "accepted");
+    } finally { await local.close(); }
+  }
+  async function exerciseDeviceDispatch(workbench: Awaited<ReturnType<typeof openHttp>>, issuePlanning: ReturnType<typeof makeService>) {
+    await workbench.close();
+    http = undefined;
+    await github.close();
+
+    const blocker = makeIssue(90);
+    const blockerFlow = await readyQualityFlow("占用隔离调度执行位");
+    blockerFlow.project = { repository: { revision, commits: [] }, plan: { status: "read" },
+      github: { status: "read", repo: tracker.repo }, issueCandidates: snapshotIssueCandidates([blocker]) };
+    const connection: DeliveryTracker = { ...tracker,
+      candidates: async () => [structuredClone(blocker)],
+      read: async number => number === blocker.number ? structuredClone(blocker) : tracker.read(number),
+      async assign(number, account) {
+        if (number === blocker.number) blocker.assignees = [account];
+        else await tracker.assign(number, account);
+      },
+      delivery: { ...tracker.delivery, async publish(input, signal) {
+        if (input.issue !== blocker.number) return tracker.delivery.publish(input, signal);
+        const pull = { number: 190, url: "https://github.com/a/b/pull/190", state: "OPEN", head, baseName: "main" };
+        blocker.pulls.push(pull);
+        return pull;
+      } },
+    };
+    const deviceId = "fixture-device";
+    const grants = new Map([[flowId, 11], [blockerFlow.id, blocker.number]]);
+    const pool = createCodeWorkerPool({ load: () => [], save: () => assert.fail("设备长轮询不应产生执行回执") },
+      new Set([deviceId]), { ...readCodeWorkerConfig(), waitMs: 60_000 }, Date.now, undefined,
+      (device, repo, issue, requestedFlow) => device === deviceId && repo === tracker.repo && grants.get(requestedFlow) === issue);
+    const poll = pool.poll({ id: deviceId, instance: "fixture-instance", name: "隔离设备", repo: tracker.repo, slots: 1, ready: true },
+      new AbortController().signal);
+    let release = () => {};
+    const occupied = new Promise<void>(resolve => { release = resolve; });
+    let blockerPlanning: ReturnType<typeof createConversationDelivery> | undefined;
+    try {
+      github = makeDispatcher(store(claims, "claims"), () => flow, connection, id => claims.get(id), {
+        pool, blocker: blocker.number, hold: () => occupied,
+        reviewScopeCurrent: claim => claim.number === blocker.number ? !!blockerPlanning?.reviewScope(claim, blockerFlow)
+          : !!issuePlanning.reviewScope(claim, flow),
+      });
+      const dispatchHttp = await openHttp(issuePlanning);
+      http = dispatchHttp;
+      const availableToDownstream = () => pool.hasAvailableDevice(tracker.repo, 11, flowId);
+      await t.test("本地补丁获批且设备可用时，原 GitHub 下游仍等待上游 PR", async () => {
+        assert.equal(availableToDownstream(), true);
+        const before = [...writes];
+        await approveLocalPatch();
+        await wake(dispatchHttp);
+        assert.equal(claims.get("10")?.pull?.state, "OPEN");
+        assert.equal(claims.get("11")?.phase, "waiting");
+        assert.deepEqual(writes, before);
+        checkBlockedStart("仅批准本地补丁", [10, 11]);
+      });
+
+      merged = true;
+      grants.delete(flowId);
+      await t.test("上游已合并，设备缺少本工单许可时保持等待", async () => {
+        assert.equal(availableToDownstream(), false);
+        assert.equal(pool.hasAvailableDevice(tracker.repo, blocker.number, blockerFlow.id), true);
+        await wake(dispatchHttp);
+        assert.equal(claims.get("10")?.pull?.mergeCommit, merge);
+        assert.equal(claims.get("11")?.phase, "waitingDevice");
+        assert.equal(claims.get("11")?.deviceWait?.offered, undefined);
+        checkBlockedStart("设备未许可", [10, 11]);
+      });
+
+      await t.test("设备许可恢复但调度执行位被已授权工单占用时，下游不启动", async () => {
+        const blockerRows = new Map<string, IssueProposal>();
+        const planning = createConversationDelivery(github, {
+          load: () => [...blockerRows.values()], save(id, value) { blockerRows.set(id, structuredClone(value)); return true; },
+        }, async (_flow, _plan, candidates) => readGitHubSelection(
+          JSON.stringify({ issues: [{ ...up, number: blocker.number }] }), candidates, available, up.criteria, readable),
+        passingQualityReview, async (_revision, paths) => Object.fromEntries(paths.map(path => [path, `固定源码 ${path}`])));
+        blockerPlanning = planning;
+        assert.equal(planning.begin(blockerFlow, "占用执行位"), true);
+        await setImmediate();
+        const card = planning.cards([blockerFlow], "member")[0];
+        const choice = card?.questions[0]?.options[0]?.label;
+        assert.ok(card && choice);
+        assert.equal(await planning.answer(card.id, "member", { authorization: choice }, [blockerFlow]), 200);
+        await setImmediate();
+        assert.equal(claims.get(String(blocker.number))?.phase, "developing");
+        assert.equal(claims.get(String(blocker.number))?.sessionId, "fixture-thread-90");
+        grants.set(flowId, 11);
+        assert.equal(availableToDownstream(), true);
+        await wake(dispatchHttp);
+        assert.equal(claims.get(String(blocker.number))?.phase, "developing");
+        assert.equal(claims.get("11")?.phase, "waitingDevice");
+        assert.equal(claims.get("11")?.deviceWait?.offered, undefined);
+        checkBlockedStart("调度执行位已占用", [10, 11]);
+      });
+
+      release();
+      await setImmediate();
+      assert.equal(claims.get(String(blocker.number))?.phase, "submitted");
+      await Promise.all([wake(dispatchHttp), wake(dispatchHttp)]);
+      assert.ok(claims.get("11")?.deviceWait?.offered);
+      assert.equal(claims.get("11")?.sessionId, "fixture-thread-11");
+      assert.equal(claims.get("11")?.pull?.number, 111);
+      assert.equal(starts.filter(item => item.issue === 11).length, 1);
+    } finally {
+      release();
+      pool.close();
+      await Promise.all([poll, blockerPlanning?.close()]);
+    }
   }
   try {
     if (directory) {
@@ -1245,9 +1401,11 @@ async function exerciseNewIssuePublication(t: TestContext, directory?: string) {
       assert.deepEqual(await tracker.creation.findCreated(marker, "login", new Date(0).toISOString()), [10]);
       assert.equal(writes.filter(write => write === "创建 10").length, 1);
     }
-    merged = true;
-    if (http) await Promise.all([wake(http), wake(http)]);
-    else await github.refresh();
+    if (http && restarted) await exerciseDeviceDispatch(http, restarted);
+    else {
+      merged = true;
+      await github.refresh();
+    }
     await setImmediate();
     assert.ifError(sourceFailure);
     assert.deepEqual(writes.slice(-2), ["开发 10", "开发 11"]);
