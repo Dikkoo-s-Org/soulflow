@@ -11,6 +11,7 @@ function deferred<T>() {
 export function createCodexAdmission(capacity: number) {
   const pending = new Map<string | symbol, Set<Entry>>();
   const active = new Set<Entry>();
+  const entries = new Set<Entry>();
   const activeByGroup = new Map<string | symbol, number>();
   let lastGroup: string | symbol | undefined;
   let closed = false;
@@ -47,10 +48,17 @@ export function createCodexAdmission(capacity: number) {
       let attempt: T | undefined;
       let begun = false;
       let closing = false;
+      let resumeWork: (() => void) | undefined;
       const { promise: started, resolve: markStarted } = deferred<boolean>();
       const { promise: finished, resolve: finish } = deferred<CodexOutcome>();
       const entry: Entry = {
         start() {
+          if (begun) {
+            const run = resumeWork;
+            resumeWork = undefined;
+            try { run?.(); } catch { entry.close(); }
+            return;
+          }
           begun = true;
           try {
             attempt = start();
@@ -63,37 +71,66 @@ export function createCodexAdmission(capacity: number) {
           }
         },
         close() {
-          if (closing) return;
+          if (closing || !entries.has(entry)) return;
           closing = true;
+          cancelResume();
           if (begun) return attempt?.close();
-          const queue = pending.get(key);
-          queue?.delete(entry);
-          if (!queue?.size) pending.delete(key);
+          dequeue();
+          entries.delete(entry);
           markStarted(false);
           finish("interrupted");
         },
       };
-      function settle(outcome: CodexOutcome) {
-        if (!active.delete(entry)) return;
-        const remaining = (activeByGroup.get(key) ?? 1) - 1;
-        if (remaining) activeByGroup.set(key, remaining);
-        else activeByGroup.delete(key);
-        finish(outcome);
-        queueMicrotask(drain);
-      }
-      if (closed) entry.close();
-      else {
+      function enqueue() {
         const queue = pending.get(key) ?? new Set<Entry>();
         queue.add(entry);
         pending.set(key, queue);
         queueMicrotask(drain);
       }
-      return { started, finished, close: entry.close, get attempt() { return attempt; } };
+      function dequeue() {
+        const queue = pending.get(key);
+        queue?.delete(entry);
+        if (!queue?.size) pending.delete(key);
+      }
+      function releaseSlot() {
+        if (!active.delete(entry)) return false;
+        const remaining = (activeByGroup.get(key) ?? 1) - 1;
+        if (remaining) activeByGroup.set(key, remaining);
+        else activeByGroup.delete(key);
+        return true;
+      }
+      function yieldSlot() {
+        if (closed || closing || !releaseSlot()) return false;
+        queueMicrotask(drain);
+        return true;
+      }
+      function resumeSlot(run: () => void) {
+        if (closed || closing || !begun || !entries.has(entry) || active.has(entry) || resumeWork) return false;
+        resumeWork = run;
+        enqueue();
+        return true;
+      }
+      function cancelResume() {
+        if (!resumeWork) return;
+        resumeWork = undefined;
+        dequeue();
+      }
+      function settle(outcome: CodexOutcome) {
+        if (!entries.delete(entry)) return;
+        cancelResume();
+        const released = releaseSlot();
+        finish(outcome);
+        if (released) queueMicrotask(drain);
+      }
+      entries.add(entry);
+      if (closed) entry.close();
+      else enqueue();
+      return { started, finished, close: entry.close, yieldSlot, resumeSlot, cancelResume,
+        get attempt() { return attempt; } };
     },
     close() {
       closed = true;
-      for (const queue of pending.values()) for (const entry of queue) entry.close();
-      for (const entry of active) entry.close();
+      for (const entry of entries) entry.close();
     },
   };
 }
