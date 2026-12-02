@@ -28,6 +28,7 @@ export function createCodexInbox(workspace: string, options: {
   const { limit, answerMaxLength, startAttempt = startCodexQuestionAttempt, record, monitor, store } = options;
   const requests = store?.load() ?? [];
   const routes = new Map<string, Attempt>();
+  const unsavedTerminals = new Map<DecisionCard, { card: DecisionCard; event: BusinessEvent }>();
   const active = new Set<Attempt>();
   let sequence = 0;
   let lastMessage = "";
@@ -47,18 +48,31 @@ export function createCodexInbox(workspace: string, options: {
   }
 
   function transition(request: DecisionCard, status: DecisionCard["status"], label: string) {
-    const updated = { ...request, status, timeline: [...request.timeline, at(label)] };
-    const saved = save(updated, { kind: "decision.updated", flowId: request.flowId, attemptId: request.attemptId,
-      subject: request.id, details: { status } });
-    // 连接已不存在时，即使存储失败，也在内存中禁止继续投递。
-    Object.assign(request, updated);
-    return saved;
+    // 原连接已结束，关闭路由与数据库是否可写无关。
+    routes.delete(request.id);
+    const card = { ...request, status, timeline: [...request.timeline, at(label)] };
+    const event: BusinessEvent = { kind: "decision.updated", flowId: request.flowId, attemptId: request.attemptId,
+      subject: request.id, details: { status } };
+    if (!save(card, event)) {
+      unsavedTerminals.set(request, { card, event });
+      return false;
+    }
+    Object.assign(request, card);
+    return true;
+  }
+
+  function retryTerminals() {
+    for (const [request, { card, event }] of unsavedTerminals) {
+      if (!save(card, event)) break;
+      Object.assign(request, card);
+      unsavedTerminals.delete(request);
+    }
   }
 
   for (const request of requests) {
     if (request.status !== "pending" && request.status !== "submitted") continue;
     const update = request.status === "pending" ? terminal["question-expired"] : terminal["question-uncertain"];
-    if (!transition(request, update.status, `工作台重启 · ${update.label}`)) throw Error("无法恢复决策历史。");
+    transition(request, update.status, `工作台重启 · ${update.label}`);
   }
 
   function begin(prompt: string, step?: { flow: Flow; phase: Phase; targets: readonly PhaseTarget[];
@@ -104,7 +118,6 @@ export function createCodexInbox(workspace: string, options: {
       if (event.kind === "question-expired" || event.kind === "question-uncertain") unanswered = true;
       const update = terminal[event.kind];
       if (!transition(request, update.status, update.label)) unanswered = true;
-      routes.delete(request.id);
       monitored?.waiting([...routes.values()].includes(attempt));
     };
     try {
@@ -144,7 +157,12 @@ export function createCodexInbox(workspace: string, options: {
   }
 
   return {
-    snapshot: () => ({ requests, mode: "codex" as const, active: active.size, lastMessage }),
+    snapshot() {
+      retryTerminals();
+      return { requests: requests.map(card => unsavedTerminals.has(card)
+        ? { ...card, status: "uncertain" as const, terminalSavePending: true as const } : card),
+      mode: "codex" as const, active: active.size, lastMessage };
+    },
     begin,
     canBegin,
     async runPhase(flow: Flow, phase: Phase, targets: readonly PhaseTarget[], planText?: string) {
@@ -174,7 +192,6 @@ export function createCodexInbox(workspace: string, options: {
       Object.assign(request, updated);
       if (!attempt.answerQuestions(id, answers)) {
         transition(request, "uncertain", "原会话已不可答复");
-        routes.delete(id);
         attempt.close();
         return 409;
       }
@@ -184,7 +201,7 @@ export function createCodexInbox(workspace: string, options: {
       closed = true;
       const attempts = [...active];
       for (const attempt of attempts) attempt.close();
-      return Promise.allSettled(attempts.map(attempt => attempt.finished));
+      return Promise.allSettled(attempts.map(attempt => attempt.finished)).then(retryTerminals);
     },
   };
 }
