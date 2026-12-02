@@ -6,7 +6,8 @@ import { maxQuestionsPerDecision } from "../decisions/questions.mts";
 import type { createCodeWorkerPool } from "../execution/code-worker-pool.mts";
 import type { createLocalDispatch } from "../execution/local-dispatch.mts";
 import type { createRemoteHandoff } from "../execution/remote-handoff.mts";
-import { currentDevelopmentPlan, maxArtifactTextLength, readPlanRevision, type createConversationFlows, type Flow } from "../planning/conversation-flow.mts";
+import { currentDevelopmentPlan, isWorkflowRequestId, maxArtifactTextLength, readPlanRevision,
+  type createConversationFlows, type Flow } from "../planning/conversation-flow.mts";
 import { maxAcceptanceNote, type AcceptanceAction, type createAcceptance } from "./acceptance.mts";
 import type { createCodexInbox } from "./codex-inbox.mts";
 import type { createConversationDelivery } from "./conversation-delivery.mts";
@@ -144,6 +145,19 @@ export function createWorkbenchRequestHandler({ address, getAddress, memberFor, 
       }
       if (path === "/api/github/issues" && github) return send(200, github.snapshot(canClaim));
       if (path === "/api/decisions") return send(200, state());
+      const historyId = /^\/api\/workflows\/([^/]+)\/history$/.exec(path)?.[1];
+      if (historyId !== undefined) {
+        if (!member) return send(401, { error: "请以 souflow 成员身份登录。" });
+        if (request.headers["sec-fetch-site"] === "cross-site") return send(403, { error: "请在本机工作台查看活动记录。" });
+        if (!isWorkflowRequestId(historyId) || !flows.list().some(flow => flow.id === historyId)) {
+          return send(404, { error: "需求对话不存在。" });
+        }
+        try {
+          return send(200, { flowId: historyId, events: audit.readFlowHistory(historyId) });
+        } catch {
+          return send(503, { error: "暂时无法读取需求历史。" });
+        }
+      }
       if (path === "/api/dispatch-status") {
         const status = dispatchStatus(member);
         if (status) return send(200, status);
@@ -254,11 +268,21 @@ export function createWorkbenchRequestHandler({ address, getAddress, memberFor, 
         if (!allowed("implementer", "request.start")) return;
         const body = await readJson(request, promptBodyBytes);
         if ("status" in body) return send(body.status, { error: body.error });
-        const prompt = (body.value as { prompt?: unknown } | null)?.prompt;
+        const input = body.value as { prompt?: unknown; requestId?: unknown } | null;
+        const prompt = input?.prompt;
         if (typeof prompt !== "string" || !prompt.trim() || prompt.length > promptMaxLength) {
           return send(422, { error: `请填写不超过 ${promptMaxLength} 字的需求。` });
         }
         if (path === "/api/workflows") {
+          if (input && Object.hasOwn(input, "requestId")) {
+            if (!isWorkflowRequestId(input.requestId)) return send(422, { error: "请提交有效的请求标识。" });
+            if (!member) return send(403, { error: "请以工作台成员身份登录。" });
+            const result = flows.admit(prompt, githubActor, input.requestId);
+            if (result.status === 202) return send(202, result.receipt);
+            return send(result.status, {
+              error: result.status === 409 ? "该请求标识已用于不同的需求内容。" : "暂时无法保存需求。",
+            });
+          }
           const flow = !codex || codex.canBegin() ? flows.begin(prompt.trim(), codex ? githubActor : undefined) : undefined;
           if (flow === null) return send(503, { error: "暂时无法保存需求。" });
           return flow ? send(200, { ...state(), flowId: flow.id }) : send(409, {
@@ -283,7 +307,7 @@ export function createWorkbenchRequestHandler({ address, getAddress, memberFor, 
         const flow = flows.list().find(item => item.id === resumeFlow);
         if (!flow) return send(404, { error: "需求对话不存在。" });
         const ownsReplan = !flow.replan || flow.requestedBy === githubActor;
-        const status = ownsReplan && codex.canBegin() ? flows.resume(flow) : 409;
+        const status = ownsReplan && codex.canBegin() ? flows.resume(flow, githubActor) : 409;
         return status === 200 ? send(200, { ...state(), flowId: flow.id }) : send(status, {
           ...state(), error: status === 503 ? "暂时无法保存规划状态。" : "需求当前不可恢复，或进行中的会话已达上限。",
         });
