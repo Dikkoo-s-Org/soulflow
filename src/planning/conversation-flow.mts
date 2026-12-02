@@ -47,6 +47,7 @@ export type ClarificationOrigin = {
 type Artifact = PhaseTarget & { sections: readonly Section[]; clarificationInputs?: readonly ClarificationLink[];
   repositorySource?: { repo: string; revision: string } };
 type ReplanFeedback = { batchId: string; findings: string; sourcePaths?: readonly string[] };
+export type DiscoveredIssue = Readonly<{ repo: string; number: number }>;
 
 export const maxArtifactTextLength = 6000;
 
@@ -62,6 +63,7 @@ export type Flow = {
   planHistory?: readonly Artifact[];
   project?: ProjectEvidence;
   replan?: ReplanFeedback & { previousRevision?: string };
+  discoveredIssue?: DiscoveredIssue;
   clarifications?: readonly (ClarificationLink & { question: string; answer: string; origin?: ClarificationOrigin })[];
 };
 
@@ -155,6 +157,8 @@ function storedFlowField(payload: unknown, row: CheckpointRow): string | undefin
   if (!isText(flow.prompt)) return "flow.prompt";
   if (!isText(flow.title)) return "flow.title";
   if (!optionalText(flow.requestedBy)) return "flow.requestedBy";
+  if (flow.discoveredIssue !== undefined && (!isRecord(flow.discoveredIssue) || !isText(flow.discoveredIssue.repo)
+    || !isPositiveInteger(flow.discoveredIssue.number))) return "flow.discoveredIssue";
   if (flow.status !== "queued" && flow.status !== "running" && flow.status !== "interrupted"
     && flow.status !== "ready" && flow.status !== "failed") return "flow.status";
   const admission = payload.admission;
@@ -488,23 +492,25 @@ export function createConversationFlows(runPhase: RunPhase, limit: number, recor
       launch(flow);
       return flow;
     },
-    admit(input: string, memberId: string, requestId: string):
+    admit(input: string, memberId: string, requestId: string, discoveredIssue?: DiscoveredIssue):
       { status: 202; receipt: { flowId: string; status: Flow["status"] } } | { status: 409 | 503 } {
       if (!store) return { status: 503 };
       // 保留原文的 UTF-16 码元，避免脱敏或编码替换让不同请求得到同一摘要。
       const promptSha256 = createHash("sha256").update(input, "utf16le").digest("hex");
       for (const { flow, admission } of admissions.values()) {
         if (admission.memberId !== memberId || admission.requestId !== requestId) continue;
-        if (admission.promptSha256 !== promptSha256) return { status: 409 };
+        if (admission.promptSha256 !== promptSha256 || flow.discoveredIssue?.repo !== discoveredIssue?.repo
+          || flow.discoveredIssue?.number !== discoveredIssue?.number) return { status: 409 };
         wakeQueued();
         return { status: 202, receipt: { flowId: flow.id, status: flow.status } };
       }
 
       const flow = newFlow(input, "queued", memberId);
+      if (discoveredIssue) flow.discoveredIssue = discoveredIssue;
       const admission = { memberId, requestId, promptSha256 };
       try {
         if (!save(flow, { kind: "request.submitted", flowId: flow.id, subject: flow.source.id,
-          details: { text: flow.prompt, status: flow.status } }, admission)) return { status: 503 };
+          details: { text: flow.prompt, status: flow.status, ...(discoveredIssue ? { discoveredIssue } : {}) } }, admission)) return { status: 503 };
       } catch {
         return { status: 503 };
       }

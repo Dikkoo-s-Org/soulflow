@@ -44,6 +44,7 @@ import { createMembers, type Member, type MemberKeys } from "./members.mts";
 import { bindWorkbench, lockWorkbench } from "./recovery.mts";
 import { createWorkbenchRequestHandler } from "./workbench-http.mts";
 import { createPlanRevision } from "./plan-revision.mts";
+import { planDiscoveredIssues } from "./discovered-issue-planning.mts";
 
 const address = "127.0.0.1";
 const recentMonitorRuns = 4;
@@ -66,6 +67,7 @@ type WorkbenchOptions = {
     verificationBundle?: TrustedVerificationConfig };
   memberTrackers?: ReadonlyMap<string, IssueTracker>;
   candidateDiscovery?: boolean;
+  autoPlanIssues?: ReadonlySet<number>;
   hostName?: string;
   codexAccounts?: CodexAccountDispatch;
   remoteLan?: RemoteLanConfig;
@@ -79,7 +81,7 @@ type WorkbenchOptions = {
 export function createWorkbenchServer(receiptDelay?: number, live?: LiveOptions, auditPath?: string, {
   limits = defaultLimits, inputLimits = defaultInputLimits, auditThresholds = defaultAuditThresholds,
   dispatchConcurrency = readDispatchConcurrency({}), githubExecutionMode = readGitHubExecutionMode({}),
-  dispatchAdapters, project, members, issueTracker, verifyIssue, issueDelivery, candidateDiscovery,
+  dispatchAdapters, project, members, issueTracker, verifyIssue, issueDelivery, candidateDiscovery, autoPlanIssues,
   memberTrackers, hostName = hostname(), codexAccounts, remoteLan, codeDevices, qualityReviewer, ticketSourceReviewer, qualityModel,
   createWorkers = createCodeWorkerPool,
 }: WorkbenchOptions = {}) {
@@ -89,6 +91,12 @@ export function createWorkbenchServer(receiptDelay?: number, live?: LiveOptions,
   const memberFor = members && createMembers(members);
   if (memberFor && !live) throw Error("两位成员模式需要 Codex 工作台。");
   const loadProject = live && project ? createProjectContextReader(live[0], project) : undefined;
+  const discoveryActor = memberFor ? "implementer" : "personal";
+  if (autoPlanIssues?.size && (!candidateDiscovery || !issueDelivery?.conversation || !issueTracker
+    || !project?.planPath || project.githubRepo?.toLowerCase() !== issueTracker.repo.toLowerCase()
+    || !memberTrackers?.has(discoveryActor) || !auditPath || auditPath === ":memory:")) {
+    throw Error("自动规划需要持久化、匹配仓库的项目计划和已绑定 GitHub 的默认实施成员，并开启后台发现。");
+  }
   const database = auditPath && auditPath !== ":memory:" ? resolve(auditPath) : undefined;
   const release = database ? lockWorkbench(database) : undefined;
   const audit = (() => {
@@ -251,8 +259,9 @@ export function createWorkbenchServer(receiptDelay?: number, live?: LiveOptions,
                 issueDelivery.timeoutMs, readOnly) } } : {}),
           } : undefined) : undefined;
       const projectContext = loadProject && live ? async (flow: Flow) => {
+        const suggestions = issuePlanning && github ? github.suggest(flow.discoveredIssue?.number) : Promise.resolve(undefined);
         const [context, issues] = await Promise.all([
-          loadProject(), issuePlanning && github ? github.suggest().catch(() => undefined) : undefined,
+          loadProject(), flow.discoveredIssue ? suggestions : suggestions.catch(() => undefined),
         ]);
         if (issuePlanning && issueTracker) {
           context.evidence.issueCandidates = snapshotIssueCandidates(issues ?? []);
@@ -295,6 +304,9 @@ export function createWorkbenchServer(receiptDelay?: number, live?: LiveOptions,
           authorize: github.authorizeAmendment,
         }) : undefined;
       queueFlows = flows;
+      if (autoPlanIssues?.size && issueTracker && issuePlanning && github) {
+        github.enableCandidatePlanning(planDiscoveredIssues(issueTracker, discoveryActor, autoPlanIssues, flows));
+      }
       flows.reopenReady();
       if (codex && recovery) flows.openQueue(codex.canBegin);
       return { codex, inbox, flows, dispatch, acceptance, github, issuePlanning, issueAmendments };
