@@ -55,6 +55,12 @@ export function readActivity(input: unknown): Activity | undefined {
   }
 }
 
+function decodeDetails(value: unknown): unknown {
+  if (typeof value !== "string") return null;
+  try { return JSON.parse(value) as unknown; }
+  catch { return null; }
+}
+
 function decodeBusinessRow(row: Record<string, unknown>): FlowHistoryRow {
   return {
     id: row.id as number,
@@ -64,7 +70,7 @@ function decodeBusinessRow(row: Record<string, unknown>): FlowHistoryRow {
     flowId: row.flowId as string | null,
     attemptId: row.attemptId as string | null,
     subject: row.subject as string | null,
-    details: typeof row.details === "string" ? JSON.parse(row.details) as unknown : null,
+    details: decodeDetails(row.details),
   };
 }
 
@@ -187,7 +193,7 @@ export function openActivityStore(path = ":memory:", now = Date.now, thresholds 
   const readFlowHistory: ReadFlowHistory = flowId => flowHistory.all(flowId).map(decodeBusinessRow);
   const readBusinessDetails: ReadBusinessDetails = function* (kind, subject, ignoreSubjectCase) {
     const query = ignoreSubjectCase ? foldedDetails : exactDetails;
-    for (const row of query.iterate(kind, subject)) yield JSON.parse(String(row.details ?? "null")) as unknown;
+    for (const row of query.iterate(kind, subject)) yield decodeDetails(row.details);
   };
   return {
     checkpoint<T extends object>(area: string): Checkpoint<T> {

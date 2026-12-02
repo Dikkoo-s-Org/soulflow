@@ -277,7 +277,7 @@ export function createConversationFlows(runPhase: RunPhase, limit: number, recor
     if (!phase || !target) return;
     const attempt = { id: randomUUID(), phaseOrdinal, requestVersion: flow.source.version,
       targetVersion: target.version, started: false };
-    const details = { action: "admission-claimed", phaseOrdinal, requestVersion: attempt.requestVersion,
+    const details = { action: "admission-claimed" as const, phaseOrdinal, requestVersion: attempt.requestVersion,
       targetVersion: attempt.targetVersion };
     const updated = { ...admission, attempt };
     if (!save({ ...flow, status: "running" }, { kind: "flow.resumed", flowId, attemptId: attempt.id,

@@ -92,11 +92,15 @@ export function createIssueDispatch(tracker: IssueTracker, store: Checkpoint<Cla
   const connectionFor = (actor: string) => memberTrackers.get(actor) ?? tracker;
   const subject = (number: number) => `${tracker.repo}#${number}`;
   function save(c: Claim, event?: string, patchCheck?: PatchIssue) {
-    const { candidatePatch: _candidatePatch, ...safeFailure } = c.failure ?? {};
+    let failure: Omit<DeliveryFailure, "candidatePatch"> | undefined;
+    if (c.failure) {
+      const { candidatePatch: _candidatePatch, ...safeFailure } = c.failure;
+      failure = safeFailure;
+    }
     if (!store.save(String(c.number), c, event ? { kind: "github.issue", subject: subject(c.number),
       ...(c.approval ? { flowId: c.approval.flowId } : {}), details: {
       action: event, ...c.approval, ...(c.target ? { branch: c.target.branch, head: c.target.head } : {}),
-      ...(c.failure ? { failure: safeFailure } : {}), ...(c.retryCount ? { retryCount: c.retryCount } : {}),
+      ...(failure ? { failure } : {}), ...(c.retryCount ? { retryCount: c.retryCount } : {}),
       ...(patchCheck ? { patchCheck } : {}),
       ...(c.reviewFix ? { reviewFix: c.reviewFix } : {}),
       ...(c.repairContinuation ? { repairContinuation: c.repairContinuation } : {}),

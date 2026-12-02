@@ -148,7 +148,7 @@ test("SQLite 审计事件写入失败时回滚同一次状态更新", async () =
   const writer = new DatabaseSync(database);
   try {
     const checkpoint = audit.checkpoint<{ value: string }>("atomic");
-    assert.ok(checkpoint.save("row", { value: "original" }, { kind: "request.submitted" }));
+    assert.ok(checkpoint.save("row", { value: "original" }, { kind: "request.submitted", details: { text: "原需求" } }));
     writer.exec(`CREATE TRIGGER fail_audit BEFORE INSERT ON activity_events
       WHEN NEW.kind = 'phase.started' BEGIN SELECT RAISE(ABORT, 'fixture'); END`);
     assert.equal(checkpoint.save("row", { value: "changed" }, { kind: "phase.started" }), false);

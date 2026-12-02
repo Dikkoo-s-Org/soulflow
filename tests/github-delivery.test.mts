@@ -187,9 +187,9 @@ test("旧续修只有本次失败回执能证明测试失败，继承的诊断�
   const subject = "a/b#7";
   const from = "a".repeat(40);
   const repairId = "b".repeat(64);
-  const failure = { stage: "tests", reason: "check-failed" };
+  const failure = { stage: "tests", reason: "check-failed" } as const;
   const record = (action: string, diagnosed?: typeof failure) => audit.record({ kind: "github.issue", subject,
-    details: { action, reviewFix: { from, repairId }, ...(diagnosed ? { failure: diagnosed } : {}) } });
+    details: { action, reviewFix: { from, repairId, state: "failed" }, ...(diagnosed ? { failure: diagnosed } : {}) } });
   try {
     assert.ok(record("review-fix-started", failure));
     assert.ok(record("review-fix-failed", failure));

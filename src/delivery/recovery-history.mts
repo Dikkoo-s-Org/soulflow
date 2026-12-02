@@ -1,36 +1,67 @@
+import { isRecord, isText } from "../audit/checkpoint-validation.mts";
 import type { ReadBusinessDetails } from "../audit/contracts.mts";
-import type { DeliveryFailure } from "./execution-contracts.mts";
+import { type DeliveryFailure, deliveryFailureReasons, deliveryFailureStages } from "./execution-contracts.mts";
 
-type IssueEvent = {
-  action: string;
-  session?: string;
-  codexAccount?: unknown;
-  branch?: unknown;
-  head?: unknown;
-  patchCheck?: unknown;
-  workerAttempt?: unknown;
-  recoveredAttempt?: unknown;
-  failure?: DeliveryFailure;
-  reviewFix?: { from?: string; repairId?: string; testCheckFailed?: boolean };
-  repairContinuation?: { integrationRevision?: string };
-};
+type RepairEvent = { action: string; session: string | undefined; testCheckFailed: boolean | undefined;
+  failure: { stage: string; reason: string; candidateSnapshot: unknown } | undefined };
+type Snapshot = NonNullable<DeliveryFailure["candidateSnapshot"]>;
 
 const issueKind = "github.issue";
-const startsWork = new Set(["connected", "account-assigned", "local-check-complete", "checked", "published", "patch-repair"]);
+const beforeExecution = new Set(["reserved", "queued", "dispatched", "claim-recovered", "reconcile", "failed", "waiting-device",
+  "quality-check-required", "authorization-changed", "quality-source-changed", "restart"]);
+const executionFields = ["session", "codexAccount", "branch", "head", "patchCheck", "reviewFix", "workerAttempt", "recoveredAttempt"];
 const repairActions = new Set(["review-fix-started", "review-fix-failed"]);
 const integrationActions = new Set([...repairActions, "review-fix-model-ready", "review-fix-connected",
   "review-fix-checked", "review-fix-published"]);
 
-const failedChecks = (event: IssueEvent | undefined) => event?.failure?.stage === "tests" && event.failure.reason === "check-failed";
+const failedChecks = (event: RepairEvent | undefined) => event?.failure?.stage === "tests" && event.failure.reason === "check-failed";
+const commit = /^[a-f0-9]{40}$/;
+const digest = /^[a-f0-9]{64}$/;
+const matches = (value: unknown, pattern: RegExp): value is string => isText(value) && pattern.test(value);
+
+function validCandidateFile(value: unknown): value is Snapshot["files"][number] {
+  return isRecord(value) && isText(value.path) && value.path.trim().length > 0 && matches(value.before, digest)
+    && matches(value.after, digest) && value.before !== value.after && (value.mode === 0o100644 || value.mode === 0o100755);
+}
+
+function readCandidateSnapshot(value: unknown, head: string): Snapshot | undefined {
+  if (!isRecord(value) || value.version !== 1 || !isText(value.artifact) || !/^issue-\d+-[A-Za-z0-9]+$/.test(value.artifact)
+    || !matches(value.head, commit) || value.head !== head || !matches(value.sha256, digest) || !matches(value.digest, digest)
+    || !Array.isArray(value.files) || value.files.length === 0 || !value.files.every(validCandidateFile)) return;
+  return { version: 1, artifact: value.artifact, head: value.head, sha256: value.sha256, files: value.files, digest: value.digest };
+}
+
+function readRepairEvent(value: Record<string, unknown>, action: string, reviewFix: Record<string, unknown>): RepairEvent | undefined {
+  const { session, failure } = value;
+  const { testCheckFailed } = reviewFix;
+  if ((session !== undefined && !isText(session)) || (testCheckFailed !== undefined && typeof testCheckFailed !== "boolean")) return;
+  if (failure === undefined) return { action, session, testCheckFailed, failure };
+  if (!isRecord(failure)) return;
+  const stage = deliveryFailureStages.find(value => value === failure.stage);
+  const reason = deliveryFailureReasons.find(value => value === failure.reason);
+  if (!stage || !reason) return;
+  return { action, session, testCheckFailed, failure: { stage, reason, candidateSnapshot: failure.candidateSnapshot } };
+}
 
 export function createDeliveryRecoveryHistory(readDetails: ReadBusinessDetails) {
   function latestRepairEvents(subject: string, head: string, repairId: string, actions: ReadonlySet<string>,
     integrationRevision?: string | null) {
-    const events: IssueEvent[] = [];
+    const events: RepairEvent[] = [];
     for (const value of readDetails(issueKind, subject)) {
-      const event = value as IssueEvent | null;
-      if (!event || !actions.has(event.action) || event.reviewFix?.from !== head || event.reviewFix?.repairId !== repairId
-        || (integrationRevision !== undefined && (event.repairContinuation?.integrationRevision ?? null) !== integrationRevision)) continue;
+      // 无法辨认的新回执可能覆盖旧状态，不能跳过后再用旧回执恢复执行。
+      if (!isRecord(value) || !isText(value.action) || !value.action.trim()) return [];
+      if (!actions.has(value.action)) continue;
+      const { reviewFix, repairContinuation } = value;
+      if (!isRecord(reviewFix) || !matches(reviewFix.from, commit) || !matches(reviewFix.repairId, digest)) return [];
+      if (reviewFix.from !== head || reviewFix.repairId !== repairId) continue;
+      if (integrationRevision !== undefined) {
+        if (repairContinuation !== undefined && !isRecord(repairContinuation)) return [];
+        const revision = repairContinuation?.integrationRevision ?? null;
+        if (revision !== null && !matches(revision, commit)) return [];
+        if (revision !== integrationRevision) continue;
+      }
+      const event = readRepairEvent(value, value.action, reviewFix);
+      if (!event) return [];
       events.push(event);
       if (events.length === 2) break;
     }
@@ -39,17 +70,17 @@ export function createDeliveryRecoveryHistory(readDetails: ReadBusinessDetails) 
 
   function integrationStartBeforeSession(subject: string, head: string, repairId: string, revision: string | null) {
     const [last, previous] = latestRepairEvents(subject, head, repairId, integrationActions, revision);
-    return last?.action === "review-fix-failed" && last.reviewFix?.testCheckFailed === false
+    return last?.action === "review-fix-failed" && last.testCheckFailed === false
       && previous?.action === "review-fix-started" && last.session === previous.session ? { last, previous } : undefined;
   }
 
   return {
     hasIssueExecutionHistory(subject: string) {
-      for (const value of readDetails(issueKind, subject, true)) {
-        const event = value as IssueEvent | null;
-        if (!event || event.session || event.codexAccount || event.branch || event.head || event.patchCheck
-          || event.reviewFix || event.workerAttempt || event.recoveredAttempt || startsWork.has(event.action)
-          || (event.failure && event.failure.stage !== "preflight")) return true;
+      for (const event of readDetails(issueKind, subject, true)) {
+        if (!isRecord(event) || !isText(event.action) || !beforeExecution.has(event.action)
+          || executionFields.some(field => event[field] !== undefined)
+          || (event.failure !== undefined && (!isRecord(event.failure)
+            || event.failure.stage !== "preflight" || event.failure.reason !== "unavailable"))) return true;
       }
       return false;
     },
@@ -60,11 +91,12 @@ export function createDeliveryRecoveryHistory(readDetails: ReadBusinessDetails) 
     integrationStoppedBeforeSession(subject: string, head: string, repairId: string, revision: string | null) {
       return integrationStartBeforeSession(subject, head, repairId, revision) !== undefined;
     },
-    integrationCheckoutFailureSource(subject: string, head: string, repairId: string, revision: string) {
+    integrationCheckoutFailureSource(subject: string, head: string, repairId: string, revision: string): DeliveryFailure | undefined {
       const stopped = integrationStartBeforeSession(subject, head, repairId, revision);
-      const failure = stopped?.previous.failure;
-      return stopped?.last.failure?.stage === "checkout" && stopped.last.failure.reason === "unavailable"
-        && failedChecks(stopped.previous) && failure?.candidateSnapshot ? failure : undefined;
+      if (stopped?.last.failure?.stage !== "checkout" || stopped.last.failure.reason !== "unavailable"
+        || !failedChecks(stopped.previous)) return;
+      const candidateSnapshot = readCandidateSnapshot(stopped.previous.failure?.candidateSnapshot, head);
+      if (candidateSnapshot) return { stage: "tests", reason: "check-failed", candidateSnapshot };
     },
   };
 }

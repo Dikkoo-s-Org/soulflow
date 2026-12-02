@@ -1,6 +1,6 @@
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
-import type { BusinessEvent, Checkpoint } from "../audit/contracts.mts";
+import type { BusinessEvent, Checkpoint, EventDetails } from "../audit/contracts.mts";
 
 const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 const sha256 = /^[0-9a-f]{64}$/;
@@ -57,7 +57,7 @@ export function createRemoteHandoff(deviceStore: Store<RemoteDevice>, jobStore: 
       || !timingSafeEqual(Buffer.from(device.keyHash, "hex"), Buffer.from(digest(key), "hex"))) return;
     return device;
   }
-  function recordJob(job: RemoteJob, action: string, actor?: string,
+  function recordJob(job: RemoteJob, action: EventDetails["remote.job"]["action"], actor?: string,
     communication?: { direction: "to-device" | "from-device"; at: number }) {
     const event: BusinessEvent = { kind: "remote.job", subject: job.id,
       details: { action, deviceId: job.deviceId, revision: job.revision, status: job.status,
