@@ -34,7 +34,6 @@ const stageLabel = (state, job) => job?.blockedByBatch ? "批次拦截 · 未派
 
 export function createMonitorView(node, selectFlow, onViewChange) {
   const dialog = document.querySelector("#monitor-dialog");
-  const trigger = document.querySelector("#open-monitor");
   const connection = document.querySelector("#monitor-link");
   const topology = document.querySelector("#monitor-topology");
   const work = document.querySelector("#monitor-work");
@@ -48,6 +47,7 @@ export function createMonitorView(node, selectFlow, onViewChange) {
   const links = createDispatchLinks(document.querySelector("#monitor-map"), document.querySelector("#monitor-connections"));
   const remoteWorkers = createRemoteWorkers(node);
   const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
+  let visible = false;
   let timer;
   let activityTimer;
   let latestData;
@@ -94,7 +94,7 @@ export function createMonitorView(node, selectFlow, onViewChange) {
       button.dataset.subject = item.flowId;
       button.addEventListener("click", () => {
         detail.close();
-        dialog.close();
+        setActive(false);
         selectFlow(item.flowId);
       });
       row.append(button);
@@ -218,6 +218,7 @@ export function createMonitorView(node, selectFlow, onViewChange) {
       const onHost = primaryDevice?.id === device.id ? primaryHost : undefined;
       return {
         id: device.id, name: device.name, kind: "remote", status, communicating, animateLink, onHost: !!onHost,
+        slots: code?.slots, count: code?.count,
         active: [...(onHost?.active ?? []), ...remoteTopologyJobs(remoteJobs, device.id, animateLink), ...codeJobs],
         recent: [],
       };
@@ -231,7 +232,7 @@ export function createMonitorView(node, selectFlow, onViewChange) {
     if (connection.textContent !== online) connection.textContent = online;
     dialog.dataset.connection = "online";
     links.setOnline(true);
-    const key = JSON.stringify([hosts, data.jobs, remoteJobs, codeAttempts]);
+    const key = JSON.stringify([hosts, data.jobs, remoteJobs, codeAttempts, data.localCodex]);
     if (rendered === key) return;
     rendered = key;
     const entries = field => data.hosts.flatMap(host => host[field].map(session => ({
@@ -245,7 +246,11 @@ export function createMonitorView(node, selectFlow, onViewChange) {
     snapshot = { rows, history, jobs, bySession, remoteJobs, codeAttempts };
     const selectedKey = topology.contains(document.activeElement) || work.contains(document.activeElement)
       ? document.activeElement.dataset.nodeKey : undefined;
-    const hub = topologyNode("hub", "", "souflow", "任务调度", "", "idle");
+    const { active: localActive, capacity: localCapacity, queued: localQueued } = data.localCodex ?? {};
+    const hasLocalCapacity = Number.isFinite(localActive) && Number.isFinite(localCapacity) && Number.isFinite(localQueued);
+    const localSlots = hasLocalCapacity ? `本机 Codex · 占用 ${localActive}/${localCapacity}` : "本机执行位未知";
+    const localWait = hasLocalCapacity ? `空位 ${Math.max(0, localCapacity - localActive)} · 排队 ${localQueued}` : "";
+    const hub = topologyNode("hub", "", "souflow", localSlots, localWait, "idle");
     const machines = node("div", "monitor-machines");
     const routes = [];
     for (const host of hosts) {
@@ -254,7 +259,14 @@ export function createMonitorView(node, selectFlow, onViewChange) {
         pending: "待接入", offline: "局域网离线" };
       const state = host.onHost ? `本机 · 连接器${host.status === "online" ? "在线" : "离线"}`
         : host.kind === "local" ? "本机" : remoteStates[host.status];
-      const device = topologyNode("device", host.id ?? host.name, host.name, "执行设备", state, "idle");
+      const { slots, count } = host;
+      let capacity = "执行位未知";
+      if (host.status === "offline") {
+        capacity = "离线";
+      } else if (host.status === "online" && Number.isFinite(slots) && Number.isFinite(count)) {
+        capacity = `占用 ${count}/${slots} · 空位 ${Math.max(0, slots - count)}`;
+      }
+      const device = topologyNode("device", host.id ?? host.name, host.name, `执行设备 · ${capacity}`, state, "idle");
       const agents = node("div", "monitor-agents");
       const running = host.animateLink || host.active.some(session => !session.linkState && session.status === "running");
       routes.push({ from: hub, to: device, state: running ? "running" : "idle", trunk: true });
@@ -327,11 +339,16 @@ export function createMonitorView(node, selectFlow, onViewChange) {
   async function refresh(id) {
     try {
       const response = await fetch("/api/dispatch-status", { signal: AbortSignal.timeout(3000) });
+      if (!visible || id !== generation) return;
+      if (response.status === 401 || response.status === 403) {
+        clearState();
+        throw Error();
+      }
       if (!response.ok) throw Error();
       const data = await response.json();
-      if (dialog.open && id === generation) render(data);
+      if (visible && id === generation) render(data);
     } catch {
-      if (dialog.open && id === generation) {
+      if (visible && id === generation) {
         latestData = undefined;
         clearTimeout(activityTimer);
         dialog.dataset.connection = "offline";
@@ -339,52 +356,83 @@ export function createMonitorView(node, selectFlow, onViewChange) {
         connection.textContent = rendered ? "连接中断 · 下方为最后一次读取的状态" : "无法连接本机 souflow，正在重试";
       }
     }
-    if (dialog.open && id === generation) timer = setTimeout(() => void refresh(id), pollMs);
+    if (visible && id === generation) timer = setTimeout(() => void refresh(id), pollMs);
   }
 
   function updateRemoteMotion() {
-    if (dialog.open && latestData) render(latestData);
+    if (visible && latestData) render(latestData);
   }
 
   reducedMotion.addEventListener("change", updateRemoteMotion);
   document.addEventListener("visibilitychange", () => {
     updateRemoteMotion();
-    if (dialog.open && document.visibilityState === "visible") {
+    if (visible && document.visibilityState === "visible") {
       clearTimeout(timer);
       void refresh(++generation);
     }
   });
 
-  trigger.addEventListener("click", () => {
-    connection.textContent = "正在读取调度状态…";
-    dialog.dataset.connection = "loading";
-    dialog.showModal();
-    links.show();
+  function setActive(active) {
+    if (visible === active) return;
+    visible = active;
+    ++generation;
+    if (visible) {
+      connection.textContent = "正在读取调度状态…";
+      dialog.dataset.connection = "loading";
+      links.show();
+      void refresh(generation);
+    } else {
+      clearTimeout(timer);
+      clearTimeout(activityTimer);
+      latestData = undefined;
+      if (detail.open) detail.close();
+      links.hide();
+      links.setOnline(false);
+    }
     onViewChange();
-    void refresh(++generation);
-  });
+  }
+
+  function clearState() {
+    remoteWorkers.invalidate();
+    latestData = snapshot = rendered = renderedDetail = selection = undefined;
+    if (detail.open) detail.close();
+    topology.replaceChildren();
+    work.replaceChildren();
+    active.replaceChildren();
+    recent.replaceChildren();
+    detailTitle.textContent = "";
+    detailKind.textContent = "";
+    detailMeta.textContent = "";
+    connection.textContent = "";
+  }
   document.querySelector("#close-monitor-node").addEventListener("click", () => detail.close());
   detail.addEventListener("close", () => {
     if (detail.open) return;
     const key = selection && { 调度器: "hub", 设备: "device", Agent: "agent", 工单: "job" }[selection.kind];
-    if (dialog.open) {
+    if (visible) {
       const match = [...dialog.querySelectorAll("[data-node-key]")].find(item => item.dataset.nodeKey === `${key}/${selection?.id}`);
       (match ?? topology.querySelector("button"))?.focus();
     }
     selection = undefined;
   });
-  document.querySelector("#close-monitor").addEventListener("click", () => dialog.close());
-  dialog.addEventListener("close", () => {
-    ++generation;
-    clearTimeout(timer);
-    clearTimeout(activityTimer);
-    latestData = undefined;
-    links.hide();
-    links.setOnline(false);
-    onViewChange();
-  });
   return {
-    get visible() { return dialog.open; },
-    setAvailable(visible) { trigger.hidden = !visible; },
+    get visible() { return visible; },
+    setActive,
+    bindTabs(views, select, canDispatch) {
+      for (const [name, { tab }] of Object.entries(views)) {
+        tab.addEventListener("click", () => select(name));
+        tab.addEventListener("keydown", event => {
+          if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key) || !canDispatch()) return;
+          event.preventDefault();
+          const next = event.key === "Home" ? "dispatch" : event.key === "End" ? "optimize" : name === "dispatch" ? "optimize" : "dispatch";
+          select(next);
+          views[next].tab.focus();
+        });
+      }
+    },
+    invalidate() {
+      setActive(false);
+      clearState();
+    },
   };
 }

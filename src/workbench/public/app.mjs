@@ -50,6 +50,12 @@ const dialog = document.querySelector("#decision-dialog");
 const decisionBody = dialog.querySelector(".decision-body");
 const auditButton = document.querySelector("#open-audit");
 const auditPanel = document.querySelector("#audit");
+const boardStatus = document.querySelector("#board-status");
+const boardTabs = document.querySelector("#board-tabs");
+const boardViews = {
+  dispatch: { tab: document.querySelector("#tab-dispatch"), panel: document.querySelector("#monitor-dialog") },
+  optimize: { tab: document.querySelector("#tab-optimize"), panel: document.querySelector("#board-optimize") },
+};
 const workspace = document.querySelector("#workspace");
 const audit = createAuditView(node);
 const archive = createArchive(node, reportView, post);
@@ -82,6 +88,8 @@ let memberReadState = "loading";
 let acceptanceNoteMaxLength;
 let active = 0;
 let auditOpen = false;
+let selectedBoardTab;
+let visibleBoardTab;
 let recordedView = "home";
 let actionError = false;
 
@@ -125,12 +133,32 @@ function reportView() {
   recordedView = next;
 }
 
-function showAudit(visible) {
+function showAudit(visible, tab) {
   auditOpen = visible;
+  selectedBoardTab = tab;
   if (location.hash === personalHash) {
     history.replaceState(history.state, "", `${location.pathname}${location.search}`);
   }
   render();
+}
+
+function renderBoard() {
+  const known = memberReadState === "ready";
+  const activeTab = !auditOpen || !known ? undefined : live ? (selectedBoardTab ?? "dispatch") : "optimize";
+  boardStatus.hidden = !auditOpen || known;
+  boardStatus.textContent = memberReadState === "unauthorized" ? "请登录后查看数据看板。" : "正在读取工作台模式…";
+  boardTabs.hidden = !activeTab;
+  boardViews.dispatch.tab.hidden = !live;
+  for (const [name, { tab, panel }] of Object.entries(boardViews)) {
+    const active = name === activeTab;
+    tab.setAttribute("aria-selected", String(active));
+    tab.tabIndex = active ? 0 : -1;
+    panel.hidden = !active;
+  }
+  const was = visibleBoardTab;
+  visibleBoardTab = activeTab;
+  monitor.setActive?.(activeTab === "dispatch");
+  if (activeTab === "optimize" && was !== "optimize") void audit.refresh();
 }
 
 function renderPage() {
@@ -138,6 +166,7 @@ function renderPage() {
   workspace.hidden = auditOpen || personalOpen;
   auditPanel.hidden = !auditOpen;
   auditButton.setAttribute("aria-pressed", String(auditOpen));
+  renderBoard();
   personalPanel.hidden = !personalOpen;
   personalButton.hidden = !member && !personalOpen;
   if (personalOpen) personalButton.setAttribute("aria-current", "page");
@@ -564,6 +593,10 @@ function acceptResponse(requestId) {
 }
 
 function clearMemberState() {
+  audit.invalidate?.();
+  monitor.setActive?.(false);
+  monitor.invalidate?.();
+  visibleBoardTab = undefined;
   promptBox.value = "";
   personalDeviceList.replaceChildren();
   drafts.clear();
@@ -588,7 +621,6 @@ function rejectAuthentication(requestId, fromPoll = false) {
   deliveryReviews = [];
   active = 0;
   reset.hidden = true;
-  monitor.setAvailable(false);
   github.setAvailable(false);
   setError();
   render();
@@ -597,7 +629,7 @@ function rejectAuthentication(requestId, fromPoll = false) {
 function applySnapshot(snapshot) {
   if (snapshot.requests) {
     const nextMember = snapshot.member;
-    if (memberReadState === "ready" && (member?.login ?? member?.id) !== (nextMember?.login ?? nextMember?.id)) clearMemberState();
+    if (memberReadState === "ready" && (member?.login !== nextMember?.login || member?.id !== nextMember?.id)) clearMemberState();
     member = nextMember;
     rejectedPoll = undefined;
     memberReadState = "ready";
@@ -613,7 +645,6 @@ function applySnapshot(snapshot) {
     if (selectedFlow && !flows.some(flow => flow.id === selectedFlow)) selectedFlow = undefined;
     live = snapshot.mode === "codex";
     acceptanceNoteMaxLength = snapshot.acceptanceNoteMaxLength;
-    monitor.setAvailable(live);
     github.setAvailable(snapshot.githubEnabled === true);
     active = snapshot.active ?? 0;
     modeLabel.textContent = live ? "Codex · 规划" : "本地演示";
@@ -727,14 +758,18 @@ window.addEventListener("hashchange", () => {
   render();
   if (personalOpen) personalTitle.focus();
 });
-auditButton.addEventListener("click", () => {
+function openBoard(tab) {
   if (compactLayout.matches) showSidebar(false);
-  showAudit(!auditOpen);
-  if (auditOpen) {
-    document.querySelector("#audit-title").focus();
-    void audit.refresh();
-  }
+  showAudit(true, tab);
+  document.querySelector("#audit-title").focus();
+}
+
+auditButton.addEventListener("click", () => {
+  if (auditOpen) showAudit(false);
+  else openBoard();
 });
+document.querySelector("#open-monitor").addEventListener("click", () => openBoard("dispatch"));
+monitor.bindTabs?.(boardViews, tab => showAudit(true, tab), () => live);
 document.querySelector("#open-decisions").addEventListener("click", () => {
   if (compactLayout.matches) showSidebar(false);
   openDecisions();
@@ -742,7 +777,7 @@ document.querySelector("#open-decisions").addEventListener("click", () => {
 document.querySelector("#close-decision").addEventListener("click", () => dialog.close());
 dialog.addEventListener("close", () => {
   reportView();
-  if (auditOpen) void audit.refresh();
+  if (visibleBoardTab === "optimize") void audit.refresh();
 });
 resumeWorkflow.addEventListener("click", () => {
   const flow = flows.find(item => item.id === selectedFlow);

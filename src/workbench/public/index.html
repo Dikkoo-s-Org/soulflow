@@ -23,7 +23,7 @@
         <span id="member-label" class="member-label" hidden></span>
         <button type="button" id="open-personal" class="audit-nav" aria-controls="personal-home" hidden>个人主页</button>
         <button type="button" id="open-github" class="audit-nav" data-track="open-github" aria-haspopup="dialog" aria-controls="github-dialog" hidden>GitHub 工单</button>
-        <button type="button" id="open-monitor" class="audit-nav" data-track="open-monitor" aria-haspopup="dialog" aria-controls="monitor-dialog" hidden>调度面板</button>
+        <button type="button" id="open-monitor" class="audit-nav" data-track="open-monitor" aria-controls="monitor-dialog" hidden>调度面板</button>
         <button type="button" id="open-decisions" class="inbox-button" data-track="open-decisions" aria-haspopup="dialog" aria-controls="decision-dialog">待决策 <span id="count" aria-live="polite">0</span></button>
         <button type="button" id="open-audit" class="audit-nav" data-track="open-audit" aria-pressed="false">数据看板</button>
       </div>
@@ -106,10 +106,47 @@
 
     <main id="audit" class="audit" hidden>
       <header class="audit-header">
-        <div>
-          <h1 id="audit-title" tabindex="-1">工作台数据看板</h1>
-          <p>查看日常操作、流程记录和值得简化的路径。</p>
-        </div>
+        <h1 id="audit-title" tabindex="-1">工作台数据看板</h1>
+      </header>
+      <p id="board-status" class="audit-status" role="status" hidden>正在读取工作台模式…</p>
+      <div id="board-tabs" class="board-tabs" role="tablist" aria-label="数据看板" hidden>
+        <button type="button" id="tab-dispatch" role="tab" aria-controls="monitor-dialog" aria-selected="false" tabindex="-1">调度</button>
+        <button type="button" id="tab-optimize" role="tab" aria-controls="board-optimize" aria-selected="false" tabindex="-1">优化</button>
+      </div>
+      <!-- biome-ignore lint/a11y/noNoninteractiveTabindex: Tab 从标签组进入可见面板。 -->
+      <section id="monitor-dialog" class="monitor-dialog" role="tabpanel" aria-labelledby="tab-dispatch" tabindex="0" hidden>
+        <section class="monitor-body" aria-label="本机执行状态">
+          <div class="monitor-topline">
+            <h3 id="monitor-map-title">执行拓扑</h3>
+            <span id="monitor-link" class="monitor-link" role="status">正在读取调度状态…</span>
+          </div>
+          <section id="monitor-map" class="monitor-map" aria-labelledby="monitor-map-title">
+            <canvas id="monitor-connections" aria-hidden="true"></canvas>
+            <div id="monitor-topology" class="monitor-topology"></div>
+          </section>
+          <section class="monitor-jobs" aria-labelledby="monitor-work-title">
+            <h3 id="monitor-work-title">工单进展</h3>
+            <ul id="monitor-work" class="monitor-work"></ul>
+          </section>
+          <details id="remote-workers" class="remote-workers" hidden>
+            <summary>接入设备与远端工单</summary>
+            <form id="remote-enrol">
+              <label>设备名称 <input name="name" maxlength="40" required placeholder="第二台 Mac"></label>
+              <button type="submit" class="button button-primary">生成接入文件</button>
+            </form>
+            <div id="remote-enrol-result"></div>
+            <ul id="remote-devices" class="monitor-sessions"></ul>
+            <form id="remote-enqueue">
+              <label>执行设备 <select name="device" id="remote-device" required></select></label>
+              <label>仓库文件 <input name="paths" required placeholder="docs/architecture.md"></label>
+              <button type="submit" class="button button-primary">派发远端核验</button>
+            </form>
+            <p id="remote-feedback" role="status"></p>
+          </details>
+        </section>
+      </section>
+      <!-- biome-ignore lint/a11y/noNoninteractiveTabindex: Tab 从标签组进入可见面板。 -->
+      <section id="board-optimize" role="tabpanel" aria-labelledby="tab-optimize" tabindex="0" hidden>
         <div class="audit-controls">
           <select id="audit-range" aria-label="统计时间范围">
             <option value="1">过去 24 小时</option>
@@ -118,44 +155,44 @@
           </select>
           <button type="button" class="audit-nav" id="refresh-audit" data-track="refresh-audit">刷新</button>
         </div>
-      </header>
-      <p id="audit-status" class="audit-status" role="status">正在读取记录…</p>
-      <dl id="audit-totals" class="audit-totals"></dl>
-      <section class="audit-insights" aria-labelledby="audit-insights-title">
-        <h2 id="audit-insights-title">优化线索</h2>
-        <ul id="audit-insights"></ul>
-      </section>
-      <div class="audit-breakdown">
-        <section aria-labelledby="audit-clicks-title">
-          <h2 id="audit-clicks-title">点击与重复</h2>
-          <p id="audit-click-rule" class="audit-help"></p>
-          <!-- biome-ignore lint/a11y/noNoninteractiveTabindex: 排行没有可聚焦的子元素，键盘用户可聚焦区块后滚动。 -->
-          <section class="audit-ranking-scroll" aria-label="点击与重复排行" tabindex="0">
-            <ul id="audit-clicks" class="audit-ranking"></ul>
-          </section>
+        <p id="audit-status" class="audit-status" role="status">正在读取记录…</p>
+        <dl id="audit-totals" class="audit-totals"></dl>
+        <section class="audit-insights" aria-labelledby="audit-insights-title">
+          <h2 id="audit-insights-title">优化线索</h2>
+          <ul id="audit-insights"></ul>
         </section>
-        <section aria-labelledby="audit-paths-title">
-          <h2 id="audit-paths-title">视图切换</h2>
-          <p id="audit-return-rule" class="audit-help"></p>
-          <!-- biome-ignore lint/a11y/noNoninteractiveTabindex: 排行没有可聚焦的子元素，键盘用户可聚焦区块后滚动。 -->
-          <section class="audit-ranking-scroll" aria-label="视图切换排行" tabindex="0">
-            <ul id="audit-paths" class="audit-ranking"></ul>
+        <div class="audit-breakdown">
+          <section aria-labelledby="audit-clicks-title">
+            <h2 id="audit-clicks-title">点击与重复</h2>
+            <p id="audit-click-rule" class="audit-help"></p>
+            <!-- biome-ignore lint/a11y/noNoninteractiveTabindex: 排行没有可聚焦的子元素，键盘用户可聚焦区块后滚动。 -->
+            <section class="audit-ranking-scroll" aria-label="点击与重复排行" tabindex="0">
+              <ul id="audit-clicks" class="audit-ranking"></ul>
+            </section>
           </section>
-        </section>
-      </div>
-      <details class="audit-log">
-        <summary data-track="toggle-audit-log"><span id="audit-log-title">最近记录</span><span id="audit-log-count"></span></summary>
-        <div class="audit-log-header">
-          <p class="audit-help">每类最多显示 60 条。</p>
-          <select id="audit-log-type" aria-label="记录类型">
-            <option value="flow">流程事件</option>
-            <option value="interaction">操作事件</option>
-          </select>
+          <section aria-labelledby="audit-paths-title">
+            <h2 id="audit-paths-title">视图切换</h2>
+            <p id="audit-return-rule" class="audit-help"></p>
+            <!-- biome-ignore lint/a11y/noNoninteractiveTabindex: 排行没有可聚焦的子元素，键盘用户可聚焦区块后滚动。 -->
+            <section class="audit-ranking-scroll" aria-label="视图切换排行" tabindex="0">
+              <ul id="audit-paths" class="audit-ranking"></ul>
+            </section>
+          </section>
         </div>
-        <section class="audit-log-scroll" aria-labelledby="audit-log-title">
-          <ol id="audit-events"></ol>
-        </section>
-      </details>
+        <details class="audit-log">
+          <summary data-track="toggle-audit-log"><span id="audit-log-title">最近记录</span><span id="audit-log-count"></span></summary>
+          <div class="audit-log-header">
+            <p class="audit-help">每类最多显示 60 条。</p>
+            <select id="audit-log-type" aria-label="记录类型">
+              <option value="flow">流程事件</option>
+              <option value="interaction">操作事件</option>
+            </select>
+          </div>
+          <section class="audit-log-scroll" aria-labelledby="audit-log-title">
+            <ol id="audit-events"></ol>
+          </section>
+        </details>
+      </section>
     </main>
     </div>
 
@@ -188,41 +225,6 @@
         <!-- biome-ignore lint/a11y/noNoninteractiveTabindex: 让键盘用户能在文档长页内滚动。 -->
         <article id="archive-document" class="archive-document" tabindex="0" aria-labelledby="archive-document-title"></article>
       </div>
-    </dialog>
-    <dialog id="monitor-dialog" class="archive-dialog monitor-dialog" aria-labelledby="monitor-title">
-      <header class="archive-header">
-        <h2 id="monitor-title">调度指挥中心</h2>
-        <button type="button" class="icon-button" id="close-monitor" aria-label="关闭调度面板" autofocus>×</button>
-      </header>
-      <section class="monitor-body" aria-label="本机执行状态">
-        <div class="monitor-topline">
-          <h3 id="monitor-map-title">执行拓扑</h3>
-          <span id="monitor-link" class="monitor-link" role="status">正在读取调度状态…</span>
-        </div>
-        <section id="monitor-map" class="monitor-map" aria-labelledby="monitor-map-title">
-          <canvas id="monitor-connections" aria-hidden="true"></canvas>
-          <div id="monitor-topology" class="monitor-topology"></div>
-        </section>
-        <section class="monitor-jobs" aria-labelledby="monitor-work-title">
-          <h3 id="monitor-work-title">工单进展</h3>
-          <ul id="monitor-work" class="monitor-work"></ul>
-        </section>
-        <details id="remote-workers" class="remote-workers" hidden>
-          <summary>接入设备与远端工单</summary>
-          <form id="remote-enrol">
-            <label>设备名称 <input name="name" maxlength="40" required placeholder="第二台 Mac"></label>
-            <button type="submit" class="button button-primary">生成接入文件</button>
-          </form>
-          <div id="remote-enrol-result"></div>
-          <ul id="remote-devices" class="monitor-sessions"></ul>
-          <form id="remote-enqueue">
-            <label>执行设备 <select name="device" id="remote-device" required></select></label>
-            <label>仓库文件 <input name="paths" required placeholder="docs/architecture.md"></label>
-            <button type="submit" class="button button-primary">派发远端核验</button>
-          </form>
-          <p id="remote-feedback" role="status"></p>
-        </details>
-      </section>
     </dialog>
     <dialog id="monitor-node-dialog" class="monitor-node-dialog" aria-labelledby="monitor-node-title">
       <header class="archive-header">
