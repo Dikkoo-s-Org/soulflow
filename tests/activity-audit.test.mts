@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import test, { type TestContext } from "node:test";
-import { auditDecisionAnswers, openActivityStore, readActivity } from "../src/audit/activity-store.mts";
+import { auditDecisionAnswers, type BusinessEvent, openActivityStore, readActivity } from "../src/audit/activity-store.mts";
 import { createWorkbenchServer } from "../src/workbench/demo-server.mts";
 
 class AuditElement extends EventTarget {
@@ -223,14 +223,16 @@ test("#190 完整历史和近期报告读取同一份重开的隔离库", async 
   const other = "fixture-other";
   const expected = Array.from({ length: 62 }, (_, index) => {
     const number = index + 1;
+    const event: BusinessEvent = number % 2 === 1
+      ? { kind: "phase.started", ...(number === 1 ? {} : { details: { phaseOrdinal: number, requestVersion: 1, targetVersion: 1 } }) }
+      : { kind: "phase.completed", details: { artifacts: [{ kind: "research", id: "合成记录", version: number, upstream: [] }] } };
     return {
       id: number, version: 1,
       at: number <= 2 ? reportAt - 2 * 86_400_000 : reportAt - 1000,
-      kind: number % 2 === 1 ? "phase.started" : "phase.completed",
+      event,
       flowId: target,
       attemptId: number % 2 === 1 ? `attempt-${number}` : null,
       subject: number % 2 === 0 ? `subject-${number}` : null,
-      details: number === 1 ? null : { number, labels: ["合成记录"] },
     } as const;
   });
 
@@ -238,15 +240,14 @@ test("#190 完整历史和近期报告读取同一份重开的隔离库", async 
     for (const event of expected) {
       clock = event.at;
       assert.equal(store.record({
-        kind: event.kind, flowId: target,
+        ...event.event, flowId: target,
         ...(event.attemptId === null ? {} : { attemptId: event.attemptId }),
         ...(event.subject === null ? {} : { subject: event.subject }),
-        ...(event.details === null ? {} : { details: event.details }),
       }), true);
     }
     clock = reportAt;
     for (let number = 1; number <= 61; number++) {
-      assert.equal(store.record({ kind: "phase.completed", flowId: other, details: { number } }), true);
+      assert.equal(store.record({ kind: "request.submitted", flowId: other, details: { text: String(number) } }), true);
     }
   });
 
@@ -255,12 +256,12 @@ test("#190 完整历史和近期报告读取同一份重开的隔离库", async 
     recent: store.report(1).recent,
   }));
   await t.test("AC-1 重开后按写入顺序读回目标流程的全部八个字段", () => {
-    assert.deepEqual(history, expected);
+    assert.deepEqual(history, expected.map(({ event, ...row }) => ({ ...row, kind: event.kind, details: event.details ?? null })));
     assert.deepEqual(missing, []);
   });
   await t.test("AC-2 重开后近期报告只含第二个流程的第 61 至 2 条事件", () => {
     assert.deepEqual(recent.map(({ flowId, details }) => ({ flowId, details })),
-      Array.from({ length: 60 }, (_, index) => ({ flowId: other, details: { number: 61 - index } })));
+      Array.from({ length: 60 }, (_, index) => ({ flowId: other, details: { text: String(61 - index) } })));
   });
 });
 
@@ -268,11 +269,11 @@ test("AC-3 详情查询按种类和对象匹配并倒序返回", async t => {
   const withStore = await isolatedAuditFile(t, () => 1000);
   withStore(store => {
     for (const [index, subject] of ["Sample", "sample", "Sample"].entries()) {
-      assert.equal(store.record({ kind: "phase.started", subject, details: { number: index + 1 } }), true);
+      assert.equal(store.record({ kind: "request.submitted", subject, details: { text: String(index + 1) } }), true);
     }
-    assert.equal(store.record({ kind: "phase.completed", subject: "Sample", details: { number: 4 } }), true);
-    assert.deepEqual([...store.readBusinessDetails("phase.started", "Sample")], [{ number: 3 }, { number: 1 }]);
-    assert.deepEqual([...store.readBusinessDetails("phase.started", "Sample", true)], [{ number: 3 }, { number: 2 }, { number: 1 }]);
+    assert.equal(store.record({ kind: "phase.completed", subject: "Sample", details: { artifacts: [] } }), true);
+    assert.deepEqual([...store.readBusinessDetails("request.submitted", "Sample")], [{ text: "3" }, { text: "1" }]);
+    assert.deepEqual([...store.readBusinessDetails("request.submitted", "Sample", true)], [{ text: "3" }, { text: "2" }, { text: "1" }]);
   });
 });
 
@@ -283,13 +284,11 @@ test("AC-4 随附事件序列化失败后重开仍只见首版检查点和首次
   withStore(store => {
     const checkpoint = store.checkpoint<{ revision: number }>(area);
     const first = checkpoint.save("sample", { revision: 1 }, {
-      kind: "phase.started", flowId, details: { revision: 1 },
+      kind: "phase.started", flowId, details: { phaseOrdinal: 0, requestVersion: 1, targetVersion: 1 },
     });
     let attempted = false;
-    const second = checkpoint.save("sample", { revision: 2 }, {
-      kind: "phase.completed", flowId,
-      details: { toJSON() { attempted = true; throw new Error("合成详情序列化失败"); } },
-    });
+    const details = { artifacts: [], toJSON() { attempted = true; throw new Error("合成详情序列化失败"); } };
+    const second = checkpoint.save("sample", { revision: 2 }, { kind: "phase.completed", flowId, details });
     assert.equal(attempted, true);
     assert.deepEqual([first, second], [true, false]);
   });
@@ -297,7 +296,7 @@ test("AC-4 随附事件序列化失败后重开仍只见首版检查点和首次
     assert.deepEqual(store.checkpoint<{ revision: number }>(area).load(), [{ revision: 1 }]);
     assert.deepEqual(store.readFlowHistory(flowId), [{
       id: 1, version: 1, at: 1000, kind: "phase.started", flowId,
-      attemptId: null, subject: null, details: { revision: 1 },
+      attemptId: null, subject: null, details: { phaseOrdinal: 0, requestVersion: 1, targetVersion: 1 },
     }]);
   });
 });
@@ -365,11 +364,12 @@ test("uses configured audit windows including the exact boundary", () => {
 test("counts recognized job statuses only for finished dispatches", () => {
   const audit = openActivityStore(":memory:", () => 100_000);
   try {
-    const jobs = ["ready", "failed", "blocked", "ready", "blocked", "blocked", "skipped"]
-      .map(status => ({ status }));
-    audit.record({ kind: "dispatch.finished", details: { jobs } });
-    audit.record({ kind: "dispatch.finished", details: { text: "历史派发记录" } });
-    audit.record({ kind: "dispatch.started", details: { jobs } });
+    const jobs = (["ready", "failed", "blocked", "ready", "blocked", "blocked", "queued"] as const)
+      .map((status, index) => ({ status, id: String(index) }));
+    audit.record({ kind: "dispatch.finished", details: { status: "finished", jobs } });
+    // 保留旧事件的读回覆盖。新写入的记录由事件类型约束。
+    audit.record({ kind: "dispatch.finished", details: { text: "历史派发记录" } } as unknown as BusinessEvent);
+    audit.record({ kind: "dispatch.started", details: { kind: "report", plan: { id: "plan", version: 1 }, resumed: false } });
 
     const [started, legacy, finished] = audit.report(1).recent;
     assert.equal(finished?.kind, "dispatch.finished");

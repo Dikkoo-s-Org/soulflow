@@ -161,7 +161,12 @@ test("完整审计保留已清空的本机执行痕迹，设备要求不能落�
   try {
     assert.equal(history.hasIssueExecutionHistory(`${repo}#7`), false);
     audit.record({ kind: "github.issue", subject: `${repo}#7`, details: { action: "dispatched", phase: "developing" } });
+    audit.record({ kind: "github.issue", subject: `${repo}#7`, details: { action: "quality-source-changed", phase: "uncertain",
+      failure: { stage: "preflight", reason: "unavailable" } } });
+    audit.record({ kind: "github.issue", subject: `${repo}#7`, details: { action: "restart", phase: "uncertain" } });
     assert.equal(history.hasIssueExecutionHistory(`${repo}#7`), false);
+    audit.record({ kind: "github.issue", subject: `${repo}#7`, details: { action: "restart", session: "recorded-session" } });
+    assert.equal(history.hasIssueExecutionHistory(`${repo}#7`), true);
     audit.record({ kind: "github.issue", subject: `${repo}#7`, details: { action: "connected", session: "old" } });
     assert.equal(history.hasIssueExecutionHistory(`${repo.toUpperCase()}#7`), true);
     const developer = createIssueDeveloper(createDispatchMonitor("fixture"), { root: "unused", image: "unused", timeoutMs: 1000,

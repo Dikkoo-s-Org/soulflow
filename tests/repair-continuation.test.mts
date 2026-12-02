@@ -3,6 +3,7 @@ import test from "node:test";
 import { setImmediate } from "node:timers/promises";
 import { openActivityStore } from "../src/audit/activity-store.mts";
 import { createDeliveryRecoveryHistory } from "../src/delivery/recovery-history.mts";
+import type { DeliveryFailure } from "../src/delivery/execution-contracts.mts";
 import { repairContinuationLimit } from "../src/config/runtime.mts";
 import { issueRevision, type DeliveryTracker, type IssueDetail, type IssuePull } from "../src/connections/issue-tracker.mts";
 import { contentDigest } from "../src/execution/code-worker-protocol.mts";
@@ -27,10 +28,11 @@ test("固定集成续修只有停在模型启动之前才可使用新版本恢�
   const history = createDeliveryRecoveryHistory(audit.readBusinessDetails);
   try {
     const subject = "a/b#7", repairId = hash, integrationRevision = "d".repeat(40);
-    const reviewFix = { from: head, repairId, testCheckFailed: false };
-    const failure = { stage: "tests", reason: "check-failed", candidateSnapshot: snapshot(0) };
-    const record = (action: string, session: string, observed?: object) => audit.record({ kind: "github.issue", subject,
-      details: { action, session, reviewFix, repairContinuation: { integrationRevision }, failure: observed } });
+    const reviewFix = { from: head, repairId, testCheckFailed: false, state: "failed" } as const;
+    const failure = { stage: "tests", reason: "check-failed", candidateSnapshot: snapshot(0) } as const;
+    const record = (action: string, session: string, observed?: Omit<DeliveryFailure, "candidatePatch">) =>
+      audit.record({ kind: "github.issue", subject, details: { action, session, reviewFix,
+        repairContinuation: { repairId, head, rounds: [], integrationRevision }, ...(observed ? { failure: observed } : {}) } });
     record("review-fix-started", "prior-session", failure);
     record("review-fix-failed", "prior-session", { stage: "checkout", reason: "unavailable" });
     assert.equal(history.integrationStoppedBeforeSession(subject, head, repairId, integrationRevision), true);
@@ -42,6 +44,34 @@ test("固定集成续修只有停在模型启动之前才可使用新版本恢�
     assert.equal(history.integrationStoppedBeforeSession(subject, head, repairId, integrationRevision), false);
     assert.equal(history.integrationCheckoutFailureSource(subject, head, repairId, integrationRevision), undefined);
   } finally { audit.close(); }
+});
+
+test("历史回执形状无效时，不能作为旧测试失败或候选恢复证据", () => {
+  const subject = "a/b#7";
+  const revision = "d".repeat(40);
+  const reviewFix = { from: head, repairId: hash, testCheckFailed: false };
+  const repairContinuation = { integrationRevision: revision };
+  const started = { action: "review-fix-started", reviewFix, repairContinuation };
+  const failed = { action: "review-fix-failed", reviewFix, repairContinuation, failure: { stage: "tests", reason: "check-failed" } };
+  let rows: unknown[] = [failed, started];
+  const history = createDeliveryRecoveryHistory(() => rows);
+  assert.equal(history.legacyReviewTestFailure(subject, head, hash), true);
+  for (const malformed of [null, [], { action: "review-fix-failed", reviewFix: {} },
+    { ...failed, failure: { stage: "tests" } }, { ...failed, session: { id: "invalid" } }]) {
+    rows = [malformed, failed, started];
+    assert.equal(history.legacyReviewTestFailure(subject, head, hash), false);
+    assert.equal(history.hasIssueExecutionHistory(subject), true);
+  }
+  const checkout = { ...failed, failure: { stage: "checkout", reason: "unavailable" } };
+  const withCandidate = { ...started, failure: { ...failed.failure, candidateSnapshot: snapshot(0) } };
+  rows = [checkout, withCandidate];
+  assert.deepEqual(history.integrationCheckoutFailureSource(subject, head, hash, revision), withCandidate.failure);
+  rows = [checkout, { ...withCandidate, failure: { ...withCandidate.failure, candidateSnapshot: { files: [{}] } } }];
+  assert.equal(history.integrationCheckoutFailureSource(subject, head, hash, revision), undefined);
+  rows = [{ ...checkout, failure: { stage: "unknown-stage", reason: "unknown-reason" } }, withCandidate];
+  assert.equal(history.integrationStoppedBeforeSession(subject, head, hash, revision), false);
+  rows = [{ action: "unrecognized-old-event", failure: { stage: "preflight" } }];
+  assert.equal(history.hasIssueExecutionHistory(subject), true);
 });
 
 test("续修次数读取共享环境缺省值与覆盖值，非法预算不能启动", () => {
