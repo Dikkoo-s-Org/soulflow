@@ -170,6 +170,7 @@ export function createWorkbenchServer(receiptDelay?: number, live?: LiveOptions,
           void attempt.finished.then(wake, wake);
           return attempt;
         }),
+        onParkingChange: (flowId, parked) => queueFlows?.setParked(flowId, parked),
         ...(monitor ? { monitor } : {}),
         ...(recovery ? { store: audit.checkpoint<DecisionCard>("decisions") } : {}),
       }) : undefined;

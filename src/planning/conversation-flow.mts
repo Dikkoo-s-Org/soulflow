@@ -368,6 +368,7 @@ export function createConversationFlows(runPhase: RunPhase, limit: number, recor
   }
 
   const launching = new Set<string>();
+  const parked = new Set<string>();
   const managedLaunches = new Set<string>();
   const retryCounts = new Map<string, number>();
   const retryTimers = new Map<string, ReturnType<typeof setTimeout>>();
@@ -381,7 +382,7 @@ export function createConversationFlows(runPhase: RunPhase, limit: number, recor
       drainScheduled = false;
       if (!allowQueuedLaunch) return;
       for (const flow of flows) {
-        if (launching.size >= limit || !allowQueuedLaunch()) break;
+        if (atLimit() || !allowQueuedLaunch()) break;
         if (flow.status === "queued" && !launching.has(flow.id) && !retryTimers.has(flow.id)) launch(flow, true);
       }
     });
@@ -417,6 +418,7 @@ export function createConversationFlows(runPhase: RunPhase, limit: number, recor
     const settled = () => {
       running.delete(operation);
       launching.delete(flow.id);
+      parked.delete(flow.id);
       managedLaunches.delete(flow.id);
       if (flow.status !== "queued") {
         retryCounts.delete(flow.id);
@@ -436,7 +438,7 @@ export function createConversationFlows(runPhase: RunPhase, limit: number, recor
     };
   }
 
-  const atLimit = () => launching.size >= limit;
+  const atLimit = () => launching.size - parked.size >= limit || launching.size >= limit * 2;
 
   return {
     list: () => flows,
@@ -444,6 +446,13 @@ export function createConversationFlows(runPhase: RunPhase, limit: number, recor
     claimAdmission,
     confirmAdmissionStart,
     wakeQueued,
+    setParked(flowId: string | undefined, waiting: boolean) {
+      if (flowId && launching.has(flowId)) {
+        if (waiting) parked.add(flowId);
+        else parked.delete(flowId);
+      }
+      if (waiting) wakeQueued();
+    },
     openQueue(canLaunch: () => boolean) {
       allowQueuedLaunch = canLaunch;
       wakeQueued();

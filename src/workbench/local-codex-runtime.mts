@@ -5,11 +5,13 @@ export function createLocalCodexRuntime(capacity: number) {
   const admission = createCodexAdmission(capacity);
   return {
     snapshot: admission.snapshot,
-    questions(start = startCodexQuestionAttempt): typeof startCodexQuestionAttempt {
-      return options => {
+    questions(start = startCodexQuestionAttempt) {
+      return (options: Parameters<typeof startCodexQuestionAttempt>[0]) => {
         const task = admission.schedule(options.admissionGroup, () => start(options));
         return { started: task.started, finished: task.finished, close: task.close,
-          answerQuestions: (id, input) => task.attempt?.answerQuestions(id, input) ?? false,
+          slot: { yield: task.yieldSlot, resume: task.resumeSlot, cancelResume: task.cancelResume },
+          answerQuestions: (...args: Parameters<ReturnType<typeof startCodexQuestionAttempt>["answerQuestions"]>) =>
+            task.attempt?.answerQuestions(...args) ?? false,
           output: () => task.attempt?.output() };
       };
     },

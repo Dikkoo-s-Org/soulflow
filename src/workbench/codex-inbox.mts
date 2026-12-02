@@ -8,8 +8,11 @@ import { frozenPlanningInput } from "../execution/frozen-planning-sources.mts";
 import { clarificationOrigin, type Flow, makePhasePrompt, type Phase, type PhaseTarget, readPhaseOutput } from "../planning/conversation-flow.mts";
 import type { DecisionCard } from "./demo-state.mts";
 
-type Attempt = ReturnType<typeof startCodexQuestionAttempt>;
-type Start = typeof startCodexQuestionAttempt;
+type Attempt = ReturnType<typeof startCodexQuestionAttempt> & {
+  slot?: { yield(): boolean; resume(ready: () => void): boolean; cancelResume(): void };
+};
+type Start = (options: Parameters<typeof startCodexQuestionAttempt>[0]) => Attempt;
+type Answers = NonNullable<ReturnType<typeof readDecisionAnswers>>;
 const at = (label: string) => ({ label, at: new Date().toISOString() });
 const terminal = {
   "question-cleared": { status: "closed", label: "原提问已关闭" },
@@ -24,16 +27,19 @@ export function createCodexInbox(workspace: string, options: {
   record?: RecordBusiness;
   monitor?: DispatchMonitor;
   store?: Checkpoint<DecisionCard>;
+  onParkingChange?: (flowId: string | undefined, parked: boolean) => void;
 }) {
-  const { limit, answerMaxLength, startAttempt = startCodexQuestionAttempt, record, monitor, store } = options;
+  const { limit, answerMaxLength, startAttempt = startCodexQuestionAttempt, record, monitor, store, onParkingChange } = options;
   const requests = store?.load() ?? [];
-  const routes = new Map<string, Attempt>();
+  const routes = new Map<string, (answers: Answers) => boolean>();
   const unsavedTerminals = new Map<DecisionCard, { card: DecisionCard; event: BusinessEvent }>();
   const active = new Set<Attempt>();
+  const parkedAttempts = new Set<Attempt>();
   let sequence = 0;
   let lastMessage = "";
   let closed = false;
-  const canBegin = () => !closed && active.size < limit;
+  // 待答原连接保留资源，新增工作按运行数准入，同时限制存活连接总数。
+  const canBegin = () => !closed && active.size - parkedAttempts.size < limit && active.size < limit * 2;
 
   function save(request: DecisionCard, event: BusinessEvent) {
     if (store) return store.save(request.id, {
@@ -88,9 +94,68 @@ export function createCodexInbox(workspace: string, options: {
     let asked = false;
     let unanswered = false;
     let attempt: Attempt;
+    let parked = false;
+    const waiting = new Map<string, DecisionCard>();
+    const queuedAnswers = new Map<string, { request: DecisionCard; answers: Answers }>();
+
+    function setParked(value: boolean) {
+      if (parked === value) return;
+      parked = value;
+      if (value) parkedAttempts.add(attempt);
+      else parkedAttempts.delete(attempt);
+      onParkingChange?.(flowId, value);
+    }
+
+    function parkWhileWaiting() {
+      if (!closed && !parked && waiting.size && [...waiting.values()].every(card => card.status === "pending")) {
+        if (attempt.slot?.yield()) setParked(true);
+      }
+    }
+
+    function finishQuestion(request: DecisionCard, status: DecisionCard["status"], label: string) {
+      waiting.delete(request.id);
+      queuedAnswers.delete(request.id);
+      if (parked && !queuedAnswers.size) attempt.slot?.cancelResume();
+      if (!transition(request, status, label)) unanswered = true;
+      monitored?.waiting(waiting.size > 0);
+    }
+
+    function failAnswer(request: DecisionCard) {
+      unanswered = true;
+      if (waiting.has(request.id)) finishQuestion(request, "uncertain", "原会话已不可答复");
+      attempt.close();
+      return false;
+    }
+
+    function deliverAnswer(request: DecisionCard, answers: Answers) {
+      try {
+        if (attempt.answerQuestions(request.id, answers)) return true;
+      } catch {
+        // 投递发生异常时，原连接可能已经收到答复。
+      }
+      return failAnswer(request);
+    }
+
+    function resumeAnswers() {
+      setParked(false);
+      for (const [id, { request, answers }] of queuedAnswers) {
+        queuedAnswers.delete(id);
+        if (!deliverAnswer(request, answers)) break;
+      }
+    }
+
+    function routeAnswer(request: DecisionCard, answers: Answers) {
+      if (!parked) return deliverAnswer(request, answers);
+      const alreadyQueued = queuedAnswers.size > 0;
+      queuedAnswers.set(request.id, { request, answers });
+      if (alreadyQueued || attempt.slot?.resume(resumeAnswers)) return true;
+      return failAnswer(request);
+    }
+
     const onEvent = (event: CodexAttemptEvent) => {
       if (!("requestId" in event) || !active.has(attempt)) return;
       if (event.kind === "question-requested") {
+        if (closed) return;
         const origin = step && clarificationOrigin(step.flow, step.phase, step.targets);
         const request: DecisionCard = {
           id: event.requestId, session: step?.phase.title ?? session, title: step?.flow.title ?? title,
@@ -108,17 +173,22 @@ export function createCodexInbox(workspace: string, options: {
         }
         monitored?.waiting(true);
         asked = true;
-        routes.set(event.requestId, attempt);
+        waiting.set(request.id, request);
+        routes.set(request.id, answers => routeAnswer(request, answers));
         requests.push(request);
+        // 原卡落库后才让位，连接继续等待答复。
+        parkWhileWaiting();
         return;
       }
       if (event.kind === "question-submitted") return;
-      const request = requests.find(card => card.id === event.requestId);
-      if (!request || routes.get(request.id) !== attempt) return;
-      if (event.kind === "question-expired" || event.kind === "question-uncertain") unanswered = true;
-      const update = terminal[event.kind];
-      if (!transition(request, update.status, update.label)) unanswered = true;
-      monitored?.waiting([...routes.values()].includes(attempt));
+      const request = waiting.get(event.requestId);
+      if (!request) return;
+      const kind = parked && event.kind === "question-cleared" ? "question-expired" : event.kind;
+      if (kind !== "question-cleared") unanswered = true;
+      const update = terminal[kind];
+      finishQuestion(request, update.status, update.label);
+      if (kind === "question-cleared") parkWhileWaiting();
+      if (parked && !waiting.size) attempt.close();
     };
     try {
       const fields = step?.phase.fields;
@@ -145,8 +215,15 @@ export function createCodexInbox(workspace: string, options: {
     active.add(attempt);
     lastMessage = "";
     void attempt.finished.then(outcome => {
-      monitored?.finish(outcome);
       active.delete(attempt);
+      attempt.slot?.cancelResume();
+      setParked(false);
+      for (const request of waiting.values()) {
+        unanswered = true;
+        const update = request.status === "pending" ? terminal["question-expired"] : terminal["question-uncertain"];
+        finishQuestion(request, update.status, update.label);
+      }
+      monitored?.finish(outcome);
       record?.({ kind: "attempt.finished", ...trace, details: { outcome } });
       if (step) step.complete(outcome === "completed" && !unanswered ? attempt.output() : undefined,
         unanswered || outcome === "needs-reconciliation" || outcome === "interrupted" || closed);
@@ -178,8 +255,8 @@ export function createCodexInbox(workspace: string, options: {
     submit(id: string, input: unknown): 200 | 404 | 409 | 422 | 503 {
       const request = requests.find(card => card.id === id);
       if (!request) return 404;
-      const attempt = routes.get(id);
-      if (!attempt || request.status !== "pending") return 409;
+      const reply = routes.get(id);
+      if (!reply || request.status !== "pending") return 409;
       const answers = readDecisionAnswers(request.questions, input, answerMaxLength);
       if (!answers) return 422;
       const recordedAnswers = Object.fromEntries(Object.entries(auditDecisionAnswers(request.questions, answers))
@@ -190,12 +267,7 @@ export function createCodexInbox(workspace: string, options: {
       if (!save(updated, { kind: "decision.answered", flowId: request.flowId, attemptId: request.attemptId,
         subject: id, details: { answers: recordedAnswers, ...(request.clarificationOrigin ? { origin: request.clarificationOrigin } : {}) } })) return 503;
       Object.assign(request, updated);
-      if (!attempt.answerQuestions(id, answers)) {
-        transition(request, "uncertain", "原会话已不可答复");
-        attempt.close();
-        return 409;
-      }
-      return 200;
+      return reply(answers) ? 200 : 409;
     },
     close() {
       closed = true;
