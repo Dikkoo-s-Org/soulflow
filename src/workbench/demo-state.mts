@@ -16,6 +16,7 @@ export type DecisionCard = {
   prompt: string;
   questions: readonly DecisionQuestion[];
   status: Status;
+  terminalSavePending?: true;
   answers?: Record<string, string>;
   timeline: { label: string; at: string }[];
 };

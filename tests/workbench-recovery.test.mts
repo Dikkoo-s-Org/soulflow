@@ -11,6 +11,7 @@ import { openActivityStore } from "../src/audit/activity-store.mts";
 import type { IssueTracker } from "../src/connections/issue-tracker.mts";
 import type { CodexAttemptEvent } from "../src/execution/codex-command-attempt.mts";
 import { createConversationFlows, type Flow, type StoredFlow } from "../src/planning/conversation-flow.mts";
+import { createCodexInbox } from "../src/workbench/codex-inbox.mts";
 import { createConversationDelivery, type IssueProposal } from "../src/workbench/conversation-delivery.mts";
 import { createWorkbenchServer } from "../src/workbench/demo-server.mts";
 import type { DecisionCard } from "../src/workbench/demo-state.mts";
@@ -157,6 +158,79 @@ test("SQLite 审计事件写入失败时回滚同一次状态更新", async () =
     assert.ok(checkpoint.save("row", { value: "changed" }, { kind: "phase.started" }));
     assert.deepEqual(checkpoint.load(), [{ value: "changed" }]);
     assert.deepEqual(audit.report(1).recent.map(event => event.kind), ["phase.started", "request.submitted"]);
+  } finally {
+    writer.close();
+    audit.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("决策终态写入失败时关闭原路由，恢复存储后只补写一次", async t => {
+  const directory = await mkdtemp(join(tmpdir(), "souflow-decision-terminal-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const database = join(directory, "audit.sqlite");
+  const audit = openActivityStore(database);
+  const writer = new DatabaseSync(database);
+  t.after(() => { writer.close(); audit.close(); });
+  const store = audit.checkpoint<DecisionCard>("decisions");
+  const requestId = randomUUID();
+  let publish: (event: CodexAttemptEvent) => void = () => assert.fail("会话尚未启动");
+  let deliveries = 0;
+  const createInbox = () => createCodexInbox(directory, { limit: 1, answerMaxLength: 100, store, startAttempt: options => {
+    publish = options.onEvent;
+    return { answerQuestions() { deliveries += 1; return true; }, output: () => undefined,
+      finished: new Promise(() => {}), close() {} };
+  } });
+  const inbox = createInbox();
+  assert.equal(inbox.begin("核对决策终态"), 200);
+  publish({ kind: "question-requested", requestId,
+    questions: [{ id: "choice", title: "选项", prompt: "选一个", options: [], allowCustom: true }] });
+  writer.exec(`CREATE TRIGGER fail_decision_answer BEFORE INSERT ON activity_events
+    WHEN NEW.kind = 'decision.answered' BEGIN SELECT RAISE(FAIL, 'test'); END;`);
+  assert.equal(inbox.submit(requestId, { choice: "选择" }), 503);
+  assert.equal(inbox.snapshot().requests[0]?.status, "pending");
+  assert.equal(deliveries, 0);
+  writer.exec("DROP TRIGGER fail_decision_answer");
+  assert.equal(inbox.submit(requestId, { choice: "选择" }), 200);
+  writer.exec(`CREATE TRIGGER fail_decision_terminal BEFORE INSERT ON activity_events
+    WHEN NEW.kind = 'decision.updated' BEGIN SELECT RAISE(FAIL, 'test'); END;`);
+  publish({ kind: "question-cleared", requestId });
+  assert.equal(inbox.snapshot().requests[0]?.status, "uncertain");
+  assert.equal(inbox.snapshot().requests[0]?.terminalSavePending, true);
+  assert.equal(store.load()[0]?.status, "submitted");
+  assert.equal(inbox.submit(requestId, { choice: "重复" }), 409);
+  assert.equal(deliveries, 1);
+  writer.exec("DROP TRIGGER fail_decision_terminal");
+  assert.equal(inbox.snapshot().requests[0]?.status, "closed");
+  assert.equal(inbox.snapshot().requests[0]?.terminalSavePending, undefined);
+  assert.equal(store.load()[0]?.status, "closed");
+  assert.equal(createInbox().snapshot().requests[0]?.status, "closed");
+  assert.equal(audit.report(1).recent.filter(event => event.kind === "decision.updated").length, 1);
+  assert.equal(deliveries, 1);
+});
+
+test("重启后存储仍不可写时，从最后保存的答复意图显示待核对", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "souflow-decision-restart-"));
+  const database = join(directory, "audit.sqlite");
+  const audit = openActivityStore(database);
+  const writer = new DatabaseSync(database);
+  try {
+    const store = audit.checkpoint<DecisionCard>("decisions");
+    const id = randomUUID();
+    assert.ok(store.save(id, { id, session: "原会话", title: "已提交问题", prompt: "验收请求",
+      questions: [], status: "submitted", answers: { choice: "命中原会话" }, timeline: [] }));
+    writer.exec(`CREATE TRIGGER fail_recovered_terminal BEFORE INSERT ON activity_events
+      WHEN NEW.kind = 'decision.updated' BEGIN SELECT RAISE(FAIL, 'test'); END;`);
+    const inbox = createCodexInbox(directory, { limit: 1, answerMaxLength: 100, store,
+      startAttempt: () => assert.fail("重启不得启动原决策会话") });
+    assert.equal(inbox.snapshot().requests[0]?.status, "uncertain");
+    assert.equal(inbox.snapshot().requests[0]?.terminalSavePending, true);
+    assert.equal(store.load()[0]?.status, "submitted");
+    assert.equal(inbox.submit(id, {}), 409);
+    writer.exec("DROP TRIGGER fail_recovered_terminal");
+    assert.equal(inbox.snapshot().requests[0]?.terminalSavePending, undefined);
+    assert.equal(store.load()[0]?.status, "uncertain");
+    assert.equal(audit.report(1).recent.filter(event => event.kind === "decision.updated").length, 1);
   } finally {
     writer.close();
     audit.close();

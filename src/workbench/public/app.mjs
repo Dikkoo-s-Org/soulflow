@@ -9,6 +9,7 @@ const list = document.querySelector("#requests");
 const queue = document.querySelector("#decision-queue");
 const detail = document.querySelector("#detail");
 const feedback = document.querySelector("#decision-feedback");
+const decisionSaveWarning = document.querySelector("#decision-save-warning");
 const errors = document.querySelectorAll(".error");
 const count = document.querySelector("#count");
 const reset = document.querySelector("#reset");
@@ -303,6 +304,7 @@ function pendingDecisions() {
 function render() {
   renderPage();
   reportView();
+  decisionSaveWarning.hidden = !requests.some(card => card.terminalSavePending);
   const pending = pendingDecisions();
   const current = pending.find(request => request.id === selected) ?? pending[0];
   selected = current?.id;
@@ -403,14 +405,16 @@ function renderPublishedIssues(flow, proposal) {
 function renderInterruptedDecisions(flow) {
   const cards = requests.filter(card => card.flowId === flow.id && ["expired", "uncertain"].includes(card.status));
   interruptedDecisions.hidden = cards.length === 0;
-  const key = JSON.stringify([flow.id, cards.map(card => [card.id, card.status])]);
+  const key = JSON.stringify([flow.id, cards.map(card => [card.id, card.status, card.terminalSavePending])]);
   if (interruptedDecisions.dataset.key === key) return;
   if (interruptedDecisions.dataset.flow !== flow.id) interruptedDecisions.open = false;
   interruptedDecisions.dataset.key = key;
   interruptedDecisions.dataset.flow = flow.id;
   interruptedDecisionList.replaceChildren(...cards.map(card => {
     const item = node("li");
-    item.append(node("strong", "", card.status === "expired" ? "原会话提问已失效" : "答复回执待核对"),
+    const status = card.terminalSavePending ? "终态尚未保存 · 待核对"
+      : card.status === "expired" ? "原会话提问已失效" : "答复回执待核对";
+    item.append(node("strong", "", status),
       node("p", "archive-text", card.questions.map(question => question.prompt).join("\n")));
     return item;
   }));
