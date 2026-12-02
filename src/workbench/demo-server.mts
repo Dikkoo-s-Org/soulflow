@@ -104,9 +104,17 @@ export function createWorkbenchServer(receiptDelay?: number, live?: LiveOptions,
   };
   const { answerMaxLength } = inputLimits;
   const demo = createDecisionDemo(receiptDelay, audit.record, answerMaxLength);
-  const monitor = live ? createDispatchMonitor(hostName) : undefined;
   const localCodex = createLocalCodexRuntime(dispatchConcurrency);
   const recovery = !!(live && database);
+  const monitor = (() => {
+    if (!live) return;
+    try {
+      return createDispatchMonitor(hostName, Date.now, recovery ? audit.checkpoint("dispatch-monitor") : undefined);
+    } catch (error) {
+      closeStore();
+      throw error;
+    }
+  })();
   const remoteLink = (() => {
     if (!remoteLan) return undefined;
     try {

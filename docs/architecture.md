@@ -199,6 +199,8 @@ souflow 通过 Codex App Server 运行规划，复用本机 Codex 登录。`SOUL
 
 面板从本地调度、App Server 和已接入设备的状态取数。前置依赖未满足的排队工单在真正启动后才获得会话 ID，Codex 会话结束后可到工单核对产物是否生成和验收。可用 `SOULFLOW_HOST_NAME` 指定显示名，默认使用操作系统主机名。面板中的 Codex 会话由本工作台启动。参考机器在线状态和任务时间线的成熟设计。 [GitHub Actions Runner](https://docs.github.com/en/actions/how-tos/manage-runners/self-hosted-runners/monitor-and-troubleshoot) · [Temporal Web UI](https://docs.temporal.io/web-ui) · [Dagster 运行时间线](https://dagster.io/docs/guides/operate/webserver)
 
+启用 SQLite 的 Codex 工作台重启后可查看已保存的近期本机会话。原会话已有终态时保留该终态，重启前仍活跃的会话在历史中标为「已中断」，继续只显示有证据的时间。这份历史不参与开工或重派。
+
 ### 局域网接入设备
 
 1. 主机运行使用持久化数据库的 Codex 工作台。在本机 `.env` 配置 [设备接入项](../.env.example)。`SOULFLOW_LAN_BIND` 填主机在同一 Wi‑Fi 上的私网 IPv4。证书应是可直接信任的 PEM 证书，SAN 包含该 IPv4。将私钥保存在主机，将证书和私钥分别填到对应路径，再启动工作台。
