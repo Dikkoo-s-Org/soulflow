@@ -31,7 +31,6 @@
 
     <div class="workbench-layout">
       <aside id="conversation-sidebar" class="conversation-sidebar" aria-labelledby="recent-title" hidden>
-        <button type="button" id="new-conversation" class="new-conversation" data-track="new-conversation"><span aria-hidden="true">+</span> 新对话</button>
         <h2 id="recent-title">最近对话</h2>
         <p id="recent-empty" class="muted">暂无对话</p>
         <ul id="recent-conversations" class="recent-conversations"></ul>
@@ -78,6 +77,11 @@
         </div>
       </form>
       <p id="error" class="error" role="alert" hidden></p>
+      <details id="conversation-activity" class="history project-context" hidden>
+        <summary>需求活动与等待时间</summary>
+        <div></div>
+      </details>
+      <ul id="workflow-submissions" class="dispatch-jobs" aria-label="本页发送的需求" hidden></ul>
     </main>
 
     <main id="personal-home" class="audit" aria-labelledby="personal-title" hidden>
