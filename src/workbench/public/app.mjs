@@ -769,16 +769,7 @@ auditButton.addEventListener("click", () => {
   else openBoard();
 });
 document.querySelector("#open-monitor").addEventListener("click", () => openBoard("dispatch"));
-for (const [name, { tab }] of Object.entries(boardViews)) {
-  tab.addEventListener("click", () => showAudit(true, name));
-  tab.addEventListener("keydown", event => {
-    if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key) || !live) return;
-    event.preventDefault();
-    const next = event.key === "Home" ? "dispatch" : event.key === "End" ? "optimize" : name === "dispatch" ? "optimize" : "dispatch";
-    showAudit(true, next);
-    boardViews[next].tab.focus();
-  });
-}
+monitor.bindTabs?.(boardViews, tab => showAudit(true, tab), () => live);
 document.querySelector("#open-decisions").addEventListener("click", () => {
   if (compactLayout.matches) showSidebar(false);
   openDecisions();

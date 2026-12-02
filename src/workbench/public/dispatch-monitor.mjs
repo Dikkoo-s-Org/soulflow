@@ -418,6 +418,18 @@ export function createMonitorView(node, selectFlow, onViewChange) {
   return {
     get visible() { return visible; },
     setActive,
+    bindTabs(views, select, canDispatch) {
+      for (const [name, { tab }] of Object.entries(views)) {
+        tab.addEventListener("click", () => select(name));
+        tab.addEventListener("keydown", event => {
+          if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key) || !canDispatch()) return;
+          event.preventDefault();
+          const next = event.key === "Home" ? "dispatch" : event.key === "End" ? "optimize" : name === "dispatch" ? "optimize" : "dispatch";
+          select(next);
+          views[next].tab.focus();
+        });
+      }
+    },
     invalidate() {
       setActive(false);
       clearState();
