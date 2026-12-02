@@ -22,6 +22,7 @@ export function createGithubPanel(node, reportView) {
   let timer;
   let lastRendered;
   let stickyError = false;
+  let selection;
 
   // 后端的诊断内容可能包含本机路径，界面只显示去除路径后的文本。
   function safeText(value) {
@@ -43,22 +44,58 @@ export function createGithubPanel(node, reportView) {
     return node("span", "", text);
   }
 
+  function dependencyList(wait, repository) {
+    const details = node("div", "github-meta");
+    const list = node("ul");
+    for (const dependency of wait.upstream) {
+      const item = node("li");
+      item.dataset.dependency = dependency.id;
+      item.append(link(`https://github.com/${repository}/issues/${dependency.issue}`, `上游 Issue #${dependency.issue}`));
+      item.append(node("p", "", dependency.paths.length ? `批准交接路径：${dependency.paths.map(safeText).join("、")}`
+        : "批准记录未列出该上游的交接路径。"));
+      const pull = dependency.pull;
+      if (pull) {
+        const state = pull.state === "MERGED" ? (pull.mergeCommit ? "已合并" : "已合并，合并提交待核对")
+          : pull.state === "OPEN" ? "尚未合并" : pull.state === "CLOSED" ? "已关闭，尚未合并" : "合并状态待核对";
+        const receipt = node("p");
+        receipt.append(link(pull.url, `指定 PR #${pull.number} · ${state}`));
+        item.append(receipt);
+      } else {
+        item.append(node("p", "", dependency.upstreamKnown ? "尚无指定 PR 发布回执。"
+          : "缺少同批上游交付记录，暂无法核对指定 PR。"));
+      }
+      list.append(item);
+    }
+    details.append(list);
+    if (wait.upstream.every(({ pull }) => pull?.state === "MERGED" && pull.mergeCommit)) {
+      const progress = wait.phase === "checkingSources" ? "正在核对批准的源码交接。"
+        : wait.phase === "waitingDevice" ? "正在等待可用的授权设备。" : "等待工作台继续推进。";
+      details.append(node("p", "", `上游指定 PR 均已合并。${progress}`));
+    }
+    return details;
+  }
+
   function render(snapshot) {
-    canClaim = snapshot.canClaim === true;
-    claim.hidden = snapshot.conversationEnabled === true;
-    const claimStatus = snapshot.conversationEnabled ? "从对话提交需求，在待决策授权工单。"
+    canClaim = !selection && snapshot.canClaim === true;
+    claim.hidden = !!selection || snapshot.conversationEnabled === true;
+    const claimStatus = selection ? "" : snapshot.conversationEnabled ? "从对话提交需求，在待决策授权工单。"
       : canClaim ? "可领取下一张工单。" : "当前成员没有领取权限。";
     repo.textContent = safeText(snapshot.repo);
-    mode.textContent = snapshot.deliveryEnabled ? "领取计划内的 Issue 后，本机 Codex 在独立工作区开发并开草稿 PR。CI 与合并状态自动同步。"
-      : "领取后将在本机启动 Codex 只读核验。GitHub 数据可手动同步。";
-    const key = JSON.stringify(snapshot.items);
+    mode.textContent = selection ? "仅显示此对话已发布的工单。"
+      : snapshot.deliveryEnabled ? "领取计划内的 Issue 后，本机 Codex 在独立工作区开发并开草稿 PR。CI 与合并状态自动同步。"
+        : "领取后将在本机启动 Codex 只读核验。GitHub 数据可手动同步。";
+    const visibleIssues = selection ? snapshot.items.filter(issue => snapshot.repo.toLowerCase() === selection.repo
+      && selection.numbers.has(issue.number)) : snapshot.items;
+    const key = JSON.stringify(visibleIssues);
     if (key === lastRendered) {
       status.textContent = claimStatus;
       return;
     }
     lastRendered = key;
-    const focusedLink = items.contains(document.activeElement) ? document.activeElement.href : undefined;
-    const rows = snapshot.items.map(issue => {
+    const focused = items.contains(document.activeElement) ? document.activeElement : undefined;
+    const focusedLink = focused?.href;
+    const focusedDependency = focused?.closest("[data-dependency]")?.dataset.dependency;
+    const rows = visibleIssues.map(issue => {
       const row = node("li", "github-issue");
       const title = node("h3");
       title.append(link(issue.url, `#${issue.number} · ${issue.title}`));
@@ -83,7 +120,8 @@ export function createGithubPanel(node, reportView) {
       }
       if (issue.retryCount) row.append(node("p", "github-meta",
         `已安排 ${issue.retryCount} 次重试`));
-      if (issue.dependsOn?.length) row.append(node("p", "github-meta", `上游：${issue.dependsOn.map(number => `#${number}`).join("、")}`));
+      if (selection && issue.dependencyWait) row.append(dependencyList(issue.dependencyWait, snapshot.repo));
+      else if (issue.dependsOn?.length) row.append(node("p", "github-meta", `上游：${issue.dependsOn.map(number => `#${number}`).join("、")}`));
       if (/^feat\/\d+-[a-f0-9]{12}$/.test(issue.target?.branch ?? "")) {
         row.append(node("p", "github-meta", `分支：${issue.target.branch}`));
       }
@@ -114,8 +152,9 @@ export function createGithubPanel(node, reportView) {
       return row;
     });
     items.replaceChildren(...rows);
-    if (focusedLink) [...items.querySelectorAll("a")].find(anchor => anchor.href === focusedLink)?.focus();
-    if (!rows.length) items.append(node("li", "github-meta", "暂无工单。"));
+    if (focusedLink) [...items.querySelectorAll("a")].find(anchor => anchor.href === focusedLink
+      && anchor.closest("[data-dependency]")?.dataset.dependency === focusedDependency)?.focus();
+    if (!rows.length) items.append(node("li", "github-meta", selection ? "这批工单暂无工作台记录。" : "暂无工单。"));
     status.textContent = claimStatus;
   }
 
@@ -167,13 +206,48 @@ export function createGithubPanel(node, reportView) {
     }
   }
 
-  trigger.addEventListener("click", () => { panel.showModal(); reportView(); void load("read"); });
+  function clearView() {
+    generation += 1;
+    clearTimeout(timer);
+    lastRendered = undefined;
+    canClaim = false;
+    claim.hidden = true;
+    claim.disabled = true;
+    reload.disabled = true;
+    error.hidden = true;
+    error.textContent = "";
+    stickyError = false;
+    items.replaceChildren();
+    repo.textContent = "";
+    mode.textContent = "";
+    status.textContent = "";
+  }
+
+  function show(scope) {
+    clearView();
+    selection = scope;
+    reload.textContent = selection ? "刷新工单状态" : "同步 GitHub";
+    status.textContent = "正在读取工单…";
+    panel.showModal();
+    reportView();
+    void load("read");
+  }
+
+  trigger.addEventListener("click", () => show());
   document.querySelector("#close-github").addEventListener("click", () => panel.close());
   panel.addEventListener("close", () => { generation += 1; clearTimeout(timer); reportView(); });
   claim.addEventListener("click", () => void load("claim"));
-  reload.addEventListener("click", () => void load("refresh"));
+  reload.addEventListener("click", () => void load(selection ? "read" : "refresh"));
   return {
     get visible() { return panel.open; },
-    setAvailable(visible) { trigger.hidden = !visible; if (!visible && panel.open) panel.close(); },
+    get available() { return !trigger.hidden; },
+    showIssues(repository, numbers) { show({ repo: repository.toLowerCase(), numbers: new Set(numbers) }); },
+    setAvailable(visible) {
+      trigger.hidden = !visible;
+      if (visible) return;
+      selection = undefined;
+      clearView();
+      if (panel.open) panel.close();
+    },
   };
 }

@@ -400,7 +400,8 @@ function renderPublishedIssues(flow, proposal) {
   const repo = flow.project?.github.repo;
   const issues = proposal?.createsIssues ? proposal.issues : [];
   conversationIssues.hidden = !repo || !issues.length;
-  const key = JSON.stringify([flow.id, repo, issues]);
+  const canViewIssues = !!repo && !!issues.length && github.available;
+  const key = JSON.stringify([flow.id, repo, issues, canViewIssues]);
   if (conversationIssues.dataset.key === key) return;
   conversationIssues.dataset.key = key;
   if (conversationIssues.dataset.flow !== flow.id) conversationIssues.open = false;
@@ -414,6 +415,11 @@ function renderPublishedIssues(flow, proposal) {
     item.append(link);
     return item;
   }));
+  if (canViewIssues) {
+    const action = node("li");
+    action.append(actionButton("查看工作台工单", "", () => github.showIssues(repo, issues)));
+    conversationIssueList.append(action);
+  }
 }
 
 function renderInterruptedDecisions(flow) {
@@ -615,6 +621,7 @@ function clearMemberState() {
   audit.invalidate?.();
   monitor.setActive?.(false);
   monitor.invalidate?.();
+  github.setAvailable(false);
   visibleBoardTab = undefined;
   composer = newComposerState();
   submissions.replaceChildren();
@@ -644,7 +651,6 @@ function rejectAuthentication(requestId, fromPoll = false) {
   deliveryReviews = [];
   active = 0;
   reset.hidden = true;
-  github.setAvailable(false);
   setError();
   render();
 }

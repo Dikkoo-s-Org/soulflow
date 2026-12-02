@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import { type Claim, issuePhases, type RemoteIssueState } from "../delivery/issue-state.mts";
 import { describeIsolationEvidence } from "../execution/isolation-evidence.mts";
 import { describePatchDiagnostics } from "../execution/patch-diagnostics.mts";
@@ -10,8 +11,37 @@ const reasonNames = { unavailable: "暂无更细的失败记录", format: "替�
   match: "替换原文无法唯一定位", size: "文件大小超出边界", empty: "没有实际代码差异", "check-failed": "质量命令退出失败",
   "device-failed": "执行设备已确认失败", "receipt-too-large": "设备本机检查已通过，但回执超过大小限制" };
 
+function waitingDependencyDetails(claims: ReadonlyMap<number, Claim>, number: number) {
+  const claim = claims.get(number);
+  const approval = claim?.approval;
+  const delivery = claim?.delivery;
+  if (claim?.state !== "OPEN" || !approval || !delivery?.dependsOn.length
+    || !["waiting", "checkingSources", "waitingDevice"].includes(claim.phase)) return;
+
+  return {
+    phase: claim.phase,
+    upstream: delivery.dependsOn.map(issue => {
+      const upstream = claims.get(issue);
+      const upstreamApproval = upstream?.approval;
+      // 同一工单可以关联多条 PR，指定 PR 以同批同身份的交付回执为准。
+      const sameBatch = !!(upstream && upstreamApproval && upstream.requestId === claim.requestId
+        && upstream.claimedBy === claim.claimedBy && upstream.account.toLowerCase() === claim.account.toLowerCase()
+        && upstreamApproval.flowId === approval.flowId && upstreamApproval.planId === approval.planId
+        && upstreamApproval.version === approval.version && isDeepStrictEqual(upstreamApproval.quality, approval.quality));
+      const pull = sameBatch ? upstream?.pull : undefined;
+      return {
+        id: JSON.stringify([approval.flowId, approval.planId, approval.version, claim.number, issue]),
+        issue,
+        paths: (delivery.sourceFrom ?? []).filter(source => source.issue === issue).map(source => source.path),
+        upstreamKnown: sameBatch,
+        ...(pull ? { pull: { number: pull.number, url: pull.url, state: pull.state, mergeCommit: pull.mergeCommit } } : {}),
+      };
+    }),
+  };
+}
+
 export function issueDispatchSnapshot(repo: string, claims: ReadonlyMap<number, Claim>, candidates: readonly RemoteIssueState[],
-  canClaim: boolean, delivery?: Pick<IssueDeliveryOptions, "conversation">) {
+  canClaim: boolean, delivery?: Pick<IssueDeliveryOptions, "conversation">, actor?: string) {
   return { repo, canClaim: canClaim && !delivery?.conversation, ...(delivery ? { deliveryEnabled: true, conversationEnabled: delivery.conversation === true } : {}), items: [
     ...[...claims.values()].reverse().map(({ requestId: _id, account: _account, phase, delivery, pull, approval, failure,
       checked: _checked, deliveryReviews: _reviews, reviewRepairs: _repairs, repairAcceptance: _repairAcceptance,
@@ -24,6 +54,7 @@ export function issueDispatchSnapshot(repo: string, claims: ReadonlyMap<number, 
       deviceWait: _deviceWait,
       ...item }) => ({ ...item,
       ...(delivery ? { dependsOn: delivery.dependsOn, mode: "delivery" } : {}),
+      ...(actor === item.claimedBy ? { dependencyWait: waitingDependencyDetails(claims, item.number) } : {}),
       ...(approval ? { flowId: approval.flowId } : {}),
       ...(failure ? { failureMessage: `${stageNames[failure.workerStage ?? failure.stage]} · ${reasonNames[failure.reason]}`,
         ...(failure.isolation || failure.patchDiagnostics ? { failureEvidence: {
