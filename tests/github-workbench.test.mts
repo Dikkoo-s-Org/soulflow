@@ -186,7 +186,7 @@ async function waitForDiscovery(predicate: () => boolean | Promise<boolean>) {
 }
 
 async function discoveryWorkbench(t: TestContext, enabled?: boolean,
-  readCandidates?: (call: number) => Promise<readonly IssueDetail[]>) {
+  readCandidates?: (call: number) => Promise<readonly IssueDetail[]>, olderClaims: IssueDetail[] = []) {
   const workspace = await mkdtemp(join(tmpdir(), "souflow-github-discovery-"));
   const database = join(workspace, "audit.sqlite");
   const repo = "example/repo";
@@ -198,7 +198,12 @@ async function discoveryWorkbench(t: TestContext, enabled?: boolean,
   const trackedClaim = { ...baseline, target };
   const store = openActivityStore(database);
   try {
-    assert.equal(store.checkpoint<typeof trackedClaim>(checkpoint).save("1", trackedClaim), true);
+    const claims = store.checkpoint<Claim>(checkpoint);
+    assert.equal(claims.save("1", trackedClaim), true);
+    for (const issue of olderClaims) {
+      const { pull: _pull, ...old } = { ...baseline, ...issue };
+      assert.equal(claims.save(String(issue.number), { ...old, phase: "waiting" }), true);
+    }
   } finally { store.close(); }
 
   const rows: IssueDetail[] = [];
@@ -223,8 +228,9 @@ async function discoveryWorkbench(t: TestContext, enabled?: boolean,
       }
     },
     async read(number) {
-      assert.equal(number, trackedIssue.number);
-      return structuredClone(trackedIssue);
+      const issue = number === trackedIssue.number ? trackedIssue : olderClaims.find(item => item.number === number);
+      if (!issue) throw Error("夹具读取暂时失败");
+      return structuredClone(issue);
     },
     async account() { calls.account++; return "fixture"; },
     async assign() { calls.writes++; assert.fail("发现不得分配工单"); },
@@ -267,7 +273,7 @@ async function discoveryWorkbench(t: TestContext, enabled?: boolean,
   const snapshot = async () => {
     const response = await fetch(`${url}/api/github/issues`);
     assert.equal(response.status, 200);
-    return await response.json() as { repo: string; items: Array<Pick<IssueDetail, "number" | "assignees" | "pulls">
+    return await response.json() as { repo: string; items: Array<Pick<IssueDetail, "number" | "assignees" | "pulls" | "state">
       & { progress: string; claimedBy?: string }> };
   };
   return {
@@ -316,6 +322,31 @@ test("AC-1 AC-2 AC-4 后台发现默认关闭，启用后首次打开即可只�
   try {
     assert.deepEqual([...audit.checkpoint<Claim>(enabled.checkpoint).load()].map(claim => claim.number), [1]);
   } finally { audit.close(); }
+});
+
+test("后台回读缺少发布回执的工单，显示外部关闭并保留原交付绑定", { timeout: 15_000 }, async t => {
+  const missing = candidateIssue(2);
+  const closed = candidateIssue(3);
+  const olderClaims = [missing, closed];
+  const workbench = await discoveryWorkbench(t, false, undefined, olderClaims);
+  olderClaims.shift();
+  closed.state = "CLOSED";
+  closed.pulls.push({ number: 12, url: "https://github.com/example/repo/pull/12", state: "MERGED", mergeCommit: "b".repeat(40) });
+  await waitForDiscovery(async () => (await workbench.snapshot()).items.some(item => item.number === 3 && item.progress === "已关闭"));
+  assert.equal((await workbench.snapshot()).items.find(item => item.number === 2)?.state, "OPEN");
+  closed.state = "OPEN";
+  await waitForDiscovery(async () => (await workbench.snapshot()).items.some(item => item.number === 3 && item.state === "OPEN"));
+  await workbench.close();
+  const audit = openActivityStore(workbench.database);
+  try {
+    const resumed = [...audit.checkpoint<Claim>(workbench.checkpoint).load()].find(claim => claim.number === 3);
+    assert.deepEqual(resumed?.pulls, closed.pulls);
+    assert.equal(resumed?.pull, undefined);
+    assert.equal(resumed?.target, undefined);
+    assert.equal(resumed?.phase, "waiting");
+  } finally { audit.close(); }
+  assert.equal(workbench.calls.writes, 0);
+  assert.equal(workbench.scans.length, 0);
 });
 
 test("AC-3 扫描与 PR 同步独立，失败保留候选，成功替换列表，关服等待读取", { timeout: 15_000 }, async t => {

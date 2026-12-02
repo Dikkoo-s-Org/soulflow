@@ -86,6 +86,9 @@ export function createIssueDispatch(tracker: IssueTracker, store: Checkpoint<Cla
   let pending: { id: string; actor: string; task: Promise<void> } | undefined;
   let refreshing: Promise<void> | undefined;
   let scanning: Promise<void> | undefined;
+  let reconciling: Promise<void> | undefined;
+  let autoScanning: Promise<void> | undefined;
+  let planCandidates: ((isClaimed: (number: number) => boolean, signal: AbortSignal) => Promise<void>) | undefined;
   let startedSourceRefresh = false;
   let candidates: RemoteIssueState[] = [];
   const allowedIssues = delivery && new Set(delivery.specs.keys());
@@ -210,14 +213,28 @@ export function createIssueDispatch(tracker: IssueTracker, store: Checkpoint<Cla
       queueRetry(claim);
     }
   }
+  async function refreshClaim(prev: Claim, onlyChanges = false) {
+    const observed = remoteIssue(await tracker.read(prev.number));
+    const current = claims.get(prev.number);
+    if (!abort.signal.aborted && current && current.phase !== "claiming" && current.syncedAt <= prev.syncedAt) {
+      if (onlyChanges && current.state === observed.state && current.title === observed.title && current.url === observed.url
+        && isDeepStrictEqual(current.assignees, observed.assignees) && isDeepStrictEqual(current.pulls, observed.pulls)) return;
+      save({ ...current, ...observed });
+    }
+  }
+  async function reconcileClaims() {
+    // 旧记录可能没有发布目标。外部状态可同步，但关联 PR 不能代替经批准的发布回执。
+    for (const claim of [...claims.values()]) {
+      if (abort.signal.aborted) return;
+      if (!claim.target && claim.phase !== "claiming" && !deliveries.has(claim.number)) {
+        await refreshClaim(claim, true).catch(() => undefined);
+      }
+    }
+  }
   async function refresh() {
     const entries = [...claims.values()];
     const available = delivery?.conversation ? undefined : await tracker.candidates(new Set(claims.keys()), allowedIssues);
-    for (const prev of entries) {
-      const observed = remoteIssue(await tracker.read(prev.number));
-      const current = claims.get(prev.number);
-      if (current && current.phase !== "claiming" && current.syncedAt <= prev.syncedAt) save({ ...current, ...observed });
-    }
+    for (const prev of entries) await refreshClaim(prev);
     if (available) {
       candidates = available.filter(c => !delivery || delivery.specs.has(c.number)).map(c => ({ ...c, pulls: [], syncedAt: Date.now() }));
     }
@@ -301,7 +318,7 @@ export function createIssueDispatch(tracker: IssueTracker, store: Checkpoint<Cla
     }
     for (const item of queue) {
       if (jobs.size >= maxActive) break;
-      if (deliveries.has(item.number)) continue;
+      if ((delivery.conversation && item.state === "CLOSED") || deliveries.has(item.number)) continue;
       const c = queueWorkerRetry(item);
       if (!c.delivery || c.requestId === pending?.id) continue;
       const requestedRecoveryAttempt = delivery.sourceRefresh?.attemptId;
@@ -440,8 +457,13 @@ export function createIssueDispatch(tracker: IssueTracker, store: Checkpoint<Cla
   }
   const timer = delivery && setInterval(() => {
     void syncDelivery().catch(() => undefined);
-    if (candidateDiscovery && delivery.conversation && !scanning) {
-      scanning = scanCandidates().catch(() => undefined).finally(() => { scanning = undefined; });
+    if (delivery.conversation) {
+      reconciling ??= reconcileClaims().finally(() => { reconciling = undefined; });
+    }
+    if (candidateDiscovery && delivery.conversation) {
+      scanning ??= scanCandidates().catch(() => undefined).finally(() => { scanning = undefined; });
+      autoScanning ??= planCandidates?.(number => claims.has(number), abort.signal)
+        .catch(() => undefined).finally(() => { autoScanning = undefined; });
     }
   }, delivery.pollMs);
   timer?.unref();
@@ -453,6 +475,7 @@ export function createIssueDispatch(tracker: IssueTracker, store: Checkpoint<Cla
     latestFailure(c) { const scope = workerScope(tracker.repo, c); return scope && delivery?.failedWorkerAttempt?.(scope); } });
   return {
     snapshot: (canClaim: boolean) => issueDispatchSnapshot(tracker.repo, claims, candidates, canClaim, delivery),
+    enableCandidatePlanning(plan: NonNullable<typeof planCandidates>) { planCandidates = plan; },
     permits,
     amendmentClaim(number: number) { const c = claims.get(number); return c && structuredClone(c); },
     amendmentCandidate: amendments.candidate, authorizeAmendment: amendments.authorize,
@@ -511,9 +534,10 @@ export function createIssueDispatch(tracker: IssueTracker, store: Checkpoint<Cla
               .map(row => ({ ...row.receipt, ...(row.recordedAt ? { recordedAt: row.recordedAt } : {}), current: current && row === latestReview })) };
         });
     },
-    async suggest() {
+    async suggest(number?: number) {
       if (!delivery?.conversation) return [];
-      const rows = await tracker.candidates(new Set(claims.keys()));
+      const rows = (await tracker.candidates(new Set(claims.keys()), number === undefined ? undefined : new Set([number])))
+        .filter(row => number === undefined || row.number === number);
       const available: IssueDetail[] = [];
       const limit = 8;
       let offset = 0;
@@ -605,7 +629,7 @@ export function createIssueDispatch(tracker: IssueTracker, store: Checkpoint<Cla
     async close() {
       abort.abort();
       clearInterval(timer);
-      await Promise.allSettled([pending?.task, refreshing, polling, scanning, ...jobs, ...reviewJobs.values(), amendments.close()]);
+      await Promise.allSettled([pending?.task, refreshing, polling, scanning, reconciling, autoScanning, ...jobs, ...reviewJobs.values(), amendments.close()]);
     },
   };
 }

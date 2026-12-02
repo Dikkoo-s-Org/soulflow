@@ -35,7 +35,8 @@ export function issueDispatchSnapshot(repo: string, claims: ReadonlyMap<number, 
             before: file.before, after: file.after, mode: file.mode })) } : {}),
         } } : {}) } : {}),
       pulls: pull ? [...item.pulls.filter(other => other.number !== pull.number), pull] : item.pulls,
-      progress: item.reviewFix?.state === "running" ? "Codex 正在续修 PR"
+      progress: item.state === "CLOSED" ? "已关闭"
+        : item.reviewFix?.state === "running" ? "Codex 正在续修 PR"
         : item.reviewFix?.state === "publishing" ? "正在核对续修发布"
         : item.reviewFix?.state === "failed" ? "PR 续修失败"
         : phase === "deliveryFailed" && failure?.reason === "receipt-too-large" ? "回执超限，交付未完成"

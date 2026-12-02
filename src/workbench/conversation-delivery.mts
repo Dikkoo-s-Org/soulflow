@@ -227,11 +227,24 @@ export function createConversationDelivery(github: Pick<ReturnType<typeof create
       let draft = p;
       try {
         if (!planningDigest(snapshot)) throw Error("工单校验未通过：规划产物或上游版本不完整。");
-        const eligible = reuse ? [] : await github.suggest();
+        const binding = snapshot.discoveredIssue;
+        if (binding && snapshot.project?.github.repo?.toLowerCase() !== binding.repo.toLowerCase()) {
+          throw Error("工单校验未通过：自动规划所绑定的 GitHub 仓库已变化。");
+        }
+        const eligible = reuse ? [] : (await github.suggest(binding?.number)).filter(issue => !binding || issue.number === binding.number);
         const candidates = snapshot.project?.issueCandidates;
         const frozen = candidates?.every(item => item.revision) ? new Map(candidates.map(item => [item.number, item.revision])) : undefined;
         const issues = frozen ? eligible.filter(issue => frozen.get(issue.number) === issueRevision(issue)) : eligible;
-        const selection = reuse?.drafts ? "new" : issues.length || planned ? await select(snapshot, planText, issues, abort.signal) : [];
+        if (binding && (!frozen?.has(binding.number) || !issues.length)) {
+          if (!save({ ...p, status: "blocked", error: "所绑定的 Issue 已变化或缺少冻结版本，请从原对话重新读取项目资料。" })) {
+            throw Error("无法保存自动规划的资料状态。");
+          }
+          return;
+        }
+        const selection = reuse?.drafts ? "new" : issues.length || (!binding && planned) ? await select(snapshot, planText, issues, abort.signal) : [];
+        if (binding && (selection === "new" || selection.some(item => item.number !== binding.number))) {
+          throw Error("工单校验未通过：自动规划只能选定发现时绑定的 Issue。");
+        }
         const newBatch = !reuse && selection === "new" ? await planned?.draft(snapshot, p.id) : undefined;
         const drafts = reuse?.drafts ?? newBatch?.tickets;
         const batchAcceptance = reuse?.batchAcceptance ?? newBatch?.batchAcceptance;
