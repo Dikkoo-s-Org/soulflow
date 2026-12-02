@@ -157,7 +157,8 @@ export function createMonitorView(node, selectFlow, onViewChange) {
       ...deliveries.map(item => {
         const row = node("li", "monitor-session");
         row.dataset.state = codeActive.has(item.state) ? "running" : item.state === "tested" ? "completed" : "failed";
-        row.append(node("strong", "", `GitHub #${item.issue} · ${codeStages[item.state]}`),
+        const result = item.receipt?.failureReason === "receipt-too-large" ? "本机检查通过 · 回执过大" : codeStages[item.state];
+        row.append(node("strong", "", `GitHub #${item.issue} · ${result}`),
           node("p", "monitor-meta", `${item.name} · 分配时 ${item.slots} 个执行位，已有 ${item.assignedLoad} 个修改文件的工作量`),
           node("p", "monitor-meta", `计划 v${item.plan.version} · 提交 ${item.revision.slice(0, 8)} · 上下文 ${item.digest.slice(0, 8)}`));
         if (item.receipt?.thread) row.append(node("p", "monitor-meta", `Codex 会话 …${item.receipt.thread.slice(-8)}`));

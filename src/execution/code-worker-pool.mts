@@ -15,6 +15,7 @@ export type WorkerAttempt = {
   flowId: string; digest: string; issueRevision: string; state: State; assignedAt: number; updatedAt: number;
   plan: CodeWork["plan"]; weight: number; slots: number; assignedLoad: number; files: CodeWork["files"];
   receipt?: { digest: string; at: number; thread?: string; patch?: string; failureStage?: WorkerFailureStage;
+    failureReason?: Extract<CodeReceipt, { phase: "failed" }>["failureReason"];
     patchDiagnostics?: PatchDiagnostic[];
     isolation?: IsolationEvidence; candidateDigest?: string; candidateFiles?: CandidateFile[]; candidatePatch?: string; candidatePatchDigest?: string };
 };
@@ -49,7 +50,7 @@ export function createCodeWorkerPool(store: Checkpoint<WorkerAttempt>, allowed: 
         issueRevision: attempt.issueRevision, planVersion: attempt.plan.version, batchDigest: attempt.plan.batchDigest,
         direction: state === "offered" ? "to-device" : fromDevice ? "from-device" : "host",
         ...(fromDevice && receipt ? { deviceAt: receipt.at, thread: receipt.thread, patch: receipt.patch,
-          failureStage: receipt.failureStage, isolation: receipt.isolation, candidateDigest: receipt.candidateDigest,
+          failureStage: receipt.failureStage, failureReason: receipt.failureReason, isolation: receipt.isolation, candidateDigest: receipt.candidateDigest,
           patchDiagnostics: receipt.patchDiagnostics,
           ...(receipt.patchDiagnostics ? { patchDiagnosticSummary: describePatchDiagnostics(receipt.patchDiagnostics) } : {}),
           candidateFiles: receipt.candidateFiles, candidatePatchDigest: receipt.candidatePatchDigest } : {}) } })) return false;
@@ -112,6 +113,7 @@ export function createCodeWorkerPool(store: Checkpoint<WorkerAttempt>, allowed: 
       const latest = latestForScope(scope);
       if (latest?.state === "failed" && latest.receipt) return { id: latest.id,
         ...(latest.receipt.failureStage ? { failureStage: latest.receipt.failureStage } : {}),
+        ...(latest.receipt.failureReason ? { failureReason: latest.receipt.failureReason } : {}),
         ...(latest.receipt.patchDiagnostics ? { patchDiagnostics: latest.receipt.patchDiagnostics } : {}),
         ...(latest.receipt.isolation ? { isolation: latest.receipt.isolation } : {}),
         ...(latest.receipt.candidateDigest ? { candidateDigest: latest.receipt.candidateDigest } : {}),
@@ -181,7 +183,10 @@ export function createCodeWorkerPool(store: Checkpoint<WorkerAttempt>, allowed: 
             repo: attempt.repo, issue: attempt.issue, at: now() } });
         return 403;
       }
-      const digest = contentDigest(JSON.stringify(receipt));
+      // 旧主机忽略精简回执的原因字段。保持重放摘要相同，丢回执后跨版本重试仍会收到确认。
+      const receiptIdentity = receipt.phase === "failed" && receipt.failureReason
+        ? { id: receipt.id, digest: receipt.digest, at: receipt.at, phase: receipt.phase } : receipt;
+      const digest = contentDigest(JSON.stringify(receiptIdentity));
       const active = running.get(attempt.id);
       const notifyStarted = () => {
         if (receipt.phase !== "started" || !active || active.startedReceipt === digest) return;
@@ -209,6 +214,7 @@ export function createCodeWorkerPool(store: Checkpoint<WorkerAttempt>, allowed: 
         ...("patch" in receipt ? { patch: receipt.patch } : {}),
         ...("patchDiagnostics" in receipt && receipt.patchDiagnostics ? { patchDiagnostics: receipt.patchDiagnostics } : {}),
         ...(receipt.phase === "failed" && receipt.failureStage ? { failureStage: receipt.failureStage } : {}),
+        ...(receipt.phase === "failed" && receipt.failureReason ? { failureReason: receipt.failureReason } : {}),
         ...(receipt.phase === "failed" && receipt.isolation ? { isolation: receipt.isolation } : {}),
         ...(receipt.phase === "failed" && receipt.candidateDigest ? { candidateDigest: receipt.candidateDigest,
           candidateFiles: receipt.candidateFiles } : {}),

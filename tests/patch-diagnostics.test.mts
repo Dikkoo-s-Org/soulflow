@@ -77,8 +77,14 @@ test("#137 协议拒绝自由文本、额外字段和越界序号，兼容没有
   const tested = readCodeReceipt({ ...fields, phase: "tested", output: "source output", patch: contentDigest("patch"), patchDiagnostics: [diagnostic] });
   assert.ok(tested);
   const compact = compactCodeFailure(tested);
+  assert.deepEqual(compact, { id: fields.id, digest: fields.digest, phase: "failed", at: fields.at, failureReason: "receipt-too-large" });
   assert.deepEqual(readCodeReceipt(compact), compact);
-  assert.doesNotMatch(JSON.stringify(compact), /source output/);
+  assert.equal(readCodeReceipt({ ...compact, failureStage: "patch" }), undefined);
+  assert.equal(readCodeReceipt({ ...compact, patchDiagnostics: [diagnostic] }), undefined);
+  assert.equal(readCodeReceipt({ ...compact, failureReason: "free-form" }), undefined);
+  const rejectedPatch = readCodeReceipt({ ...fields, patchDiagnostics: [diagnostic] });
+  assert.ok(rejectedPatch);
+  assert.deepEqual(compactCodeFailure(rejectedPatch), rejectedPatch);
   assert.match(describePatchDiagnostics([diagnostic as PatchDiagnostic]), /首次补丁.*anchor-missing.*第 2 项替换/);
 });
 
@@ -178,4 +184,48 @@ test("#137 开工业务回调短时失败后可补齐，成功通知和审计各
   assert.equal(audit.filter(event => (event.details as { action: string }).action === "started").length, 1);
   assert.equal(pool.receipt(device, { ...base, phase: "failed", at: 3, failureStage: "patch" }), 200);
   await execution;
+});
+
+test("回执超限保留明确原因，恢复后仍没有补丁失败阶段", async t => {
+  const directory = await mkdtemp(join(tmpdir(), "souflow-oversize-receipt-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const file = join(directory, "audit.sqlite");
+  const device = { id: randomUUID(), name: "验证设备", instance: randomUUID(), repo: "owner/repo", slots: 1, ready: true };
+  const digest = contentDigest("work");
+  const work: CodeWork = { repo: device.repo, issue: 214, revision: "a".repeat(40), issueRevision: digest, upstream: [],
+    plan: { flowId: randomUUID(), version: 1, flowDigest: digest, batchDigest: digest },
+    files: [{ path, sha256: digest }], instructions: "验证结果回传", context: "{}" };
+  const signal = new AbortController().signal;
+  const store = openActivityStore(file);
+  const pool = createCodeWorkerPool(store.checkpoint<WorkerAttempt>("workers"), new Set([device.id]));
+  try {
+    const poll = pool.poll(device, signal);
+    const execution = pool.execute(work, signal, 2000, () => {}, async () => {});
+    const assigned = await poll;
+    assert.ok(assigned.status === 200 && assigned.offer);
+    const base = { id: assigned.offer.id, digest: assigned.offer.digest };
+    assert.equal(pool.receipt(device, { ...base, phase: "accepted", at: 1 }), 200);
+    const failure = compactCodeFailure({ ...base, phase: "tested", at: 2, patch: digest, output: "通过" });
+    assert.equal(pool.receipt(device, failure), 200);
+    assert.deepEqual(await execution, failure);
+  } finally {
+    pool.close();
+    store.close();
+  }
+  const restoredStore = openActivityStore(file);
+  const restored = createCodeWorkerPool(restoredStore.checkpoint<WorkerAttempt>("workers"), new Set([device.id]));
+  try {
+    const attempt = restored.snapshot().attempts[0];
+    assert.ok(attempt);
+    assert.deepEqual(restored.failedAttempt(work), { id: attempt.id, failureReason: "receipt-too-large" });
+    // 旧主机只识别同一个精简回执中的标识和终态。
+    assert.equal(restored.receipt(device, { id: attempt.id, digest: attempt.digest, at: 2, phase: "failed" }), 200);
+    const failure = restoredStore.report(1).recent.find(event =>
+      event.kind === "remote.code" && (event.details as { action?: string })?.action === "failed");
+    assert.match(JSON.stringify(failure?.details), /receipt-too-large/);
+    assert.doesNotMatch(JSON.stringify(failure?.details), /failureStage/);
+  } finally {
+    restored.close();
+    restoredStore.close();
+  }
 });
