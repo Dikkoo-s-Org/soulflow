@@ -13,7 +13,7 @@ import { restoreFailedReviewDraft } from "./failed-review-draft.mts";
 import { type CodexAccountDispatch, withCodexAccount } from "./codex-account-dispatch.mts";
 import { qualitySources } from "../connections/git-sources.mts";
 import { checkoutApprovedRefresh, IssueDeliverySourcesChanged, proveRefreshedSources, proveSourceHandoff, type SourceHandoff, type SourceProducer } from "./dependency-source-handoff.mts";
-import { diagnoseIsolationFailure } from "./isolation-evidence.mts";
+import { diagnoseIsolationFailure, readAssertionDiagnostics } from "./isolation-evidence.mts";
 import { verifyCandidatePatch } from "./candidate-patch-evidence.mts";
 import { readCandidateSnapshot } from "./candidate-snapshot.mts";
 import type { DispatchMonitor } from "./dispatch-monitor.mts";
@@ -98,30 +98,64 @@ export async function checkoutReviewedIssueBase(git: (args: string[]) => Promise
   return handoff;
 }
 
+const runnerPath = "/souflow-issue-check.sh";
+const diagnosticsPath = "/quality-diagnostics.mjs";
+
+async function runIssueContainer(workspace: string, image: string, signal: AbortSignal, install: boolean,
+  command: readonly string[], mounts: readonly string[] = []) {
+  const name = `souflow-${randomUUID()}`;
+  const cleanupTimeout = runtimeTimeout("SOULFLOW_DOCKER_CLEANUP_TIMEOUT_MS");
+  const diagnostics = fileURLToPath(new URL("./quality-diagnostics.mjs", import.meta.url));
+  // 安装只针对合并后的锁文件，补丁应用后的检查使用无网络、只读工作区。
+  try {
+    return await exec("docker", ["run", "--rm", "--name", name, "--pull=never", "--cap-drop=ALL",
+      "--security-opt=no-new-privileges", "--pids-limit=256", "--tmpfs", "/tmp:exec",
+      "--mount", `type=bind,source=${workspace},target=/workspace${install ? "" : ",readonly"}`,
+      "--workdir", "/workspace", "-e", "npm_config_cache=/tmp/npm-cache",
+      ...(!install ? ["--network=none", "--mount", `type=bind,source=${diagnostics},target=${diagnosticsPath},readonly`, ...mounts] : []),
+      image, ...command], { maxBuffer: 2 * 1024 * 1024, signal });
+  } finally { await exec("docker", ["rm", "-f", name], { timeout: cleanupTimeout }).catch(() => undefined); }
+}
+
 export async function isolatedIssueCheck(workspace: string, image: string, timeoutMs: number, signal: AbortSignal, install: boolean) {
-    const name = `souflow-${randomUUID()}`;
-    const cleanupTimeout = runtimeTimeout("SOULFLOW_DOCKER_CLEANUP_TIMEOUT_MS");
-    const deadline = AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]);
-    const runner = fileURLToPath(new URL("./isolated-issue-check.sh", import.meta.url));
-    const runnerPath = "/souflow-issue-check.sh";
-    const diagnostics = fileURLToPath(new URL("./quality-diagnostics.mjs", import.meta.url));
-    // 安装只针对合并后的锁文件，补丁应用后的检查使用无网络、只读工作区。
-    try {
-      const { stdout } = await exec("docker", ["run", "--rm", "--name", name, "--pull=never", "--cap-drop=ALL",
-        "--security-opt=no-new-privileges", "--pids-limit=256", "--tmpfs", "/tmp:exec",
-        "--mount", `type=bind,source=${workspace},target=/workspace${install ? "" : ",readonly"}`,
-        "--workdir", "/workspace", "-e", "npm_config_cache=/tmp/npm-cache",
-        ...(!install ? ["--network=none", "--mount", `type=bind,source=${runner},target=${runnerPath},readonly`,
-          "--mount", `type=bind,source=${diagnostics},target=/quality-diagnostics.mjs,readonly`] : []),
-        image, ...(install ? ["npm", "ci", "--ignore-scripts"] : ["sh", runnerPath])],
-      { maxBuffer: 2 * 1024 * 1024, signal: deadline });
-      return install ? [] : passingAcceptanceTests(stdout);
-    } catch (error) {
-      const isolation = diagnoseIsolationFailure(error, install, deadline);
-      throw new IssueDeliveryFailed({ stage: install ? "dependencies" : "tests",
-        reason: !install && isolation.outcome === "exit" ? "check-failed" : "unavailable", isolation });
-    }
-    finally { await exec("docker", ["rm", "-f", name], { timeout: cleanupTimeout }).catch(() => undefined); }
+  const deadline = AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]);
+  const runner = fileURLToPath(new URL("./isolated-issue-check.sh", import.meta.url));
+  try {
+    const { stdout } = await runIssueContainer(workspace, image, deadline, install,
+      install ? ["npm", "ci", "--ignore-scripts"] : ["sh", runnerPath],
+      ["--mount", `type=bind,source=${runner},target=${runnerPath},readonly`]);
+    return install ? [] : passingAcceptanceTests(stdout);
+  } catch (error) {
+    const isolation = diagnoseIsolationFailure(error, install, deadline);
+    throw new IssueDeliveryFailed({ stage: install ? "dependencies" : "tests",
+      reason: !install && isolation.outcome === "exit" ? "check-failed" : "unavailable", isolation });
+  }
+}
+
+export async function isolatedTestAssertionDiagnostics(workspace: string, image: string, timeoutMs: number,
+  signal: AbortSignal, revision: string, approvedFiles: readonly string[]) {
+  if (!/^[a-f0-9]{40}$/.test(revision)) return;
+  const deadline = AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]);
+  let argumentsForNode: string[];
+  try {
+    const { stdout } = await exec("git", ["-C", workspace, "show", `${revision}:package.json`],
+      { maxBuffer: 64 * 1024, signal: deadline, env: { ...process.env, GIT_NO_REPLACE_OBJECTS: "1" } });
+    if ((await readEditableFile(workspace, "package.json")).content !== stdout) return;
+    const { scripts } = JSON.parse(stdout) as { scripts?: Record<string, unknown> };
+    if (scripts?.check !== "npm run typecheck && npm run lint && npm test" || typeof scripts.test !== "string"
+      || ["precheck", "postcheck", "pretest", "posttest"].some(name => Object.hasOwn(scripts, name))) return;
+    // 只识别仓库使用的标准 Node 测试命令，将已识别参数直接传给 Node。
+    const command = /^node (?:(--experimental-strip-types) )?--test (["'])(tests\/\*\*\/\*\.test\.mts)\2$/.exec(scripts.test);
+    if (!command?.[3] || command[0] !== scripts.test) return;
+    argumentsForNode = ["node", ...(command[1] ? ["--experimental-strip-types"] : []), "--test",
+      `--test-reporter=${diagnosticsPath}`, "--test-reporter-destination=stdout", command[3]];
+  } catch { return; }
+  try { await runIssueContainer(workspace, image, deadline, false, argumentsForNode); }
+  catch (error) {
+    const failed = error as { code?: unknown; killed?: unknown; stdout?: unknown } | null;
+    if (deadline.aborted || failed?.code !== 1 || failed.killed || typeof failed.stdout !== "string") return;
+    return readAssertionDiagnostics(failed.stdout, approvedFiles);
+  }
 }
 
 export function createIssueDeveloper(monitor: DispatchMonitor, options: {
@@ -155,6 +189,8 @@ export function createIssueDeveloper(monitor: DispatchMonitor, options: {
         { timeout: timeoutMs, signal, env: { ...process.env, GIT_NO_REPLACE_OBJECTS: "1" } })).stdout.trim();
       let handoff: SourceHandoff | undefined;
       if (reviewTarget) {
+        if (reviewTarget.integrationTree !== undefined && (!reviewTarget.integrationRevision
+          || !/^[a-f0-9]{40}$/.test(reviewTarget.integrationTree))) throw new IssueDeliverySourcesChanged();
         if (!publisher.checkoutPublished || !spec.baseRevision || !/^[a-f0-9]{40}$/.test(spec.baseRevision)) throw new IssueDeliverySourcesChanged();
         const checkedBase = await git(["rev-parse", "HEAD"]);
         await publisher.checkoutPublished(workspace, reviewTarget, signal);
@@ -165,6 +201,9 @@ export function createIssueDeveloper(monitor: DispatchMonitor, options: {
           // 只在隔离工作区整合固定目标分支；冲突时不由模型解决。
           await git(["-c", `user.name=${author}`, "-c", `user.email=${email}`, "-c", "commit.gpgsign=false",
             "merge", "--no-ff", "--no-edit", checkedBase]);
+          if (reviewTarget.integrationTree && await git(["rev-parse", "HEAD^{tree}"]) !== reviewTarget.integrationTree) {
+            throw new IssueDeliverySourcesChanged();
+          }
         }
       } else if (sourceHandoff?.refreshRevision && spec.baseRevision) {
         if (sourceHandoff.reuseApprovedRevision) await checkoutApprovedRefresh(git, sourceHandoff.refreshRevision);
@@ -178,7 +217,8 @@ export function createIssueDeveloper(monitor: DispatchMonitor, options: {
       if (failedReviewDraft && (!reviewTarget || !failedReviewDraft.testFiles.length
         || failedReviewDraft.testFiles.some(file => !spec.files.includes(file)))) throw new IssueDeliverySourcesChanged();
       const recoveredFiles = failedReviewDraft
-        ? await restoreFailedReviewDraft(root, target, workspace, number, revision, failedReviewDraft, spec.files, timeoutMs, signal, failedReviewDraft.evidence)
+        ? await restoreFailedReviewDraft(root, target, workspace, number, revision, failedReviewDraft, spec.files, timeoutMs, signal,
+          failedReviewDraft.evidence, reviewTarget?.integrationTree)
         : [];
       const editable = new Map(await Promise.all((failedReviewDraft?.testFiles ?? spec.files)
         .map(async file => [file, await readEditableFile(workspace, file)] as const)));
@@ -341,7 +381,17 @@ export function createIssueDeveloper(monitor: DispatchMonitor, options: {
         if (reviewTarget && error instanceof IssueDeliveryFailed && error.failure.isolation) {
           const candidatePatch = await readFile(applied.patchPath, "utf8");
           const candidateSnapshot = await readCandidateSnapshot(workspace, revision, spec.files, signal);
-          throw new IssueDeliveryFailed({ ...error.failure, candidateDigest: contentDigest(JSON.stringify(checked.changes)),
+          const tree = await git(["rev-parse", "HEAD^{tree}"]);
+          let isolation = error.failure.isolation;
+          if (reviewTarget.integrationRevision && isolation.step === "quality" && isolation.outcome === "exit" && isolation.exitCode === 1
+            && !isolation.diagnostics?.length && !isolation.diagnosticsIncomplete) {
+            const diagnostics = await isolatedTestAssertionDiagnostics(workspace, image, timeoutMs, signal, revision, spec.files);
+            if (diagnostics) isolation = { ...isolation, diagnostics };
+          }
+          const reviewCheckout = { head: reviewTarget.head, base: reviewTarget.base, tree,
+            ...(reviewTarget.integrationRevision ? { integrationRevision: reviewTarget.integrationRevision, candidateHead: candidateSnapshot.head } : {}) };
+          throw new IssueDeliveryFailed({ ...error.failure, isolation: { ...isolation, reviewCheckout },
+            candidateDigest: contentDigest(JSON.stringify(checked.changes)),
             candidateFiles: checked.changes.map(file => ({ path: file.path, before: file.before, after: file.after,
               mode: (file.mode === 0o100755 ? 0o100755 : 0o100644) as 0o100644 | 0o100755 })),
             candidatePatch, candidatePatchDigest: applied.patchSha256, candidateSnapshot });

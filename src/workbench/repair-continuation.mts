@@ -5,7 +5,7 @@ import type { CandidateSnapshot } from "../execution/candidate-snapshot.mts";
 import { blockingTestDiagnostic, readIsolationEvidence } from "../execution/isolation-evidence.mts";
 import { RepairInspectionBlocked, type InspectRepairCandidate } from "../execution/repair-candidate-inspection.mts";
 import { issueRevision, type DeliveryTracker } from "../connections/issue-tracker.mts";
-import type { ApprovedReviewFix } from "./approved-review-fix.mts";
+import type { ApprovedReviewFix, ReviewIntegrationRetry } from "./approved-review-fix.mts";
 import type { Claim, RepairContinuation } from "../delivery/issue-state.mts";
 import type { ReviewRepair } from "./delivery-review-repair.mts";
 import { PublishedRepairChanged } from "./planned-issue-publication.mts";
@@ -13,7 +13,7 @@ import { readLinkedRepair } from "./repair-issue-lifecycle.mts";
 
 export type { RepairContinuation } from "../delivery/issue-state.mts";
 export type PreparedRepairContinuation = { repair: ReviewRepair; issue: number; candidate: CandidateSnapshot;
-  failure: string; diagnostics: string[]; previous: RepairContinuation };
+  failure: string; diagnostics: string[]; previous: RepairContinuation; integration?: { revision: string; tree: string } };
 export const failureFingerprint = (claim: Claim) => contentDigest(JSON.stringify(claim.failure));
 
 export function continuationBinding(claim: Claim, repair: ReviewRepair | undefined) {
@@ -27,8 +27,32 @@ export function continuationBinding(claim: Claim, repair: ReviewRepair | undefin
     ? { repair, issue: record.issue } : undefined;
 }
 
+function integratedAssertionFailure(claim: Claim, repair: ReviewRepair, previous: RepairContinuation,
+  approved: ReviewIntegrationRetry | undefined) {
+  const isolation = readIsolationEvidence(claim.failure?.isolation);
+  const checkout = isolation?.reviewCheckout;
+  const candidate = claim.failure?.candidateSnapshot;
+  const diagnostics = isolation?.diagnostics;
+  // 原 PR 的评审授权和运维者固定的集成提交必须仍然生效。
+  if (!approved || approved.issue !== claim.number || approved.repairId !== repair.id
+    || approved.revision !== previous.integrationRevision || checkout?.integrationRevision !== approved.revision
+    || checkout.head !== repair.fix.head || checkout.base !== repair.fix.base || candidate?.version !== 1
+    || checkout.candidateHead !== candidate.head || candidate.head === checkout.head || !Array.isArray(candidate.files)
+    || !candidate.files.length || candidate.digest !== contentDigest(JSON.stringify(candidate.files))
+    || !candidate.files.every(file => repair.fix.files.includes(file?.path))
+    || previous.integrationAssertionRetry || isolation?.step !== "quality" || isolation.outcome !== "exit"
+    || isolation.exitCode !== 1 || isolation.diagnosticsIncomplete || !diagnostics?.length
+    || !diagnostics.every(line => {
+      const source = blockingTestDiagnostic(line);
+      return line.endsWith(" TEST:ERR_ASSERTION") && source && repair.fix.files.includes(source.path)
+        && (approved.testFiles === undefined || approved.testFiles.includes(source.path));
+    })) return;
+  return { candidate, isolation, revision: approved.revision, tree: checkout.tree };
+}
+
 export function createRepairContinuation(options: {
   inspect?: InspectRepairCandidate; signal: AbortSignal;
+  approvedIntegration?: ReviewIntegrationRetry;
   current: (number: number) => Claim | undefined; repair: (claim: Claim) => ReviewRepair | undefined;
   connection: (claim: Claim) => DeliveryTracker;
   save: (claim: Claim, action: string) => void;
@@ -44,12 +68,15 @@ export function createRepairContinuation(options: {
     owns,
     enqueue(claim: Claim) {
       const { inspect, signal } = options;
-      if (!inspect || signal.aborted || active.has(claim.number)) return false;
+      if (signal.aborted || active.has(claim.number)) return false;
       const bound = continuationBinding(claim, options.repair(claim));
       if (!bound) return false;
       const previous = claim.repairContinuation?.repairId === bound.repair.id ? claim.repairContinuation
         : { repairId: bound.repair.id, head: bound.repair.fix.head, rounds: [] };
-      if (previous.repairId !== bound.repair.id || previous.head !== bound.repair.fix.head || previous.stopped || previous.integrationRevision) return false;
+      const integrated = previous.integrationRevision
+        ? integratedAssertionFailure(claim, bound.repair, previous, options.approvedIntegration) : undefined;
+      if (previous.repairId !== bound.repair.id || previous.head !== bound.repair.fix.head
+        || (previous.integrationRevision ? !integrated : previous.stopped || !inspect)) return false;
       const fingerprint = failureFingerprint(claim);
       const stop = (reason: string) => {
         const current = options.current(claim.number);
@@ -57,7 +84,7 @@ export function createRepairContinuation(options: {
           options.save({ ...current, repairContinuation: { ...previous, stopped: reason } }, "review-continuation-stopped");
         }
       };
-      if (previous.rounds.length >= maxRounds) { stop("诊断续修预算已用完。"); return false; }
+      if (!integrated && previous.rounds.length >= maxRounds) { stop("诊断续修预算已用完。"); return false; }
       if (previous.rounds.some(row => row.failure === fingerprint)) { stop("本轮没有新的失败回执，不能重复执行。"); return false; }
       active.add(claim.number);
       const job = (async () => {
@@ -90,8 +117,9 @@ export function createRepairContinuation(options: {
           const parent = claim.reviewFix?.replayedDraft && claim.reviewFix.replayedCandidate
             ? { draft: claim.reviewFix.replayedDraft, files: claim.reviewFix.replayedCandidate.files, digest: claim.reviewFix.replayedCandidate.digest }
             : undefined;
-          const result = await inspect({ issue: claim.number, head: bound.repair.fix.head, branch: target.branch, base: bound.repair.fix.base,
-            files: bound.repair.fix.files, failure: claim.failure, ...(parent ? { parent } : {}), publisher }, signal);
+          const result = integrated ?? await inspect?.({ issue: claim.number, head: bound.repair.fix.head, branch: target.branch,
+            base: bound.repair.fix.base, files: bound.repair.fix.files, failure: claim.failure, ...(parent ? { parent } : {}), publisher }, signal);
+          if (!result) return;
           await verify();
           const evidence = readIsolationEvidence(result.isolation);
           const diagnostics = evidence?.step === "quality" && evidence.outcome === "exit" && !evidence.diagnosticsIncomplete ? evidence.diagnostics ?? [] : [];
@@ -102,14 +130,16 @@ export function createRepairContinuation(options: {
           const keys = [...new Set(selected.map(row => row?.key as string))].sort();
           const priorKeys = (claim.reviewFix?.testFailureNote?.split(" · ") ?? [])
             .map(note => blockingTestDiagnostic(note.trim())?.key).filter((key): key is string => !!key);
-          if (priorKeys.some(key => keys.includes(key)) || previous.rounds.some(round => round.diagnostics.some(key => keys.includes(key)))) {
+          if (!integrated && (priorKeys.some(key => keys.includes(key))
+            || previous.rounds.some(round => round.diagnostics.some(key => keys.includes(key))))) {
             stop("同一阻断诊断再次出现，停止自动续修。"); return;
           }
           const testFiles = [...new Set(selected.map(row => row?.path as string))];
           const fix: ApprovedReviewFix = { ...bound.repair.fix, files: bound.repair.fix.files.filter(path => !testFiles.includes(path)), testFiles,
             repairId: bound.repair.id, failedDraft: { artifact: result.candidate.artifact, sha256: result.candidate.sha256 },
             testFailureNote: diagnostics.join(" · ") };
-          options.start(fix, { ...bound, candidate: result.candidate, failure: fingerprint, diagnostics: keys, previous });
+          options.start(fix, { ...bound, candidate: result.candidate, failure: fingerprint, diagnostics: keys, previous,
+            ...(integrated ? { integration: { revision: integrated.revision, tree: integrated.tree } } : {}) });
         } catch (error) {
           if (!signal.aborted && (error instanceof RepairInspectionBlocked || error instanceof PublishedRepairChanged)) stop(error.message);
           // 网络和隔离环境暂时失败尚未调用模型；下一轮仍从原持久回执重新核验。

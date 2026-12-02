@@ -32,6 +32,7 @@ export function createIssueReviewRepairs({ delivery, claims, jobs, maxActive, si
   permits, stillAssignee, activeReviewScope, currentRepair }: RepairDispatchOptions) {
   const replayPreflights = new Set<number>();
   const continuations = createRepairContinuation({ ...(delivery?.inspectRepairCandidate ? { inspect: delivery.inspectRepairCandidate } : {}), signal,
+    ...(delivery?.reviewIntegrationRetry ? { approvedIntegration: delivery.reviewIntegrationRetry } : {}),
     current: number => claims.get(number), repair: currentRepair,
     connection: c => (connectionFor(c.claimedBy)) as DeliveryTracker, save,
     track(job) { jobs.add(job); void job.then(() => jobs.delete(job), () => jobs.delete(job)); },
@@ -144,7 +145,8 @@ export function createIssueReviewRepairs({ delivery, claims, jobs, maxActive, si
       || (!authorized && !integration && c.reviewFix?.from === fix.head && !repeatLink && !repeatTests && !replayDraft)) return;
     const connection = connectionFor(c.claimedBy);
     const remote = issuePublisher(connection);
-    if (!remote?.checkoutPublished || !remote.updatePublished || integration && !remote.currentRevision) return;
+    const integrationRevision = automatic?.integration?.revision ?? integration?.revision;
+    if (!remote?.checkoutPublished || !remote.updatePublished || integrationRevision && !remote.currentRevision) return;
     const update = remote.updatePublished;
     const state = { from: fix.head, state: "running" as const, ...(repair ? { repairId: repair.id } : {}),
       ...(fix.testFiles ? { testFiles: fix.testFiles } : {}),
@@ -162,8 +164,12 @@ export function createIssueReviewRepairs({ delivery, claims, jobs, maxActive, si
         ...(integration.early ? {} : c.repairContinuation),
         integrationRevision: integration.revision,
         ...(c.repairContinuation?.integrationRevision && !integration.early ? { integrationPreflightRetried: true as const } : {}) } } : {}),
-      ...(automatic ? { repairContinuation: { ...automatic.previous, rounds: [...automatic.previous.rounds,
-        { failure: automatic.failure, diagnostics: automatic.diagnostics, candidate: automatic.candidate.digest }] } } : {}) },
+      ...(automatic ? { repairContinuation: { ...automatic.previous,
+        ...(automatic.integration ? { integrationAssertionRetry: {
+          failure: automatic.failure, candidate: automatic.candidate.digest, tree: automatic.integration.tree,
+        } } : { rounds: [...automatic.previous.rounds,
+          { failure: automatic.failure, diagnostics: automatic.diagnostics, candidate: automatic.candidate.digest }] }),
+      } } : {}) },
       replayDraft ? "review-fix-draft-replay-started" : repeatTests ? "review-fix-test-retry-started" : "review-fix-started");
     if (replay || integration) replayPreflights.add(c.number);
     else markStarted();
@@ -185,8 +191,8 @@ export function createIssueReviewRepairs({ delivery, claims, jobs, maxActive, si
         if (decision?.head !== fix.head || decision.issue !== replay.issue || decision.completedHead) throw Error("原修复授权已变化。");
         await readLinkedRepair(current(), replay.repair, connection, replay.issue);
       }
+      if (integrationRevision && await remote.currentRevision?.() !== integrationRevision) throw Error("目标分支提交已变化。");
       if (integration) {
-        if (await remote.currentRevision?.() !== integration.revision) throw Error("目标分支提交已变化。");
         await readLinkedRepair(current(), integration.repair, connection, integration.linkedIssue);
       }
       if (beforePublish && repair && !replay && !integration) {
@@ -204,6 +210,7 @@ export function createIssueReviewRepairs({ delivery, claims, jobs, maxActive, si
           signal.throwIfAborted();
           // 只读预检断连尚未开工，不消耗候选；异步期间的授权与失败回执必须仍完全一致。
           if (automatic ? failureFingerprint(current()) !== automatic.failure
+            || !isDeepStrictEqual(current().repairContinuation, c.repairContinuation)
             || !isDeepStrictEqual(continuationBinding(current(), currentRepair(current())), { repair: automatic.repair, issue: automatic.issue })
             : !isDeepStrictEqual(selectApprovedRepairReplay(current(), fix, currentRepair(current())), replay)) {
             throw Error("固定候选恢复授权已变化。");
@@ -235,7 +242,8 @@ export function createIssueReviewRepairs({ delivery, claims, jobs, maxActive, si
             ? { previousCandidate: { patch: c.failure.candidatePatch, sha256: c.failure.candidatePatchDigest } } : {}),
           ...(autoCorrection && c.failure ? { previousFailure: c.failure } : {}),
           branch: target.branch, upstream: [], publisher: remote, reviewTarget: { ...target, base: fix.base,
-            ...(integration ? { integrationRevision: integration.revision } : {}) },
+            ...(integrationRevision ? { integrationRevision } : {}),
+            ...(automatic?.integration ? { integrationTree: automatic.integration.tree } : {}) },
           beforeIntegratedModel: () => save(current(), "review-fix-model-ready"),
           ...(replayDraft && fix.testFiles ? { failedReviewDraft: { ...replayDraft, testFiles: fix.testFiles,
             ...(replay ? { evidence: replay.candidate } : {}) } } : {}),
@@ -249,7 +257,7 @@ export function createIssueReviewRepairs({ delivery, claims, jobs, maxActive, si
           reviewFix: { ...state, state: "publishing", pendingHead: prepared.head, base } }, "review-fix-checked");
         const pull = await update({ workspace: prepared.workspace, branch: target.branch,
           from: fix.head, head: prepared.head, pull: fix.pull, base,
-          ...(integration ? { integrationRevision: integration.revision } : {}) }, signal);
+          ...(integrationRevision ? { integrationRevision } : {}) }, signal);
         confirmReviewFix(current(), pull, target);
       } catch (error) {
         const latest = current();
@@ -259,7 +267,8 @@ export function createIssueReviewRepairs({ delivery, claims, jobs, maxActive, si
           save({ ...latest, reviewFix: { ...state, state: "failed",
             testCheckFailed: failure?.stage === "tests" && failure.reason === "check-failed" },
             ...(failure ? { failure } : {}) }, "review-fix-failed");
-          if (failure?.stage === "tests" && failure.reason === "check-failed" && failure.candidatePatch && (!state.retriedTests || automatic)) {
+          if (failure?.stage === "tests" && failure.reason === "check-failed" && failure.candidatePatch
+            && !automatic?.integration && (!state.retriedTests || automatic)) {
             autoCorrectionNeeded = true;
           }
         }

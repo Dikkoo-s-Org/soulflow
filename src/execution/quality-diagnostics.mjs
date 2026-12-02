@@ -1,4 +1,5 @@
 import { readFileSync, statSync } from "node:fs";
+import { isAbsolute, relative } from "node:path";
 import { pathToFileURL } from "node:url";
 
 // Biome JSON 含说明和源码片段；跨隔离边界只输出有限的结构化定位信息。
@@ -12,6 +13,42 @@ export function biomeDiagnostics(report) {
       || !Number.isSafeInteger(location.start?.column) || location.start.column < 1) return [];
     return [`${location.path}:${location.start.line}:${location.start.column} BIOME:${severity}:${category}`];
   });
+}
+
+function assertionLocation(file, stack) {
+  if (typeof file !== "string" || !isAbsolute(file) || typeof stack !== "string") return;
+  const path = relative(process.cwd(), file);
+  if (!/^tests\/(?:[a-zA-Z0-9_.-]+\/)*[a-zA-Z0-9_.-]+\.test\.[cm]?[jt]s$/.test(path)) return;
+  const url = pathToFileURL(file).href;
+  for (const frame of stack.split(/\r?\n/)) {
+    if (!frame.startsWith("    at ")) continue;
+    const match = /((?:file:\/\/\/|\/)[^()]+):([1-9]\d*):([1-9]\d*)\)?$/.exec(frame);
+    if (!match || (match[1] !== file && match[1] !== url)) continue;
+    const line = Number(match[2]);
+    const column = Number(match[3]);
+    if (Number.isSafeInteger(line) && Number.isSafeInteger(column)) return { path, line, column };
+  }
+}
+
+// 只读取测试运行器的事件，测试打印的 stdout 和 stderr 事件不参与判断。
+export default async function* assertionReporter(source) {
+  const failures = [];
+  let summarized = false;
+  let invalid = false;
+  for await (const { type, data } of source) {
+    if (type === "test:summary" && data.file === undefined) {
+      if (summarized || data.success !== false || !Number.isSafeInteger(data.counts?.failed) || data.counts.failed < 1) invalid = true;
+      summarized = true;
+    } else if (type === "test:fail") {
+      const error = data.details?.error;
+      if (error?.failureType === "subtestsFailed") continue;
+      const location = error?.failureType === "testCodeFailure" && error.cause?.code === "ERR_ASSERTION"
+        ? assertionLocation(data.file, error.cause.stack) : undefined;
+      if (summarized || data.todo || !location || failures.length >= 16) invalid = true;
+      else failures.push(location);
+    }
+  }
+  yield JSON.stringify(summarized && !invalid && failures.length ? failures : null);
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

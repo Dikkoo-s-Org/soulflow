@@ -148,8 +148,16 @@ test("续修只允许发布固定目标分支的干净合并及其后的一次�
   await assert.rejects(prepare({ ...prepareInput, reviewTarget: { ...prepareInput.reviewTarget, integrationRevision: original } }, () => {}, signal),
     IssueDeliverySourcesChanged);
   assert.equal(merged, undefined);
+  await assert.rejects(prepare({ ...prepareInput,
+    reviewTarget: { ...prepareInput.reviewTarget, integrationTree: "0".repeat(40) } }, () => {}, signal), IssueDeliverySourcesChanged);
+  assert.equal(merged, undefined, "集成树不匹配时不能进入模型");
   await assert.rejects(prepare(prepareInput, () => {}, signal));
   assert.ok(merged);
+  const integrationTree = git(merged, "rev-parse", "HEAD^{tree}");
+  merged = undefined;
+  await assert.rejects(prepare({ ...prepareInput,
+    reviewTarget: { ...prepareInput.reviewTarget, integrationTree } }, () => {}, signal));
+  assert.ok(merged, "相同集成树可以再次交给模型");
   assert.match(sourceMaterial ?? "", /export const integrated = true/);
   await writeFile(join(merged, "tests/feature.test.mts"), "export const scenario = 2;\n");
   git(merged, "commit", "-qam", "correct approved test");
