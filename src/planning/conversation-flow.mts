@@ -44,7 +44,8 @@ export type ClarificationOrigin = {
   phase: string;
   revision?: string;
 };
-type Artifact = PhaseTarget & { sections: readonly Section[]; clarificationInputs?: readonly ClarificationLink[] };
+type Artifact = PhaseTarget & { sections: readonly Section[]; clarificationInputs?: readonly ClarificationLink[];
+  repositorySource?: { repo: string; revision: string } };
 type ReplanFeedback = { batchId: string; findings: string; sourcePaths?: readonly string[] };
 
 export const maxArtifactTextLength = 6000;
@@ -96,7 +97,14 @@ function isStoredArtifact(value: unknown) {
   return isRecord(value) && isVersionRef(value) && isText(value.kind) && Object.hasOwn(definitions, value.kind)
     && isListOf(value.upstream, isVersionRef) && (value.replaces === undefined || isVersionRef(value.replaces))
     && isListOf(value.sections, section => isRecord(section) && isText(section.title) && isText(section.text))
+    && (value.repositorySource === undefined || isRepositorySource(value.repositorySource))
     && (value.clarificationInputs === undefined || isListOf(value.clarificationInputs, isClarificationLink));
+}
+
+function isRepositorySource(value: unknown): value is NonNullable<Artifact["repositorySource"]> {
+  return isRecord(value) && isText(value.repo) && /^[a-z\d][a-z\d-]{0,38}\/[a-z\d_.-]{1,100}$/i.test(value.repo)
+    && !value.repo.endsWith("/.") && !value.repo.endsWith("/..")
+    && isText(value.revision) && /^[a-f\d]{40}$/.test(value.revision);
 }
 
 function isStoredClarification(value: unknown) {
@@ -333,9 +341,14 @@ export function createConversationFlows(runPhase: RunPhase, limit: number, recor
         const confirmed = readClarifications?.(flow.id) ?? flow.clarifications ?? [];
         if (confirmed.length) flow.clarifications = confirmed;
         const clarificationInputs = confirmed.map(({ cardId, questionId }) => ({ cardId, questionId }));
+        // 项目快照会在重规划时替换，产物需要保留生成时核对过的原仓库与提交。
+        const repositorySource = flow.project?.github.status === "read"
+          ? { repo: flow.project.github.repo, revision: flow.project.repository?.revision }
+          : undefined;
         const content = new Map(phase.fields.map((title, index) => [title, store ? scrubAuditText(result[index] ?? "") : result[index] ?? ""]));
         const output = { title: phase.title, artifacts: targets.map(target => ({
           ...target, ...(clarificationInputs.length ? { clarificationInputs } : {}),
+          ...(isRepositorySource(repositorySource) ? { repositorySource } : {}),
           sections: definitions[target.kind].fields.map(title => ({ title, text: content.get(title) ?? "" })),
         })) };
         const next = { ...flow, outputs: [...flow.outputs, output] };
