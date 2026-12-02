@@ -882,8 +882,8 @@ test("AC-3 个人设备页在身份失效时清理配对和下载凭据", async 
 });
 
 test("AC-5 设备管理区在成员切换、登录失效或收回管理权时作废接入结果", async t => {
-  for (const reason of ["切换成员", "登录失效", "收回管理权"]) {
-    await t.test(reason, async t => {
+  for (const reason of ["切换成员", "登录失效", "收回管理权", "换人后迟到拒绝", 401, 403]) {
+    await t.test(typeof reason === "number" ? `POST 返回 ${reason}` : reason, async t => {
       class ManagementElement extends EventTarget {
         children: Array<ManagementElement | string> = [];
         dataset: Record<string, string> = {};
@@ -943,8 +943,9 @@ test("AC-5 设备管理区在成员切换、登录失效或收回管理权时作
       const createDownload = t.mock.method(URL, "createObjectURL", (_blob: Blob) => `blob:managed-device-${++downloads}`);
       const revokeDownload = t.mock.method(URL, "revokeObjectURL", (_url: string) => {});
       const requests: Array<{ signal: AbortSignal | null | undefined; finish: (response: Response) => void }> = [];
-      t.mock.method(globalThis, "fetch", (input: unknown, options?: RequestInit) => {
+      const fetchMock = t.mock.method(globalThis, "fetch", (input: unknown, options?: RequestInit) => {
         assert.equal(input, "/api/remote/devices");
+        assert.equal(options?.method, "POST");
         return new Promise<Response>(finish => { requests.push({ signal: options?.signal, finish }); });
       });
       const flush = () => new Promise<void>(resolve => setImmediate(resolve));
@@ -974,7 +975,11 @@ test("AC-5 设备管理区在成员切换、登录失效或收回管理权时作
       const held = requests[1];
       assert.ok(held?.signal);
       assert.equal(enrolButton.disabled, true);
-      if (reason === "收回管理权") update({ ...data, canManage: false });
+      const status = typeof reason === "number" ? reason : undefined;
+      if (status !== undefined) {
+        held.finish(new Response(null, { status }));
+        await flush();
+      } else if (reason === "收回管理权") update({ ...data, canManage: false });
       else update.invalidate();
       assertCleared();
       assert.equal(held.signal.aborted, true);
@@ -987,7 +992,27 @@ test("AC-5 设备管理区在成员切换、登录失效或收回管理权时作
       submit();
       submit(enqueue);
       assert.equal(requests.length, 2);
+      if (status !== undefined) {
+        assert.equal(fetchMock.mock.callCount(), 2);
+        return;
+      }
 
+      if (reason === "换人后迟到拒绝") {
+        update(data);
+        submit();
+        const current = requests[2];
+        assert.ok(current);
+        current.finish(success("current"));
+        await flush();
+        const file = result.dataset.file;
+        assert.equal(file, "blob:managed-device-2");
+        held.finish(new Response(null, { status: 403 }));
+        await flush();
+        assert.equal(result.dataset.file, file);
+        assert.equal(revokeDownload.mock.callCount(), 1);
+        assert.equal(enrol.hidden, false);
+        return;
+      }
       if (reason === "切换成员") {
         update(data);
         submit();

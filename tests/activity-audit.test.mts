@@ -63,10 +63,19 @@ async function auditViewFixture(t: TestContext) {
     return new Promise<Response>(resolve => { pending.push(resolve); });
   });
   const flush = () => new Promise<void>(resolve => setImmediate(resolve));
-  async function respond(days: string, count: number, label: string) {
+  async function select(days: string, index = 0) {
     await flush();
-    const resolve = queries.get(days)?.shift();
+    const resolve = queries.get(days)?.splice(index, 1)[0];
     assert.ok(resolve, `缺少 ${days} 天的查询`);
+    return resolve;
+  }
+  async function respond(days: string, ...result: [count: number, label: string] | [status: 403]) {
+    const resolve = await select(days);
+    if (result.length === 1) {
+      resolve(new Response(null, { status: 403 }));
+      return flush();
+    }
+    const [count, label] = result;
     resolve(Response.json({
       generatedAt: 1000, missed: false,
       thresholds: { repeatClickMs: 600, quickReturnMs: 1500, insightMinCount: 2 },
@@ -89,8 +98,45 @@ async function auditViewFixture(t: TestContext) {
   }
   const { createAuditView } = await import(new URL("../src/workbench/public/audit.mjs", import.meta.url).href);
   const view = createAuditView((_tag: string, _className?: string, text?: string) => new AuditElement(text));
-  return { view, element, range, logType, respond, flush, assertReport, assertEmpty };
+  return { view, element, range, logType, select, respond, flush, assertReport, assertEmpty };
 }
+
+test("AC-1 审计刷新收到 403 后清空已显示报告", async t => {
+  const { view, respond, assertReport, assertEmpty } = await auditViewFixture(t);
+  const initial = view.refresh();
+  await respond("7", 17, "AC-1 合成审计记录");
+  await initial;
+  assertReport(17, "流程 AC-1 合成审计记录");
+
+  const refresh = view.refresh();
+  await respond("7", 403);
+  await refresh;
+  assertEmpty();
+});
+
+test("成员切换清空旧审计报告，旧请求迟到的 403 不影响新报告", async t => {
+  const { view, element, range, select, respond, assertReport, assertEmpty } = await auditViewFixture(t);
+  const initial = view.refresh();
+  await respond("7", 17, "旧成员审计记录");
+  await initial;
+  assertReport(17, "流程 旧成员审计记录");
+
+  const oldRefresh = view.refresh();
+  const resolveOld = await select("7");
+  view.invalidate();
+  assertEmpty();
+
+  range.value = "1";
+  const newRefresh = view.refresh();
+  await respond("1", 1, "新成员一天审计记录");
+  await newRefresh;
+  assertReport(1, "流程 新成员一天审计记录");
+
+  resolveOld(new Response(null, { status: 403 }));
+  await oldRefresh;
+  assertReport(1, "流程 新成员一天审计记录");
+  assert.ok(!element("#audit-events").textContent.includes("旧成员审计记录"));
+});
 
 test("AC-3 审计区重开保留 30 天和记录类型，迟到的 7 天报告不覆盖结果", async t => {
   const { view, element, range, logType, respond, flush, assertReport } = await auditViewFixture(t);
