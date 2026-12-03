@@ -18,7 +18,8 @@ import { codexDeadline } from "./codex-admission.mts";
 import { type AccountAssignment, type CodexAccountDispatch, withCodexAccount } from "./codex-account-dispatch.mts";
 import type { DispatchMonitor } from "./dispatch-monitor.mts";
 import { qualitySourcePath, qualitySources } from "../connections/git-sources.mts";
-import { applyLocalCodeChanges, codeResultSchema, type LocalCodePatch, readEditableFile, readLocalCodePatch, replayLocalCodePatch } from "./local-code-changes.mts";
+import { applyLocalCodeChanges, codeResultSchema, type LocalCodePatch, readEditableFile, readEditableFiles,
+  readLocalCodePatch, replayLocalCodePatch } from "./local-code-changes.mts";
 import { deliveryPath } from "../delivery/plan.mts";
 
 const exec = promisify(execFile);
@@ -550,7 +551,7 @@ export function createLocalDispatch(workspace: string, concurrency: number, {
           const { stdout } = await exec("git", ["-C", workspace, "cat-file", "blob", blob]);
           return { path, text: scrubAuditText(stdout).slice(0, 18_000) };
         }));
-        const editable = new Map(await Promise.all((job.editPaths ?? []).map(async path => [path, await readEditableFile(source, path)] as const)));
+        const editable = await readEditableFiles(source, job.editPaths ?? []);
         if (shutdown.signal.aborted) throw Error("本地工作台已关闭。");
         const reply = parse(await withCodexAccount(codexAccounts, shutdown.signal, assignment => {
           job.accountAssignment = assignment;

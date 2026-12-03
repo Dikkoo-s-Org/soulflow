@@ -306,16 +306,29 @@ test("the process reads local .env and inherited settings take precedence", asyn
   }), /SOULFLOW_QUALITY_SOURCE_MAX_FILES/);
 });
 
-test("编辑器按配置处理超过旧限制的普通文件", async t => {
+test("编辑器按配置修改和复验大文件，补丁体积仍按实际差异计算", async t => {
   const dir = await mkdtemp(join(tmpdir(), "souflow-edit-file-limit-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
-  const path = "source.mts";
-  const content = "a".repeat(64 * 1024 + 1);
+  const path = "src/source.mts";
+  const content = `${"// 大文件的原有内容\n".repeat(24_000)}export const status = 1;\n`;
+  await mkdir(join(dir, "src"));
   await writeFile(join(dir, path), content);
+  const git = (...args: string[]) => exec("git", ["-C", dir, "-c", "core.hooksPath=/dev/null", ...args]);
+  await git("init", "-q");
+  await git("add", path);
+  await git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "--no-gpg-sign", "-qm", "fixture");
+  const head = (await git("rev-parse", "HEAD")).stdout.trim();
   const module = new URL("../src/execution/local-code-changes.mts", import.meta.url).href;
+  const evidence = new URL("../src/execution/candidate-snapshot.mts", import.meta.url).href;
   const args = ["--experimental-strip-types", "--input-type=module", "--eval", `
-    import { readEditableFile } from ${JSON.stringify(module)};
-    const file = await readEditableFile(process.cwd(), ${JSON.stringify(path)});
+    import { applyLocalCodeChanges, readEditableFile } from ${JSON.stringify(module)};
+    import { readCandidateSnapshot } from ${JSON.stringify(evidence)};
+    const path = ${JSON.stringify(path)};
+    const file = await readEditableFile(process.cwd(), path);
+    const applied = await applyLocalCodeChanges(process.cwd(), process.cwd(), new Map([[path, file]]),
+      [{ path, before: "export const status = 1;", after: "export const status = 2;" }]);
+    const candidate = await readCandidateSnapshot(process.cwd(), ${JSON.stringify(head)}, [path], new AbortController().signal);
+    if (candidate.files.length !== 1 || applied.changes[0]?.after !== candidate.files[0].after) throw Error("大文件改动未被正确复验");
     process.stdout.write(String(Buffer.byteLength(file.content)));
   `];
   const enabled = { ...process.env, SOULFLOW_CODE_EDIT_FILE_MAX_BYTES: String(Buffer.byteLength(content)) };
@@ -324,6 +337,20 @@ test("编辑器按配置处理超过旧限制的普通文件", async t => {
     env: { ...enabled, SOULFLOW_CODE_EDIT_FILE_MAX_BYTES: String(legacyCodeEditFileBytes) } }), /普通文本文件/);
   await assert.rejects(exec(process.execPath, args, { cwd: dir,
     env: { ...enabled, SOULFLOW_CODE_EDIT_FILE_MAX_BYTES: String(codeEditFileHardLimit + 1) } }), /SOULFLOW_CODE_EDIT_FILE_MAX_BYTES/);
+});
+
+test("放宽单文件上限后仍限制同一任务读取的源码总量", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "souflow-edit-group-limit-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const content = "a".repeat(codeEditFileHardLimit / 2 + 1);
+  await Promise.all(["first.mts", "second.mts"].map(path => writeFile(join(dir, path), content)));
+  const module = new URL("../src/execution/local-code-changes.mts", import.meta.url).href;
+  const args = ["--experimental-strip-types", "--input-type=module", "--eval", `
+    import { readEditableFiles } from ${JSON.stringify(module)};
+    await readEditableFiles(process.cwd(), ["first.mts", "second.mts"]);
+  `];
+  await assert.rejects(exec(process.execPath, args, { cwd: dir, env: { ...process.env,
+    SOULFLOW_CODE_EDIT_FILE_MAX_BYTES: String(codeEditFileHardLimit) } }), /文件合计超过源码传输容量/);
 });
 
 test("code edits validate every path and anchor before changing a snapshot and emit an applicable patch", async t => {

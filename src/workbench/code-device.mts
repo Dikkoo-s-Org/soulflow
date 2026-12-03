@@ -13,7 +13,7 @@ import { compactCodeFailure, contentDigest, readCodeOffer, readWorkerCapacity, w
   workerProtocolVersion, type CodeOffer, type CodeReceipt, type CodexTiming, type WorkerFailureStage } from "../execution/code-worker-protocol.mts";
 import { isolatedIssueCheck, IssueDeliveryFailed } from "../execution/issue-delivery.mts";
 import { applyCheckedCodeChanges, codeResultSchema, maxCodeProposalBytes, maxEdits, prepareCodeProposal,
-  readEditableFile } from "../execution/local-code-changes.mts";
+  readEditableFiles } from "../execution/local-code-changes.mts";
 import { lockWorkbench } from "./recovery.mts";
 import { createPatchOutputGuard, patchFailureDiagnostic, type PatchDiagnostic } from "../execution/patch-diagnostics.mts";
 
@@ -74,13 +74,13 @@ async function doWork(offer: CodeOffer, root: string, image: string, timeoutMs: 
     await git("fetch", "--no-tags", "--no-recurse-submodules", "--depth=1", `https://github.com/${work.repo}.git`, work.revision);
     await git("switch", "--detach", "FETCH_HEAD");
     if (await git("rev-parse", "HEAD") !== work.revision) throw Error("设备签出的提交与工单不同。");
-    const sources = new Map(await Promise.all(work.files.map(async ({ path, sha256, bytes }) => {
-      const source = await readEditableFile(workspace, path);
-      if (contentDigest(source.content) !== sha256 || (bytes !== undefined && Buffer.byteLength(source.content) !== bytes)) {
+    const sources = await readEditableFiles(workspace, work.files.map(file => file.path));
+    for (const { path, sha256, bytes } of work.files) {
+      const source = sources.get(path);
+      if (!source || contentDigest(source.content) !== sha256 || (bytes !== undefined && Buffer.byteLength(source.content) !== bytes)) {
         throw Error("设备签出的文件与工单不同。");
       }
-      return [path, source] as const;
-    })));
+    }
     let output: string | undefined;
     let started: Promise<void> | undefined;
     let codexTiming: CodexTiming | undefined;

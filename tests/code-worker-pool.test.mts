@@ -799,7 +799,7 @@ test("需要较大文件的工单只派给能力足够的设备，已有连接�
   t.after(pool.close);
   const signal = new AbortController();
   const older = pool.poll(first, signal.signal);
-  const bytes = 64 * 1024 + 1;
+  const bytes = 512 * 1024 + 1;
   const capacity = readWorkerCapacity({ ...second, version: 1, editFileBytes: bytes }, pool.config.maxSlots);
   assert.ok(capacity);
   assert.equal(readWorkerCapacity({ ...second, version: 1, editFileBytes: codeEditFileHardLimit + 1 }, pool.config.maxSlots), undefined);
