@@ -242,6 +242,205 @@ test("GitHub 选单验收映射错误时，在同一冻结资料内只修正一�
   });
 });
 
+async function existingIssueBatch(t: TestContext, count: number, required = count) {
+  const repo = await mkdtemp(join(tmpdir(), "souflow-existing-batch-"));
+  t.after(() => rm(repo, { recursive: true, force: true }));
+  const issues = Array.from({ length: count }, (_, index) => makeIssue(index + 1,
+    index < required ? `交付并验证结果 ${index + 1}。` : "后续维护事项，无本轮验收。"));
+  const rows = issues.map(({ number }) => {
+    const criterion = `AC-${number}`;
+    return { ...up, number, files: [`src/batch-${number}.mts`], sourcePaths: [], criteria: [criterion],
+      validation: [{ criterion, procedure: `打开结果 ${number}`, expected: `显示结果 ${number}` }] };
+  });
+  await mkdir(join(repo, "src"));
+  for (const { number, files: [path] } of rows) {
+    assert.ok(path);
+    await writeFile(join(repo, path), `export const result = ${number};\n`);
+  }
+  const git = (...args: string[]) => execFileSync("git", args, { cwd: repo, encoding: "utf8" }).trim();
+  git("init", "-q");
+  git("add", "src");
+  git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "--no-gpg-sign", "-qm", "fixture");
+  const flow = await readyQualityFlow("推进既有工单交付");
+  flow.project = { repository: { revision: git("rev-parse", "HEAD"), commits: [] },
+    plan: { status: "read" }, github: { status: "read", repo: "a/b" }, issueCandidates: snapshotIssueCandidates(issues) };
+  const acceptance = flow.outputs.flatMap(output => output.artifacts).find(artifact => artifact.kind === "requirements")
+    ?.sections.find(section => section.title === "验收条件");
+  assert.ok(acceptance);
+  acceptance.text += Array.from({ length: required - 1 }, (_, index) => `\n用户能核对结果 ${index + 2}`).join("");
+  return { repo, flow, issues, rows };
+}
+
+function existingBatchDelivery(select: ReturnType<typeof createGitHubSelector>, issues: readonly IssueDetail[]) {
+  let claims = 0;
+  let assignments = 0;
+  let starts = 0;
+  let reviews = 0;
+  const tracker: DeliveryTracker = {
+    repo: "a/b", account: async () => "login", candidates: async () => [...issues],
+    async read(number) {
+      const issue = issues.find(item => item.number === number);
+      assert.ok(issue);
+      return structuredClone(issue);
+    },
+    async assign() { assignments++; assert.fail("授权前不得指派"); },
+    delivery: { checkout: async () => assert.fail("授权前不得准备工作区"), find: async () => undefined,
+      publish: async () => assert.fail("授权前不得发布") },
+  };
+  const github = createIssueDispatch(tracker, { load: (): Claim[] => [], save: () => true },
+    async () => assert.fail("不得启动核验"), () => true, 1, new Map([["member", tracker]]), {
+      specs: new Map(), conversation: true, pollMs: 60_000,
+      async prepare() { starts++; assert.fail("授权前不得开工"); },
+    });
+  let finish: (proposal: IssueProposal) => void = () => {};
+  const settled = new Promise<IssueProposal>(resolve => { finish = resolve; });
+  const service = createConversationDelivery({
+    permits: actor => github.permits(actor), suggest: () => github.suggest(),
+    claimApproved: (...args) => { claims++; return github.claimApproved(...args); },
+  }, { load: () => [], save(_id, proposal) {
+    if (proposal.status !== "selecting" && proposal.status !== "reviewing") finish(proposal);
+    return true;
+  } }, select, async (packet, signal) => {
+    reviews++;
+    return passingQualityReview(packet, signal);
+  }, async (_revision, paths) => Object.fromEntries(paths.map(path => [path, `固定源码 ${path}`])));
+  return { service, settled, counts: () => ({ claims, assignments, starts, reviews }), async close() {
+    await service.close();
+    await github.close();
+  } };
+}
+
+function assertVisibleIssues(request: { prompt: string; untrustedContext: string }, numbers: number[]) {
+  const context = JSON.parse(request.untrustedContext) as { issues: { number: number }[] };
+  assert.deepEqual(context.issues.map(issue => issue.number), numbers);
+  const listed = numbers.map(number => `#${number}`).join("、") || "无";
+  assert.ok(request.prompt.includes(`本轮可选 GitHub Issue（${numbers.length} 张）：${listed}。`));
+}
+
+test("AC-1 四张与五张既有 Issue 分别共用一张待授权卡，授权前零认领和开工", { timeout: 10_000 }, async t => {
+  for (const count of [4, 5]) await t.test(`AC-1 ${count} 张既有 Issue`, async subtest => {
+    const { repo, flow, issues, rows } = await existingIssueBatch(subtest, count);
+    const selector = createGitHubSelector(repo, { timeoutMs: 2000 }, async () => JSON.stringify({ issues: rows }));
+    const run = existingBatchDelivery(selector, issues);
+    try {
+      assert.equal(run.service.begin(flow, "首版"), true);
+      assert.equal((await run.settled).status, "pending");
+      const cards = run.service.cards([flow], "member");
+      assert.equal(cards.length, 1);
+      assert.deepEqual(run.service.cards([flow], "other"), []);
+      const [card] = cards;
+      assert.ok(card);
+      const ranges = card.prompt.split(/#(?=\d+\b)/).slice(1).flatMap(section => {
+        const files = [...new Set(section.match(/src\/batch-\d+\.mts/g) ?? [])];
+        return files.length ? [{ number: Number(/^\d+/.exec(section)?.[0]), files }] : [];
+      });
+      assert.deepEqual(ranges, rows.map(({ number, files }) => ({ number, files })));
+      assert.deepEqual(run.counts(), { claims: 0, assignments: 0, starts: 0, reviews: 1 });
+    } finally { await run.close(); }
+  });
+});
+
+test("AC-2 普通选单的提示、资料和校验支持六张全集、完整子集及空候选", async t => {
+  const signal = new AbortController().signal;
+  for (const count of [6, 4]) {
+    const { repo, flow, issues, rows } = await existingIssueBatch(t, 6, count);
+    const expected = rows.slice(0, count);
+    const select = createGitHubSelector(repo, { timeoutMs: 2000 }, async request => {
+      assertVisibleIssues(request, issues.map(issue => issue.number));
+      return JSON.stringify({ issues: expected });
+    });
+    const selected = await select(flow, "首版", issues, signal);
+    assert.ok(Array.isArray(selected));
+    assert.deepEqual(selected.map(({ number, criteria }) => ({ number, criteria })),
+      expected.map(({ number, criteria }) => ({ number, criteria })));
+  }
+  const { repo, flow, rows } = await existingIssueBatch(t, 1);
+  const select = (value: typeof rows) => createGitHubSelector(repo, { timeoutMs: 2000 }, async request => {
+    assertVisibleIssues(request, []);
+    return JSON.stringify({ issues: value });
+  })(flow, "首版", [], signal);
+  assert.deepEqual(await select([]), []);
+  await assert.rejects(select(rows), /不在本轮候选资料/);
+});
+
+test("AC-3 四张既有 Issue 的单项违规均在质量复核和授权前拦截", { timeout: 10_000 }, async t => {
+  const { repo, flow, issues, rows } = await existingIssueBatch(t, 4);
+  const [first, second, ...rest] = rows;
+  const secondIssue = issues[1];
+  assert.ok(first && second && secondIssue && flow.project);
+  secondIssue.body = `- 依赖 #${first.number}`;
+  flow.project.issueCandidates = snapshotIssueCandidates(issues);
+  const dependent = { ...second, dependsOn: [first.number] };
+  const valid = [first, dependent, ...rest];
+  assert.equal(readGitHubSelection(JSON.stringify({ issues: valid }), issues,
+    new Set(rows.flatMap(row => row.files)), rows.flatMap(row => row.criteria)).length, valid.length);
+  const cases = [
+    { name: "重复编号", value: [{ ...first, number: second.number }, dependent, ...rest] },
+    { name: "集合外编号", value: [{ ...first, number: 99 }, dependent, ...rest] },
+    { name: "跨单编辑路径重叠", value: [first, { ...dependent, files: first.files }, ...rest] },
+    { name: "遗漏正文前置", value: [first, second, ...rest] },
+    { name: "未知依赖", value: [{ ...first, dependsOn: [99] }, dependent, ...rest] },
+    { name: "依赖环", value: [{ ...first, dependsOn: [second.number] }, dependent, ...rest] },
+    { name: "验收漏项", value: valid.slice(0, -1), gap: "AC-4" },
+    { name: "验证编号错配", value: [{ ...first, validation: dependent.validation }, dependent, ...rest] },
+  ];
+  for (const { name, value, gap } of cases) await t.test(`AC-3 ${name}`, async () => {
+    const prompts: string[] = [];
+    const selector = createGitHubSelector(repo, { timeoutMs: 2000, newIssues: true }, async request => {
+      prompts.push(request.prompt);
+      return JSON.stringify({ intent: "existing", issues: value });
+    });
+    const run = existingBatchDelivery(selector, issues);
+    try {
+      assert.equal(run.service.begin(flow, "首版"), true);
+      const proposal = await run.settled;
+      assert.ok(prompts.length > 0);
+      assert.ok(proposal.status === "blocked" || proposal.status === "uncertain");
+      assert.deepEqual(run.service.cards([flow], "member"), []);
+      assert.deepEqual(run.counts(), { claims: 0, assignments: 0, starts: 0, reviews: 0 });
+      if (gap) {
+        assert.equal(prompts.length, 2);
+        assert.ok(prompts[1]?.includes(`现有 Issue 未覆盖 ${gap}。`));
+        assert.ok(proposal.error?.includes(`未覆盖验收项 ${gap}。`));
+      }
+    } finally { await run.close(); }
+  });
+});
+
+test("AC-4 自动发现只允许绑定工单单独待授权，缺少绑定时可选集合为空", { timeout: 10_000 }, async t => {
+  const { repo, flow, issues, rows } = await existingIssueBatch(t, 2, 1);
+  const [bound, distractor] = issues;
+  const [first, second] = rows;
+  assert.ok(bound && distractor && first && second && flow.project);
+  flow.discoveredIssue = { repo: "a/b", number: bound.number };
+  flow.project.issueCandidates = snapshotIssueCandidates([bound]);
+  const alternate = { ...first, number: distractor.number, files: second.files };
+  const selectorFor = (value: typeof rows, visible: number[]) => createGitHubSelector(repo, { timeoutMs: 2000, newIssues: true }, async request => {
+    assertVisibleIssues(request, visible);
+    assert.deepEqual(request.outputSchema.required, ["issues"]);
+    return JSON.stringify({ issues: value });
+  });
+  const signal = new AbortController().signal;
+  const boundOnly = selectorFor([first], [bound.number]);
+  const selected = await boundOnly(flow, "首版", issues, signal);
+  assert.ok(Array.isArray(selected));
+  assert.deepEqual(selected.map(issue => issue.number), [bound.number]);
+  for (const value of [[alternate], [first, alternate]]) {
+    await assert.rejects(selectorFor(value, [bound.number])(flow, "首版", issues, signal), /不在本轮候选资料/);
+  }
+  assert.deepEqual(await selectorFor([], [])(flow, "首版", [distractor], signal), []);
+  await assert.rejects(selectorFor([first], [])(flow, "首版", [distractor], signal), /不在本轮候选资料/);
+  const run = existingBatchDelivery(boundOnly, [bound]);
+  try {
+    assert.equal(run.service.begin(flow, "首版"), true);
+    const proposal = await run.settled;
+    assert.equal(proposal.status, "pending");
+    assert.deepEqual(proposal.items.map(issue => issue.number), [bound.number]);
+    assert.equal(run.service.cards([flow], "member").length, 1);
+    assert.deepEqual(run.counts(), { claims: 0, assignments: 0, starts: 0, reviews: 1 });
+  } finally { await run.close(); }
+});
+
 test("授权卡仅由发起者回答，固定计划并阻止双击重复派发", async () => {
   const flow = await readyQualityFlow("继续推进首版开发");
   flow.project = { repository: { revision: "f".repeat(40), commits: [] }, plan: { status: "read" }, github: { status: "read" } };
