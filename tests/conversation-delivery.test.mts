@@ -16,6 +16,7 @@ import { readCodeWorkerConfig } from "../src/config/runtime.mts";
 import type { PrepareIssue } from "../src/delivery/execution-contracts.mts";
 import { createCodeWorkerPool, type WorkerAttempt } from "../src/execution/code-worker-pool.mts";
 import { contentDigest } from "../src/execution/code-worker-protocol.mts";
+import { createCodexTicketSourceReviewer } from "../src/execution/codex-quality-review.mts";
 import { proveSourceHandoff } from "../src/execution/dependency-source-handoff.mts";
 import { applyLocalCodeChanges, readEditableFile } from "../src/execution/local-code-changes.mts";
 import { codeReviewOptions, createLocalDispatch, type Run } from "../src/execution/local-dispatch.mts";
@@ -39,6 +40,63 @@ const readable = new Set([...available, route]);
 const up = { number: 1, reason: "首版校验", instructions: "修复校验。", files: ["src/main.mts"], dependsOn: [],
   criteria: ["AC-1"], validation, sourcePaths: [route] };
 const down = { ...up, number: 2, files: ["tests/main.test.mts"], dependsOn: [1] };
+
+test("实际源码复核请求逐上游收到已核验的指定交接凭据", async () => {
+  const flow = await readyQualityFlow();
+  const plan = currentDevelopmentPlan(flow);
+  assert.ok(plan);
+  const original = "a".repeat(40), execution = "b".repeat(40), id = randomUUID();
+  const first = "src/first.mts", second = "src/second.mts";
+  const paths = [first, second];
+  const drafts = [
+    { id: "T1", title: "上游一", instructions: "实现第一处接口", paths: [first], dependsOn: [], criteria: ["AC-1"], validation },
+    { id: "T2", title: "上游二", instructions: "实现第二处接口", paths: [second], dependsOn: [], criteria: ["AC-1"], validation },
+    { id: "T3", title: "下游", instructions: "关联 PR #119 已合并，仅参考。", paths: down.files,
+      sources: paths, dependsOn: ["T1", "T2"], criteria: ["AC-1"], validation },
+  ];
+  const signal = new AbortController().signal;
+  const quality = await reviewQuality(qualityPacket(flow, original, id, drafts),
+    { id, base: original, items: drafts, sourceHandoff: true }, passingQualityReview, signal);
+  const approval = { flowId: flow.id, planId: plan.id, version: plan.version, issueRevision: issueRevision(makeIssue(13)), quality };
+  const proposal: IssueProposal = { ...approval, id, actor: "member", base: original, items: [], drafts, sourceHandoff: true,
+    published: [11, 12, 13], status: "submitted", createdAt: 1, approvedAt: 2 };
+  const claim: Claim = { ...makeIssue(13), syncedAt: 0, phase: "checkingSources", requestId: id,
+    claimedBy: "member", account: "member", approval };
+  const producers = paths.map((path, i) => ({ issue: 11 + i, pull: 110 + i, head: String(i + 1).repeat(40),
+    merge: String(i + 3).repeat(40), baseName: "main", files: [path], sources: [path] }));
+  const proof = { original, execution, producers, changedPaths: paths, blobs: [] };
+  const text = "核对本次规范源码";
+  const sources = Object.fromEntries([...paths, ...down.files].map(path => [path, text]));
+  let calls = 0;
+  let outputStatus = "pass";
+  const reviewer = createCodexTicketSourceReviewer("fixture", undefined, 1000, options => {
+    calls++;
+    const packet = JSON.parse(options.untrustedContext ?? "");
+    assert.equal(packet.revision, execution);
+    assert.equal(packet.handoff.original, original);
+    assert.deepEqual(packet.handoff.verifiedUpstream, producers.map(({ issue, pull, merge, sources }) =>
+      ({ issue, pull, mergeCommit: merge, paths: sources })));
+    return { close() {}, finished: Promise.resolve("completed"), output: () => JSON.stringify({
+      status: outputStatus, summary: "核对固定凭据", evidence: [{ ref: `repo:${first}`, quote: text }],
+    }) };
+  });
+  const unexpected = async () => assert.fail("源码复核不能改变原授权或发布状态");
+  const service = createConversationDelivery({ permits: () => true, suggest: unexpected, claimApproved: unexpected },
+    { load: () => [proposal], save: () => assert.fail("源码复核不能改写原批次") },
+    unexpected, passingQualityReview, unexpected, {
+      draft: unexpected, publish: unexpected, connection: () => undefined, sourceReview: { concurrency: 1, reviewer },
+    });
+  try {
+    await assert.rejects(service.reviewHandoff(claim, flow, proof, sources, signal), /缺少已变更交接路径的逐字依据/);
+    assert.equal(calls, 2);
+    outputStatus = "block";
+    assert.equal((await service.reviewHandoff(claim, flow, proof, sources, signal)).status, "block");
+    assert.equal(calls, 3);
+    await assert.rejects(service.reviewHandoff(claim, flow, { ...proof, producers: producers.slice(0, 1) }, sources, signal),
+      /依赖合并改变了已校验的源码/);
+    assert.equal(calls, 3);
+  } finally { await service.close(); }
+});
 
 test("只选择真实候选及冻结路径，保留 Issue 声明的前置", () => {
   const issues = [makeIssue(1), makeIssue(2, "依赖 https://github.com/a/b/issues/1 合并。")];
