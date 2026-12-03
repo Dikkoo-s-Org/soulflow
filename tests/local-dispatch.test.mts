@@ -4,11 +4,12 @@ import { chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setImmediate, setTimeout as delay } from "node:timers/promises";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import { promisify } from "node:util";
 import { codeEditFileBytes, codeEditFileHardLimit, dispatchTicketOutputBytes, legacyCodeEditFileBytes, qualitySourceFileBytes, qualitySourceInputBytes } from "../src/config/runtime.mts";
 import { createLocalDispatch, readDispatchTickets, runLocalJobs } from "../src/execution/local-dispatch.mts";
 import { applyLocalCodeChanges, readEditableFile, replayLocalCodePatch } from "../src/execution/local-code-changes.mts";
+import { parseDeliveryPlan } from "../src/delivery/plan.mts";
 import type { Flow } from "../src/planning/conversation-flow.mts";
 import { createDispatchMonitor } from "../src/execution/dispatch-monitor.mts";
 import { qualitySources } from "../src/connections/git-sources.mts";
@@ -202,6 +203,197 @@ test("GitHub 拆单按固定提交校验来源与编辑范围，草稿错误只�
   await assert.rejects(dispatch.planGitHub(flow, "output-overflow"),
     new RegExp(`工单方案超过传输字节上限（${overflowBytes} / ${ticketOutputMaxBytes} 字节）`));
   assert.equal(prompts.length, 16);
+});
+
+test("固定提交上的工单编辑范围", async t => {
+  const repo = await mkdtemp(join(tmpdir(), "souflow-ticket-edit-range-"));
+  t.after(() => rm(repo, { recursive: true, force: true }));
+  const git = async (...args: string[]) => (await exec("git", ["-C", repo, ...args])).stdout.trim();
+  const commit = (message: string) => git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "--no-gpg-sign", "-qm", message);
+  const firstPath = "src/feature.mts";
+  const editPaths = [firstPath, ...Array.from({ length: 16 }, (_, index) => `src/feature-${index + 2}.mts`)];
+  const sourcePaths = [guide, ...Array.from({ length: 4 }, (_, index) => `docs/support-${index + 1}.md`)];
+  const linked = "src/linked.mts";
+  const later = "src/later.mts";
+  const codeText = "export const enabled = true;\n";
+  const guideText = "Frozen source material\n";
+  await git("init", "-q");
+  await mkdir(join(repo, "src"));
+  await mkdir(join(repo, "docs"));
+  await Promise.all([
+    ...editPaths.map(path => writeFile(join(repo, path), codeText)),
+    ...sourcePaths.map(path => writeFile(join(repo, path), guideText)),
+    symlink("feature.mts", join(repo, linked)),
+  ]);
+  await git("add", "src", "docs");
+  await commit("freeze");
+  const revision = await git("rev-parse", "HEAD");
+  await writeFile(join(repo, later), codeText);
+  await git("add", later);
+  await commit("advance");
+
+  async function frozenFlow() {
+    const flow = await readyQualityFlow();
+    flow.project = { plan: { status: "read", path: guide }, repository: { revision, commits: [] },
+      github: { status: "read", repo: "owner/repo" } };
+    return flow;
+  }
+
+  const baseTicket = draft[0];
+  assert.ok(baseTicket);
+  const ticket = (paths: string[], sources = [guide]) => ({
+    ...baseTicket, editPaths: paths, sources, validation,
+    delivery: { outcome: "用户确认纪要后收到一条待办", priorityReason: "先交付可独立验收的确认行为", prerequisites: [] },
+  });
+
+  type SplitCall = { prompt: string; schema: unknown };
+  function controlledDispatch(context: TestContext, tickets: readonly unknown[], {
+    github = true, sourceInputMaxBytes = qualitySourceInputBytes({}),
+  } = {}) {
+    const calls: SplitCall[] = [];
+    const effects = { executions: 0, auditWrites: 0 };
+    const dispatch = createLocalDispatch(repo, 2, {
+      split({ prompt, outputSchema }) {
+        calls.push({ prompt, schema: outputSchema });
+        return { finished: Promise.resolve("completed"), close() {}, answerQuestions: () => false,
+          output: () => JSON.stringify(github ? { tickets, batchAcceptance: [] } : { tickets }) };
+      },
+      execute() {
+        effects.executions++;
+        assert.fail("准备草稿不能启动执行");
+      },
+      record() {
+        effects.auditWrites++;
+        return true;
+      },
+      qualityReviewer: passingQualityReview,
+      sourceInputMaxBytes,
+    });
+    context.after(async () => { await dispatch.close(); });
+    return { dispatch, calls, effects };
+  }
+
+  function assertEditRange(call: SplitCall | undefined, promptRange: RegExp, maxItems: number) {
+    assert.ok(call);
+    assert.match(call.prompt, promptRange);
+    const schema = call.schema as { properties?: { tickets?: { items?: { properties?: { editPaths?: unknown } } } } } | undefined;
+    assert.deepEqual(schema?.properties?.tickets?.items?.properties?.editPaths,
+      { type: "array", items: { type: "string" }, minItems: 1, maxItems });
+  }
+
+  await t.test("AC-1 五个冻结编辑路径按原顺序进入同一张 GitHub 候选工单", async context => {
+    const network = context.mock.method(globalThis, "fetch", async () => {
+      throw Error("准备草稿不能发起 GitHub 请求");
+    });
+    const paths = editPaths.slice(0, 5);
+    const { dispatch, calls, effects } = controlledDispatch(context, [ticket(paths)]);
+    const batch = await dispatch.planGitHub(await frozenFlow(), "five-edit-paths");
+    assert.equal(calls.length, 1);
+    assertEditRange(calls[0], /从 availableEditPaths 选择 1 到 16 个路径/, 16);
+    assert.deepEqual(batch.tickets.map(({ id, dependsOn, paths }) => ({ id, dependsOn, paths })),
+      [{ id: "T1", dependsOn: [], paths }]);
+    assert.equal(network.mock.callCount(), 0);
+    assert.deepEqual(effects, { executions: 0, auditWrites: 0 });
+  });
+
+  await t.test("AC-2 GitHub 准备入口与交付解析器接受 1 和 16 个文件并拒绝 0 和 17 个", async context => {
+    const flow = await frozenFlow();
+    for (const count of [1, 16, 17, 0]) {
+      const files = editPaths.slice(0, count);
+      const input = JSON.stringify({ 1: { instructions: "验证文件数", files, dependsOn: [] } });
+      const { dispatch, calls } = controlledDispatch(context, [ticket(files)]);
+      const planned = dispatch.planGitHub(flow, `edit-count-${count}`);
+      if (count === 1 || count === 16) {
+        assert.deepEqual((await planned).tickets.map(item => item.paths), [files]);
+        assert.deepEqual(parseDeliveryPlan(input).get(1)?.files, files);
+      } else {
+        await assert.rejects(planned, /1 到 16 个编辑文件/);
+        assert.throws(() => parseDeliveryPlan(input), /工单计划需指定/);
+      }
+      assert.equal(calls.length, 1, `${count} 个编辑文件`);
+    }
+  });
+
+  await t.test("AC-3 非法编辑路径直接失败，来源错误纠正一次后仍被拒绝", async context => {
+    const flow = await frozenFlow();
+    for (const paths of [[later], [guide], [linked], [firstPath, firstPath]]) {
+      const { dispatch, calls } = controlledDispatch(context, [ticket(paths)]);
+      await assert.rejects(dispatch.planGitHub(flow, "invalid-edit"), /编辑文件必须来自冻结的仓库，且不能被重复分配/);
+      assert.equal(calls.length, 1, paths.join(", "));
+    }
+    const fourSources = sourcePaths.slice(0, 4);
+    const valid = controlledDispatch(context, [ticket([firstPath], fourSources)]);
+    const batch = await valid.dispatch.planGitHub(flow, "four-sources");
+    assert.deepEqual(batch.tickets[0]?.sources, fourSources);
+    assert.equal(valid.calls.length, 1);
+    for (const sources of [sourcePaths, [later]]) {
+      const { dispatch, calls } = controlledDispatch(context, [ticket([firstPath], sources)]);
+      const sourceError = /T1 的 sources 只能从冻结版本的 availableSources 逐字选取最多 4 个不同路径/;
+      await assert.rejects(dispatch.planGitHub(flow, "invalid-sources"), sourceError);
+      assert.equal(calls.length, 2, sources.join(", "));
+      assert.match(calls[1]?.prompt ?? "", sourceError);
+    }
+  });
+
+  await t.test("AC-4 并行和串行 GitHub 工单重复分配编辑文件时报告两张工单", async context => {
+    const flow = await frozenFlow();
+    const first = ticket([firstPath]);
+    for (const dependsOn of [[], ["T1"]]) {
+      const second = { ...ticket([firstPath]), id: "T2", title: "查看待办", instructions: "查看已确认的待办", dependsOn,
+        delivery: { outcome: "用户可查看已确认的待办", priorityReason: "接入待办查询入口",
+          prerequisites: dependsOn.map(id => ({ ticket: id, reason: "查询需要上游合入的待办读取接口" })) } };
+      const { dispatch, calls } = controlledDispatch(context, [first, second]);
+      const conflict = /src\/feature\.mts 同时分给了 T1 和 T2/;
+      await assert.rejects(dispatch.planGitHub(flow, "edit-collision"), conflict);
+      assert.equal(calls.length, 2);
+      assert.match(calls[1]?.prompt ?? "", /上一份草稿未用于授权：/);
+      assert.match(calls[1]?.prompt ?? "", conflict);
+    }
+  });
+
+  await t.test("AC-5 GitHub 草稿按冻结源码去重计量，超出一字节时纠正一次", async context => {
+    const flow = await frozenFlow();
+    const candidate = ticket([firstPath], [firstPath, guide]);
+    const budget = Buffer.byteLength(codeText) + Buffer.byteLength(guideText);
+    const exact = controlledDispatch(context, [candidate], { sourceInputMaxBytes: budget });
+    const batch = await exact.dispatch.planGitHub(flow, "exact-source-budget");
+    assert.deepEqual(batch.tickets[0]?.paths, candidate.editPaths);
+    assert.deepEqual(batch.tickets[0]?.sources, candidate.sources);
+    assert.equal(exact.calls.length, 1);
+    assert.deepEqual(exact.dispatch.list(), []);
+    assert.deepEqual(exact.effects, { executions: 0, auditWrites: 0 });
+
+    const over = controlledDispatch(context, [candidate], { sourceInputMaxBytes: budget - 1 });
+    const budgetError = `T1 的编辑文件和只读资料合计 ${budget} 字节，超过 ${budget - 1}`;
+    await assert.rejects(over.dispatch.planGitHub(flow, "over-source-budget"), new RegExp(budgetError));
+    assert.equal(over.calls.length, 2);
+    assert.ok(over.calls[1]?.prompt.includes(budgetError));
+    assert.deepEqual(over.dispatch.list(), []);
+    assert.deepEqual(over.effects, { executions: 0, auditWrites: 0 });
+  });
+
+  await t.test("AC-6 普通本地代码准备入口接受四文件并在首次校验拒绝五文件", async context => {
+    for (const count of [4, 5]) {
+      const flow = await frozenFlow();
+      const paths = editPaths.slice(0, count);
+      const { delivery: _delivery, ...localTicket } = ticket(paths);
+      const { dispatch, calls } = controlledDispatch(context, [localTicket], { github: false });
+      assert.equal(dispatch.prepare(flow, "code"), 200);
+      const expected = count === 4 ? "ready" : "failed";
+      const deadline = Date.now() + 3000;
+      let run = dispatch.list()[0];
+      while (run?.status === "preparing" && Date.now() < deadline) {
+        await delay(10);
+        run = dispatch.list()[0];
+      }
+      assert.ok(run);
+      assert.equal(run.status, expected, run.error);
+      assert.equal(calls.length, 1);
+      assertEditRange(calls[0], /1 到 4 个现有文件/, 4);
+      if (count === 4) assert.deepEqual(run.jobs.map(job => job.editPaths), [paths]);
+      else assert.match(run.error ?? "", /1 到 4 个编辑文件/);
+    }
+  });
 });
 
 test("local dispatch requires criterion coverage, an acyclic graph and approved evidence", () => {
