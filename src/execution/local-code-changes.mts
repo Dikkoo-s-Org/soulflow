@@ -27,6 +27,8 @@ export type PatchIssue = {
   edit?: number;
   count?: number;
   bytes?: number;
+  limitBytes?: number;
+  fileState?: "empty";
 };
 
 export class PatchRejection extends Error {
@@ -134,8 +136,13 @@ function checkEdits(sources: EditableSources, edits: unknown, strict = false) {
     // 无效果的替换须先经过相同范围和锚点检查，丢弃后不会改变源码。
     if (before === after) continue;
     const next = previous.slice(0, start) + after + previous.slice(start + before.length);
-    if (!next.trim() || Buffer.byteLength(next) > codeEditFileBytes()) {
-      throw new PatchRejection("size", { code: "file-size", edit: ordinal }, "改动后的文件为空或过长。");
+    if (!next.trim()) {
+      throw new PatchRejection("size", { code: "file-size", edit: ordinal, fileState: "empty" }, "改动后的文件为空。");
+    }
+    const bytes = Buffer.byteLength(next, "utf8");
+    const limitBytes = codeEditFileBytes();
+    if (bytes > limitBytes) {
+      throw new PatchRejection("size", { code: "file-size", edit: ordinal, bytes, limitBytes }, "改动后的文件超过容量。");
     }
     proposed.set(path, next);
   }

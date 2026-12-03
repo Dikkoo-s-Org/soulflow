@@ -1,7 +1,7 @@
 import { isDeepStrictEqual } from "node:util";
 import { type Claim, issuePhases, type RemoteIssueState } from "../delivery/issue-state.mts";
 import { describeIsolationEvidence } from "../execution/isolation-evidence.mts";
-import { describePatchDiagnostics } from "../execution/patch-diagnostics.mts";
+import { describeLegacyFileSize, describePatchDiagnostics } from "../execution/patch-diagnostics.mts";
 import type { IssueDeliveryOptions } from "./issue-dispatch-contracts.mts";
 
 const stageNames = { preflight: "工单状态核对", checkout: "工作区准备", codex: "Codex 运行", dependencies: "依赖安装",
@@ -10,6 +10,18 @@ const reasonNames = { unavailable: "暂无更细的失败记录", format: "替�
   apply: "补丁应用失败",
   match: "替换原文无法唯一定位", size: "文件大小超出边界", empty: "没有实际代码差异", "check-failed": "质量命令退出失败",
   "device-failed": "执行设备已确认失败", "receipt-too-large": "设备本机检查已通过，但回执超过大小限制" };
+
+function failureEvidence(failure: NonNullable<Claim["failure"]>) {
+  const patchSummary = failure.patchDiagnostics
+    ? describePatchDiagnostics(failure.patchDiagnostics) : describeLegacyFileSize(failure.patchIssue);
+  if (!failure.isolation && !patchSummary) return {};
+  return { failureEvidence: {
+    summary: [failure.isolation && describeIsolationEvidence(failure.isolation), patchSummary].filter(Boolean).join("；"),
+    diagnostics: failure.isolation?.diagnostics ?? [],
+    ...(failure.candidateDigest ? { candidateDigest: failure.candidateDigest } : {}),
+    ...(failure.candidateFiles ? { candidateFiles: failure.candidateFiles.map(({ path, before, after, mode }) => ({ path, before, after, mode })) } : {}),
+  } };
+}
 
 function waitingDependencyDetails(claims: ReadonlyMap<number, Claim>, number: number) {
   const claim = claims.get(number);
@@ -67,14 +79,7 @@ export function issueDispatchSnapshot(repo: string, claims: ReadonlyMap<number, 
         ? { handoffReleasePending: true as const } : {}),
       ...(approval ? { flowId: approval.flowId } : {}),
       ...(failure ? { failureMessage: `${stageNames[failure.workerStage ?? failure.stage]} · ${reasonNames[failure.reason]}`,
-        ...(failure.isolation || failure.patchDiagnostics ? { failureEvidence: {
-          summary: [failure.isolation && describeIsolationEvidence(failure.isolation),
-            failure.patchDiagnostics && describePatchDiagnostics(failure.patchDiagnostics)].filter(Boolean).join("；"),
-          diagnostics: failure.isolation?.diagnostics ?? [],
-          ...(failure.candidateDigest ? { candidateDigest: failure.candidateDigest } : {}),
-          ...(failure.candidateFiles ? { candidateFiles: failure.candidateFiles.map(file => ({ path: file.path,
-            before: file.before, after: file.after, mode: file.mode })) } : {}),
-        } } : {}) } : {}),
+        ...failureEvidence(failure) } : {}),
       pulls: pull ? [...item.pulls.filter(other => other.number !== pull.number), pull] : item.pulls,
       progress: item.state === "CLOSED" ? "已关闭"
         : item.reviewFix?.state === "running" ? "Codex 正在续修 PR"
