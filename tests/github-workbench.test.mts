@@ -346,15 +346,29 @@ test("工单快照仅向认领成员展示同批上游的指定 PR，并保留�
   const approval = (issue: IssueDetail) => ({
     flowId: flow.id, planId: plan.id, version: plan.version, issueRevision: issueRevision(issue), quality,
   });
+  const delivery = { instructions: "使用获批的上游源码", files: ["src/downstream.mts"], dependsOn: [a.number],
+    sourceFrom: [{ issue: a.number, path: handoffPath }] };
+  const release = { id: randomUUID(), releasedAt: Date.now(), planVersion: plan.version,
+    upstream: [{ issue: a.number, pull: designated.number, mergeCommit: "c".repeat(40) }], executionRevision: "d".repeat(40) };
+  const history: Claim[] = [
+    { ...candidateIssue(3), ...membership, approval: approval(candidateIssue(3)), phase: "uncertain", delivery, handoffRelease: release },
+    { ...candidateIssue(4), state: "CLOSED", ...membership, approval: approval(candidateIssue(4)), phase: "uncertain", delivery },
+    { ...candidateIssue(5), ...membership, approval: { ...approval(candidateIssue(5)), planId: "previous-plan" }, phase: "uncertain", delivery },
+    { ...candidateIssue(6), pulls: [unrelated], ...membership, approval: approval(candidateIssue(6)), phase: "uncertain", delivery },
+    { ...candidateIssue(7), ...membership, approval: approval(candidateIssue(7)), phase: "uncertain",
+      delivery: { instructions: delivery.instructions, files: delivery.files, dependsOn: delivery.dependsOn } },
+    { ...candidateIssue(8), ...membership, phase: "uncertain", delivery },
+    { ...candidateIssue(9), ...membership, approval: approval(candidateIssue(9)), phase: "uncertain", delivery, handoffReleaseNotRequired: true },
+  ];
+  for (const { number, state, pulls } of history) rows.set(number, { ...candidateIssue(number), state, pulls });
   const store = openActivityStore(database);
   try {
     assert.equal(store.checkpoint<StoredFlow>("flows").save(flow.id, { flow }), true);
     const claims = store.checkpoint<Claim>(`github-issues:${repo}`);
     assert.equal(claims.save(String(a.number), { ...a, ...membership, phase: "uncertain", approval: approval(a), target,
       delivery: { instructions: "供下游使用", files: [handoffPath], dependsOn: [] } }), true);
-    assert.equal(claims.save(String(b.number), { ...b, ...membership, phase: "waiting", approval: approval(b),
-      delivery: { instructions: "使用获批的上游源码", files: ["src/downstream.mts"], dependsOn: [a.number],
-        sourceFrom: [{ issue: a.number, path: handoffPath }] } }), true);
+    assert.equal(claims.save(String(b.number), { ...b, ...membership, phase: "waiting", approval: approval(b), delivery }), true);
+    for (const item of history) assert.equal(claims.save(String(item.number), item), true);
   } finally { store.close(); }
 
   let confirmed = false;
@@ -409,7 +423,8 @@ test("工单快照仅向认领成员展示同批上游的指定 PR，并保留�
       const response = await fetch(`${url}/api/github/issues`, { headers: { authorization } });
       assert.equal(response.status, 200);
       return (await response.json()).items as Array<{
-        number: number; pulls: IssueDetail["pulls"]; dependencyWait?: { phase: string; upstream: Array<{
+        number: number; pulls: IssueDetail["pulls"]; handoffRelease?: Claim["handoffRelease"]; handoffReleasePending?: true;
+        dependencyWait?: { phase: string; upstream: Array<{
           id: string; issue: number; paths: string[]; upstreamKnown: boolean; pull?: IssueDetail["pulls"][number];
         }> };
       }>;
@@ -446,6 +461,18 @@ test("工单快照仅向认领成员展示同批上游的指定 PR，并保留�
       const other = (await snapshot("second", refresh)).find(item => item.number === b.number);
       assert.ok(other);
       assert.equal(Object.hasOwn(other, "dependencyWait"), false);
+    }
+    for (const snapshotResult of [before, refreshed, await snapshot("implementer")]) {
+      const item = snapshotResult.find(issue => issue.number === 3);
+      assert.deepEqual(item?.handoffRelease, release);
+      assert.equal(item?.handoffReleasePending, undefined);
+      assert.deepEqual(snapshotResult.filter(issue => issue.handoffReleasePending).map(issue => issue.number).sort(), [2, 4, 5, 6]);
+      assert.deepEqual(snapshotResult.filter(issue => issue.handoffRelease).map(issue => issue.number), [3]);
+      assert.equal(Object.hasOwn(snapshotResult.find(issue => issue.number === 9) ?? {}, "handoffReleaseNotRequired"), false);
+    }
+    for (const item of await snapshot("second")) {
+      assert.equal(Object.hasOwn(item, "handoffRelease"), false);
+      assert.equal(Object.hasOwn(item, "handoffReleasePending"), false);
     }
     assert.ok(publicationReads >= 2);
   } finally {

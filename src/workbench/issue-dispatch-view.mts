@@ -45,7 +45,7 @@ export function issueDispatchSnapshot(repo: string, claims: ReadonlyMap<number, 
   return { repo, canClaim: canClaim && !delivery?.conversation, ...(delivery ? { deliveryEnabled: true, conversationEnabled: delivery.conversation === true } : {}), items: [
     ...[...claims.values()].reverse().map(({ requestId: _id, account: _account, phase, delivery, pull, approval, failure,
       checked: _checked, deliveryReviews: _reviews, reviewRepairs: _repairs, repairAcceptance: _repairAcceptance,
-      sourceHandoff: _sourceHandoff, sourceRefresh: _sourceRefresh, handoffRelease,
+      sourceHandoff: _sourceHandoff, sourceRefresh: _sourceRefresh, handoffRelease, handoffReleaseNotRequired,
       observedIssueRevision: _issueRevision, observedReviewLink: _reviewLink, retriedWorkerAttempt: _retriedWorkerAttempt,
       pendingWorkerAttempt: _pendingWorkerAttempt, recoveryDispatchAttempt: _recoveryDispatchAttempt,
       recoveredWorkerAttempts: _recoveredWorkerAttempts,
@@ -63,6 +63,8 @@ export function issueDispatchSnapshot(repo: string, claims: ReadonlyMap<number, 
         upstream: handoffRelease.upstream.map(({ issue, pull, mergeCommit }) => ({ issue, pull, mergeCommit })),
         executionRevision: handoffRelease.executionRevision,
       } } : {}),
+      ...(actor === item.claimedBy && approval && delivery?.sourceFrom?.length && !handoffRelease && handoffReleaseNotRequired !== true
+        ? { handoffReleasePending: true as const } : {}),
       ...(approval ? { flowId: approval.flowId } : {}),
       ...(failure ? { failureMessage: `${stageNames[failure.workerStage ?? failure.stage]} · ${reasonNames[failure.reason]}`,
         ...(failure.isolation || failure.patchDiagnostics ? { failureEvidence: {

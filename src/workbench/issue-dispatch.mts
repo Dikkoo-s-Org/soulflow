@@ -385,10 +385,13 @@ export function createIssueDispatch(tracker: IssueTracker, store: Checkpoint<Cla
         if (c.phase !== "waitingDevice" || !c.deviceWait) save({ ...c, phase: "waitingDevice", deviceWait }, "waiting-device");
         continue;
       }
+      // 新一轮核对开始时，旧基线的「无需回执」已无法解释本轮状态。
+      const { handoffReleaseNotRequired: _priorReleaseRequirement, ...freshSourceCheck } = c;
       const selected: Claim = localCandidate ? { ...c, phase: "developing",
         localCandidateRecovery: { revision: localCandidate.revision, sha256: localCandidate.sha256 } }
         : recoverCheckedHead ? { ...c, attemptedCheckedRecovery: true, phase: "developing" }
-        : c.phase === "readyToPublish" ? c : { ...c, ...(refresh ? { sourceRefresh: { ...c.sourceRefresh, revision: refresh.revision, state: "reviewing" } } : {}),
+        : c.phase === "readyToPublish" ? c : { ...(checkSources ? freshSourceCheck : c),
+          ...(refresh ? { sourceRefresh: { ...c.sourceRefresh, revision: refresh.revision, state: "reviewing" } } : {}),
           ...(refresh && amendment ? { sourceRefresh: { ...c.sourceRefresh, revision: refresh.revision,
             state: "reviewing", amendmentId: amendment.id } } : {}),
           ...(deviceWait ? { deviceWait } : {}), phase: checkSources ? "checkingSources" : deviceWait ? "waitingDevice" : "developing" };

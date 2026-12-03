@@ -62,6 +62,7 @@ export type Claim = RemoteIssueState & {
     upstreamIssueRevisions?: { issue: number; issueRevision: string }[];
   };
   handoffRelease?: HandoffRelease;
+  handoffReleaseNotRequired?: true;
   sourceRefresh?: { revision: string; state: "reviewing" | "blocked" | "passed"; woken?: true; amendmentId?: string };
   prePrAmendments?: ApprovedPrePrAmendment[];
 };

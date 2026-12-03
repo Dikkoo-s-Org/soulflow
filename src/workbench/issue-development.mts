@@ -140,7 +140,8 @@ export function createIssueDevelopment({ delivery, claims, abortSignal, connecti
               if (!scope || delivery.failedWorkerAttempt?.(scope)?.id !== pendingAttempt
                 || !delivery.recoverDeviceTestAttempts?.has(pendingAttempt)) throw new IssueDeliverySourcesChanged();
             }
-            save({ ...latest, ...(handoffRelease ? { handoffRelease } : {}),
+            const { handoffReleaseNotRequired: _priorReleaseRequirement, ...ready } = latest;
+            save({ ...ready, ...(handoffRelease ? { handoffRelease } : { handoffReleaseNotRequired: true }),
               ...(c.sourceRefresh ? { sourceRefresh: { ...c.sourceRefresh, state: "passed", woken: true } } : {}),
               phase: c.deviceWait ? "waitingDevice" : "developing" }, recoveringAttempt ? "source-refresh-reviewed" : c.sourceRefresh?.woken ? "source-refresh-resumed" : "woken");
           },
