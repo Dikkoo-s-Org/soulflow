@@ -75,6 +75,27 @@ export function createGithubPanel(node, reportView) {
     return details;
   }
 
+  function handoffReleaseDetails(release, repository) {
+    const details = node("section", "github-meta");
+    const released = new Date(release.releasedAt);
+    const time = Number.isFinite(released.getTime())
+      ? node("time", "", released.toLocaleString("zh-CN")) : node("span", "", "待核对");
+    if (time.tagName === "TIME") time.dateTime = released.toISOString();
+    const timestamp = node("p", "", "源码交接放行 · ");
+    timestamp.append(time);
+    details.append(timestamp, node("p", "", `放行标识：${safeText(release.id)}`),
+      node("p", "", `批准计划 v${safeText(release.planVersion)} · 执行提交：${safeText(release.executionRevision)}`));
+    const upstream = node("ul");
+    for (const { issue, pull, mergeCommit } of release.upstream) {
+      const item = node("li");
+      item.append(link(`https://github.com/${repository}/pull/${pull}`, `上游 #${issue} · 指定 PR #${pull}`),
+        node("p", "", `合并提交：${safeText(mergeCommit)}`));
+      upstream.append(item);
+    }
+    details.append(upstream);
+    return details;
+  }
+
   function render(snapshot) {
     canClaim = !selection && snapshot.canClaim === true;
     claim.hidden = !!selection || snapshot.conversationEnabled === true;
@@ -122,6 +143,8 @@ export function createGithubPanel(node, reportView) {
         `已安排 ${issue.retryCount} 次重试`));
       if (selection && issue.dependencyWait) row.append(dependencyList(issue.dependencyWait, snapshot.repo));
       else if (issue.dependsOn?.length) row.append(node("p", "github-meta", `上游：${issue.dependsOn.map(number => `#${number}`).join("、")}`));
+      if (selection && issue.handoffRelease) row.append(handoffReleaseDetails(issue.handoffRelease, snapshot.repo));
+      else if (selection && issue.handoffReleasePending && !issue.dependencyWait) row.append(node("p", "github-meta", "放行待核对"));
       if (/^feat\/\d+-[a-f0-9]{12}$/.test(issue.target?.branch ?? "")) {
         row.append(node("p", "github-meta", `分支：${issue.target.branch}`));
       }

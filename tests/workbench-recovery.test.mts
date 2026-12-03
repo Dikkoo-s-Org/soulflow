@@ -283,6 +283,7 @@ test("源码交接放行回执", async t => {
       } }, { checkpointName: "unchanged-handoff" });
       assert.equal(unchanged.saved[0]?.action, "woken");
       assert.equal(unchanged.final?.phase, "submitted");
+      assert.equal(unchanged.final.handoffReleaseNotRequired, true);
       assert.ok(unchanged.saved.every(entry => !Object.hasOwn(entry.claim, "handoffRelease")));
 
       const handoff = transition.claim.sourceHandoff;

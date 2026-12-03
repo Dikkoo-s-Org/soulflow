@@ -62,6 +62,7 @@ test("已修订工单的每个明确失败回执仅续派一次，保留原 4+2 
         retriedWorkerAttempt: id(2), recoveryDispatchAttempt: scenario === "unknown-lineage" ? id(99) : id(4),
         failure: { stage: "device", reason: "device-failed", workerStage: "patch" },
         sourceRefresh: { revision, state: "passed", amendmentId: scenario === "wrong-amendment" ? id(99) : amendment.id, woken: true },
+        ...(scenario === "review-blocked" ? { handoffReleaseNotRequired: true } : {}),
         prePrAmendments: [amendment], ...(scenario === "consumed-receipt" ? { recoveredWorkerAttempts: [id(4)] } : {}),
         delivery: { baseRevision: base, files, dependsOn: [1], instructions: "下游", sourcePaths: [source], sourceFrom: [{ issue: 1, path: source }] } }],
     ]);
@@ -148,6 +149,11 @@ test("已修订工单的每个明确失败回执仅续派一次，保留原 4+2 
         const shown = dispatch.snapshot(false).items.find(item => item.number === 2);
         assert.ok(shown);
         assert.equal(Object.hasOwn(shown, "recoveredWorkerAttempts"), false, "内部消费清单不进入公开快照");
+        if (scenario === "review-blocked") {
+          assert.equal(records.get("2")?.handoffReleaseNotRequired, undefined);
+          const ownerView = dispatch.snapshot(false, "member").items.find(item => item.number === 2);
+          assert.ok(ownerView && "handoffReleasePending" in ownerView && ownerView.handoffReleasePending);
+        }
         if (starts) assert.equal("retryCount" in shown ? shown.retryCount : undefined, 1 + starts, "界面仍能读取准确的累计次数");
       }
       finally { await conversation.close(); await dispatch.close(); }
