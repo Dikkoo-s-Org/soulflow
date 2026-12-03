@@ -25,6 +25,14 @@ export type RepairRound = {
 export type RepairAcceptanceTarget = { pull: number; head: string; mergeCommit: string; packetId: string };
 export type RepairAcceptance = RepairAcceptanceTarget & { actor: string; at: number; closedIssues: number[] };
 
+export type HandoffRelease = {
+  id: string;
+  releasedAt: number;
+  planVersion: number;
+  upstream: { issue: number; pull: number; mergeCommit: string }[];
+  executionRevision: string;
+};
+
 export type RemoteIssueState = IssueSummary & Pick<IssueDetail, "pulls"> & { syncedAt: number };
 export type Claim = RemoteIssueState & {
   requestId: string; claimedBy: string; account: string; phase: keyof typeof issuePhases;
@@ -49,6 +57,7 @@ export type Claim = RemoteIssueState & {
   reviewRepairs?: RepairRound[];
   repairAcceptance?: RepairAcceptance;
   sourceHandoff?: { proof: SourceHandoff; finding: TicketSourceFinding };
+  handoffRelease?: HandoffRelease;
   sourceRefresh?: { revision: string; state: "reviewing" | "blocked" | "passed"; woken?: true; amendmentId?: string };
   prePrAmendments?: ApprovedPrePrAmendment[];
 };

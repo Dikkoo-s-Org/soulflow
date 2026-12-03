@@ -29,6 +29,23 @@ export function createIssueDevelopment({ delivery, claims, abortSignal, connecti
     const connection = connectionFor(c.claimedBy);
     const remote = issuePublisher(connection);
     const current = () => claims.get(c.number) ?? c;
+    let verifiedProducers: SourceProducer[] | undefined;
+    const approvedProducer = (issue: number, sources: readonly string[], baseName: string) => {
+      const parent = claims.get(issue);
+      const target = parent?.target;
+      const pull = parent?.pull;
+      if (!parent?.delivery || !parent.approval || !c.approval || parent.requestId !== c.requestId || parent.claimedBy !== c.claimedBy
+        || parent.account !== c.account || parent.approval.flowId !== c.approval.flowId
+        || parent.approval.planId !== c.approval.planId || parent.approval.version !== c.approval.version
+        || !isDeepStrictEqual(parent.approval.quality, c.approval.quality)
+        || parent.delivery.baseRevision !== spec.baseRevision || !target || !pull || pull.state !== "MERGED"
+        || !pull.mergeCommit || !upstream.includes(pull.mergeCommit) || pull.baseName !== baseName || pull.head !== target.head
+        || sources.some(path => !parent.delivery?.files.includes(path))) throw new IssueDeliverySourcesChanged();
+      const producer: SourceProducer = {
+        issue, pull: pull.number, head: target.head, merge: pull.mergeCommit, baseName, files: parent.delivery.files, sources,
+      };
+      return { target, pull, producer, issueRevision: parent.approval.issueRevision };
+    };
     const producers = async (baseName: string, signal: AbortSignal) => {
       signal.throwIfAborted();
       if (!remote || !c.approval?.quality || !delivery?.reviewScopeCurrent?.(current())) throw new IssueDeliverySourcesChanged();
@@ -37,25 +54,21 @@ export function createIssueDevelopment({ delivery, claims, abortSignal, connecti
         if (!spec.dependsOn.includes(issue) || !spec.sourcePaths?.includes(path)) throw new IssueDeliverySourcesChanged();
         groups.set(issue, [...(groups.get(issue) ?? []), path]);
       }
-      return Promise.all([...groups].map(async ([issue, sources]): Promise<SourceProducer> => {
-        const parent = claims.get(issue);
-        const target = parent?.target;
-        const pull = parent?.pull;
-        if (!parent?.delivery || !parent.approval || parent.requestId !== c.requestId || parent.claimedBy !== c.claimedBy
-          || parent.account !== c.account || !isDeepStrictEqual(parent.approval.quality, c.approval?.quality)
-          || parent.delivery.baseRevision !== spec.baseRevision || !target || !pull || pull.state !== "MERGED"
-          || !pull.mergeCommit || !upstream.includes(pull.mergeCommit) || pull.baseName !== baseName || pull.head !== target.head
-          || sources.some(path => !parent.delivery?.files.includes(path))) throw new IssueDeliverySourcesChanged();
+      verifiedProducers = undefined;
+      const verified = await Promise.all([...groups].map(async ([issue, sources]) => {
+        const { target, pull, producer, issueRevision: approvedRevision } = approvedProducer(issue, sources, baseName);
         const [livePull, liveIssue] = await Promise.all([remote.find(target.branch, target.head, pull.number), connection.read(issue)])
           .catch(() => { throw new IssueDeliverySourcesChanged(); });
         signal.throwIfAborted();
         if (claims.get(issue)?.target !== target || livePull?.number !== pull.number || livePull.head !== target.head
           || livePull.state !== "MERGED" || livePull.baseName !== baseName || livePull.mergeCommit !== pull.mergeCommit
-          || issueRevision(liveIssue) !== parent.approval.issueRevision || !liveIssue.pulls.some(item => item.number === pull.number)) {
+          || issueRevision(liveIssue) !== approvedRevision || !liveIssue.pulls.some(item => item.number === pull.number)) {
           throw new IssueDeliverySourcesChanged();
         }
-        return { issue, pull: pull.number, head: target.head, merge: pull.mergeCommit, baseName, files: parent.delivery.files, sources };
+        return producer;
       }));
+      verifiedProducers = structuredClone(verified);
+      return verified;
     };
     try {
       if (!remote || !delivery || !permits(c.claimedBy)) throw new IssueDeliverySourcesChanged();
@@ -69,6 +82,9 @@ export function createIssueDevelopment({ delivery, claims, abortSignal, connecti
       }
       const scope = workerScope(connection.repo, c);
       const branch = c.prepared?.branch ?? `feat/${c.number}-${randomUUID().replaceAll("-", "").slice(0, 12)}`;
+      const reuseApprovedRevision = c.pendingWorkerAttempt && c.recoveryDispatchAttempt === c.pendingWorkerAttempt && c.sourceRefresh
+        && amendmentRecoveryBound(c, c.pendingWorkerAttempt, c.sourceRefresh.revision);
+      let reviewedHandoff = reuseApprovedRevision ? c.sourceHandoff : undefined;
       const prepared = c.prepared ?? await delivery.prepare({ number: c.number, spec, branch, publisher: remote, upstream,
         ...(c.deviceWait || c.pendingWorkerAttempt ? { requireDevice: true as const } : {}),
         ...(deferIfNoDevice ? { deferIfNoDevice: true as const } : {}),
@@ -76,9 +92,7 @@ export function createIssueDevelopment({ delivery, claims, abortSignal, connecti
         ...(c.failure && (c.retryCount || c.pendingWorkerAttempt) ? { previousFailure: c.failure } : {}),
         ...(spec.sourceFrom?.length && delivery.reviewSourceHandoff ? { sourceHandoff: {
           ...(c.sourceRefresh ? { refreshRevision: c.sourceRefresh.revision } : {}),
-          ...(c.pendingWorkerAttempt && c.recoveryDispatchAttempt === c.pendingWorkerAttempt && c.sourceRefresh
-            && amendmentRecoveryBound(c, c.pendingWorkerAttempt, c.sourceRefresh.revision)
-            ? { reuseApprovedRevision: true as const } : {}),
+          ...(reuseApprovedRevision ? { reuseApprovedRevision: true as const } : {}),
           current: producers,
           ready() {
             abortSignal.throwIfAborted();
@@ -86,26 +100,49 @@ export function createIssueDevelopment({ delivery, claims, abortSignal, connecti
             if (latest.phase !== "checkingSources" || !delivery.reviewScopeCurrent?.(latest)) throw new IssueDeliverySourcesChanged();
             const pendingAttempt = c.pendingWorkerAttempt ?? c.retriedWorkerAttempt;
             const recoveringAttempt = !!pendingAttempt && delivery.sourceRefresh?.attemptId === pendingAttempt;
-            if (c.sourceRefresh && (latest.sourceHandoff?.finding.status !== "pass"
-              || latest.sourceHandoff.proof.execution !== c.sourceRefresh.revision
-              || (recoveringAttempt ? !delivery.hasWorkerAttempt?.(connection.repo, c.number)
-                : delivery.hasWorkerAttempt?.(connection.repo, c.number) !== false))) {
-              throw new IssueDeliverySourcesChanged();
+            let handoffRelease = latest.handoffRelease;
+            // 合并没有改动本单的源码时，不会生成交接证明，也无需创建放行回执。
+            if (reviewedHandoff || verifiedProducers || c.sourceRefresh) {
+              const handoff = latest.sourceHandoff;
+              const approval = latest.approval;
+              if (!approval || !isDeepStrictEqual(approval, c.approval) || !handoff || !isDeepStrictEqual(handoff, reviewedHandoff)
+                || handoff.finding.status !== "pass" || handoff.finding.revision !== handoff.proof.execution
+                || handoff.proof.original !== spec.baseRevision || !verifiedProducers?.length
+                || !isDeepStrictEqual(handoff.proof.producers, verifiedProducers)
+                || verifiedProducers.some(producer => !isDeepStrictEqual(producer,
+                  approvedProducer(producer.issue, producer.sources, producer.baseName).producer))) {
+                throw new IssueDeliverySourcesChanged();
+              }
+              if (c.sourceRefresh && (handoff.proof.execution !== c.sourceRefresh.revision
+                || (recoveringAttempt ? !delivery.hasWorkerAttempt?.(connection.repo, c.number)
+                  : delivery.hasWorkerAttempt?.(connection.repo, c.number) !== false))) {
+                throw new IssueDeliverySourcesChanged();
+              }
+              handoffRelease ??= {
+                id: randomUUID(),
+                releasedAt: Date.now(),
+                planVersion: approval.version,
+                upstream: verifiedProducers.map(({ issue, pull, merge }) => ({ issue, pull, mergeCommit: merge })),
+                executionRevision: handoff.proof.execution,
+              };
             }
             if (recoveringAttempt && pendingAttempt) {
               const scope = workerScope(connection.repo, latest);
               if (!scope || delivery.failedWorkerAttempt?.(scope)?.id !== pendingAttempt
                 || !delivery.recoverDeviceTestAttempts?.has(pendingAttempt)) throw new IssueDeliverySourcesChanged();
             }
-            save({ ...latest, ...(c.sourceRefresh ? { sourceRefresh: { ...c.sourceRefresh, state: "passed", woken: true } } : {}),
+            save({ ...latest, ...(handoffRelease ? { handoffRelease } : {}),
+              ...(c.sourceRefresh ? { sourceRefresh: { ...c.sourceRefresh, state: "passed", woken: true } } : {}),
               phase: c.deviceWait ? "waitingDevice" : "developing" }, recoveringAttempt ? "source-refresh-reviewed" : c.sourceRefresh?.woken ? "source-refresh-resumed" : "woken");
           },
           async review(proof: SourceHandoff, sources: Record<string, string>, signal: AbortSignal) {
             const finding = await delivery.reviewSourceHandoff?.(current(), proof, sources, signal);
             if (!finding || finding.revision !== proof.execution) throw new IssueDeliverySourcesChanged();
             signal.throwIfAborted();
-            save({ ...current(), sourceHandoff: { proof, finding } }, `dependency-source-${finding.status}`);
+            const sourceHandoff = { proof, finding };
+            save({ ...current(), sourceHandoff }, `dependency-source-${finding.status}`);
             if (finding.status !== "pass") throw new IssueDeliverySourcesChanged();
+            reviewedHandoff = structuredClone(sourceHandoff);
           },
         } } : {}),
         repairing: diagnostic => save(current(), "patch-repair", diagnostic),
