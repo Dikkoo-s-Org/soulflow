@@ -28,10 +28,12 @@ export type CodeOffer = { version: number; id: string; digest: string; work: Cod
 export type WorkerFailureStage = "checkout" | "codex" | "patch" | "dependencies" | "tests";
 export type CandidateFile = { path: string; before: string; after: string; mode: 0o100644 | 0o100755 };
 export type CodexTiming = { attemptId: string; thread: string; startedAt: number; finishedAt: number };
+export type CodexInterval = { processId: string; startedMs: number; finishedMs: number };
 export type CodeReceipt = { id: string; digest: string } & (
   | { phase: "accepted"; at: number }
   | { phase: "started"; at: number; thread: string }
-  | { phase: "tested"; at: number; output: string; patch: string; patchDiagnostics?: PatchDiagnostic[]; codexTiming?: CodexTiming }
+  | { phase: "tested"; at: number; output: string; patch: string; patchDiagnostics?: PatchDiagnostic[];
+      codexTiming?: CodexTiming; codexInterval?: CodexInterval }
   | { phase: "declined" | "interrupted"; at: number }
   | { phase: "failed"; at: number; failureStage?: WorkerFailureStage; failureReason?: "receipt-too-large";
       isolation?: IsolationEvidence; patchDiagnostics?: PatchDiagnostic[];
@@ -167,7 +169,19 @@ export function readCodeReceipt(input: unknown, config = readCodeWorkerConfig())
       && matches(value.patch, workerDigest)) {
     const codexTiming = readCodexTiming(value.codexTiming, fields.id, fields.at);
     if (value.codexTiming !== undefined && !codexTiming) return;
+    const codexInterval = readCodexInterval(value.codexInterval);
+    if (value.codexInterval !== undefined && (!codexTiming || !codexInterval)) return;
     return { ...fields, phase, output: value.output, patch: value.patch,
-      ...(patchDiagnostics ? { patchDiagnostics } : {}), ...(codexTiming ? { codexTiming } : {}) };
+      ...(patchDiagnostics ? { patchDiagnostics } : {}), ...(codexTiming ? { codexTiming } : {}),
+      ...(codexInterval ? { codexInterval } : {}) };
   }
+}
+
+export function readCodexInterval(input: unknown): CodexInterval | undefined {
+  const interval = object(input);
+  if (!interval || Object.keys(interval).length !== 3) return;
+  const { processId, startedMs, finishedMs } = interval;
+  if (!matches(processId, workerId) || typeof startedMs !== "number" || typeof finishedMs !== "number"
+    || !Number.isSafeInteger(startedMs) || !Number.isSafeInteger(finishedMs) || startedMs < 0 || finishedMs < startedMs) return;
+  return { processId, startedMs, finishedMs };
 }

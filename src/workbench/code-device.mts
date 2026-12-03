@@ -18,6 +18,7 @@ import { lockWorkbench } from "./recovery.mts";
 import { createPatchOutputGuard, patchFailureDiagnostic, type PatchDiagnostic } from "../execution/patch-diagnostics.mts";
 
 const exec = promisify(execFile);
+const codexProcessId = randomUUID();
 type ReceiptContent = CodeReceipt extends infer Receipt ? Receipt extends CodeReceipt ? Omit<Receipt, "id" | "digest" | "at"> : never : never;
 type Pending = Pick<CodeOffer, "id" | "digest">;
 type Journal = { instance: string; pending: Pending[] };
@@ -83,9 +84,10 @@ async function doWork(offer: CodeOffer, root: string, image: string, timeoutMs: 
     let output: string | undefined;
     let started: Promise<void> | undefined;
     let codexTiming: CodexTiming | undefined;
+    let codexInterval: { processId: string; startedMs: number; finishedMs: number } | undefined;
     const checked = await prepareCodeProposal(target, sources, async issue => {
       patchState.attempt = issue ? 2 : 1;
-      let codexStart: Pick<CodexTiming, "thread" | "startedAt"> | undefined;
+      let codexStart: (Pick<CodexTiming, "thread" | "startedAt"> & { startedMs: number }) | undefined;
       enter("codex");
       signal.throwIfAborted();
       const outputGuard = createPatchOutputGuard();
@@ -99,7 +101,7 @@ async function doWork(offer: CodeOffer, root: string, image: string, timeoutMs: 
         onThread(thread) {
           if (!started) {
             const startedAt = Date.now();
-            codexStart = { thread, startedAt };
+            codexStart = { thread, startedAt, startedMs: Math.floor(performance.now()) };
             started = publish({ phase: "started", thread }, startedAt);
             void started.catch(() => attempt.close());
           }
@@ -119,8 +121,11 @@ async function doWork(offer: CodeOffer, root: string, image: string, timeoutMs: 
       try {
         if (await attempt.finished !== "completed") throw Error("设备上的 Codex 未完成。");
         const finishedAt = Date.now();
+        const finishedMs = Math.floor(performance.now());
         if (codexStart && finishedAt >= codexStart.startedAt) {
-          codexTiming = { attemptId: offer.id, ...codexStart, finishedAt };
+          const { startedMs, ...start } = codexStart;
+          codexTiming = { attemptId: offer.id, ...start, finishedAt };
+          if (finishedMs >= startedMs) codexInterval = { processId: codexProcessId, startedMs, finishedMs };
         }
         if (!started) throw Error("没有收到 Codex 会话确认。");
         await started;
@@ -150,7 +155,7 @@ async function doWork(offer: CodeOffer, root: string, image: string, timeoutMs: 
     return { phase: "tested", output, patch: contentDigest(JSON.stringify(checked.changes)),
       ...(patchState.diagnostics.length ? { patchDiagnostics: patchState.diagnostics } : {}),
       // 自动重跑会产生另一场会话，只有首场补丁直接通过时才能附上单场时点。
-      ...(patchState.attempt === 1 && codexTiming ? { codexTiming } : {}) } as const;
+      ...(patchState.attempt === 1 && codexTiming ? { codexTiming, ...(codexInterval ? { codexInterval } : {}) } : {}) } as const;
   } finally {
     await rm(target, { recursive: true, force: true });
   }
@@ -241,11 +246,17 @@ async function main() {
         const base = { id: job.id, digest: job.digest, at };
         let receipt: CodeReceipt = { ...base, ...detail };
         const instance = state.instance;
-        // 设备时钟倒退或增加时点后超过消息上限时，仍可回传原有检查结果。
-        if (receipt.phase === "tested" && receipt.codexTiming
-          && (receipt.codexTiming.finishedAt > at || Buffer.byteLength(JSON.stringify({ instance, receipt })) > limits.messageBytes)) {
-          const { codexTiming: _codexTiming, ...tested } = receipt;
-          receipt = tested;
+        if (receipt.phase === "tested") {
+          // 消息空间不足时先省略比较证据，尽量保留单会话时间。
+          if (receipt.codexInterval && Buffer.byteLength(JSON.stringify({ instance, receipt })) > limits.messageBytes) {
+            const { codexInterval: _codexInterval, ...tested } = receipt;
+            receipt = tested;
+          }
+          if (receipt.codexTiming && (receipt.codexTiming.finishedAt > at
+            || Buffer.byteLength(JSON.stringify({ instance, receipt })) > limits.messageBytes)) {
+            const { codexTiming: _codexTiming, codexInterval: _codexInterval, ...tested } = receipt;
+            receipt = tested;
+          }
         }
         // 超限是确定性失败，回报简短状态，避免在断线重试循环里反复发送。
         if (Buffer.byteLength(JSON.stringify({ instance, receipt })) > limits.messageBytes) {
