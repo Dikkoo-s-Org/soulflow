@@ -3,8 +3,8 @@ import { isDeepStrictEqual } from "node:util";
 import type { Checkpoint, RecordBusiness } from "../audit/contracts.mts";
 import { legacyCodeEditFileBytes, readCodeWorkerConfig } from "../config/runtime.mts";
 import { IssueDeviceUnavailable } from "../delivery/execution-contracts.mts";
-import { contentDigest, type CandidateFile, type CodeOffer, type CodeReceipt, type CodeWork, type CodexTiming,
-  readCodexTiming, type WorkerFailureStage, validCodeWork, workerProtocolVersion } from "./code-worker-protocol.mts";
+import { contentDigest, type CandidateFile, type CodeOffer, type CodeReceipt, type CodeWork, type CodexInterval, type CodexTiming,
+  readCodexInterval, readCodexTiming, type WorkerFailureStage, validCodeWork, workerProtocolVersion } from "./code-worker-protocol.mts";
 import type { IsolationEvidence } from "./isolation-evidence.mts";
 import { IssueVerificationUncertain } from "./issue-verification.mts";
 import { describePatchDiagnostics, type PatchDiagnostic } from "./patch-diagnostics.mts";
@@ -19,8 +19,41 @@ export type WorkerAttempt = {
     failureReason?: Extract<CodeReceipt, { phase: "failed" }>["failureReason"];
     patchDiagnostics?: PatchDiagnostic[];
     codexTiming?: CodexTiming;
+    codexInterval?: CodexInterval;
     isolation?: IsolationEvidence; candidateDigest?: string; candidateFiles?: CandidateFile[]; candidatePatch?: string; candidatePatchDigest?: string };
 };
+
+type CodexSession = { device: string; thread: string; interval: CodexInterval };
+type CodexComparison = { overlapMs: number } | { reason: "different-devices" | "different-processes" | "same-session" };
+type CodexUnavailableReason = "not-started" | "missing-endpoint" | "legacy-receipt";
+
+function compareCodexSessions(first: CodexSession, second: CodexSession): CodexComparison {
+  if (first.device !== second.device) return { reason: "different-devices" };
+  if (first.thread === second.thread) return { reason: "same-session" };
+  if (first.interval.processId !== second.interval.processId) return { reason: "different-processes" };
+  const start = Math.max(first.interval.startedMs, second.interval.startedMs);
+  const finish = Math.min(first.interval.finishedMs, second.interval.finishedMs);
+  return { overlapMs: Math.max(0, finish - start) };
+}
+
+function projectCodexComparisons(attempts: readonly WorkerAttempt[]) {
+  const unavailable: Record<string, CodexUnavailableReason> = {};
+  const sessions = new Map<string, CodexSession>();
+  for (const { id, device, state, receipt } of attempts) {
+    if (!receipt?.thread) unavailable[id] = "not-started";
+    else if (state !== "tested") unavailable[id] = "missing-endpoint";
+    else if (!receipt.codexInterval) unavailable[id] = "legacy-receipt";
+    else sessions.set(id, { device, thread: receipt.thread, interval: receipt.codexInterval });
+  }
+  const pairs: Record<string, CodexComparison> = {};
+  const entries = [...sessions];
+  for (const [index, [firstId, first]] of entries.entries()) {
+    for (const [secondId, second] of entries.slice(index)) {
+      pairs[`${firstId}/${secondId}`] = compareCodexSessions(first, second);
+    }
+  }
+  return { unavailable, pairs };
+}
 type Device = { id: string; name: string; instance: string; repo: string; slots: number; ready: boolean; local?: boolean; editFileBytes?: number };
 type Ready = { device: Device; send: (offer?: CodeOffer) => void };
 type WorkTarget = Pick<CodeWork, "repo" | "issue"> & { plan: Pick<CodeWork["plan"], "flowId"> };
@@ -185,12 +218,15 @@ export function createCodeWorkerPool(store: Checkpoint<WorkerAttempt>, allowed: 
             repo: attempt.repo, issue: attempt.issue, at: now() } });
         return 403;
       }
-      // 两种附加证据都会被旧主机省略，重放摘要沿用原协议字段。
+      // 旧主机会省略附加证据，重放摘要沿用原协议字段。
       let receiptIdentity = receipt;
+      let codexInterval: CodexInterval | undefined;
       if (receipt.phase === "failed" && receipt.failureReason) {
         receiptIdentity = { id: receipt.id, digest: receipt.digest, at: receipt.at, phase: receipt.phase };
       } else if (receipt.phase === "tested") {
-        const { codexTiming: _codexTiming, ...tested } = receipt;
+        const { codexTiming, codexInterval: interval, ...tested } = receipt;
+        codexInterval = readCodexInterval(interval);
+        if (interval !== undefined && (!codexInterval || !codexTiming)) return 422;
         receiptIdentity = tested;
       }
       const digest = contentDigest(JSON.stringify(receiptIdentity));
@@ -204,6 +240,8 @@ export function createCodeWorkerPool(store: Checkpoint<WorkerAttempt>, allowed: 
       if (attempt.receipt?.digest === digest) {
         if (receipt.phase === "tested" && receipt.codexTiming && attempt.receipt.codexTiming
           && !isDeepStrictEqual(receipt.codexTiming, attempt.receipt.codexTiming)) return 409;
+        if (codexInterval && attempt.receipt.codexInterval
+          && !isDeepStrictEqual(codexInterval, attempt.receipt.codexInterval)) return 409;
         notifyStarted();
         return 200;
       }
@@ -229,6 +267,7 @@ export function createCodeWorkerPool(store: Checkpoint<WorkerAttempt>, allowed: 
           ? { thread: attempt.receipt.thread } : {}),
         ...("patch" in receipt ? { patch: receipt.patch } : {}),
         ...(codexTiming ? { codexTiming } : {}),
+        ...(codexInterval ? { codexInterval } : {}),
         ...("patchDiagnostics" in receipt && receipt.patchDiagnostics ? { patchDiagnostics: receipt.patchDiagnostics } : {}),
         ...(receipt.phase === "failed" && receipt.failureStage ? { failureStage: receipt.failureStage } : {}),
         ...(receipt.phase === "failed" && receipt.failureReason ? { failureReason: receipt.failureReason } : {}),
@@ -337,15 +376,16 @@ export function createCodeWorkerPool(store: Checkpoint<WorkerAttempt>, allowed: 
     snapshot() {
       const at = now();
       const rows = [...attempts.values()];
+      const visible = rows.filter((attempt, index) => unfinished(attempt.state) || index >= rows.length - config.recentAttempts);
       return {
         activityMs: config.activityMs,
         devices: [...online.values()].map(({ device: { instance: _instance, ...device }, at: seen }) => ({
           ...device, ...capacity(device), lastSeen: seen, online: at - seen <= config.offlineMs,
         })),
-        attempts: rows.filter((attempt, index) => unfinished(attempt.state) || index >= rows.length - config.recentAttempts)
-          .map(({ instance: _instance, ...attempt }) => {
+        codexComparisons: projectCodexComparisons(visible),
+        attempts: visible.map(({ instance: _instance, ...attempt }) => {
             if (!attempt.receipt) return { ...attempt, patchDiagnosticSummary: undefined };
-            const { candidatePatch: _candidatePatch, codexTiming: storedTiming, ...receipt } = attempt.receipt;
+            const { candidatePatch: _candidatePatch, codexTiming: storedTiming, codexInterval: _codexInterval, ...receipt } = attempt.receipt;
             const timing = attempt.state === "tested" ? readCodexTiming(storedTiming, attempt.id, receipt.at) : undefined;
             return { ...attempt, receipt: {
               ...receipt, ...(timing && timing.thread === receipt.thread ? { codexTiming: timing } : {}),
