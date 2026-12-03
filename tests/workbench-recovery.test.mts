@@ -86,12 +86,14 @@ test("源码交接放行回执", async t => {
   };
   const area = `github-issues:${repo}`;
 
-  await t.test("AC-1：复核后才保存放行回执，重复调用与授权失效不写入回执", async () => {
+  await t.test("AC-1：复核后才保存放行回执，重复调用与授权失效不写入回执", async subtest => {
     const audit = openActivityStore(database);
     const checkpoint = audit.checkpoint<Claim>(area);
     try {
       assert.ok(checkpoint.save("1", upstream));
-      async function run(initial: Claim, revoke: boolean, checkpointName = area) {
+      async function run(initial: Claim, { revoke = false, upstreamRevision, checkpointName = area }: {
+        revoke?: boolean; upstreamRevision?: string; checkpointName?: string;
+      } = {}) {
         const store = audit.checkpoint<Claim>(checkpointName);
         assert.ok(initial.delivery);
         assert.ok(store.save(String(initial.number), initial));
@@ -110,6 +112,10 @@ test("源码交接放行回执", async t => {
           },
           delivery: { specs: new Map(), pollMs: 60_000, reviewScopeCurrent: () => inScope,
             async reviewSourceHandoff(_claim, proof) {
+              if (upstreamRevision !== undefined) {
+                assert.ok(upstream.approval);
+                claims.set(upstream.number, { ...upstream, approval: { ...upstream.approval, issueRevision: upstreamRevision } });
+              }
               return { ticket: draft.id, revision: proof.execution, paths: proof.blobs.map(blob => blob.path),
                 sourceDigest: "a".repeat(64), status: "pass", summary: "已核对合并接口", evidence: [{ ref: `repo:${source}`, quote: "ready = true" }] };
             },
@@ -135,7 +141,7 @@ test("源码交接放行回执", async t => {
         return { saved, readyError, readyStarted, readyFinished, final: claims.get(initial.number) };
       }
 
-      const released = await run(downstream, false);
+      const released = await run(downstream);
       const [reviewed, transition] = released.saved;
       assert.equal(reviewed?.action, "dependency-source-pass");
       assert.equal(reviewed.claim.phase, "checkingSources");
@@ -153,16 +159,31 @@ test("源码交接放行回执", async t => {
       assert.equal(released.final?.phase, "submitted");
       assert.deepEqual(checkpoint.load().find(claim => claim.number === downstream.number)?.handoffRelease, receipt);
 
-      const blocked = await run(reviewed.claim, true, "revoked-handoff");
+      const blocked = await run(reviewed.claim, { revoke: true, checkpointName: "revoked-handoff" });
       assert.ok(blocked.readyError instanceof IssueDeliverySourcesChanged);
       assert.deepEqual(blocked.saved.map(entry => entry.action), ["dependency-source-pass", "quality-source-changed"]);
       assert.equal(blocked.final?.phase, "uncertain");
       assert.ok(blocked.saved.every(entry => !Object.hasOwn(entry.claim, "handoffRelease")));
       assert.equal(Object.hasOwn(audit.checkpoint<Claim>("revoked-handoff").load()[0] ?? {}, "handoffRelease"), false);
 
+      await subtest.test("AC-1：上游批准版本在源码复核期间变化时拒绝放行且不写入回执", async () => {
+        const upstreamRevision = issueRevision({ ...upstreamIssue, body: "更新上游工单描述" });
+        assert.notEqual(upstreamRevision, upstream.approval?.issueRevision);
+        const checkpointName = "revised-upstream-handoff";
+        const revised = await run(downstream, { upstreamRevision, checkpointName });
+        assert.ok(revised.readyError instanceof IssueDeliverySourcesChanged);
+        assert.deepEqual(revised.saved.map(entry => entry.action), ["dependency-source-pass", "quality-source-changed"]);
+        assert.equal(revised.final?.phase, "uncertain");
+        assert.ok(revised.saved.every(entry => !Object.hasOwn(entry.claim, "handoffRelease")));
+        const [stored] = audit.checkpoint<Claim>(checkpointName).load();
+        assert.ok(stored);
+        assert.equal(stored.phase, "uncertain");
+        assert.equal(Object.hasOwn(stored, "handoffRelease"), false);
+      });
+
       const unchanged = await run({ ...downstream, delivery: {
         ...spec, sourcePaths: [unchangedSource], sourceFrom: [{ issue: 1, path: unchangedSource }],
-      } }, false, "unchanged-handoff");
+      } }, { checkpointName: "unchanged-handoff" });
       assert.equal(unchanged.saved[0]?.action, "woken");
       assert.equal(unchanged.final?.phase, "submitted");
       assert.ok(unchanged.saved.every(entry => !Object.hasOwn(entry.claim, "handoffRelease")));

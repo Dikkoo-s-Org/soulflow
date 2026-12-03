@@ -29,7 +29,7 @@ export function createIssueDevelopment({ delivery, claims, abortSignal, connecti
     const connection = connectionFor(c.claimedBy);
     const remote = issuePublisher(connection);
     const current = () => claims.get(c.number) ?? c;
-    let verifiedProducers: SourceProducer[] | undefined;
+    let verifiedProducers: { producer: SourceProducer; issueRevision: string }[] | undefined;
     const approvedProducer = (issue: number, sources: readonly string[], baseName: string) => {
       const parent = claims.get(issue);
       const target = parent?.target;
@@ -65,10 +65,10 @@ export function createIssueDevelopment({ delivery, claims, abortSignal, connecti
           || issueRevision(liveIssue) !== approvedRevision || !liveIssue.pulls.some(item => item.number === pull.number)) {
           throw new IssueDeliverySourcesChanged();
         }
-        return producer;
+        return { producer, issueRevision: approvedRevision };
       }));
       verifiedProducers = structuredClone(verified);
-      return verified;
+      return verified.map(({ producer }) => producer);
     };
     try {
       if (!remote || !delivery || !permits(c.claimedBy)) throw new IssueDeliverySourcesChanged();
@@ -108,9 +108,11 @@ export function createIssueDevelopment({ delivery, claims, abortSignal, connecti
               if (!approval || !isDeepStrictEqual(approval, c.approval) || !handoff || !isDeepStrictEqual(handoff, reviewedHandoff)
                 || handoff.finding.status !== "pass" || handoff.finding.revision !== handoff.proof.execution
                 || handoff.proof.original !== spec.baseRevision || !verifiedProducers?.length
-                || !isDeepStrictEqual(handoff.proof.producers, verifiedProducers)
-                || verifiedProducers.some(producer => !isDeepStrictEqual(producer,
-                  approvedProducer(producer.issue, producer.sources, producer.baseName).producer))) {
+                || !isDeepStrictEqual(handoff.proof.producers, verifiedProducers.map(({ producer }) => producer))
+                || verifiedProducers.some(({ producer, issueRevision }) => {
+                  const latestProducer = approvedProducer(producer.issue, producer.sources, producer.baseName);
+                  return latestProducer.issueRevision !== issueRevision || !isDeepStrictEqual(latestProducer.producer, producer);
+                })) {
                 throw new IssueDeliverySourcesChanged();
               }
               if (c.sourceRefresh && (handoff.proof.execution !== c.sourceRefresh.revision
@@ -122,7 +124,7 @@ export function createIssueDevelopment({ delivery, claims, abortSignal, connecti
                 id: randomUUID(),
                 releasedAt: Date.now(),
                 planVersion: approval.version,
-                upstream: verifiedProducers.map(({ issue, pull, merge }) => ({ issue, pull, mergeCommit: merge })),
+                upstream: handoff.proof.producers.map(({ issue, pull, merge }) => ({ issue, pull, mergeCommit: merge })),
                 executionRevision: handoff.proof.execution,
               };
             }
