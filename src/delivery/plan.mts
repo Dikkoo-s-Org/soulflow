@@ -1,5 +1,7 @@
 export const deliveryPath = /^(src|tests)\/(?:[a-z\d_-]+\/)*[a-z\d_.-]+\.(?:mjs|mts|ts|js|css|html)$/i;
 
+export const deliveryPlanMaxFiles = 16;
+
 export type DeliverySpec = { instructions: string; files: string[]; dependsOn: number[]; baseRevision?: string; basePlanPath?: string; sourcePaths?: string[];
   sourceFrom?: { path: string; issue: number }[] };
 
@@ -12,7 +14,7 @@ export function parseDeliveryPlan(raw: string): ReadonlyMap<number, DeliverySpec
     const number = Number(key);
     if (!/^[1-9]\d*$/.test(key) || !Number.isSafeInteger(number) || !spec || typeof spec.instructions !== "string"
       || !spec.instructions.trim() || spec.instructions.length > 8000 || !Array.isArray(spec.files) || spec.files.length < 1
-      || spec.files.length > 16 || new Set(spec.files).size !== spec.files.length
+      || spec.files.length > deliveryPlanMaxFiles || new Set(spec.files).size !== spec.files.length
       || !spec.files.every((path: unknown) => typeof path === "string"
         && deliveryPath.test(path))
       || !Array.isArray(spec.dependsOn) || !spec.dependsOn.every(Number.isSafeInteger)

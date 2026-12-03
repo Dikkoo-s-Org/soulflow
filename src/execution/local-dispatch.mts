@@ -20,10 +20,13 @@ import type { DispatchMonitor } from "./dispatch-monitor.mts";
 import { qualitySourcePath, qualitySources } from "../connections/git-sources.mts";
 import { applyLocalCodeChanges, codeResultSchema, type LocalCodePatch, readEditableFile, readEditableFiles,
   readLocalCodePatch, replayLocalCodePatch } from "./local-code-changes.mts";
-import { deliveryPath } from "../delivery/plan.mts";
+import { deliveryPath, deliveryPlanMaxFiles } from "../delivery/plan.mts";
 
 const exec = promisify(execFile);
 const maxReportLength = 8000;
+const minEditPaths = 1;
+const localCodeMaxEditPaths = 4;
+const maxEditPaths = (github: boolean) => github ? deliveryPlanMaxFiles : localCodeMaxEditPaths;
 const string = { type: "string" };
 const strings = { type: "array", items: string };
 const reportSchema = {
@@ -100,7 +103,7 @@ function ancestorsOf<T extends TicketDraft>(ticket: T, byId: ReadonlyMap<string,
 function ticketSchema(kind: DispatchKind, routeModels: boolean, review: boolean, github: boolean) {
   const properties = {
     id: string, title: string, instructions: string, criteria: strings, dependsOn: strings, sources: strings,
-    ...(kind === "code" ? { editPaths: strings } : {}),
+    ...(kind === "code" ? { editPaths: { ...strings, minItems: minEditPaths, maxItems: maxEditPaths(github) } } : {}),
     ...(review ? { validation: verificationSchema } : {}),
     ...(github ? { delivery: ticketDeliverySchema } : {}),
     ...(routeModels ? { difficulty: { type: "string", enum: ["routine", "advanced"] }, routingReason: string } : {}),
@@ -151,8 +154,9 @@ export function readDispatchTickets(text: string | undefined, criteria: readonly
     }
     if (kind === "report") return ticket;
     const paths = item.editPaths;
-    if (!Array.isArray(paths) || paths.length < 1 || paths.length > 4) {
-      throw Error("工单校验未通过（本地代码工单必须列出编辑文件）。");
+    const limit = maxEditPaths(github);
+    if (!Array.isArray(paths) || paths.length < minEditPaths || paths.length > limit) {
+      throw Error(`工单校验未通过（代码工单必须列出 ${minEditPaths} 到 ${limit} 个编辑文件）。`);
     }
     const approvedPaths = new Set<string>();
     for (const path of paths) {
@@ -407,9 +411,11 @@ export function createLocalDispatch(workspace: string, concurrency: number, {
           : run.kind === "code"
           ? "把已生成的开发计划拆成本地代码工单，每单可以单独验证产物。只有确实需要前置补丁时才声明工单依赖。"
           : "把已生成的 souflow 开发计划拆成可独立验收的本地核验工单。工单只根据提供的资料和前置报告产出核验报告。",
-        github ? "每单 editPaths 逐字从 availableEditPaths 选择 1 到 4 个路径。整批 GitHub 工单（含串行工单）的编辑范围须互斥，共用接线文件只分给一个工单。availableSources 每行是 [路径, 字节数]。sources 只填路径，选最多 4 个必要的额外只读资料，无额外资料时填空数组。每单 editPaths 与 sources 的去重合计大小不得超过 sourceBudgetBytes。GitHub Issue 引用写进说明。"
+        github ? `每单 editPaths 逐字从 availableEditPaths 选择 ${minEditPaths} 到 ${maxEditPaths(github)} 个路径。`
+          + "整批 GitHub 工单（含串行工单）的编辑范围须互斥，共用接线文件只分给一个工单。availableSources 每行是 [路径, 字节数]。sources 只填路径，选最多 4 个必要的额外只读资料，无额外资料时填空数组。每单 editPaths 与 sources 的去重合计大小不得超过 sourceBudgetBytes。GitHub Issue 引用写进说明。"
           : run.kind === "code"
-          ? "每单 editPaths 列出需改动的 1 到 4 个现有文件。无依赖的工单填写空 dependsOn。修改同一文件的工单必须按依赖串行。下游只在前置补丁获人工批准后开始。sources 可列出辅助参考文件或为空，路径均从 availableSources 选择。"
+          ? `每单 editPaths 列出需改动的 ${minEditPaths} 到 ${maxEditPaths(github)} 个现有文件。`
+            + "无依赖的工单填写空 dependsOn。修改同一文件的工单必须按依赖串行。下游只在前置补丁获人工批准后开始。sources 可列出辅助参考文件或为空，路径均从 availableSources 选择。"
           : "前置报告为必须输入时才填写 dependsOn。若需求明确说两张独立核验之后汇总，拆出两个无依赖节点和一个同时依赖它们的汇总节点。从 availableSources 指定一到四份资料，汇总单可只依赖报告。",
         "复用计划范围，必须覆盖每个固定验收 ID。每项 instructions 写明交付目标、参考资料及验收方法。工单 ID 用大写字母开头，仅含大写字母、数字和连字符。",
         "工单数量由批准计划和独立验收边界决定。一次返回完整工单和依赖，不因可同时执行的槽位数合并工单。",
