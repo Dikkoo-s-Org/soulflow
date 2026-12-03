@@ -32,6 +32,7 @@ export function createIssueDevelopment({ delivery, claims, abortSignal, connecti
     const remote = issuePublisher(connection);
     const current = () => claims.get(c.number) ?? c;
     let verifiedProducers: { producer: SourceProducer; issueRevision: string }[] | undefined;
+    const verifiedIssueRevisions = () => verifiedProducers?.map(({ producer, issueRevision }) => ({ issue: producer.issue, issueRevision }));
     const approvedProducer = (issue: number, sources: readonly string[], baseName: string) => {
       const parent = claims.get(issue);
       const target = parent?.target;
@@ -48,6 +49,10 @@ export function createIssueDevelopment({ delivery, claims, abortSignal, connecti
       };
       return { target, pull, producer, issueRevision: parent.approval.issueRevision };
     };
+    const producerApprovalsCurrent = () => verifiedProducers?.every(({ producer, issueRevision }) => {
+      const latest = approvedProducer(producer.issue, producer.sources, producer.baseName);
+      return latest.issueRevision === issueRevision && isDeepStrictEqual(latest.producer, producer);
+    });
     const producers = async (baseName: string, signal: AbortSignal) => {
       signal.throwIfAborted();
       if (!remote || !c.approval?.quality || !delivery?.reviewScopeCurrent?.(current())) throw new IssueDeliverySourcesChanged();
@@ -113,10 +118,8 @@ export function createIssueDevelopment({ delivery, claims, abortSignal, connecti
                 || handoff.finding.status !== "pass" || handoff.finding.revision !== handoff.proof.execution
                 || handoff.proof.original !== spec.baseRevision || !verifiedProducers?.length
                 || !isDeepStrictEqual(handoff.proof.producers, verifiedProducers.map(({ producer }) => producer))
-                || verifiedProducers.some(({ producer, issueRevision }) => {
-                  const latestProducer = approvedProducer(producer.issue, producer.sources, producer.baseName);
-                  return latestProducer.issueRevision !== issueRevision || !isDeepStrictEqual(latestProducer.producer, producer);
-                })) {
+                || !isDeepStrictEqual(handoff.upstreamIssueRevisions, verifiedIssueRevisions())
+                || !producerApprovalsCurrent()) {
                 throw new IssueDeliverySourcesChanged();
               }
               if (c.sourceRefresh && (handoff.proof.execution !== c.sourceRefresh.revision
@@ -142,10 +145,13 @@ export function createIssueDevelopment({ delivery, claims, abortSignal, connecti
               phase: c.deviceWait ? "waitingDevice" : "developing" }, recoveringAttempt ? "source-refresh-reviewed" : c.sourceRefresh?.woken ? "source-refresh-resumed" : "woken");
           },
           async review(proof: SourceHandoff, sources: Record<string, string>, signal: AbortSignal) {
+            const upstreamIssueRevisions = verifiedIssueRevisions();
+            if (!upstreamIssueRevisions?.length
+              || !isDeepStrictEqual(proof.producers, verifiedProducers?.map(({ producer }) => producer))) throw new IssueDeliverySourcesChanged();
             const finding = await delivery.reviewSourceHandoff?.(current(), proof, sources, signal);
             if (!finding || finding.revision !== proof.execution) throw new IssueDeliverySourcesChanged();
             signal.throwIfAborted();
-            const sourceHandoff = { proof, finding };
+            const sourceHandoff = { proof, finding, upstreamIssueRevisions };
             save({ ...current(), sourceHandoff }, `dependency-source-${finding.status}`);
             if (finding.status !== "pass") throw new IssueDeliverySourcesChanged();
             reviewedHandoff = structuredClone(sourceHandoff);
@@ -215,15 +221,20 @@ export function createIssueDevelopment({ delivery, claims, abortSignal, connecti
       if (account.toLowerCase() !== c.account.toLowerCase() || !stillAssignee(c, checkedIssue)
         || checkedIssue.pulls.length || current().phase !== "readyToPublish") throw new IssueDeliverySourcesChanged();
       const handoff = current().sourceHandoff;
+      // 重启后也只能沿用复核时核对过的上游版本，旧记录缺少该证据时保留候选待核对。
       if (handoff && (handoff.finding.status !== "pass" || handoff.proof.execution !== prepared.executionRevision
-        || JSON.stringify(await producers(handoff.proof.producers[0]?.baseName ?? "", abortSignal))
-          !== JSON.stringify(handoff.proof.producers))) throw new IssueDeliverySourcesChanged();
-      if (!permits(c.claimedBy) || (c.approval && delivery.reviewScopeCurrent && !delivery.reviewScopeCurrent(current()))) {
+        || !handoff.upstreamIssueRevisions?.length
+        || !isDeepStrictEqual(await producers(handoff.proof.producers[0]?.baseName ?? "", abortSignal), handoff.proof.producers)
+        || !isDeepStrictEqual(handoff.upstreamIssueRevisions, verifiedIssueRevisions())
+        || !producerApprovalsCurrent())) throw new IssueDeliverySourcesChanged();
+      const latest = current();
+      if (latest.phase !== "readyToPublish" || !isDeepStrictEqual(latest.sourceHandoff, handoff)
+        || !permits(c.claimedBy) || (c.approval && delivery.reviewScopeCurrent && !delivery.reviewScopeCurrent(latest))) {
         throw new IssueDeliverySourcesChanged();
       }
       abortSignal.throwIfAborted();
       const target = { branch, head: prepared.head, base: prepared.base };
-      const { prepared: _prepared, ...local } = current();
+      const { prepared: _prepared, ...local } = latest;
       save({ ...local, target, ...(prepared.checked ? { checked: prepared.checked } : {}), phase: "publishing" }, "checked");
       const pull = await remote.publish({ ...prepared, branch, issue: c.number, title: `feat(issue): deliver #${c.number}` }, abortSignal);
       save({ ...current(), pull, phase: "submitted" }, "published");
