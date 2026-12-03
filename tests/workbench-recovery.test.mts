@@ -12,6 +12,7 @@ import test from "node:test";
 import { openActivityStore } from "../src/audit/activity-store.mts";
 import { issueRevision, type DeliveryTracker, type IssueDetail, type IssueTracker } from "../src/connections/issue-tracker.mts";
 import { IssueDeliverySourcesChanged } from "../src/delivery/execution-contracts.mts";
+import { proveRefreshedSources } from "../src/execution/dependency-source-handoff.mts";
 import { checkoutReviewedIssueBase } from "../src/execution/issue-delivery.mts";
 import type { CodexAttemptEvent } from "../src/execution/codex-command-attempt.mts";
 import { createConversationFlows, type Flow, type StoredFlow } from "../src/planning/conversation-flow.mts";
@@ -91,10 +92,14 @@ test("源码交接放行回执", async t => {
     const checkpoint = audit.checkpoint<Claim>(area);
     try {
       assert.ok(checkpoint.save("1", upstream));
-      async function run(initial: Claim, { revoke = false, upstreamRevision, checkpointName = area }: {
+      type DeliveryOptions = NonNullable<Parameters<typeof createIssueDevelopment>[0]["delivery"]>;
+      type FailedAttempt = NonNullable<ReturnType<NonNullable<DeliveryOptions["failedWorkerAttempt"]>>>;
+      async function run(initial: Claim, { revoke = false, upstreamRevision, checkpointName = area, recovery }: {
         revoke?: boolean; upstreamRevision?: string; checkpointName?: string;
+        recovery?: { attemptId: string; offerId: string; invalidateBeforeReady: boolean };
       } = {}) {
         const store = audit.checkpoint<Claim>(checkpointName);
+        const recoverDeviceTestAttempts = new Set(recovery ? [recovery.attemptId] : []);
         assert.ok(initial.delivery);
         assert.ok(store.save(String(initial.number), initial));
         const claims = new Map([[upstream.number, upstream], [initial.number, initial]]);
@@ -111,6 +116,12 @@ test("源码交接放行回执", async t => {
             saved.push({ action, claim: structuredClone(claim) });
           },
           delivery: { specs: new Map(), pollMs: 60_000, reviewScopeCurrent: () => inScope,
+            ...(recovery ? {
+              sourceRefresh: { issue: initial.number, revision: mergeCommit, attemptId: recovery.attemptId } as NonNullable<DeliveryOptions["sourceRefresh"]>,
+              hasWorkerAttempt: () => true,
+              failedWorkerAttempt: () => ({ id: recovery.attemptId } as FailedAttempt),
+              recoverDeviceTestAttempts,
+            } : {}),
             async reviewSourceHandoff(_claim, proof) {
               if (upstreamRevision !== undefined) {
                 assert.ok(upstream.approval);
@@ -119,13 +130,24 @@ test("源码交接放行回执", async t => {
               return { ticket: draft.id, revision: proof.execution, paths: proof.blobs.map(blob => blob.path),
                 sourceDigest: "a".repeat(64), status: "pass", summary: "已核对合并接口", evidence: [{ ref: `repo:${source}`, quote: "ready = true" }] };
             },
-            async prepare({ branch, spec, sourceHandoff }) {
+            async prepare({ branch, spec, sourceHandoff, requireDevice, revalidateWorker, workerOffered }) {
               assert.ok(sourceHandoff);
-              const proof = await checkoutReviewedIssueBase(async args => git(...args), spec, [mergeCommit],
-                () => sourceHandoff.current("main", signal));
-              if (proof) {
-                const sources = Object.fromEntries(proof.blobs.map(({ path }) => [path, git("show", `${proof.execution}:${path}`)]));
-                await sourceHandoff.review(proof, sources, signal);
+              if (sourceHandoff.reuseApprovedRevision) {
+                assert.ok(recovery && requireDevice && revalidateWorker && workerOffered);
+                assert.equal(sourceHandoff.refreshRevision, mergeCommit);
+                const producers = await sourceHandoff.current("main", signal);
+                const proof = await proveRefreshedSources(async args => git(...args), base, mergeCommit,
+                  [...spec.files, ...(spec.sourcePaths ?? [])], undefined, [mergeCommit], producers);
+                assert.deepEqual(proof, initial.sourceHandoff?.proof);
+                await revalidateWorker(signal);
+                if (recovery.invalidateBeforeReady) recoverDeviceTestAttempts.delete(recovery.attemptId);
+              } else {
+                const proof = await checkoutReviewedIssueBase(async args => git(...args), spec, [mergeCommit],
+                  () => sourceHandoff.current("main", signal));
+                if (proof) {
+                  const sources = Object.fromEntries(proof.blobs.map(({ path }) => [path, git("show", `${proof.execution}:${path}`)]));
+                  await sourceHandoff.review(proof, sources, signal);
+                }
               }
               inScope = !revoke;
               readyStarted = Date.now();
@@ -133,6 +155,10 @@ test("源码交接放行回执", async t => {
               catch (error) { readyError = error; throw error; }
               readyFinished = Date.now();
               assert.throws(() => sourceHandoff.ready(), IssueDeliverySourcesChanged);
+              if (recovery) {
+                assert.ok(workerOffered);
+                workerOffered(recovery.offerId);
+              }
               return { workspace: directory, branch, base: "main", head: patchHead, executionRevision: mergeCommit };
             },
           },
@@ -187,6 +213,70 @@ test("源码交接放行回执", async t => {
       assert.equal(unchanged.saved[0]?.action, "woken");
       assert.equal(unchanged.final?.phase, "submitted");
       assert.ok(unchanged.saved.every(entry => !Object.hasOwn(entry.claim, "handoffRelease")));
+
+      const handoff = transition.claim.sourceHandoff;
+      const approved = transition.claim.approval;
+      assert.ok(handoff && approved);
+      const originalAttempt = randomUUID();
+      const attemptId = randomUUID();
+      const amendmentId = randomUUID();
+      const recoveryClaim: Claim = {
+        ...transition.claim,
+        phase: "checkingSources",
+        sourceHandoff: { ...handoff, proof: { ...handoff.proof, refreshed: true } },
+        sourceRefresh: { revision: mergeCommit, state: "reviewing", woken: true, amendmentId },
+        pendingWorkerAttempt: attemptId,
+        recoveryDispatchAttempt: attemptId,
+        retriedWorkerAttempt: originalAttempt,
+        recoveredWorkerAttempts: [originalAttempt],
+        retryCount: 1,
+        failure: { stage: "tests", reason: "check-failed" },
+        prePrAmendments: [{
+          id: amendmentId, flowId: approved.flowId, actor: owner, requestId: batch, issue: downstream.number,
+          version: approved.version, issueRevision: approved.issueRevision, attemptId: originalAttempt,
+          blockedRevision: mergeCommit, revision: mergeCommit, testFiles: [consumer], validation,
+          approvedAt: receipt.releasedAt - 1,
+        }],
+      };
+
+      await subtest.test("AC-1：恢复尝试仍有效时跳过交接复核并沿用原放行回执", async () => {
+        const checkpointName = "reused-handoff";
+        const offerId = randomUUID();
+        const result = await run(recoveryClaim, { checkpointName, recovery: { attemptId, offerId, invalidateBeforeReady: false } });
+        assert.ifError(result.readyError);
+        assert.deepEqual(result.saved.map(entry => entry.action), [
+          "source-refresh-reviewed", "worker-redispatched", "local-check-complete", "checked", "published",
+        ]);
+        const [ready, offered] = result.saved;
+        assert.equal(ready?.claim.phase, "developing");
+        assert.equal(ready?.claim.sourceRefresh?.state, "passed");
+        assert.equal(offered?.claim.recoveryDispatchAttempt, offerId);
+        assert.equal(offered?.claim.pendingWorkerAttempt, undefined);
+        for (const { claim } of result.saved) {
+          assert.deepEqual(claim.handoffRelease, receipt);
+          assert.deepEqual(claim.sourceHandoff, recoveryClaim.sourceHandoff);
+        }
+        const [stored] = audit.checkpoint<Claim>(checkpointName).load();
+        assert.equal(stored?.phase, "submitted");
+        assert.deepEqual(stored?.handoffRelease, receipt);
+      });
+
+      await subtest.test("AC-1：恢复尝试在放行前失效时停止派发并保留原放行回执", async () => {
+        const checkpointName = "invalidated-recovery-handoff";
+        const result = await run(recoveryClaim, { checkpointName,
+          recovery: { attemptId, offerId: randomUUID(), invalidateBeforeReady: true } });
+        assert.ok(result.readyError instanceof IssueDeliverySourcesChanged);
+        assert.deepEqual(result.saved.map(entry => entry.action), ["quality-source-changed"]);
+        assert.equal(result.final?.phase, "uncertain");
+        assert.equal(result.final?.pendingWorkerAttempt, attemptId);
+        assert.equal(result.final?.recoveryDispatchAttempt, attemptId);
+        assert.equal(result.final?.target, undefined);
+        assert.deepEqual(result.final?.handoffRelease, receipt);
+        const [stored] = audit.checkpoint<Claim>(checkpointName).load();
+        assert.equal(stored?.phase, "uncertain");
+        assert.deepEqual(stored?.handoffRelease, receipt);
+        assert.deepEqual(stored?.sourceHandoff, recoveryClaim.sourceHandoff);
+      });
 
       assert.ok(checkpoint.save("3", { ...makeClaim(legacyIssue, "uncertain"), delivery: spec, sourceHandoff: reviewed.claim.sourceHandoff }));
     } finally { audit.close(); }
