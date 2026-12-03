@@ -201,6 +201,8 @@ export function createWorkbenchServer(receiptDelay?: number, live?: LiveOptions,
       let reviewSourceHandoff: NonNullable<IssueDeliveryOptions["reviewSourceHandoff"]> | undefined;
       const trustedVerification = issueDelivery?.verificationBundle && live && issueTracker
         ? { repo: issueTracker.repo, bundle: loadTrustedVerification(issueDelivery.verificationBundle, live[0]) } : undefined;
+      const offlineWorkerHistory = issueDelivery?.localCandidates && !remoteLink?.code
+        ? audit.checkpoint<WorkerAttempt>("remote-code").load() : undefined;
       const github = issueTracker && monitor ? createIssueDispatch(issueTracker,
         audit.checkpoint<Claim>(`github-issues:${issueTracker.repo.toLowerCase()}`),
         verifyIssue ?? createIssueVerifier(monitor, { startAttempt: readOnly, ...(codexAccounts ? { codexAccounts } : {}) }),
@@ -210,13 +212,16 @@ export function createWorkbenchServer(receiptDelay?: number, live?: LiveOptions,
           ...createDeliveryRecoveryHistory(audit.readBusinessDetails),
           ...(issueDelivery.recoverDeviceWait ? { recoverDeviceWait: issueDelivery.recoverDeviceWait } : {}),
           ...(issueDelivery.recoverFailedIssue ? { recoverFailedIssue: issueDelivery.recoverFailedIssue } : {}),
+          ...(issueDelivery.localCandidates ? { localCandidates: issueDelivery.localCandidates } : {}),
           ...(issueDelivery.recoverDeviceTestAttempts ? { recoverDeviceTestAttempts: issueDelivery.recoverDeviceTestAttempts } : {}),
           ...(issueDelivery.recoverCheckedHeads ? { recoverCheckedHeads: issueDelivery.recoverCheckedHeads } : {}),
           ...(issueDelivery.reviewFix ? { reviewFix: issueDelivery.reviewFix } : {}),
           ...(issueDelivery.reviewFixes ? { reviewFixes: issueDelivery.reviewFixes } : {}),
           ...(issueDelivery.reviewIntegrationRetry ? { reviewIntegrationRetry: issueDelivery.reviewIntegrationRetry } : {}),
           ...(issueDelivery.sourceRefresh ? { sourceRefresh: issueDelivery.sourceRefresh } : {}),
-          ...(remoteLink?.code ? { hasWorkerAttempt: remoteLink.code.hasAttempt, hasAnyWorkerAttempt: remoteLink.code.hasAnyAttempt } : {}),
+          ...(remoteLink?.code ? { hasWorkerAttempt: remoteLink.code.hasAttempt, hasAnyWorkerAttempt: remoteLink.code.hasAnyAttempt }
+            : offlineWorkerHistory ? { hasAnyWorkerAttempt: (repo, issue) => offlineWorkerHistory.some(attempt =>
+              attempt.repo.toLowerCase() === repo.toLowerCase() && attempt.issue === issue) } : {}),
           ...(publishIssues ? { publishRepair: publishIssues } : {}),
           ...(remoteLink?.code ? { failedWorkerAttempt: remoteLink.code.failedAttempt } : {}),
           inspectRepairCandidate: createRepairCandidateInspector({ ...issueDelivery, root: `${database}.artifacts/github` }),

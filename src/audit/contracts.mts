@@ -36,6 +36,7 @@ type GitHubIssueDetails = Partial<NonNullable<Claim["approval"]>> & {
   codexAccount?: AccountAssignment | undefined; workerAttempt?: string | undefined; recoveredAttempt?: string | undefined;
   sourceHandoff?: Claim["sourceHandoff"]; sourceRefresh?: Claim["sourceRefresh"]; original?: string | undefined;
   amendment?: ApprovedPrePrAmendment | undefined; amendmentId?: string | undefined;
+  localCandidate?: Claim["localCandidateRecovery"];
 };
 
 type GitHubSelectionDetails =

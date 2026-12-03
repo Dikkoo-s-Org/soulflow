@@ -10,6 +10,7 @@ import { createCodexAccountDispatch, readCodexProfiles } from "../execution/code
 import { workerCommit, workerId } from "../execution/code-worker-protocol.mts";
 import { readApprovedReviewFixes, readReviewIntegrationRetry } from "./approved-review-fix.mts";
 import { readApprovedSourceRefresh } from "./approved-source-refresh.mts";
+import { readApprovedLocalCandidates } from "./approved-local-candidate.mts";
 import type { createWorkbenchServer } from "./demo-server.mts";
 import { remoteWorkerNetwork } from "./remote-worker-ingress.mts";
 import { readTrustedVerificationConfig } from "./trusted-verification.mts";
@@ -95,6 +96,12 @@ export async function runWorkbenchCli(start: typeof createWorkbenchServer, addre
   const recoverySetting = process.env.SOULFLOW_GITHUB_RECOVER_FAILED_ISSUE;
   const recoverFailedIssue = recoverySetting?.trim() ? runtimeInteger("SOULFLOW_GITHUB_RECOVER_FAILED_ISSUE", 1) : undefined;
   if (recoverySetting !== undefined && !conversationDelivery) throw Error("恢复旧工单前请启用对话工单交付。");
+  const candidateSetting = process.env.SOULFLOW_GITHUB_RECOVER_LOCAL_CANDIDATES;
+  delete process.env.SOULFLOW_GITHUB_RECOVER_LOCAL_CANDIDATES;
+  if (candidateSetting !== undefined && (!conversationDelivery || readGitHubExecutionMode() !== "local")) {
+    throw Error("本机候选复验需要启用对话工单交付及本机执行模式。");
+  }
+  const localCandidates = candidateSetting === undefined ? undefined : readApprovedLocalCandidates(candidateSetting);
   const recoveryAttemptsValue = process.env.SOULFLOW_GITHUB_RECOVER_DEVICE_ATTEMPTS
     ?? process.env.SOULFLOW_GITHUB_RECOVER_DEVICE_TEST_ATTEMPTS;
   const deviceTestAttempts = recoveryAttemptsValue?.split(",").map(id => id.trim()).filter(Boolean) ?? [];
@@ -115,6 +122,7 @@ export async function runWorkbenchCli(start: typeof createWorkbenchServer, addre
     image, ...(routine ? { model: routine } : {}), ...(advanced ? { planningModel: advanced } : {}),
     conversation: conversationDelivery,
     ...(recoverFailedIssue === undefined ? {} : { recoverFailedIssue }),
+    ...(localCandidates === undefined ? {} : { localCandidates }),
     ...(deviceTestAttempts.length ? { recoverDeviceTestAttempts: new Set(deviceTestAttempts) } : {}),
     recoverCheckedHeads,
     ...(reviewFix === undefined ? {} : { reviewFixes: readApprovedReviewFixes(reviewFix) }),

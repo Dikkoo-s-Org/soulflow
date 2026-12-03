@@ -9,8 +9,10 @@ import { issuePhases, type Claim, type RemoteIssueState } from "../delivery/issu
 import type { DeliverySpec } from "../delivery/plan.mts";
 import { IssueVerificationUncertain, type VerifyIssue } from "../execution/issue-verification.mts";
 import type { PatchIssue } from "../execution/local-code-changes.mts";
+import { workerCommit, workerDigest } from "../execution/code-worker-protocol.mts";
 import { qualityBindingCurrent } from "../planning/dispatch-quality.mts";
 import { matchesSourceRefresh } from "./approved-source-refresh.mts";
+import { matchesLocalCandidate } from "./approved-local-candidate.mts";
 import { readRepairDecision, repairDecisionCard, repairFromReceipt } from "./delivery-review-repair.mts";
 import { createIssueDevelopment } from "./issue-development.mts";
 import type { ClaimedIssueNumbers } from "./discovered-issue-planning.mts";
@@ -67,6 +69,9 @@ function storedClaimField(value: unknown, { id }: CheckpointRow): string | undef
     if (value[field] !== undefined && !isListOf(value[field], isRecord)) return field;
   }
   if (value.sourceHandoff !== undefined && (!isRecord(value.sourceHandoff) || !isRecord(value.sourceHandoff.finding))) return "sourceHandoff";
+  const local = value.localCandidateRecovery;
+  if (local !== undefined && (!isRecord(local) || !isText(local.revision) || !workerCommit.test(local.revision)
+    || !isText(local.sha256) || !workerDigest.test(local.sha256))) return "localCandidateRecovery";
   return undefined;
 }
 
@@ -117,6 +122,7 @@ export function createIssueDispatch(tracker: IssueTracker, store: Checkpoint<Cla
       ...(event?.startsWith("dependency-source-") ? { sourceHandoff: c.sourceHandoff } : {}),
       ...(event === "approved-source-refresh" ? { sourceRefresh: c.sourceRefresh, original: c.delivery?.baseRevision } : {}),
       ...(event === "pre-pr-amendment-authorized" ? { amendment: activePrePrAmendment(c) } : {}),
+      ...(event === "local-candidate-recheck" ? { localCandidate: c.localCandidateRecovery } : {}),
       ...(activePrePrAmendment(c) ? { amendmentId: activePrePrAmendment(c)?.id } : {}),
       ...(c.pull ? { pull: c.pull.number, ci: c.pull.ci, merge: c.pull.mergeCommit, state: c.pull.state } : {}), actor: c.claimedBy, githubAccount: c.account, phase: c.phase, session: c.sessionId,
     } } : undefined)) throw new IssueActionError(503, "无法保存 GitHub 工单状态。");
@@ -194,7 +200,7 @@ export function createIssueDispatch(tracker: IssueTracker, store: Checkpoint<Cla
   }
   function queueRetry(c: Claim) {
     // 进入远端发布后的尝试只能核对回执。重试沿用原工单的持久化授权和源码版本。
-    if (!delivery?.conversation || c.sourceRefresh || c.phase !== "deliveryFailed" || c.target || c.pull || c.pulls.length
+    if (!delivery?.conversation || c.sourceRefresh || c.localCandidateRecovery || c.phase !== "deliveryFailed" || c.target || c.pull || c.pulls.length
       || !c.delivery?.baseRevision || !qualityBindingCurrent(c.approval?.quality)) return;
     // 远端设备一旦接过工单，主机复验失败不能隐式重新启动另一轮 Codex。
     if (delivery.hasWorkerAttempt?.(tracker.repo, c.number)) return;
@@ -346,7 +352,11 @@ export function createIssueDispatch(tracker: IssueTracker, store: Checkpoint<Cla
         && !c.attemptedCheckedRecovery && !c.target && !c.pull && !c.pulls.length
         && c.failure?.stage === "preflight" && c.failure.reason === "unavailable" && !c.delivery.dependsOn.length
         && delivery.reviewScopeCurrent?.(c) ? delivery.recoverCheckedHeads?.[String(c.number)] : undefined;
-      if (c.phase !== "waiting" && c.phase !== "waitingDevice" && c.phase !== "readyToPublish" && !recoverCheckedHead && !refresh) continue;
+      const requestedCandidate = delivery.localCandidates?.get(c.number);
+      const localCandidate = requestedCandidate && delivery.conversation && delivery.executionMode === "local"
+        && matchesLocalCandidate(claimTracker.repo, c, requestedCandidate) && permits(c.claimedBy)
+        && delivery.reviewScopeCurrent?.(c) && delivery.hasAnyWorkerAttempt?.(claimTracker.repo, c.number) === false ? requestedCandidate : undefined;
+      if (c.phase !== "waiting" && c.phase !== "waitingDevice" && c.phase !== "readyToPublish" && !recoverCheckedHead && !refresh && !localCandidate) continue;
       if (c.phase === "waitingDevice" && c.deviceWait && (!canWaitForDevice(claimTracker.repo, c, delivery)
         || c.deviceWait.binding !== deviceWaitBinding(claimTracker.repo, c))) continue;
       if (c.approval && !delivery.conversation) continue;
@@ -375,17 +385,19 @@ export function createIssueDispatch(tracker: IssueTracker, store: Checkpoint<Cla
         if (c.phase !== "waitingDevice" || !c.deviceWait) save({ ...c, phase: "waitingDevice", deviceWait }, "waiting-device");
         continue;
       }
-      const selected: Claim = recoverCheckedHead ? { ...c, attemptedCheckedRecovery: true, phase: "developing" }
+      const selected: Claim = localCandidate ? { ...c, phase: "developing",
+        localCandidateRecovery: { revision: localCandidate.revision, sha256: localCandidate.sha256 } }
+        : recoverCheckedHead ? { ...c, attemptedCheckedRecovery: true, phase: "developing" }
         : c.phase === "readyToPublish" ? c : { ...c, ...(refresh ? { sourceRefresh: { ...c.sourceRefresh, revision: refresh.revision, state: "reviewing" } } : {}),
           ...(refresh && amendment ? { sourceRefresh: { ...c.sourceRefresh, revision: refresh.revision,
             state: "reviewing", amendmentId: amendment.id } } : {}),
           ...(deviceWait ? { deviceWait } : {}), phase: checkSources ? "checkingSources" : deviceWait ? "waitingDevice" : "developing" };
-      if (selected !== c) save(selected, refresh ? "approved-source-refresh" : recoverCheckedHead ? "checked-recovery-queued" : checkSources ? "dependency-source-checking"
+      if (selected !== c) save(selected, localCandidate ? "local-candidate-recheck" : refresh ? "approved-source-refresh" : recoverCheckedHead ? "checked-recovery-queued" : checkSources ? "dependency-source-checking"
         : c.retriedWorkerAttempt ? "worker-redispatched" : upstream.length ? "woken" : "dispatched");
       if (refresh) startedSourceRefresh = true;
       deliveries.add(c.number);
       if (deviceQueueCursor !== undefined) deviceQueueCursor = c.number;
-      const job = develop(selected, amendedSpec(c) ?? c.delivery, upstream.map(pull => pull?.mergeCommit ?? ""), recoverCheckedHead, deferIfNoDevice)
+      const job = develop(selected, amendedSpec(c) ?? c.delivery, upstream.map(pull => pull?.mergeCommit ?? ""), recoverCheckedHead, deferIfNoDevice, localCandidate)
         .then(bytes => {
           if (bytes === undefined || !deviceWait) {
             deviceFileNeeds.delete(c.number);

@@ -5,6 +5,7 @@ import { canWaitForDevice, deviceWaitBinding } from "../delivery/device-wait.mts
 import { IssueDeliveryFailed, IssueDeliverySourcesChanged, IssueDeviceUnavailable } from "../delivery/execution-contracts.mts";
 import type { Claim } from "../delivery/issue-state.mts";
 import type { DeliverySpec } from "../delivery/plan.mts";
+import type { LocalCandidate } from "../execution/local-candidate-recovery.mts";
 import type { SourceHandoff, SourceProducer } from "../execution/dependency-source-handoff.mts";
 import { IssueVerificationUncertain } from "../execution/issue-verification.mts";
 import type { IssueDeliveryOptions, SaveIssueClaim } from "./issue-dispatch-contracts.mts";
@@ -25,7 +26,8 @@ type IssueDevelopmentOptions = {
 
 export function createIssueDevelopment({ delivery, claims, abortSignal, connectionFor, save, permits, stillAssignee, queueRetry,
   recordDeferredCleanup }: IssueDevelopmentOptions) {
-  return async function develop(c: Claim, spec: DeliverySpec, upstream: string[], recoverCheckedHead?: string, deferIfNoDevice = false) {
+  return async function develop(c: Claim, spec: DeliverySpec, upstream: string[], recoverCheckedHead?: string, deferIfNoDevice = false,
+    localCandidate?: LocalCandidate) {
     const connection = connectionFor(c.claimedBy);
     const remote = issuePublisher(connection);
     const current = () => claims.get(c.number) ?? c;
@@ -73,6 +75,7 @@ export function createIssueDevelopment({ delivery, claims, abortSignal, connecti
         ...(c.deviceWait || c.pendingWorkerAttempt ? { requireDevice: true as const } : {}),
         ...(deferIfNoDevice ? { deferIfNoDevice: true as const } : {}),
         ...(recoverCheckedHead ? { recoverCheckedHead } : {}),
+        ...(localCandidate ? { localCandidate } : {}),
         ...(c.failure && (c.retryCount || c.pendingWorkerAttempt) ? { previousFailure: c.failure } : {}),
         ...(spec.sourceFrom?.length && delivery.reviewSourceHandoff ? { sourceHandoff: {
           ...(c.sourceRefresh ? { refreshRevision: c.sourceRefresh.revision } : {}),
