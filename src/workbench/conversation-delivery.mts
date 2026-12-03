@@ -448,8 +448,11 @@ export function createConversationDelivery(github: Pick<ReturnType<typeof create
           : proof.changedPaths.some(path => !proof.producers.some(producer => producer.sources.includes(path))))) throw new IssueDeliverySourcesChanged();
       // 原批次仍按原文校验；追加验证有独立授权，作为本次源码复核工单传入。
       const packet = qualityPacket(flow, p.base, amendment?.id ?? p.id, p.drafts, {}, p.batchAcceptance);
+      const verifiedUpstream = proof.producers.map(({ issue, pull, merge, sources }) =>
+        ({ issue, pull, mergeCommit: merge, paths: sources }));
       return reviewTicketSources({ ...packet, revision: proof.execution }, draft, sources, reviewer, signal,
-        { original: p.base, changedPaths: proof.changedPaths, ...(amendment ? { authorizedTestPaths: amendment.testFiles } : {}) }, flow.id);
+        { original: p.base, changedPaths: proof.changedPaths, verifiedUpstream,
+          ...(amendment ? { authorizedTestPaths: amendment.testFiles } : {}) }, flow.id);
     },
     publicationNeedsCheck(id: string, actor: string) {
       const p = proposals.get(id);

@@ -192,7 +192,12 @@ export type TicketSourcePacket = {
   plan: QualityPacket["planning"]["documents"][number] | undefined;
   upstream: readonly QualityTicket[];
   references: Record<string, string>;
-  handoff?: { original: string; changedPaths: readonly string[]; authorizedTestPaths?: readonly string[] };
+  handoff?: {
+    original: string;
+    changedPaths: readonly string[];
+    verifiedUpstream?: readonly { issue: number; pull: number; mergeCommit: string; paths: readonly string[] }[];
+    authorizedTestPaths?: readonly string[];
+  };
 };
 export type TicketSourceFinding = Finding & { ticket: string; revision: string; paths: string[]; sourceDigest: string };
 export type TicketSourceReviewer = (packet: TicketSourcePacket, signal: AbortSignal, correction?: string, flowId?: string) => Promise<string | undefined>;
