@@ -54,7 +54,6 @@ export function createIssueDevelopment({ delivery, claims, abortSignal, connecti
         if (!spec.dependsOn.includes(issue) || !spec.sourcePaths?.includes(path)) throw new IssueDeliverySourcesChanged();
         groups.set(issue, [...(groups.get(issue) ?? []), path]);
       }
-      verifiedProducers = undefined;
       const verified = await Promise.all([...groups].map(async ([issue, sources]) => {
         const { target, pull, producer, issueRevision: approvedRevision } = approvedProducer(issue, sources, baseName);
         const [livePull, liveIssue] = await Promise.all([remote.find(target.branch, target.head, pull.number), connection.read(issue)])
@@ -67,7 +66,9 @@ export function createIssueDevelopment({ delivery, claims, abortSignal, connecti
         }
         return { producer, issueRevision: approvedRevision };
       }));
-      verifiedProducers = structuredClone(verified);
+      // 后续回读必须与本轮复核开始时的证据一致，不能把旧结论套到新版上。
+      if (verifiedProducers && !isDeepStrictEqual(verifiedProducers, verified)) throw new IssueDeliverySourcesChanged();
+      verifiedProducers ??= structuredClone(verified);
       return verified.map(({ producer }) => producer);
     };
     try {

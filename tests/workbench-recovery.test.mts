@@ -94,8 +94,9 @@ test("源码交接放行回执", async t => {
       assert.ok(checkpoint.save("1", upstream));
       type DeliveryOptions = NonNullable<Parameters<typeof createIssueDevelopment>[0]["delivery"]>;
       type FailedAttempt = NonNullable<ReturnType<NonNullable<DeliveryOptions["failedWorkerAttempt"]>>>;
-      async function run(initial: Claim, { revoke = false, upstreamRevision, checkpointName = area, recovery }: {
+      async function run(initial: Claim, { revoke = false, upstreamRevision, changeDuringReview, checkpointName = area, recovery }: {
         revoke?: boolean; upstreamRevision?: string; checkpointName?: string;
+        changeDuringReview?: "remote" | "both";
         recovery?: { attemptId: string; offerId: string; invalidateBeforeReady: boolean };
       } = {}) {
         const store = audit.checkpoint<Claim>(checkpointName);
@@ -105,10 +106,20 @@ test("源码交接放行回执", async t => {
         const claims = new Map([[upstream.number, upstream], [initial.number, initial]]);
         const saved: { action: string | undefined; claim: Claim }[] = [];
         let inScope = true;
+        let liveUpstreamIssue = upstreamIssue;
+        let recheckError: unknown;
         let readyError: unknown;
         let readyStarted = 0;
         let readyFinished = 0;
-        const develop = createIssueDevelopment({ claims, abortSignal: signal, connectionFor: () => tracker, permits: () => true,
+        const connection: DeliveryTracker = {
+          ...tracker,
+          read: async number => number === upstream.number ? structuredClone(liveUpstreamIssue) : tracker.read(number),
+        };
+        function reviseApproval(revision: string) {
+          assert.ok(upstream.approval);
+          claims.set(upstream.number, { ...upstream, approval: { ...upstream.approval, issueRevision: revision } });
+        }
+        const develop = createIssueDevelopment({ claims, abortSignal: signal, connectionFor: () => connection, permits: () => true,
           stillAssignee: (claim, issue) => issue.assignees.includes(claim.account), queueRetry() {}, recordDeferredCleanup() {},
           save(claim, action) {
             assert.ok(store.save(String(claim.number), claim));
@@ -123,9 +134,11 @@ test("源码交接放行回执", async t => {
               recoverDeviceTestAttempts,
             } : {}),
             async reviewSourceHandoff(_claim, proof) {
-              if (upstreamRevision !== undefined) {
-                assert.ok(upstream.approval);
-                claims.set(upstream.number, { ...upstream, approval: { ...upstream.approval, issueRevision: upstreamRevision } });
+              if (changeDuringReview) {
+                liveUpstreamIssue = { ...upstreamIssue, body: "复核期间更新上游工单描述" };
+                const revision = issueRevision(liveUpstreamIssue);
+                assert.notEqual(revision, upstream.approval?.issueRevision);
+                if (changeDuringReview === "both") reviseApproval(revision);
               }
               return { ticket: draft.id, revision: proof.execution, paths: proof.blobs.map(blob => blob.path),
                 sourceDigest: "a".repeat(64), status: "pass", summary: "已核对合并接口", evidence: [{ ref: `repo:${source}`, quote: "ready = true" }] };
@@ -147,8 +160,15 @@ test("源码交接放行回执", async t => {
                 if (proof) {
                   const sources = Object.fromEntries(proof.blobs.map(({ path }) => [path, git("show", `${proof.execution}:${path}`)]));
                   await sourceHandoff.review(proof, sources, signal);
+                  try {
+                    assert.deepEqual(await sourceHandoff.current("main", signal), proof.producers);
+                  } catch (error) {
+                    recheckError = error;
+                    throw error;
+                  }
                 }
               }
+              if (upstreamRevision !== undefined) reviseApproval(upstreamRevision);
               inScope = !revoke;
               readyStarted = Date.now();
               try { sourceHandoff.ready(); }
@@ -164,7 +184,7 @@ test("源码交接放行回执", async t => {
           },
         });
         await develop(initial, initial.delivery, [mergeCommit]);
-        return { saved, readyError, readyStarted, readyFinished, final: claims.get(initial.number) };
+        return { saved, recheckError, readyError, readyStarted, readyFinished, final: claims.get(initial.number) };
       }
 
       const released = await run(downstream);
@@ -192,7 +212,7 @@ test("源码交接放行回执", async t => {
       assert.ok(blocked.saved.every(entry => !Object.hasOwn(entry.claim, "handoffRelease")));
       assert.equal(Object.hasOwn(audit.checkpoint<Claim>("revoked-handoff").load()[0] ?? {}, "handoffRelease"), false);
 
-      await subtest.test("AC-1：上游批准版本在源码复核期间变化时拒绝放行且不写入回执", async () => {
+      await subtest.test("AC-1：上游批准版本在再次读取后、放行前变化时拒绝放行且不写入回执", async () => {
         const upstreamRevision = issueRevision({ ...upstreamIssue, body: "更新上游工单描述" });
         assert.notEqual(upstreamRevision, upstream.approval?.issueRevision);
         const checkpointName = "revised-upstream-handoff";
@@ -205,6 +225,28 @@ test("源码交接放行回执", async t => {
         assert.ok(stored);
         assert.equal(stored.phase, "uncertain");
         assert.equal(Object.hasOwn(stored, "handoffRelease"), false);
+      });
+
+      async function assertRecheckRejected(changeDuringReview: "remote" | "both") {
+        const checkpointName = `changed-upstream-handoff-${changeDuringReview}`;
+        const result = await run(downstream, { changeDuringReview, checkpointName });
+        assert.ok(result.recheckError instanceof IssueDeliverySourcesChanged);
+        assert.equal(result.readyStarted, 0);
+        assert.deepEqual(result.saved.map(entry => entry.action), ["dependency-source-pass", "quality-source-changed"]);
+        assert.equal(result.final?.phase, "uncertain");
+        assert.ok(result.saved.every(({ claim }) => !Object.hasOwn(claim, "handoffRelease")));
+        const [stored] = audit.checkpoint<Claim>(checkpointName).load();
+        assert.ok(stored);
+        assert.equal(stored.phase, "uncertain");
+        assert.equal(Object.hasOwn(stored, "handoffRelease"), false);
+      }
+
+      await subtest.test("AC-1：复核期间仅远端 Issue 正文变化，重新读取拒绝放行且不写入回执", async () => {
+        await assertRecheckRejected("remote");
+      });
+
+      await subtest.test("AC-1：复核期间本地批准版本与远端 Issue 同步更新，重新读取拒绝放行且不写入回执", async () => {
+        await assertRecheckRejected("both");
       });
 
       const unchanged = await run({ ...downstream, delivery: {
