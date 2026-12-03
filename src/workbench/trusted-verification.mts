@@ -19,7 +19,8 @@ export type VerificationBundle = {
   results: { criterion: string; criterionDigest: string; outcome: "pass" | "partial" | "fail"; facts: string; files: string[] }[];
 };
 const digest = (bytes: Buffer) => createHash("sha256").update(bytes).digest("hex");
-const exactKeys = (value: object, keys: string[]) => Object.keys(value).sort().join() === [...keys].sort().join();
+const exactKeys = (value: object, keys: string[]) => Reflect.ownKeys(value).length === keys.length
+  && keys.every(key => Object.hasOwn(value, key));
 const text = (value: unknown, max: number): value is string => typeof value === "string" && !!value.trim() && value.length <= max;
 const positive = (value: unknown) => Number.isSafeInteger(value) && Number(value) > 0;
 const safePath = /^(?:[A-Za-z0-9_-]+\/)*[A-Za-z0-9][A-Za-z0-9_.-]*\.(?:md|txt|json|png|jpg|jpeg|webp)$/;
@@ -28,13 +29,35 @@ const invalid = () => Error("运行验收包无效：需要受信配置、固定
 export const verificationCriterionDigest = ({ criterion, text, procedure, expected }: DeliveryCriterion) =>
   contentDigest(JSON.stringify({ criterion, text, procedure, expected }));
 
+export type TrustedVerificationConfigs = TrustedVerificationConfig | readonly TrustedVerificationConfig[];
+
+function checkedConfig(value: unknown): TrustedVerificationConfig {
+  if (!value || typeof value !== "object" || !exactKeys(value, ["path", "sha256"])
+    || !("path" in value) || !text(value.path, 4096) || !isAbsolute(value.path)
+    || !("sha256" in value) || typeof value.sha256 !== "string" || !workerDigest.test(value.sha256)) throw invalid();
+  return { path: value.path, sha256: value.sha256 };
+}
+
+function parseConfigJson(raw: string): unknown {
+  try { return JSON.parse(raw); } catch { throw invalid(); }
+}
+
+const invalidItem = (position: number) => Error(`运行验收包第 ${position} 项无效：需要有效配置、固定版本、公开安全材料和完整摘要。`);
+const emptyGroup = () => Error("运行验收包配置数组不能为空。");
+
 export function readTrustedVerificationConfig(raw: string): TrustedVerificationConfig {
-  try {
-    const value = JSON.parse(raw) as TrustedVerificationConfig;
-    if (!value || !exactKeys(value, ["path", "sha256"]) || !text(value.path, 4096) || !isAbsolute(value.path)
-      || !workerDigest.test(value.sha256)) throw invalid();
-    return value;
-  } catch { throw invalid(); }
+  return checkedConfig(parseConfigJson(raw));
+}
+
+export function readTrustedVerificationConfigs(raw: string): TrustedVerificationConfigs {
+  const value = parseConfigJson(raw);
+  if (!Array.isArray(value)) {
+    try { return checkedConfig(value); } catch { throw invalidItem(1); }
+  }
+  if (!value.length) throw emptyGroup();
+  return value.map((item, index) => {
+    try { return checkedConfig(item); } catch { throw invalidItem(index + 1); }
+  });
 }
 
 function readOrdinaryFile(path: string, bytes: number) {
@@ -53,6 +76,7 @@ function parseBundle(bytes: Buffer): VerificationBundle {
       || !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(bundle.repo) || !positive(bundle.issue) || !positive(bundle.pull)
       || !workerDigest.test(bundle.issueRevision) || !workerCommit.test(bundle.head) || !workerCommit.test(bundle.integration)
       || !exactKeys(bundle.plan, ["id", "version", "quality"]) || !text(bundle.plan.id, 200) || !positive(bundle.plan.version)
+      || typeof bundle.repo !== "string"
       || !qualityBindingCurrent(bundle.plan.quality) || !text(bundle.verifiedBy, 120) || !text(bundle.environment, 1000)
       || !text(bundle.observedAt, 64) || !text(bundle.expiresAt, 64)
       || !Number.isFinite(Date.parse(bundle.observedAt)) || !(Date.parse(bundle.expiresAt) > Date.parse(bundle.observedAt))
@@ -71,15 +95,15 @@ function parseBundle(bytes: Buffer): VerificationBundle {
 }
 
 // 配置只由启动参数/.env 提供；PR、模型输出和 HTTP 请求均没有写入此入口的能力。
-export function loadTrustedVerification(config: TrustedVerificationConfig, workspace: string, now = Date.now) {
-  const checkedConfig = readTrustedVerificationConfig(JSON.stringify(config));
+function loadVerificationBundle(config: unknown, workspace: string, now: () => number) {
+  const checked = checkedConfig(config);
   let bundle: VerificationBundle;
   let root: string;
   try {
-    const bytes = readOrdinaryFile(checkedConfig.path, 128 * 1024);
-    if (digest(bytes) !== checkedConfig.sha256) throw invalid();
+    const bytes = readOrdinaryFile(checked.path, 128 * 1024);
+    if (digest(bytes) !== checked.sha256) throw invalid();
     bundle = parseBundle(bytes);
-    root = realpathSync(dirname(checkedConfig.path));
+    root = realpathSync(dirname(checked.path));
     const git = (...args: string[]) => execFileSync("git", ["-C", workspace, "-c", "core.hooksPath=/dev/null", ...args], {
       encoding: "utf8", timeout: evidenceGitTimeoutMs(), maxBuffer: 4096, stdio: ["ignore", "pipe", "pipe"],
       env: { ...process.env, GIT_NO_REPLACE_OBJECTS: "1" },
@@ -88,7 +112,7 @@ export function loadTrustedVerification(config: TrustedVerificationConfig, works
     git("merge-base", "--is-ancestor", bundle.head, bundle.integration);
   } catch { throw invalid(); }
   let materialCache: { signature: string; valid: boolean } | undefined;
-  const materialSignature = () => JSON.stringify([checkedConfig.path, ...bundle.files.map(file => join(root, file.path))].map(path => {
+  const materialSignature = () => JSON.stringify([checked.path, ...bundle.files.map(file => join(root, file.path))].map(path => {
     const stat = lstatSync(path, { bigint: true });
     if (!stat.isFile() || realpathSync(path) !== path) throw invalid();
     return [path, stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].map(String);
@@ -98,7 +122,7 @@ export function loadTrustedVerification(config: TrustedVerificationConfig, works
       const signature = materialSignature();
       if (!force && signature === materialCache?.signature) return materialCache.valid;
       let total = 0;
-      const valid = digest(readOrdinaryFile(checkedConfig.path, 128 * 1024)) === checkedConfig.sha256 && bundle.files.every(file => {
+      const valid = digest(readOrdinaryFile(checked.path, 128 * 1024)) === checked.sha256 && bundle.files.every(file => {
         const path = join(root, file.path);
         if (relative(root, path) !== file.path) return false;
         const bytes = readOrdinaryFile(path, 8 * 1024 * 1024);
@@ -110,7 +134,7 @@ export function loadTrustedVerification(config: TrustedVerificationConfig, works
     } catch { return false; }
   };
   if (!materialsCurrent(true)) throw invalid();
-  return {
+  const observer = {
     observe(repo: string, claim: Claim, scope: DeliveryReviewScope | undefined, force = false) {
       if (bundle.repo.toLowerCase() !== repo.toLowerCase() || bundle.issue !== claim.number) return;
       const approval = claim.approval;
@@ -120,10 +144,10 @@ export function loadTrustedVerification(config: TrustedVerificationConfig, works
         && now() >= Date.parse(bundle.observedAt) && now() < Date.parse(bundle.expiresAt) && materialsCurrent(force)
         && bundle.results.every(row => scope.criteria.some(criterion => criterion.criterion === row.criterion
           && verificationCriterionDigest(criterion) === row.criterionDigest));
-      const version = `${current ? "verified" : "inactive"}:${checkedConfig.sha256}`;
+      const version = `${current ? "verified" : "inactive"}:${checked.sha256}`;
       if (!current) return { version };
-      const verification = { digest: checkedConfig.sha256, integration: bundle.integration, observedAt: bundle.observedAt, expiresAt: bundle.expiresAt };
-      const evidence: DeliveryEvidence[] = bundle.results.map(row => ({ id: `verification:run:${checkedConfig.sha256}:${row.criterion}`,
+      const verification = { digest: checked.sha256, integration: bundle.integration, observedAt: bundle.observedAt, expiresAt: bundle.expiresAt };
+      const evidence: DeliveryEvidence[] = bundle.results.map(row => ({ id: `verification:run:${checked.sha256}:${row.criterion}`,
         kind: "verification", criteria: [row.criterion], outcome: row.outcome,
         text: scrubAuditText([
           `维护者核验：${bundle.verifiedBy}；实际运行：${bundle.observedAt}；有效期：${bundle.expiresAt}`,
@@ -136,5 +160,33 @@ export function loadTrustedVerification(config: TrustedVerificationConfig, works
       return { version, verification, evidence };
     },
   };
+  return { repo: bundle.repo, issue: bundle.issue, observer };
+}
+
+export function loadTrustedVerification(config: TrustedVerificationConfig, workspace: string, now = Date.now) {
+  return loadVerificationBundle(config, workspace, now).observer;
 }
 export type TrustedVerification = ReturnType<typeof loadTrustedVerification>;
+
+const verificationBinding = (repo: string, issue: number) => `${repo.toLowerCase()}#${issue}`;
+
+export function loadTrustedVerifications(config: TrustedVerificationConfigs, workspace: string, now = Date.now): TrustedVerification {
+  const items: readonly unknown[] = Array.isArray(config) ? config : [config];
+  if (!items.length) throw emptyGroup();
+  const byIssue = new Map<string, { position: number; observer: TrustedVerification }>();
+  for (const [index, item] of items.entries()) {
+    const position = index + 1;
+    const loaded = (() => {
+      try { return loadVerificationBundle(item, workspace, now); } catch { throw invalidItem(position); }
+    })();
+    const binding = verificationBinding(loaded.repo, loaded.issue);
+    const prior = byIssue.get(binding);
+    if (prior) throw Error(`运行验收包第 ${position} 项与第 ${prior.position} 项的工单绑定重复。`);
+    byIssue.set(binding, { position, observer: loaded.observer });
+  }
+  return {
+    observe(repo, claim, scope, force) {
+      return byIssue.get(verificationBinding(repo, claim.number))?.observer.observe(repo, claim, scope, force);
+    },
+  };
+}
