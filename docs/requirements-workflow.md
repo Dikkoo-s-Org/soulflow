@@ -53,7 +53,7 @@ souflow 首版要让负责人输入「继续推进 souflow 开发」，在一个
 
 GitHub 选单可引用同一提交中直接相关的只读源码，例如承接调用的服务端路由。校验和执行使用该版本的材料，编辑权限仍由授权卡列出的文件决定。上游合并改变引用的源码时，派发暂停并重新核对。
 
-主机和代码设备通过 `.env` 的 `SOULFLOW_CODE_EDIT_FILE_MAX_BYTES` 配置单文件编辑上限，默认 56 KiB，最高 128 KiB。需要处理超过 64 KiB 的文件时，先把主机更新到支持该上限的版本。设备上线时上报实际能力，只领取本机能够读取和核对的快照。旧设备按原先的单文件上限处理。主机和设备都检查固定提交、文件摘要与字节数，再接受补丁。
+主机和代码设备通过 `.env` 的 `SOULFLOW_CODE_EDIT_FILE_MAX_BYTES` 配置单文件编辑上限，默认 56 KiB，最高 8 MiB，一次读取的编辑文件合计最多 8 MiB。提高单文件上限时，可根据工单一起调整 `SOULFLOW_QUALITY_SOURCE_FILE_MAX_BYTES`、`SOULFLOW_QUALITY_SOURCE_INPUT_MAX_BYTES` 及设备消息和上下文的字节预算。设备传输按包含 JSON 转义与工单元数据的实际消息计量。Codex 根据使用的模型核对整轮 token 数，工单说明、所有输入文件和模型输出共用窗口。需要超过旧版文件上限时先更新主机，再更新实际接单的设备。设备上线时上报容量，未上报容量的旧设备沿用兼容上限。主机和设备都检查固定提交、文件摘要与字节数，再接受补丁。
 
 补丁接收使用独立的容量上限，先核对 JSON、编辑数、原文锚点和文件范围，再安装依赖。格式或锚点等可修正问题交给同一 Codex 账号纠正一次。工作台审计保存固定错误码、编辑序号和必要的数量，原始回复不入库。隔离检查失败可沿同一授权另重试一次。重试使用新工作区并复核原负责账号、Issue 内容和批准的源码。越权、脱敏字段以及发布回执待核对时暂停。维护者可用 `SOULFLOW_GITHUB_RECOVER_FAILED_ISSUE` 显式恢复一张未进入发布、仅有旧版失败诊断的工单。恢复次数写入原记录，重启不会再次触发。
 
@@ -99,7 +99,7 @@ GitHub 选单可引用同一提交中直接相关的只读源码，例如承接�
 
 新建 GitHub 工单时，项目文档和符合复核大小限制的源码可以作为只读资料。拆单时按冻结文件大小检查每张工单的资料总量。授权卡仍逐单列出可编辑的源码和测试文件。资料引用不在冻结清单、重复或超限时，系统用同一份计划和文件清单修正一次，再重跑校验。
 
-复核资料默认每次最多 320 KiB，可通过 `SOULFLOW_QUALITY_SOURCE_INPUT_MAX_BYTES` 调整到 512 KiB。普通复核默认单文件最多 128 KiB、每次最多读取 20 个文件、每条 Git 读取命令最多等待 10 秒。对应配置为 `SOULFLOW_QUALITY_SOURCE_FILE_MAX_BYTES`、`SOULFLOW_QUALITY_SOURCE_MAX_FILES` 和 `SOULFLOW_QUALITY_SOURCE_GIT_TIMEOUT_MS`，上限分别为 512 KiB、32 个和 120,000 毫秒。文件内容来自固定提交，脱敏后按实际字节再次计入预算。固定集成续修的单个只读文件可以使用总预算。
+复核资料默认每次最多 320 KiB，可通过 `SOULFLOW_QUALITY_SOURCE_INPUT_MAX_BYTES` 调整到 8 MiB。普通复核默认单文件最多 128 KiB、每次最多读取 20 个文件、每条 Git 读取命令最多等待 10 秒。对应配置为 `SOULFLOW_QUALITY_SOURCE_FILE_MAX_BYTES`、`SOULFLOW_QUALITY_SOURCE_MAX_FILES` 和 `SOULFLOW_QUALITY_SOURCE_GIT_TIMEOUT_MS`，上限分别为 8 MiB、32 个和 120,000 毫秒。文件内容来自固定提交，脱敏后按实际字节再次计入预算。固定集成续修的单个只读文件可以使用总预算。
 
 GitHub PR 差异按 UTF-8 字节计量，默认最多 320 KiB，可通过 `SOULFLOW_GITHUB_PR_DIFF_MAX_BYTES` 调整到最高 2 MiB。超过预算时停止复核并报告原因。
 

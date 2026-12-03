@@ -4,7 +4,7 @@ import { constants } from "node:fs";
 import { lstat, mkdir, mkdtemp, open, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { dirname, join, relative } from "node:path";
 import { promisify } from "node:util";
-import { codeEditFileBytes } from "../config/runtime.mts";
+import { codeEditFileBytes, codeEditFileHardLimit } from "../config/runtime.mts";
 
 export { deliveryPath } from "../delivery/plan.mts";
 
@@ -82,6 +82,18 @@ export async function readEditableFile(workspace: string, path: string) {
 }
 
 type EditableSources = ReadonlyMap<string, Awaited<ReturnType<typeof readEditableFile>>>;
+
+export async function readEditableFiles(workspace: string, paths: readonly string[]) {
+  const sources = new Map<string, Awaited<ReturnType<typeof readEditableFile>>>();
+  let remaining = codeEditFileHardLimit;
+  for (const path of new Set(paths)) {
+    const file = await readEditableFile(workspace, path);
+    remaining -= Buffer.byteLength(file.content);
+    if (remaining < 0) throw Error("批准编辑的文件合计超过源码传输容量。");
+    sources.set(path, file);
+  }
+  return sources;
+}
 
 function checkEditScope(sources: EditableSources, edits: unknown) {
   if (!Array.isArray(edits)) return;

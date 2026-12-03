@@ -23,7 +23,7 @@ import type { CodeWorkerPool } from "./code-worker-pool.mts";
 import { qualitySourceInputBytes, runtimeTimeout } from "../config/runtime.mts";
 import { contentDigest } from "./code-worker-protocol.mts";
 import { applyCheckedCodeChanges, codeResultSchema, maxCodeProposalBytes, maxEdits,
-  PatchRejection, prepareCodeProposal, readEditableFile } from "./local-code-changes.mts";
+  PatchRejection, prepareCodeProposal, readEditableFile, readEditableFiles } from "./local-code-changes.mts";
 
 import type { DeliverySpec } from "../delivery/plan.mts";
 import { IssueDeliveryFailed, IssueDeviceUnavailable, type DeliveryFailure, type PrepareIssue } from "../delivery/execution-contracts.mts";
@@ -241,8 +241,7 @@ export function createIssueDeveloper(monitor: DispatchMonitor, options: {
         ? await restoreFailedReviewDraft(root, target, workspace, number, revision, failedReviewDraft, spec.files, timeoutMs, signal,
           failedReviewDraft.evidence, reviewTarget?.integrationTree)
         : [];
-      const editable = new Map(await Promise.all((failedReviewDraft?.testFiles ?? spec.files)
-        .map(async file => [file, await readEditableFile(workspace, file)] as const)));
+      const editable = await readEditableFiles(workspace, failedReviewDraft?.testFiles ?? spec.files);
       if (recoverCheckedHead) {
         const receipt = workerProof && workers?.testedPatch({ ...workerProof, issue: number });
         if (!receipt || receipt.revision !== revision || upstream.length || !revalidateWorker) throw new IssueDeliverySourcesChanged();
@@ -279,11 +278,12 @@ export function createIssueDeveloper(monitor: DispatchMonitor, options: {
       }
       signal.throwIfAborted();
       sourceHandoff?.ready();
+      const recoveredSources = failedReviewDraft
+        ? await readEditableFiles(workspace, recoveredFiles.filter(path => !editable.has(path))) : undefined;
       const untrustedContext = { editableFiles: [...editable].map(([path, file]) => ({
         path, text: scrubAuditText(file.content),
-      })), readOnlySources, ...(failedReviewDraft ? { recoveredReadOnlySources: Object.fromEntries(await Promise.all(
-        recoveredFiles.filter(path => !editable.has(path)).map(async path =>
-          [path, scrubAuditText((await readEditableFile(workspace, path)).content)] as const))) } : {}),
+      })), readOnlySources, ...(recoveredSources ? { recoveredReadOnlySources: Object.fromEntries(
+        [...recoveredSources].map(([path, file]) => [path, scrubAuditText(file.content)])) } : {}),
       ...(handoff ? { sourceHandoff: handoff } : {}) };
       let remotePatch: string | undefined;
       async function remoteProposal() {

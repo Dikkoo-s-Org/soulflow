@@ -19,19 +19,15 @@ export async function qualitySources(workspace: string, revision: string, paths:
   const git = (args: string[]) => exec("git", ["-C", workspace, ...args], {
     signal, timeout, maxBuffer: Math.max(96_000, fileMaxBytes), env: { ...process.env, GIT_NO_REPLACE_OBJECTS: "1" },
   });
-  const inputs = await Promise.all(candidates.slice(0, qualitySourceMaxFiles()).map(async path => {
+  let remaining = inputMaxBytes;
+  const selected: Record<string, string> = {};
+  for (const path of candidates.slice(0, qualitySourceMaxFiles())) {
     // 内容只取指定 Git 对象，跳过符号链接和过大的文件。
     const { stdout } = await git(["ls-tree", "-l", revision, "--", path]);
     const blob = /^100(?:644|755) blob ([a-f0-9]+) +(\d+)\t(.+)$/.exec(stdout.trimEnd());
-    if (!blob?.[1] || blob[3] !== path || Number(blob[2]) > Math.min(inputMaxBytes, fileMaxBytes)) return;
+    if (!blob?.[1] || blob[3] !== path || Number(blob[2]) > Math.min(inputMaxBytes, fileMaxBytes)) continue;
     const raw = await git(["cat-file", "blob", blob[1]]);
-    return [path, scrubAuditText(raw.stdout)] as const;
-  }));
-  let remaining = inputMaxBytes;
-  const selected: Record<string, string> = {};
-  for (const entry of inputs) {
-    if (!entry) continue;
-    const [path, source] = entry;
+    const source = scrubAuditText(raw.stdout);
     const bytes = Buffer.byteLength(source);
     if (bytes > remaining) continue;
     selected[path] = source;

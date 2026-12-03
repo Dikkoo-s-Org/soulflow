@@ -33,10 +33,12 @@ export const planningSnapshotTimeoutMs = () => runtimeTimeout("SOULFLOW_PLANNING
 export const localGitTimeoutMs = () => runtimeTimeout("SOULFLOW_LOCAL_GIT_TIMEOUT_MS");
 export const evidenceGitTimeoutMs = () => runtimeTimeout("SOULFLOW_EVIDENCE_GIT_TIMEOUT_MS");
 
+// 源码和设备消息按字节限制传输，模型窗口仍由 Codex 按 token 计量。
+const sourceTransferHardLimit = 8 * 1024 * 1024;
 export const qualitySourceInputBytes = (env?: NodeJS.ProcessEnv) =>
-  runtimeInteger("SOULFLOW_QUALITY_SOURCE_INPUT_MAX_BYTES", 1, 512 * 1024, env);
+  runtimeInteger("SOULFLOW_QUALITY_SOURCE_INPUT_MAX_BYTES", 1, sourceTransferHardLimit, env);
 export const qualitySourceFileBytes = (env?: NodeJS.ProcessEnv) =>
-  runtimeInteger("SOULFLOW_QUALITY_SOURCE_FILE_MAX_BYTES", 1, 512 * 1024, env);
+  runtimeInteger("SOULFLOW_QUALITY_SOURCE_FILE_MAX_BYTES", 1, sourceTransferHardLimit, env);
 export const qualitySourceMaxFiles = (env?: NodeJS.ProcessEnv) =>
   runtimeInteger("SOULFLOW_QUALITY_SOURCE_MAX_FILES", 1, 32, env);
 export const qualitySourceGitTimeoutMs = (env?: NodeJS.ProcessEnv) =>
@@ -45,7 +47,7 @@ export const githubPrDiffMaxBytes = (env?: NodeJS.ProcessEnv) =>
   runtimeInteger("SOULFLOW_GITHUB_PR_DIFF_MAX_BYTES", 1, 2 * 1024 * 1024, env);
 
 // 设备协议按此上限核对编辑能力与文件快照。
-export const codeEditFileHardLimit = 128 * 1024;
+export const codeEditFileHardLimit = sourceTransferHardLimit;
 export const legacyCodeEditFileBytes = 36_000;
 export const codeEditFileBytes = (env?: NodeJS.ProcessEnv) =>
   runtimeInteger("SOULFLOW_CODE_EDIT_FILE_MAX_BYTES", 1, codeEditFileHardLimit, env);
@@ -57,7 +59,7 @@ export function readCodeWorkerConfig(env?: NodeJS.ProcessEnv) {
   const waitMs = runtimeInteger("SOULFLOW_CODE_WORKER_WAIT_MS", 100, 300_000, env);
   const httpTimeoutMs = runtimeInteger("SOULFLOW_CODE_WORKER_HTTP_TIMEOUT_MS", waitMs + 1, 600_000, env);
   const offlineMs = runtimeInteger("SOULFLOW_CODE_WORKER_OFFLINE_MS", waitMs + 1, 600_000, env);
-  const messageBytes = runtimeInteger("SOULFLOW_CODE_WORKER_MESSAGE_MAX_BYTES", 1024, 8 * 1024 * 1024, env);
+  const messageBytes = runtimeInteger("SOULFLOW_CODE_WORKER_MESSAGE_MAX_BYTES", 1024, sourceTransferHardLimit, env);
   return {
     waitMs, httpTimeoutMs, offlineMs, messageBytes,
     waitBodyBytes: runtimeInteger("SOULFLOW_CODE_WORKER_WAIT_BODY_MAX_BYTES", 256, messageBytes, env),
