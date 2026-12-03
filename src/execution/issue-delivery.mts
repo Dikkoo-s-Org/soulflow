@@ -24,6 +24,7 @@ import { qualitySourceInputBytes, runtimeTimeout } from "../config/runtime.mts";
 import { contentDigest } from "./code-worker-protocol.mts";
 import { applyCheckedCodeChanges, codeResultSchema, maxCodeProposalBytes, maxEdits,
   PatchRejection, prepareCodeProposal, readEditableFile, readEditableFiles } from "./local-code-changes.mts";
+import type { PatchDiagnostic } from "./patch-diagnostics.mts";
 
 import type { DeliverySpec } from "../delivery/plan.mts";
 import { IssueDeliveryFailed, IssueDeviceUnavailable, type DeliveryFailure, type PrepareIssue } from "../delivery/execution-contracts.mts";
@@ -178,6 +179,7 @@ export function createIssueDeveloper(monitor: DispatchMonitor, options: {
       title: `GitHub #${number}`, task: "开发与测试", ticketId: `#${number}`, flowId, ...(planVersion ? { planVersion } : {}),
     });
     let stage: DeliveryFailure["stage"] = "checkout";
+    const patchDiagnostics: PatchDiagnostic[] = [];
     try {
       await mkdir(root, { recursive: true, mode: 0o700 });
       let target = await mkdtemp(join(root, `issue-${number}-`));
@@ -385,7 +387,10 @@ export function createIssueDeveloper(monitor: DispatchMonitor, options: {
           }
           return attempt.output();
         } finally { cancelDeadline(); signal.removeEventListener("abort", stop); }
-      }, repairing));
+      }, issue => {
+        patchDiagnostics.push({ ...issue, attempt: 1 });
+        repairing?.(issue);
+      }));
       if (remotePatch && contentDigest(JSON.stringify(checked.changes)) !== remotePatch) {
         throw new IssueVerificationUncertain("needs-reconciliation");
       }
@@ -424,8 +429,11 @@ export function createIssueDeveloper(monitor: DispatchMonitor, options: {
       session?.finish(signal.aborted || error instanceof IssueVerificationUncertain ? "interrupted" : "failed");
       if (signal.aborted || error instanceof IssueVerificationUncertain || error instanceof IssueDeliverySourcesChanged
         || error instanceof IssueDeliveryFailed || error instanceof IssueDeviceUnavailable) throw error;
-      throw new IssueDeliveryFailed(error instanceof PatchRejection
-        ? { stage: "patch", reason: error.reason, patchIssue: error.issue } : { stage, reason: "unavailable" });
+      if (error instanceof PatchRejection) {
+        patchDiagnostics.push({ ...error.issue, attempt: patchDiagnostics.length ? 2 : 1 });
+        throw new IssueDeliveryFailed({ stage: "patch", reason: error.reason, patchIssue: error.issue, patchDiagnostics });
+      }
+      throw new IssueDeliveryFailed({ stage, reason: "unavailable" });
     }
   };
 }
