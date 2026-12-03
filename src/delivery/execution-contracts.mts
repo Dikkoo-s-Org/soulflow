@@ -6,6 +6,7 @@ import type { SourceHandoff, SourceProducer } from "../execution/dependency-sour
 import type { FailedReviewDraft, FailedReviewDraftEvidence } from "../execution/failed-review-draft.mts";
 import type { IsolationEvidence } from "../execution/isolation-evidence.mts";
 import type { PatchIssue } from "../execution/local-code-changes.mts";
+import type { LocalCandidate } from "../execution/local-candidate-recovery.mts";
 import type { PatchDiagnostic } from "../execution/patch-diagnostics.mts";
 import type { DeliverySpec } from "./plan.mts";
 
@@ -45,6 +46,7 @@ export type PrepareIssue = (input: {
   requireDevice?: true;
   deferIfNoDevice?: true;
   recoverCheckedHead?: string;
+  localCandidate?: LocalCandidate;
   failedReviewDraft?: FailedReviewDraft & { testFiles: readonly string[]; evidence?: FailedReviewDraftEvidence | CandidateSnapshot };
   revalidateWorker?: (signal: AbortSignal) => Promise<void>;
   workerOffered?: (attemptId: string) => void;

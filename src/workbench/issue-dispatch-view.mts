@@ -50,6 +50,7 @@ export function issueDispatchSnapshot(repo: string, claims: ReadonlyMap<number, 
       pendingWorkerAttempt: _pendingWorkerAttempt, recoveryDispatchAttempt: _recoveryDispatchAttempt,
       recoveredWorkerAttempts: _recoveredWorkerAttempts,
       interruptedDevelopment: _interruptedDevelopment, prepared: _prepared, attemptedCheckedRecovery: _attemptedCheckedRecovery,
+      localCandidateRecovery,
       reviewTestFiles: _reviewTestFiles,
       deviceWait: _deviceWait,
       ...item }) => ({ ...item,
@@ -70,6 +71,7 @@ export function issueDispatchSnapshot(repo: string, claims: ReadonlyMap<number, 
         : item.reviewFix?.state === "running" ? "Codex 正在续修 PR"
         : item.reviewFix?.state === "publishing" ? "正在核对续修发布"
         : item.reviewFix?.state === "failed" ? "PR 续修失败"
+        : phase === "developing" && localCandidateRecovery ? "正在复验本机候选"
         : phase === "deliveryFailed" && failure?.reason === "receipt-too-large" ? "回执超限，交付未完成"
         : phase === "waiting" && item.retryCount ? "等待自动重试" : issuePhases[phase] })),
     ...candidates.filter(c => !claims.has(c.number)).map(c => ({ ...c, progress: "待认领" })),

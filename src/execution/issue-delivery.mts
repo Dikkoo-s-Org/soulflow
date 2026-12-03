@@ -9,6 +9,7 @@ import { scrubAuditText } from "../audit/redaction.mts";
 import { startCodexReadOnlyTask } from "./codex-command-attempt.mts";
 import { codexDeadline } from "./codex-admission.mts";
 import { recoverCheckedWorkspace } from "./checked-issue-recovery.mts";
+import { applyLocalCandidate } from "./local-candidate-recovery.mts";
 import { restoreFailedReviewDraft } from "./failed-review-draft.mts";
 import { type CodexAccountDispatch, withCodexAccount } from "./codex-account-dispatch.mts";
 import { qualitySources } from "../connections/git-sources.mts";
@@ -117,12 +118,12 @@ async function runIssueContainer(workspace: string, image: string, signal: Abort
   } finally { await exec("docker", ["rm", "-f", name], { timeout: cleanupTimeout }).catch(() => undefined); }
 }
 
-export async function isolatedIssueCheck(workspace: string, image: string, timeoutMs: number, signal: AbortSignal, install: boolean) {
+export async function isolatedIssueCheck(workspace: string, image: string, timeoutMs: number, signal: AbortSignal, install: boolean, hardcoding = false) {
   const deadline = AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]);
   const runner = fileURLToPath(new URL("./isolated-issue-check.sh", import.meta.url));
   try {
     const { stdout } = await runIssueContainer(workspace, image, deadline, install,
-      install ? ["npm", "ci", "--ignore-scripts"] : ["sh", runnerPath],
+      install ? ["npm", "ci", "--ignore-scripts"] : ["sh", runnerPath, ...(hardcoding ? ["--hardcoding"] : [])],
       ["--mount", `type=bind,source=${runner},target=${runnerPath},readonly`]);
     return install ? [] : passingAcceptanceTests(stdout);
   } catch (error) {
@@ -167,10 +168,13 @@ export function createIssueDeveloper(monitor: DispatchMonitor, options: {
     removeDeferredWorkspace = path => rm(path, { recursive: true, force: true }) } = options;
   return async ({ number, flowId, planVersion, spec, branch, upstream, publisher, previousFailure, previousCandidate,
     reviewTarget, beforeIntegratedModel, repairing, workerProof, requireDevice, deferIfNoDevice, revalidateWorker, workerOffered, sourceHandoff,
-    recoverCheckedHead, failedReviewDraft }, connected, signal, assigned) => {
-    const runOnDevice = !!(workers && workerProof && !reviewTarget);
+    recoverCheckedHead, failedReviewDraft, localCandidate }, connected, signal, assigned) => {
+    const runOnDevice = !!(workers && workerProof && !reviewTarget && !localCandidate);
     if (requireDevice && !runOnDevice) throw new IssueDeliverySourcesChanged();
-    const session = runOnDevice ? undefined : monitor.begin({
+    if (localCandidate && (upstream.length || reviewTarget || failedReviewDraft || recoverCheckedHead || sourceHandoff)) {
+      throw new IssueDeliverySourcesChanged();
+    }
+    const session = runOnDevice || localCandidate ? undefined : monitor.begin({
       title: `GitHub #${number}`, task: "开发与测试", ticketId: `#${number}`, flowId, ...(planVersion ? { planVersion } : {}),
     });
     let stage: DeliveryFailure["stage"] = "checkout";
@@ -214,6 +218,23 @@ export function createIssueDeveloper(monitor: DispatchMonitor, options: {
           sourceHandoff && (() => sourceHandoff.current(base, signal)));
       }
       const revision = await git(["rev-parse", "HEAD"]);
+      async function commitChecked(files: readonly string[], passingTests: string[]) {
+        stage = "commit";
+        await git(["add", "--", ...files]);
+        await git(["-c", `user.name=${author}`, "-c", `user.email=${email}`, "-c", "commit.gpgsign=false",
+          "commit", "-m", reviewTarget ? `fix(issue): address review feedback for #${number}` : `feat(issue): deliver GitHub issue #${number}`]);
+        const head = await git(["rev-parse", "HEAD"]);
+        session?.finish("completed");
+        return { workspace, base: reviewTarget?.base ?? base, executionRevision: revision, branch, head, checked: { head, passingTests } };
+      }
+      if (localCandidate) {
+        stage = "patch";
+        const files = await applyLocalCandidate(target, workspace, revision, localCandidate, spec.files, git, signal);
+        stage = "dependencies";
+        await isolatedIssueCheck(workspace, image, timeoutMs, signal, true);
+        stage = "tests";
+        return await commitChecked(files, await isolatedIssueCheck(workspace, image, timeoutMs, signal, false, true));
+      }
       if (failedReviewDraft && (!reviewTarget || !failedReviewDraft.testFiles.length
         || failedReviewDraft.testFiles.some(file => !spec.files.includes(file)))) throw new IssueDeliverySourcesChanged();
       const recoveredFiles = failedReviewDraft
@@ -398,13 +419,7 @@ export function createIssueDeveloper(monitor: DispatchMonitor, options: {
         }
         throw error;
       }
-      stage = "commit";
-      await git(["add", "--", ...new Set([...recoveredFiles, ...files])]);
-      await git(["-c", `user.name=${author}`, "-c", `user.email=${email}`, "-c", "commit.gpgsign=false",
-        "commit", "-m", reviewTarget ? `fix(issue): address review feedback for #${number}` : `feat(issue): deliver GitHub issue #${number}`]);
-      const head = await git(["rev-parse", "HEAD"]);
-      session?.finish("completed");
-      return { workspace, base: reviewTarget?.base ?? base, executionRevision: revision, branch, head, checked: { head, passingTests } };
+      return await commitChecked([...new Set([...recoveredFiles, ...files])], passingTests);
     } catch (error) {
       session?.finish(signal.aborted || error instanceof IssueVerificationUncertain ? "interrupted" : "failed");
       if (signal.aborted || error instanceof IssueVerificationUncertain || error instanceof IssueDeliverySourcesChanged

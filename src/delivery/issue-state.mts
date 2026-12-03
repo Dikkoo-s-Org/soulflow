@@ -32,6 +32,7 @@ export type Claim = RemoteIssueState & {
   accountAssignment?: AccountAssignment;
   delivery?: DeliverySpec; approval?: { flowId: string; planId: string; version: number; issueRevision: string; quality?: QualityBinding };
   target?: DeliveryTarget; pull?: IssuePull; prepared?: PreparedDelivery; attemptedCheckedRecovery?: boolean;
+  localCandidateRecovery?: { revision: string; sha256: string };
   checked?: CheckedIssue;
   observedIssueRevision?: string;
   observedReviewLink?: boolean;

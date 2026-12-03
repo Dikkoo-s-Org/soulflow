@@ -11,6 +11,7 @@ import type { PatchDiagnostic } from "../execution/patch-diagnostics.mts";
 import type { InspectRepairCandidate } from "../execution/repair-candidate-inspection.mts";
 import type { TicketSourceFinding } from "../planning/dispatch-quality.mts";
 import type { ApprovedReviewFix, ReviewIntegrationRetry } from "./approved-review-fix.mts";
+import type { ApprovedLocalCandidate } from "./approved-local-candidate.mts";
 import type { ApprovedSourceRefresh } from "./approved-source-refresh.mts";
 import type { ReviewIssueDelivery } from "./github-delivery-review.mts";
 import type { createPlannedIssuePublication } from "./planned-issue-publication.mts";
@@ -34,6 +35,7 @@ export type IssueDeliveryOptions = DeviceWaitPolicy & { specs: ReadonlyMap<numbe
     candidatePatchDigest?: string } | undefined;
   recoverDeviceTestAttempts?: ReadonlySet<string>;
   recoverCheckedHeads?: Readonly<Record<string, string>>;
+  localCandidates?: ReadonlyMap<number, ApprovedLocalCandidate>;
   legacyReviewTestFailure?: (subject: string, head: string, repairId: string) => boolean;
   integrationStoppedBeforeSession?: (subject: string, head: string, repairId: string, revision: string | null) => boolean;
   integrationCheckoutFailureSource?: (subject: string, head: string, repairId: string, revision: string) => DeliveryFailure | undefined;

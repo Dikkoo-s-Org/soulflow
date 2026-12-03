@@ -1,6 +1,11 @@
 #!/bin/sh
 set -eu
 
+if [ "${1:-}" = --hardcoding ]; then
+  # 只为当前只读容器里的工作区允许 Git 扫描文件。
+  GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0=/workspace npm run check:hardcoding
+fi
+
 shim_dir="$(mktemp -d)"
 trap 'rm -rf "$shim_dir"' EXIT
 # 固定真实 Node。被测仓库可能再次启动旧版检查脚本并改写自己的环境变量。
