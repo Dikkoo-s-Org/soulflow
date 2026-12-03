@@ -94,10 +94,12 @@ test("源码交接放行回执", async t => {
       assert.ok(checkpoint.save("1", upstream));
       type DeliveryOptions = NonNullable<Parameters<typeof createIssueDevelopment>[0]["delivery"]>;
       type FailedAttempt = NonNullable<ReturnType<NonNullable<DeliveryOptions["failedWorkerAttempt"]>>>;
-      async function run(initial: Claim, { revoke = false, upstreamRevision, changeDuringReview, checkpointName = area, recovery }: {
+      async function run(initial: Claim, { revoke = false, upstreamRevision, changeDuringReview, checkpointName = area, recovery,
+        preparedUpstreamIssue }: {
         revoke?: boolean; upstreamRevision?: string; checkpointName?: string;
         changeDuringReview?: "remote" | "both";
         recovery?: { attemptId: string; offerId: string; invalidateBeforeReady: boolean };
+        preparedUpstreamIssue?: IssueDetail;
       } = {}) {
         const store = audit.checkpoint<Claim>(checkpointName);
         const recoverDeviceTestAttempts = new Set(recovery ? [recovery.attemptId] : []);
@@ -106,7 +108,7 @@ test("源码交接放行回执", async t => {
         const claims = new Map([[upstream.number, upstream], [initial.number, initial]]);
         const saved: { action: string | undefined; claim: Claim }[] = [];
         let inScope = true;
-        let liveUpstreamIssue = upstreamIssue;
+        let liveUpstreamIssue = preparedUpstreamIssue ?? upstreamIssue;
         let recheckError: unknown;
         let readyError: unknown;
         let readyStarted = 0;
@@ -119,6 +121,7 @@ test("源码交接放行回执", async t => {
           assert.ok(upstream.approval);
           claims.set(upstream.number, { ...upstream, approval: { ...upstream.approval, issueRevision: revision } });
         }
+        if (preparedUpstreamIssue) reviseApproval(issueRevision(preparedUpstreamIssue));
         const develop = createIssueDevelopment({ claims, abortSignal: signal, connectionFor: () => connection, permits: () => true,
           stillAssignee: (claim, issue) => issue.assignees.includes(claim.account), queueRetry() {}, recordDeferredCleanup() {},
           save(claim, action) {
@@ -204,6 +207,32 @@ test("源码交接放行回执", async t => {
       for (const entry of released.saved.slice(1)) assert.deepEqual(entry.claim.handoffRelease, receipt);
       assert.equal(released.final?.phase, "submitted");
       assert.deepEqual(checkpoint.load().find(claim => claim.number === downstream.number)?.handoffRelease, receipt);
+
+      await subtest.test("恢复待发布提交时只沿用仍匹配原上游版本的复核", async () => {
+        const checked = released.saved.find(entry => entry.action === "local-check-complete")?.claim;
+        assert.ok(checked?.prepared && checked.sourceHandoff);
+
+        const preparedCheckpoint = audit.checkpoint<Claim>("prepared-handoff");
+        assert.ok(preparedCheckpoint.save(String(checked.number), checked));
+        const [resumed] = preparedCheckpoint.load();
+        assert.ok(resumed?.prepared && resumed.sourceHandoff);
+        const unchanged = await run(resumed, { checkpointName: "prepared-handoff-unchanged" });
+        assert.deepEqual(unchanged.saved.map(entry => entry.action), ["checked", "published"]);
+        assert.equal(unchanged.final?.phase, "submitted");
+
+        const changedIssue = { ...upstreamIssue, body: "本地检查完成后更新上游工单" };
+        assert.notEqual(issueRevision(changedIssue), issueRevision(upstreamIssue));
+        const changed = await run(resumed, { checkpointName: "prepared-handoff-changed", preparedUpstreamIssue: changedIssue });
+        const { upstreamIssueRevisions: _binding, ...legacyHandoff } = checked.sourceHandoff;
+        const legacy = await run({ ...checked, sourceHandoff: legacyHandoff }, { checkpointName: "prepared-handoff-legacy" });
+        for (const stopped of [changed, legacy]) {
+          assert.deepEqual(stopped.saved.map(entry => entry.action), ["quality-source-changed"]);
+          assert.equal(stopped.final?.phase, "uncertain");
+          assert.equal(stopped.final?.target, undefined);
+          assert.deepEqual(stopped.final?.prepared, checked.prepared);
+          assert.deepEqual(stopped.final?.handoffRelease, receipt);
+        }
+      });
 
       const blocked = await run(reviewed.claim, { revoke: true, checkpointName: "revoked-handoff" });
       assert.ok(blocked.readyError instanceof IssueDeliverySourcesChanged);

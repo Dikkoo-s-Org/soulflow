@@ -57,7 +57,10 @@ export type Claim = RemoteIssueState & {
   reviewTestFiles?: string[];
   reviewRepairs?: RepairRound[];
   repairAcceptance?: RepairAcceptance;
-  sourceHandoff?: { proof: SourceHandoff; finding: TicketSourceFinding };
+  sourceHandoff?: {
+    proof: SourceHandoff; finding: TicketSourceFinding;
+    upstreamIssueRevisions?: { issue: number; issueRevision: string }[];
+  };
   handoffRelease?: HandoffRelease;
   sourceRefresh?: { revision: string; state: "reviewing" | "blocked" | "passed"; woken?: true; amendmentId?: string };
   prePrAmendments?: ApprovedPrePrAmendment[];
