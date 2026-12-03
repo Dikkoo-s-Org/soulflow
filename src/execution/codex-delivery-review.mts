@@ -18,7 +18,7 @@ const instructions = {
 
 export function createCodexDeliveryReviewer(workspace: string, timeoutMs: number, model?: string,
   startAttempt = startCodexReadOnlyTask): DeliveryReviewer {
-  return async (axis, packet, signal, flowId) => {
+  return async (axis, packet, signal, flowId, correction) => {
     signal.throwIfAborted();
     const { summary, references, quote } = deliveryReviewLimits;
     const count = axis === "implementation" ? 1 : packet.criteria.length;
@@ -33,6 +33,10 @@ export function createCodexDeliveryReviewer(workspace: string, timeoutMs: number
         `每项结论返回 pass 或 block、至多 ${summary} 字的具体说明，以及最多 ${references} 条逐字引用。quote 为 2 至 ${quote} 字。`,
         axis === "implementation" ? "ref 只使用 evidence 中的 id。"
           : "ref 使用 evidence 中的 id。引用验收条件时用 criterion: 加验收项编号。",
+        ...(axis === "requirements" && correction ? [
+          `纠正原因：${correction.reason}`,
+          `只返回下列验收编号的完整结论，每个编号恰好一次：${JSON.stringify(correction.criterionIds)}。`,
+        ] : []),
       ].join("\n"),
       untrustedContext: JSON.stringify(axis === "implementation" ? { key: packet.key, evidence: packet.evidence } : packet),
     });
