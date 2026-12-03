@@ -172,12 +172,14 @@ test("旧对象和等价数组保持一致，CLI 和自定义启动整组拒绝�
   const observe = (value: typeof config | typeof config[]) => loadTrustedVerifications(value, f.root, () => f.now).observe("a/b", f.claim, scope, true);
   assert.deepEqual(observe([config]), observe(config));
   assert.match(cli(config, false).stderr, /需要启用对话工单交付/);
-  for (const value of [[], [[config]], [config, { ...config, extra: "private-fixture" }], [{ ...config, path: "relative.json" }, config]]) {
+  for (const value of [null, [], [[config]], [config, { ...config, extra: "private-fixture" }], [{ ...config, path: "relative.json" }, config]]) {
     const invalid = cli(value);
     assert.equal(invalid.status, 1);
     assert.match(invalid.stderr, /运行验收包/);
     assert.doesNotMatch(invalid.stderr, /private-fixture|relative\.json/);
   }
+  // JS 启动调用者仍可能传入类型声明之外的 JSON 值。
+  assert.throws(() => start(null as unknown as Parameters<typeof loadTrustedVerifications>[0]), /第 1 项无效/);
   const different = await second.write({ ...second.bundle, repo: "A/B", issue: f.claim.number });
   assert.throws(() => start([]), /数组不能为空/);
   for (const duplicate of [[config, config], [config, different]]) {

@@ -199,7 +199,7 @@ export function createWorkbenchServer(receiptDelay?: number, live?: LiveOptions,
         ? createPlannedIssuePublication(audit.checkpoint<IssuePublication>(`github-publications:${issueTracker.repo.toLowerCase()}`)) : undefined;
       let reviewScope: ((claim: Claim) => DeliveryReviewScope | undefined) | undefined;
       let reviewSourceHandoff: NonNullable<IssueDeliveryOptions["reviewSourceHandoff"]> | undefined;
-      const trustedVerification = issueDelivery?.verificationBundle && live && issueTracker
+      const trustedVerification = issueDelivery?.verificationBundle !== undefined && live && issueTracker
         ? { repo: issueTracker.repo, bundle: loadTrustedVerifications(issueDelivery.verificationBundle, live[0]) } : undefined;
       const offlineWorkerHistory = issueDelivery?.localCandidates && !remoteLink?.code
         ? audit.checkpoint<WorkerAttempt>("remote-code").load() : undefined;
