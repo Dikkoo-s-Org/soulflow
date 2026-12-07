@@ -18,6 +18,10 @@ import type { createRemoteWorkerIngress } from "../device/ingress.mts";
 
 type SnapshotFlow = ReturnType<ReturnType<typeof createConversationFlows>["list"]>[number];
 type SnapshotRun = ReturnType<ReturnType<typeof createLocalDispatch>["list"]>[number];
+type TicketDraftAccess = {
+  get(owner: string, revision: string, id: string): object | undefined;
+  save(owner: string, input: unknown): Promise<{ status: number; body: object }>;
+};
 
 export type WorkbenchSnapshot = {
   mode?: string;
@@ -67,4 +71,5 @@ export type WorkbenchHttpOptions = {
   dispatchStatus: (member?: Member) => object | undefined;
   replanFeedback: (flow: Flow, actor: string, member?: Member) => Parameters<ReturnType<typeof createConversationFlows>["replan"]>[1] | undefined;
   planRevision: ReturnType<typeof createPlanRevision>;
+  ticketDrafts?: TicketDraftAccess | undefined;
 };

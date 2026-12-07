@@ -5,9 +5,294 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import type { createWorkbenchServer } from "../../src/workbench/demo-server.mts";
 import { start } from "../fixtures/workbench/demo.mts";
+import { execFileSync } from "node:child_process";
+import { mkdirSync, symlinkSync, writeFileSync } from "node:fs";
+import { request } from "node:http";
+import { openActivityStore } from "../../src/audit/store.mts";
+import type { Run } from "../../src/execution/local-dispatch/state.mts";
+import type { StoredFlow } from "../../src/planning/conversation/state.mts";
+import { qualitySourceFileBytes } from "../../src/config/runtime.mts";
+
+const draftRoute = "/api/ticket-drafts";
+const draftFile = "src/example.mts";
+const draftOtherFile = "src/other.mts";
+
+function draftTicket(id: string, dependsOn: string[] = []) {
+  return { id, files: [draftFile, draftOtherFile], criteria: [`  验收 ${id}\n保留原文  `], dependsOn };
+}
+
+async function draftWorkbench(t: TestContext) {
+  const workspace = await mkdtemp(join(tmpdir(), "souflow-ticket-drafts-"));
+  t.after(() => rm(workspace, { recursive: true, force: true }));
+  const repository = join(workspace, "repo");
+  mkdirSync(join(repository, "src", "directory.mts"), { recursive: true });
+  const git = (...args: string[]) => execFileSync("git", ["-C", repository, ...args], { encoding: "utf8" }).trim();
+  git("init", "-q");
+  git("config", "user.name", "Fixture");
+  git("config", "user.email", "fixture@example.invalid");
+  writeFileSync(join(repository, draftFile), "export {};\n");
+  writeFileSync(join(repository, draftOtherFile), "export {};\n");
+  writeFileSync(join(repository, "src", "directory.mts", "file.mts"), "export {};\n");
+  writeFileSync(join(repository, "src", "large.mts"), "x".repeat(qualitySourceFileBytes() + 1));
+  writeFileSync(join(repository, "outside.txt"), "outside\n");
+  symlinkSync("example.mts", join(repository, "src", "link.mts"));
+  git("add", ".");
+  git("commit", "-qm", "draft sources");
+  const revision = git("rev-parse", "HEAD");
+  const blob = git("rev-parse", `HEAD:${draftFile}`);
+  git("commit", "--allow-empty", "-qm", "other revision");
+  const otherRevision = git("rev-parse", "HEAD");
+  writeFileSync(join(repository, "src", "untracked.mts"), "export {};\n");
+
+  const members = { implementer: "a".repeat(32), reviewer: "b".repeat(32), additionalImplementers: { second: "c".repeat(32) } };
+  const login = (name: string, fixtureValue: string) => `Basic ${Buffer.from(`${name}:${fixtureValue}`).toString("base64")}`;
+  const owner = login("implementer", members.implementer);
+  const second = login("second", members.additionalImplementers.second);
+  const reviewer = login("reviewer", members.reviewer);
+  const database = join(workspace, "drafts.sqlite");
+  type Run = NonNullable<NonNullable<Parameters<typeof createWorkbenchServer>[1]>[1]>;
+  const run: Run = () => ({ finished: Promise.resolve("interrupted"), close() {}, answerQuestions: () => false, output: () => undefined });
+  const open = () => start(t, [repository, run], { members }, database);
+  const count = () => {
+    const db = new DatabaseSync(database, { readOnly: true });
+    try {
+      return db.prepare("SELECT count(*) AS total FROM workbench_checkpoints WHERE area = ?").get("ticket-drafts")?.total;
+    } finally {
+      db.close();
+    }
+  };
+  return { revision, blob, otherRevision, owner, second, reviewer, database, repository, members, open, count };
+}
+
+type DraftServer = Awaited<ReturnType<typeof start>>;
+
+function queryDraft(server: DraftServer, revision: string, id: string, actor: string) {
+  return fetch(new URL(`${draftRoute}/${revision}/${id}`, server.url), { headers: new Headers([["authorization", actor]]) });
+}
+
+test("AC-2/4/5/6 草稿保留原文和乱序共享依赖，按成员和提交隔离，重启后仍按原批次去重", async t => {
+  const fixture = await draftWorkbench(t);
+  const { revision, otherRevision, owner, second, database, count, open } = fixture;
+  let server = await open();
+  const save = (input: object, actor = owner) => server.post(draftRoute, input, server.url, actor);
+  const tickets = [draftTicket("B", ["A", "C"]), draftTicket("D", ["A"]), draftTicket("C"), draftTicket("A")];
+  const batch = { revision, tickets };
+  const equivalent = {
+    tickets: tickets.map(({ id, files, criteria, dependsOn }) => ({ dependsOn, criteria, files, id })), revision,
+  };
+  const saves = await Promise.all([save(batch), save(equivalent)]);
+  assert.deepEqual(saves.map(response => response.status), [200, 200]);
+  const first = await saves[0]?.json();
+  assert.deepEqual(await saves[1]?.json(), first);
+  const formatted = await fetch(new URL(draftRoute, server.url), {
+    method: "POST", headers: new Headers([["authorization", owner], ["origin", server.url], ["content-type", "application/json"]]),
+    body: JSON.stringify(equivalent, null, 2),
+  });
+  assert.equal(formatted.status, 200);
+  assert.deepEqual(await formatted.json(), first);
+  assert.equal(first.owner, "implementer");
+  assert.equal(first.revision, revision);
+  assert.equal(count(), 1);
+
+  async function verifyOwner() {
+    for (const [index, expected] of tickets.entries()) {
+      const response = await queryDraft(server, revision, expected.id, owner);
+      assert.equal(response.status, 200);
+      const result = await response.json();
+      assert.equal(result.batchId, first.batchId);
+      assert.equal(result.ticket.status, "pending-review");
+      assert.deepEqual(result.ticket.files, expected.files);
+      assert.deepEqual(result.ticket.dependsOn, expected.dependsOn);
+      assert.deepEqual(result.ticket.criteria, [{ id: String(index + 1), text: expected.criteria[0] }]);
+    }
+  }
+  await verifyOwner();
+  assert.equal((await queryDraft(server, otherRevision, "B", owner)).status, 404);
+  assert.equal((await queryDraft(server, revision, "B", second)).status, 404);
+  const secondTicket = { ...draftTicket("B"), criteria: ["另一成员的验收条件"] };
+  assert.equal((await save({ revision, tickets: [secondTicket] }, second)).status, 200);
+  const readSecond = await queryDraft(server, revision, "B", second);
+  assert.equal(readSecond.status, 200);
+  assert.equal((await readSecond.json()).ticket.criteria[0].text, secondTicket.criteria[0]);
+
+  assert.equal((await save({ revision, tickets: [draftTicket("B"), draftTicket("E")] })).status, 409);
+  assert.equal((await save({ revision, tickets: [...tickets].reverse() })).status, 409);
+  assert.equal((await queryDraft(server, revision, "E", owner)).status, 404);
+  const competing = await Promise.all([
+    save({ revision, tickets: [draftTicket("R"), draftTicket("R1")] }),
+    save({ revision, tickets: [draftTicket("R"), draftTicket("R2")] }),
+  ]);
+  assert.deepEqual(competing.map(response => response.status).sort(), [200, 409]);
+  const winner = competing[0]?.status === 200 ? "R1" : "R2";
+  const loser = winner === "R1" ? "R2" : "R1";
+  assert.equal((await queryDraft(server, revision, winner, owner)).status, 200);
+  assert.equal((await queryDraft(server, revision, loser, owner)).status, 404);
+
+  const retry = { revision, tickets: [draftTicket("RETRY")] };
+  const lock = new DatabaseSync(database);
+  try {
+    lock.exec("BEGIN IMMEDIATE");
+    assert.equal((await save(retry)).status, 503);
+    assert.equal(count(), 3);
+    assert.equal((await queryDraft(server, revision, "RETRY", owner)).status, 404);
+  } finally {
+    lock.close();
+  }
+  assert.equal((await save(retry)).status, 200);
+  assert.equal(count(), 4);
+  await server.close();
+  server = await open();
+  await verifyOwner();
+  assert.equal((await queryDraft(server, otherRevision, "B", owner)).status, 404);
+  assert.deepEqual(await (await save(equivalent)).json(), first);
+  assert.equal((await save({ revision, tickets: [draftTicket("B"), draftTicket("E")] })).status, 409);
+  assert.equal((await queryDraft(server, revision, "E", owner)).status, 404);
+  assert.equal((await queryDraft(server, revision, "RETRY", owner)).status, 200);
+  assert.equal(count(), 4);
+});
+
+test("AC-3/4/5 草稿 HTTP 入口拒绝非法源码、依赖、成员和请求且不留下部分记录", async t => {
+  const { revision, blob, owner, reviewer, open, count } = await draftWorkbench(t);
+  const server = await open();
+  const valid = draftTicket("VALID");
+  const invalid = draftTicket("INVALID");
+  const batch = { revision, tickets: [valid] };
+  const save = (input: object) => server.post(draftRoute, input, server.url, owner);
+  async function reject(input: object, expected: RegExp, path?: string) {
+    const response = await save(input);
+    assert.equal(response.status, 422);
+    const result = await response.json();
+    assert.match(result.error, expected);
+    if (path !== undefined) assert.ok(result.error.includes(JSON.stringify(path)));
+    assert.equal((await queryDraft(server, revision, valid.id, owner)).status, 404);
+    assert.equal(count(), 0);
+  }
+  for (const path of ["/src/example.mts", "src/../src/example.mts", "src/missing.mts", "src/link.mts",
+    "src/directory.mts", "src/large.mts", "src/untracked.mts", "outside.txt"]) {
+    await reject({ revision, tickets: [valid, { ...invalid, files: [path] }] }, /INVALID.*files/, path);
+  }
+  for (const wrong of [revision.slice(0, 12), blob, "f".repeat(40)]) await reject({ ...batch, revision: wrong }, /revision/);
+  await reject({ revision, tickets: [] }, /tickets/);
+  await reject({ revision, tickets: [valid, valid] }, /invalid-ticket-ids/);
+  for (const field of ["files", "criteria"] as const) {
+    const incomplete: Partial<typeof invalid> = { ...invalid };
+    delete incomplete[field];
+    await reject({ revision, tickets: [valid, incomplete] }, new RegExp(field));
+    await reject({ revision, tickets: [valid, { ...invalid, [field]: [] }] }, new RegExp(field));
+  }
+  await reject({ revision, tickets: [valid, draftTicket("INVALID", ["MISSING"])] }, /unknown-dependency/);
+  await reject({ revision, tickets: [valid, draftTicket("INVALID", [valid.id, valid.id])] }, /duplicate-dependency/);
+  await reject({ revision, tickets: [draftTicket("VALID", [invalid.id]), draftTicket("INVALID", [valid.id])] }, /blocked-by-cycle/);
+  for (const field of ["owner", "approved", "dispatch", "status"]) {
+    await reject({ ...batch, [field]: "approved" }, /revision.*tickets/);
+    await reject({ revision, tickets: [valid, { ...invalid, [field]: "approved" }] }, /tickets\[1\]/);
+  }
+  assert.equal((await server.post(draftRoute, batch, server.url, reviewer)).status, 403);
+  assert.equal((await queryDraft(server, revision, valid.id, reviewer)).status, 403);
+  assert.equal((await server.post(draftRoute, batch, "http://unbound.invalid", owner)).status, 403);
+  const badHost = await new Promise<number | undefined>((resolve, reject) => {
+    const probe = request(new URL(`${draftRoute}/${revision}/${valid.id}`, server.url),
+      { headers: { authorization: owner, host: "unbound.invalid" } }, response => {
+        response.resume();
+        resolve(response.statusCode);
+      });
+    probe.on("error", reject);
+    probe.end();
+  });
+  assert.equal(badHost, 403);
+  const headers = new Headers([["authorization", owner], ["origin", server.url], ["content-type", "application/json"]]);
+  for (const [body, expected] of [["{", 400], [" ".repeat(1024 * 1024), 413]] as const) {
+    assert.equal((await fetch(new URL(draftRoute, server.url), { method: "POST", headers, body })).status, expected);
+  }
+  assert.equal(count(), 0);
+  const personal = await start(t, undefined, {}, ":memory:");
+  assert.equal((await personal.post(draftRoute, batch, personal.url)).status, 403);
+  assert.equal((await fetch(new URL(`${draftRoute}/${revision}/${valid.id}`, personal.url))).status, 403);
+});
+
+test("AC-7 已授权的本地工单可以派发，草稿和伪造的授权字段都不会触发派发", async t => {
+  const { revision, repository, owner, members, database } = await draftWorkbench(t);
+  const flowId = randomUUID();
+  const batchId = randomUUID();
+  const plan = { id: `${flowId}/development-plan`, kind: "development-plan" as const, version: 1, upstream: [],
+    sections: [{ title: "开发计划", text: "可正常启动的核验工单" }] };
+  const store = openActivityStore(database);
+  try {
+    assert.ok(store.checkpoint<StoredFlow>("flows").save(flowId, { flow: {
+      id: flowId, title: "合法核验", prompt: "核对已有资料", requestedBy: "implementer", status: "ready",
+      source: { id: `${flowId}/request`, kind: "request", version: 1, upstream: [] },
+      outputs: [
+        { title: "需求澄清", artifacts: [{ id: `${flowId}/requirements`, kind: "requirements", version: 1, upstream: [],
+          sections: [{ title: "验收条件", text: "AC-1 引用已有资料" }] }] },
+        { title: "开发文档", artifacts: [plan] },
+      ],
+    } }));
+    assert.ok(store.checkpoint<Run>("dispatch").save(batchId, {
+      id: batchId, flowId, plan: { id: plan.id, version: plan.version }, revision, kind: "report", status: "ready",
+      jobs: [{ id: "T1", title: "核验已有资料", criteria: ["AC-1"], instructions: "检查给定材料",
+        sources: [draftFile], dependsOn: [], status: "queued" }],
+    }));
+  } finally { store.close(); }
+  let executions = 0;
+  const server = await start(t, [repository, () => assert.fail("核验启动不应重新规划")], { members, dispatchAdapters: {
+    execute() {
+      executions += 1;
+      return { finished: Promise.resolve("completed" as const), close() {},
+        output: () => JSON.stringify({ report: `已检查 ${draftFile}` }) };
+    },
+  } }, database);
+  const post = (path: string, body: object) => server.post(path, body, server.url, owner);
+  const dispatchRoute = (id: string) => `/api/workflows/${id}/local-dispatch/start`;
+  assert.equal((await post(dispatchRoute(flowId), { id: batchId })).status, 200);
+  for (let attempt = 0; attempt < 100 && executions === 0; attempt++) await delay(15);
+  assert.equal(executions, 1);
+  const receiptDb = new DatabaseSync(database, { readOnly: true });
+  t.after(() => receiptDb.close());
+  const sideEffects = () => receiptDb.prepare(`SELECT kind, COUNT(*) AS total FROM activity_events
+    WHERE kind IN ('dispatch.started', 'github.issue', 'github.selection', 'remote.code')
+    GROUP BY kind ORDER BY kind`).all();
+  const baseline = sideEffects();
+  assert.ok(baseline.some(row => row.kind === "dispatch.started" && row.total === 1));
+  const draft = { revision, tickets: [draftTicket("DRAFT")] };
+  const saved = await post(draftRoute, draft);
+  assert.equal(saved.status, 200);
+  const { batchId: draftId } = await saved.json();
+  assert.equal((await post(dispatchRoute(draftId), { id: draftId })).status, 404);
+  assert.equal((await post(dispatchRoute(flowId), { id: draftId })).status, 409);
+  assert.equal((await post(draftRoute, { ...draft, owner: "second", approved: true })).status, 422);
+  const remaining = await queryDraft(server, revision, "DRAFT", owner);
+  assert.equal(remaining.status, 200);
+  assert.equal((await remaining.json()).ticket.status, "pending-review");
+  assert.equal(executions, 1);
+  assert.deepEqual(sideEffects(), baseline);
+});
+
+test("AC-8 保存和查询草稿前后仍可提交原对话及重送同一请求标识", async t => {
+  const { revision, owner, open } = await draftWorkbench(t);
+  const server = await open();
+  const workflow = (input: object) => server.post("/api/workflows", input, server.url, owner);
+  async function legacy(prompt: string) {
+    const response = await workflow({ prompt });
+    assert.equal(response.status, 200);
+    assert.match((await response.json()).flowId, /^[a-f0-9-]{36}$/);
+  }
+  await legacy("草稿操作前发送的需求");
+  const save = await server.post(draftRoute, { revision, tickets: [draftTicket("ONE")] }, server.url, owner);
+  assert.equal(save.status, 200);
+  assert.equal((await queryDraft(server, revision, "ONE", owner)).status, 200);
+  await legacy("草稿操作后发送的需求");
+  const input = { prompt: "可以重送的需求", requestId: randomUUID() };
+  const queued = await workflow(input);
+  assert.equal(queued.status, 202);
+  const receipt = await queued.json();
+  assert.match(receipt.flowId, /^[a-f0-9-]{36}$/);
+  const replay = await workflow(input);
+  assert.equal(replay.status, 202);
+  assert.equal((await replay.json()).flowId, receipt.flowId);
+});
 
 test("AC-2 演示决策快照返回配置的输入限制和空列表，省略成员身份", async t => {
   const inputLimits = { promptMaxLength: 512, answerMaxLength: 256 };
