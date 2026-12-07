@@ -36,6 +36,13 @@ export function storedClaimField(value: unknown, { id }: CheckpointRow): string 
   if (!isListOf(value.assignees, isText)) return "assignees";
   if (!isListOf(value.pulls, isStoredPull)) return "pulls";
   if (value.pull !== undefined && !isStoredPull(value.pull)) return "pull";
+  const target = value.target;
+  if (target !== undefined) {
+    if (!isRecord(target)) return "target";
+    if (!isText(target.branch)) return "target.branch";
+    if (!isText(target.head)) return "target.head";
+    if (target.base !== undefined && !isText(target.base)) return "target.base";
+  }
   const approval = value.approval;
   if (approval !== undefined && (!isRecord(approval) || !isText(approval.flowId) || !approval.flowId
     || !isText(approval.planId) || !approval.planId || !isPositiveInteger(approval.version) || !isText(approval.issueRevision))) return "approval";
