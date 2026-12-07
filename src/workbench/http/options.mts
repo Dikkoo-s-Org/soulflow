@@ -3,6 +3,7 @@ import type { openActivityStore } from "../../audit/store.mts";
 import type { inputLimits as readInputLimits } from "../../config/workbench.mts";
 import type { createCodeWorkerPool } from "../../execution/code-worker/pool.mts";
 import type { createLocalDispatch } from "../../execution/local-dispatch/batch.mts";
+import type { IntakeBatch } from "../../execution/local-dispatch/intake.mts";
 import type { createRemoteHandoff } from "../../execution/remote/handoff.mts";
 import type { createConversationFlows, Flow } from "../../planning/conversation/flow.mts";
 import type { createAcceptance } from "../acceptance.mts";
@@ -19,6 +20,7 @@ import type { createRemoteWorkerIngress } from "../device/ingress.mts";
 type SnapshotFlow = ReturnType<ReturnType<typeof createConversationFlows>["list"]>[number];
 type SnapshotRun = ReturnType<ReturnType<typeof createLocalDispatch>["list"]>[number];
 type TicketDraftAccess = {
+  batch(owner: string, id: string): IntakeBatch | undefined;
   get(owner: string, revision: string, id: string): object | undefined;
   save(owner: string, input: unknown): Promise<{ status: number; body: object }>;
 };

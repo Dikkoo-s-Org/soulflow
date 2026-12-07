@@ -30,7 +30,8 @@ export function createLocalDispatchReview({ runs, signal, save, wakeDispatch }: 
     if (Object.keys(value ?? {}).length !== 1 || (answer !== codeReviewOptions[0] && answer !== codeReviewOptions[1])) return 422;
     const { run, job, artifact, patchPath } = pending;
     const flow = flows.find(flow => flow.id === run.flowId);
-    if (!flow) return 409;
+    if (run.intakeOwner && actor !== "reviewer") return 409;
+    if (!flow && !run.intakeOwner) return 409;
     let decision: NonNullable<CodeArtifact["review"]> = answer === codeReviewOptions[0] ? "accepted" : "rejected";
     if (decision === "accepted") {
       try {
@@ -40,8 +41,8 @@ export function createLocalDispatchReview({ runs, signal, save, wakeDispatch }: 
       }
     }
     // 异步读取期间可能已有答复或批次已结束，只接受当前仍待验收的同一产物。
-    const plan = planFor(flow)?.plan;
-    if (signal.aborted || plan?.id !== run.plan.id || plan.version !== run.plan.version
+    const plan = flow ? planFor(flow)?.plan : undefined;
+    if (signal.aborted || (!run.intakeOwner && (plan?.id !== run.plan.id || plan.version !== run.plan.version))
       || !pendingReviews().some(item => item.artifact === artifact)) return 409;
     const updated = { ...run, jobs: run.jobs.map(item => item === job ? { ...job, artifact: { ...artifact, review: decision } } : item) };
     if (!save(updated, { kind: "dispatch.reviewed", flowId: run.flowId, subject: run.id,

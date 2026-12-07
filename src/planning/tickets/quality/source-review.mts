@@ -44,7 +44,11 @@ export function ticketSourceReviewSchema(references: string[], referenceLimit: n
   };
 }
 
-export async function reviewTicketSources(batch: QualityPacket, ticket: QualityTicket,
+type TicketSourceContext = Pick<QualityPacket, "revision" | "tickets"> & {
+  planning: Pick<QualityPacket["planning"], "documents" | "criteria">;
+};
+
+export async function reviewTicketSources(batch: TicketSourceContext, ticket: QualityTicket,
   sources: Record<string, string>, reviewer: TicketSourceReviewer, signal: AbortSignal,
   handoff?: TicketSourcePacket["handoff"], flowId?: string): Promise<TicketSourceFinding> {
   const paths = [...new Set([...ticket.paths, ...(ticket.sources ?? [])])];

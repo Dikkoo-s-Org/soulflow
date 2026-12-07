@@ -24,7 +24,11 @@ export function createDispatchStatus({ flows, dispatch, monitor, localCodex, rem
     if (!monitor || !dispatch) return;
     const names = new Map(flows.list().map(flow => [flow.id, scrubAuditText(flow.title)]));
     const reviewing = new Set(dispatch.reviews().map(item => item.artifact.id));
-    const runs = dispatch.list().filter(run => run.status !== "ready" && run.status !== "preparing");
+    const actor = member?.login ?? member?.id;
+    const allRuns = dispatch.list();
+    const privateBatches = new Set(allRuns.filter(run => run.intakeOwner && run.intakeOwner !== actor && member?.id !== "reviewer")
+      .map(run => run.id));
+    const runs = allRuns.filter(run => run.status !== "ready" && run.status !== "preparing" && !privateBatches.has(run.id));
     const jobs = runs.filter((run, index) => index >= runs.length - recentMonitorRuns || run.status === "running" || run.status === "waiting")
       .flatMap(run => {
         const byId = new Map(run.jobs.map(job => [job.id, job]));
@@ -46,7 +50,13 @@ export function createDispatchStatus({ flows, dispatch, monitor, localCodex, rem
       });
     const remote = remoteLink?.handoff.snapshot();
     const code = remoteLink?.code;
-    return { ...monitor.snapshot(), localCodex: localCodex.snapshot(), jobs, overview: dispatchOverview(jobs, remote?.jobs ?? []),
+    const status = monitor.snapshot();
+    const visibleSession = (session: { batchId?: string | undefined; flowId?: string | undefined }) =>
+      !privateBatches.has(session.batchId ?? session.flowId ?? "");
+    const hosts = status.hosts.map(host => ({
+      ...host, active: host.active.filter(visibleSession), recent: host.recent.filter(visibleSession),
+    }));
+    return { ...status, hosts, localCodex: localCodex.snapshot(), jobs, overview: dispatchOverview(jobs, remote?.jobs ?? []),
       waiting: jobs.filter(job => job.status === "queued"), ...(remoteLink ? {
       remote: { ...remote, devices: remote?.devices.map(device => ({ ...device, code: code?.permits(device.id) ?? false })),
         endpoint: remoteLink.ingress.endpoint(), canManage: !member || member.id === "implementer" },

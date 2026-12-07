@@ -3,11 +3,13 @@ import type { DispatchKind, Ticket } from "../../planning/tickets/draft.mts";
 import type { AccountAssignment } from "../codex/accounts/dispatch.mts";
 import type { LocalCodePatch } from "../local-code-changes.mts";
 import type { LocalJobState } from "./schedule.mts";
+import type { TicketSourceFinding } from "../../planning/tickets/quality/packet.mts";
 
 export type PatchRef = { ticketId: string; artifactId: string; patchSha256: string };
 export type CodeArtifact = LocalCodePatch & { id: string; upstream: PatchRef[]; review?: "accepted" | "rejected" | "invalid" };
 export const codeReviewOptions = ["通过此版本", "不通过"] as const;
 type Job = Ticket & LocalJobState & {
+  intake?: { criteria: { id: string; text: string }[]; finding?: TicketSourceFinding; problem?: string; approved?: true };
   model?: string;
   accountRef?: string;
   accountAssignment?: AccountAssignment;
@@ -20,6 +22,7 @@ type Job = Ticket & LocalJobState & {
   error?: string;
 };
 export type Run = {
+  intakeOwner?: string;
   id: string;
   flowId: string;
   plan: { id: string; version: number };

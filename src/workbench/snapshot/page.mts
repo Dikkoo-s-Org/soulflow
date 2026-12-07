@@ -22,7 +22,9 @@ export function createWorkbenchSnapshot({ flows, dispatch, inbox, acceptance, gi
   replanFeedback, inputLimits, acceptanceNoteMaxLength }: PageSources) {
   return (member?: Member): WorkbenchSnapshot => {
     const conversations = flows.list();
-    const reviewCards = dispatch?.reviews().map(({ run, job, artifact, patchPath, successors }): DecisionCard => ({
+    const actor = member?.login ?? member?.id ?? "personal";
+    const reviewCards = dispatch?.reviews().filter(({ run }) => !run.intakeOwner || member?.id === "reviewer")
+      .map(({ run, job, artifact, patchPath, successors }): DecisionCard => ({
       id: artifact.id,
       kind: "code-review",
       flowId: run.flowId,
@@ -39,7 +41,6 @@ export function createWorkbenchSnapshot({ flows, dispatch, inbox, acceptance, gi
       timeline: [{ label: "前置补丁已就绪", at: new Date(job.finishedAt ?? 0).toISOString() }],
     })) ?? [];
     const state = inbox.snapshot();
-    const actor = member?.login ?? member?.id ?? "personal";
     const issueCards = issuePlanning?.cards(conversations, actor) ?? [];
     const repairCards = github?.repairCards(actor) ?? [];
     const deliveryReviews = github ? conversations.flatMap(flow => {
@@ -57,7 +58,7 @@ export function createWorkbenchSnapshot({ flows, dispatch, inbox, acceptance, gi
       } } : {}),
       githubEnabled: !!github,
       acceptanceNoteMaxLength,
-      planMaxLength: maxArtifactTextLength, dispatches: dispatch?.list().map(run =>
+      planMaxLength: maxArtifactTextLength, dispatches: dispatch?.list().filter(run => !run.intakeOwner || run.intakeOwner === actor).map(run =>
         acceptance ? { ...run, acceptance: acceptance.history(run.id) } : run) ?? [],
     };
   };

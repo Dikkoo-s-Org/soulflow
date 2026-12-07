@@ -3,6 +3,7 @@ import type { Checkpoint } from "../../audit/contracts.mts";
 import { dispatchTicketOutputBytes, qualitySourceInputBytes } from "../../config/runtime.mts";
 import type { Flow } from "../../planning/conversation/state.mts";
 import { planningDigest, qualityBlock, qualityCurrent, type QualityReviewer } from "../../planning/tickets/quality.mts";
+import type { TicketSourceReviewer } from "../../planning/tickets/quality/source-review.mts";
 import { planFor, type DispatchKind, type ModelRouting } from "../../planning/tickets/draft.mts";
 import type { CodexAccountDispatch } from "../codex/accounts/dispatch.mts";
 import { startCodexQuestionAttempt, startCodexReadOnlyTask } from "../codex/attempt.mts";
@@ -10,6 +11,7 @@ import type { DispatchMonitor } from "../dispatch-monitor.mts";
 import { createLocalDispatchAttempts } from "./attempts.mts";
 import type { LocalDispatchEvent } from "./events.mts";
 import { createLocalDispatchExecution } from "./execute.mts";
+import { createDirectIntake } from "./intake.mts";
 import { createLocalDispatchPlanner, reviewedLocalBatch } from "./plan.mts";
 import { createLocalDispatchReview } from "./review.mts";
 import { canResumeLocalRun, isLocalRunActive, localRunStopped, type Run } from "./state.mts";
@@ -21,12 +23,13 @@ export { runLocalJobs } from "./schedule.mts";
 
 type Start = typeof startCodexReadOnlyTask;
 export function createLocalDispatch(workspace: string, concurrency: number, {
-  split = startCodexQuestionAttempt, execute = startCodexReadOnlyTask, record, routing, monitor, store, artifactRoot, codexAccounts, qualityReviewer,
+  split = startCodexQuestionAttempt, execute = startCodexReadOnlyTask, record, routing, monitor, store, artifactRoot, codexAccounts, qualityReviewer, intakeReviewer,
   ticketOutputMaxBytes = dispatchTicketOutputBytes(), sourceInputMaxBytes = qualitySourceInputBytes(),
 }: {
   split?: typeof startCodexQuestionAttempt; execute?: Start; record?: (event: LocalDispatchEvent) => boolean;
   routing?: ModelRouting; monitor?: DispatchMonitor; store?: Checkpoint<Run, LocalDispatchEvent>; artifactRoot?: string; codexAccounts?: CodexAccountDispatch;
   qualityReviewer?: QualityReviewer; ticketOutputMaxBytes?: number; sourceInputMaxBytes?: number;
+  intakeReviewer?: TicketSourceReviewer;
 } = {}) {
   const runs = new Map<string, Run>();
   const operations = new Map<string, Promise<void>>();
@@ -63,7 +66,7 @@ export function createLocalDispatch(workspace: string, concurrency: number, {
       if (!save(run, { kind: "dispatch.finished", flowId: run.flowId, subject: run.id,
         details: { status: run.status, reason: "restart" } })) throw Error("无法恢复工单状态。");
     }
-    if (qualityReviewer && run.kind === "code" && !run.quality && (run.status === "ready" || run.status === "paused")) {
+    if (qualityReviewer && run.kind === "code" && !run.intakeOwner && !run.quality && (run.status === "ready" || run.status === "paused")) {
       run.status = "failed";
       run.error = "旧批次没有派发前质量校验记录，请重新准备工单。";
       if (!save(run)) throw Error("无法恢复工单状态。");
@@ -82,6 +85,28 @@ export function createLocalDispatch(workspace: string, concurrency: number, {
   const dispatch = createLocalDispatchExecution({ workspace, concurrency, execute, monitor, artifactRoot, codexAccounts,
     signal: shutdown.signal, persistent: !!store, reviewChanged: () => reviewChanged, save, result: attempts.run });
   const reviews = createLocalDispatchReview({ runs, signal: shutdown.signal, save, wakeDispatch });
+
+  function launchIntake(run: Run) {
+    if (isLocalRunActive(run)) {
+      wakeDispatch();
+      return 200;
+    }
+    if (run.status === "finished") return 200;
+    if (run.status !== "ready" && run.status !== "paused") return 409;
+    if (!save({ ...run, status: "running" }, { kind: "dispatch.started", flowId: run.flowId, subject: run.id,
+      details: { kind: run.kind, plan: run.plan, revision: run.revision, resumed: run.status === "paused" } })) return 503;
+    run.status = "running";
+    track(run.flowId, dispatch(run, "直接录入工单"));
+    return 200;
+  }
+  const intake = createDirectIntake({ workspace, runs, save, launch: launchIntake,
+    reviewer: intakeReviewer, signal: shutdown.signal });
+  for (const run of runs.values()) {
+    // 授权回执可能已保存，但进程在保存派发状态前退出。
+    if (run.intakeOwner && (run.status === "paused" || (run.status === "ready" && run.jobs.some(job => job.intake?.approved)))) {
+      launchIntake(run);
+    }
+  }
 
   async function prepare(current: Flow, run: Run) {
     try {
@@ -112,6 +137,7 @@ export function createLocalDispatch(workspace: string, concurrency: number, {
   return {
     list: () => [...runs.values()],
     planGitHub: planner.planGitHub,
+    intake,
     isRunning: (flowId: string) => operations.has(flowId)
       || [...runs.values()].some(run => run.flowId === flowId && (isLocalRunActive(run) || run.status === "paused")),
     reviews: reviews.pendingReviews,
@@ -133,7 +159,7 @@ export function createLocalDispatch(workspace: string, concurrency: number, {
     start(flow: Flow, id: unknown) {
       const run = [...runs.values()].find(run => run.flowId === flow.id && run.id === id);
       const plan = planFor(flow)?.plan;
-      if (shutdown.signal.aborted || !run || !plan || plan.id !== run.plan.id || plan.version !== run.plan.version) return 409;
+      if (shutdown.signal.aborted || !run || run.intakeOwner || !plan || plan.id !== run.plan.id || plan.version !== run.plan.version) return 409;
       if (isLocalRunActive(run) || run.status === "finished") return 200;
       if ((run.status !== "ready" && run.status !== "paused") || operations.has(flow.id)) return 409;
       if (qualityReviewer && run.kind === "code" && !qualityCurrent(run.quality, flow, reviewedLocalBatch(run))) return 409;
