@@ -33,6 +33,9 @@ test("生产源码无循环，交付模块不依赖执行实现或类型", async
       if (ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) specifier = node.moduleSpecifier;
       if (ts.isImportTypeNode(node) && ts.isLiteralTypeNode(node.argument)) specifier = node.argument.literal;
       if (ts.isCallExpression(node) && node.expression.kind === ts.SyntaxKind.ImportKeyword) specifier = node.arguments[0];
+      if (name.startsWith("planning/") && specifier && ts.isStringLiteralLike(specifier)) {
+        assert.doesNotMatch(specifier.text, /^(?:node:)?child_process$/, `${name} 直接调用子进程`);
+      }
       if (specifier && ts.isStringLiteralLike(specifier) && specifier.text.startsWith(".")) {
         const href = new URL(specifier.text, file).href;
         if (name.startsWith("delivery/")) {
@@ -65,6 +68,7 @@ test("规划、恢复和执行辅助模块可以脱离 SQLite、Codex 与交付�
   const tickets = new URL("../../src/planning/tickets/", import.meta.url).href;
   const qualityPolicy = new URL("quality/policy.mts", tickets).href;
   let loadingRecovery = true;
+  let loadingPlanning = false;
   const adapters = new Set([
     "node:sqlite",
     new URL("../../src/execution/issue/deliver.mts", import.meta.url).href,
@@ -77,6 +81,7 @@ test("规划、恢复和执行辅助模块可以脱离 SQLite、Codex 与交付�
     resolve(specifier, context, next) {
       const result = next(specifier, context);
       assert.ok(!adapters.has(result.url), `${context.parentURL} 引入了 ${result.url}`);
+      if (loadingPlanning) assert.notEqual(result.url, "node:child_process", `${context.parentURL} 引入了 ${result.url}`);
       if (loadingRecovery && result.url.startsWith(src)) {
         if (result.url.startsWith(tickets)) assert.equal(result.url, qualityPolicy, `${context.parentURL} 引入了 ${result.url}`);
         assert.ok(!result.url.startsWith(new URL("execution/", src).href), `${context.parentURL} 引入了 ${result.url}`);
@@ -90,8 +95,11 @@ test("规划、恢复和执行辅助模块可以脱离 SQLite、Codex 与交付�
   await import("../../src/delivery/issue/recovery.mts");
   await import("../../src/delivery/device-wait.mts");
   loadingRecovery = false;
+  loadingPlanning = true;
   await import("../../src/planning/github-selection.mts");
+  await import("../../src/planning/project-context.mts");
   await import("../../src/planning/delivery-review.mts");
+  loadingPlanning = false;
   await import("../../src/connections/git/sources.mts");
   await import("../../src/delivery/plan.mts");
   await import("../../src/delivery/execution-contracts.mts");

@@ -1,15 +1,12 @@
-import { execFile } from "node:child_process";
-import { promisify } from "node:util";
 import { scrubAuditText } from "../audit/redaction.mts";
 import { issueRevision, type IssueDetail } from "../connections/issue-tracker.mts";
-import { deliveryPath, parseDeliveryPlan } from "../delivery/plan.mts";
-import { codeEditFileBytes, qualitySourceFileBytes, qualitySourceGitTimeoutMs } from "../config/runtime.mts";
+import { parseDeliveryPlan } from "../delivery/plan.mts";
+import { codeEditFileBytes } from "../config/runtime.mts";
 import { currentDevelopmentPlan, type Flow } from "./conversation/flow.mts";
 import { acceptanceCriteria, prepareVerifiedDraft, readVerification, verificationSchema, type Verification } from "./tickets/quality.mts";
 import { snapshotIssueCandidates } from "./project-context.mts";
 import { validateTicketPlan } from "./tickets/validate.mts";
 
-const exec = promisify(execFile);
 export type Selection = { number: number; reason: string; title: string; revision: string; files: string[]; instructions: string; dependsOn: number[];
   criteria: string[]; validation: Verification[]; issueText: string; sourcePaths?: string[] };
 export class IssueCoverageGap extends Error {
@@ -103,19 +100,12 @@ type SelectionRequest = {
 type RunSelection = (request: SelectionRequest, signal: AbortSignal, timeoutMs: number) => Promise<string | undefined>;
 
 export function createGitHubSelector(workspace: string, options: { model?: string; timeoutMs: number; newIssues?: boolean },
-  runSelection: RunSelection) {
+  readCatalog: (revision: string, signal: AbortSignal) => Promise<{ path: string; size: number }[]>, runSelection: RunSelection) {
   return async (flow: Flow, planText: string, issues: readonly IssueDetail[], signal: AbortSignal) => {
     const revision = flow.project?.repository?.revision;
     const plan = currentDevelopmentPlan(flow);
     if (!revision || !/^[a-f0-9]{40}$/.test(revision) || !plan) throw Error("缺少冻结的仓库和计划版本。");
-    const { stdout } = await exec("git", ["-C", workspace, "ls-tree", "-r", "-z", "-l", revision, "--", "src", "tests"],
-      { maxBuffer: 512 * 1024, timeout: qualitySourceGitTimeoutMs(), signal });
-    const fileLimit = qualitySourceFileBytes();
-    const catalog = stdout.split("\0").flatMap(entry => {
-      const match = /^100(?:644|755) blob [a-f0-9]+ +([0-9]+)\t(.+)$/.exec(entry);
-      const path = match?.[2];
-      return path && Number(match?.[1]) <= fileLimit && deliveryPath.test(path) ? [{ path, size: Number(match?.[1]) }] : [];
-    }).slice(0, 240);
+    const catalog = await readCatalog(revision, signal);
     const editLimit = codeEditFileBytes();
     const files = new Set(catalog.filter(entry => entry.size <= editLimit).map(entry => entry.path));
     const readable = new Set(catalog.map(entry => entry.path));

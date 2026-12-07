@@ -1,16 +1,8 @@
-import { matchesGitHubOrigin, validateGitHubRepo } from "../connections/github/tracker.mts";
-import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { promisify } from "node:util";
 import { scrubAuditText } from "../audit/redaction.mts";
-import { runtimeInteger, runtimeTimeout } from "../config/runtime.mts";
+import { runtimeInteger } from "../config/runtime.mts";
 import { issueRevision, type IssueDetail, type IssueTracker, type PlanningReference } from "../connections/issue-tracker.mts";
 
-const exec = promisify(execFile);
-const sha = /^[a-f0-9]{40,64}$/;
-const planFile = /^docs\/(?:[a-z\d_-]+\/)*[a-z\d_-]+\.md$/i;
-
-const budget = { bytes: 64 * 1024, planChars: 16000 };
 const historyLimit = 8;
 const issueBodyLimit = 3000;
 
@@ -113,68 +105,34 @@ export async function readRelatedIssues(tracker: Pick<IssueTracker, "repo" | "re
   } : {}) };
 }
 
-function parsePullRequests(text: string, repo: string): PullRequest[] {
-  const rows: unknown = JSON.parse(text);
-  if (!Array.isArray(rows)) throw Error("无法识别 GitHub 拉取请求列表。");
-  return rows.slice(0, historyLimit).map(row => {
-    if (!row || !Number.isSafeInteger(row.number) || row.number < 1 || typeof row.title !== "string" ||
-      !["OPEN", "CLOSED", "MERGED"].includes(row.state)) throw Error("无法识别 GitHub 拉取请求。");
-    return { number: row.number, state: row.state, title: concise(row.title), url: `https://github.com/${repo}/pull/${row.number}` };
-  });
-}
+type ProjectContextSources = {
+  revision: () => Promise<string | undefined>;
+  planText: (revision: string) => Promise<string | undefined>;
+  recentCommits: (revision: string, limit: number) => Promise<{ revision: string; subject: string }[]>;
+  pullRequests: (limit: number) => Promise<PullRequest[] | undefined>;
+};
 
-export function createProjectContextReader(workspace: string, { planPath, githubRepo }: ProjectSettings) {
-  if (planPath && !planFile.test(planPath)) throw Error("SOULFLOW_PROJECT_PLAN 必须是 docs/ 下的相对 Markdown 路径。");
-  if (githubRepo) validateGitHubRepo(githubRepo);
-  const gitMs = runtimeTimeout("SOULFLOW_PROJECT_GIT_TIMEOUT_MS");
-  const githubMs = runtimeTimeout("SOULFLOW_PROJECT_GITHUB_TIMEOUT_MS");
-
-  async function git(...args: string[]) {
-    return (await exec("git", ["-C", workspace, ...args], { timeout: gitMs, maxBuffer: budget.bytes })).stdout;
-  }
-
-  async function readPlan(revision: string) {
-    if (!planPath) return;
-    const entry = await git("ls-tree", revision, "--", planPath);
-    const blob = /^100(?:644|755) blob ([a-f0-9]{40,64})\t/.exec(entry)?.[1];
-    if (!blob) return;
-    const text = await git("cat-file", "blob", blob);
-    if (text.length > budget.planChars || text.includes("\0") || !text.trim()) return;
-    return scrubAuditText(text);
-  }
-
-  async function readGitHub() {
-    if (!githubRepo) return;
-    if (!await matchesGitHubOrigin(workspace, githubRepo)) return;
-    const { stdout } = await exec("gh", ["pr", "list", "--repo", `github.com/${githubRepo}`, "--state", "all",
-      "--limit", String(historyLimit), "--json", "number,state,title"], {
-      cwd: workspace, timeout: githubMs, maxBuffer: budget.bytes,
-      env: { ...process.env, GH_PROMPT_DISABLED: "1" },
-    });
-    return parsePullRequests(stdout, githubRepo);
-  }
-
+export function createProjectContextReader({ planPath, githubRepo }: ProjectSettings, sources: ProjectContextSources) {
   return async (): Promise<ProjectContext> => {
     const evidence: ProjectEvidence = {
       plan: planPath ? { status: "unavailable", path: planPath } : { status: "unconfigured" },
       github: githubRepo ? { status: "unavailable", repo: githubRepo } : { status: "unconfigured" },
     };
-    const revision = await git("rev-parse", "--verify", "HEAD").then(text => text.trim(), () => "");
-    if (!sha.test(revision)) return { evidence };
+    const revision = await sources.revision().catch(() => undefined);
+    if (!revision) return { evidence };
     const [plan, github, history] = await Promise.allSettled([
-      readPlan(revision), readGitHub(), git("log", "--no-show-signature", `-${historyLimit}`, "--format=%H%x09%s", revision),
+      sources.planText(revision), sources.pullRequests(historyLimit), sources.recentCommits(revision, historyLimit),
     ]);
-    const commits = (history.status === "fulfilled" ? history.value : "").trim().split("\n").flatMap(line => {
-      const [commit, ...subject] = line.split("\t");
-      return commit && sha.test(commit) ? [{ revision: commit, subject: concise(subject.join(" ")) }] : [];
-    });
+    const commits = history.status === "fulfilled"
+      ? history.value.map(commit => ({ ...commit, subject: concise(commit.subject) })) : [];
     evidence.repository = { revision, commits };
     if (github.status === "fulfilled" && github.value) {
       evidence.github.status = "read";
-      evidence.github.pullRequests = github.value;
+      evidence.github.pullRequests = github.value.map(pr => ({ ...pr, title: concise(pr.title) }));
     }
-    if (plan.status !== "fulfilled" || !plan.value) return { evidence };
+    const planText = plan.status === "fulfilled" && plan.value ? scrubAuditText(plan.value) : undefined;
+    if (!planText) return { evidence };
     evidence.plan.status = "read";
-    return { evidence, planText: plan.value };
+    return { evidence, planText };
   };
 }
