@@ -16,7 +16,6 @@ import { isolatedIssueCheck, isolatedTestAssertionDiagnostics } from "./isolatio
 import { verifyCandidatePatch } from "../candidate/patch.mts";
 import { readCandidateSnapshot } from "../candidate/snapshot.mts";
 import type { DispatchMonitor } from "../dispatch-monitor.mts";
-import { IssueVerificationUncertain } from "./verify.mts";
 import type { CodeWorkerPool } from "../code-worker/pool.mts";
 import { qualitySourceInputBytes } from "../../config/runtime.mts";
 import { contentDigest } from "../code-worker/protocol.mts";
@@ -24,7 +23,7 @@ import { applyCheckedCodeChanges, codeResultSchema, maxCodeProposalBytes, maxEdi
   PatchRejection, prepareCodeProposal, readEditableFiles } from "../local-code-changes.mts";
 import type { PatchDiagnostic } from "../patch-diagnostics.mts";
 
-import { IssueDeliveryFailed, IssueDeviceUnavailable, type DeliveryFailure, type PrepareIssue } from "../../delivery/execution-contracts.mts";
+import { IssueDeliveryFailed, IssueDeviceUnavailable, IssueVerificationUncertain, type DeliveryFailure, type PrepareIssue } from "../../delivery/execution-contracts.mts";
 
 export { parseDeliveryPlan, type DeliverySpec } from "../../delivery/plan.mts";
 export { IssueDeliveryFailed, type CheckedIssue, type DeliveryFailure, type DeliveryTarget, type PrepareIssue,
