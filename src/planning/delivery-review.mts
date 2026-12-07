@@ -142,6 +142,35 @@ async function reviewRequirements(packet: DeliveryReviewPacket, run: DeliveryRev
   return parseRequirements({ criteria: original.criteria.map(row => replacements.get(row.criterion) ?? row) }, packet);
 }
 
+type DeliveryReviewEligibilityReason =
+  | { code: "missing-receipt" | "repo-mismatch" | "pull-mismatch" | "head-mismatch" | "implementation-blocked"
+      | "missing-implementation" | "missing-requirements" | "inconsistent-status" }
+  | { code: "requirement-blocked"; criterion: string };
+
+/** 调用方须先校验回执并确认其属于当前有效复核范围。 */
+export function deliveryReviewEligibility(target: Pick<DeliveryReviewKey, "repo" | "pull" | "head">,
+  receipt?: DeliveryReviewReceipt): { eligible: boolean; reasons: DeliveryReviewEligibilityReason[] } {
+  if (!receipt) return { eligible: false, reasons: [{ code: "missing-receipt" }] };
+  const { key, implementation, requirements } = receipt;
+  if (key.repo !== target.repo) return { eligible: false, reasons: [{ code: "repo-mismatch" }] };
+  if (key.pull !== target.pull) return { eligible: false, reasons: [{ code: "pull-mismatch" }] };
+  if (key.head !== target.head) return { eligible: false, reasons: [{ code: "head-mismatch" }] };
+
+  const reasons: DeliveryReviewEligibilityReason[] = [];
+  const criteria = requirements?.criteria ?? [];
+  const blockedRequirements = criteria.filter(row => row.status === "block");
+  const implementationBlocked = implementation?.status === "block";
+  if (implementationBlocked) reasons.push({ code: "implementation-blocked" });
+  for (const { criterion } of blockedRequirements) reasons.push({ code: "requirement-blocked", criterion });
+  if (!implementation) reasons.push({ code: "missing-implementation" });
+  if (criteria.length === 0) reasons.push({ code: "missing-requirements" });
+
+  const passed = implementation?.status === "pass" && criteria.length > 0 && criteria.every(row => row.status === "pass");
+  const status = implementationBlocked || blockedRequirements.length > 0 ? "block" : passed ? "pass" : "incomplete";
+  if (receipt.status !== status) reasons.push({ code: "inconsistent-status" });
+  return { eligible: status === "pass" && reasons.length === 0, reasons };
+}
+
 export function deliveryReviewPacketId(packet: DeliveryReviewPacket) {
   return createHash("sha256").update(JSON.stringify(packet)).digest("hex");
 }
