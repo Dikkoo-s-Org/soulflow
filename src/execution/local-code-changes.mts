@@ -34,7 +34,7 @@ export class PatchRejection extends Error {
 
 export const codeResultSchema = {
   type: "object", additionalProperties: false, required: ["report", "edits"], properties: {
-    report: { type: "string" }, edits: { type: "array", items: {
+    report: { type: "string" }, edits: { type: "array", minItems: 1, maxItems: maxEdits, items: {
       type: "object", additionalProperties: false, required: ["path", "before", "after"], properties: {
         path: { type: "string" }, before: { type: "string" }, after: { type: "string" },
       },

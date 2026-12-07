@@ -1,13 +1,13 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readdir, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { startCodexReadOnlyTask } from "../../src/execution/codex/attempt.mts";
 import { createPatchOutputGuard } from "../../src/execution/patch-diagnostics.mts";
 import { codeResultSchema, maxCodeProposalBytes, maxEdits, type PatchIssue, PatchRejection,
-  prepareCodeProposal } from "../../src/execution/local-code-changes.mts";
+  prepareCodeProposal, readEditableFiles } from "../../src/execution/local-code-changes.mts";
 
 const path = "src/demo.mts";
 const sources = new Map([[path, { content: "original\nrepeat\nrepeat\n", mode: 0o644 }]]);
@@ -125,3 +125,82 @@ test("预先核对真实归档补丁的总量，超限后可以合并或缩小�
   assert.deepEqual(checked.proposed.get(path), after);
   assert.deepEqual(await readdir(target), []);
 });
+
+test("共享代码回复结构声明编辑数量边界和单项字段", () => {
+  const { edits } = codeResultSchema.properties;
+  assert.equal(edits.type, "array");
+  assert.equal(edits.minItems, 1);
+  assert.equal(edits.maxItems, maxEdits);
+  assert.equal(maxEdits, 16);
+  assert.deepEqual(edits.items, {
+    type: "object", additionalProperties: false, required: ["path", "before", "after"], properties: {
+      path: { type: "string" }, before: { type: "string" }, after: { type: "string" },
+    },
+  });
+});
+
+async function editCountWorkspace(t: TestContext) {
+  const directory = await patchWorkspace(t);
+  const workspace = join(directory, "source");
+  const target = join(directory, "archive");
+  const file = join(workspace, path);
+  const originalLines = Array.from({ length: 17 }, (_, index) => `const entry${index} = "原值";`);
+  const edits = originalLines.map((before, index) => ({ path, before, after: `const entry${index} = "新值";` }));
+  await mkdir(dirname(file), { recursive: true });
+  await mkdir(target);
+  await writeFile(file, originalLines.join("\n") + "\n");
+  const initial = await readFile(file);
+  const sources = await readEditableFiles(workspace, [path]);
+  return { workspace, target, file, initial, sources, edits };
+}
+
+for (const count of [1, 16]) {
+  test(`${count} 项有效编辑首次生成完整候选`, async t => {
+    const { target, sources, edits } = await editCountWorkspace(t);
+    const generated: (PatchIssue | undefined)[] = [];
+    const repaired: PatchIssue[] = [];
+    const checked = await prepareCodeProposal(target, sources, async issue => {
+      generated.push(issue);
+      return reply(edits.slice(0, count));
+    }, issue => repaired.push(issue));
+    const expected = Array.from({ length: edits.length }, (_, index) => {
+      const value = index < count ? "新值" : "原值";
+      return `const entry${index} = "${value}";`;
+    }).join("\n") + "\n";
+    assert.deepEqual(generated, [undefined]);
+    assert.deepEqual(repaired, []);
+    assert.deepEqual(checked.files, [path]);
+    assert.deepEqual(checked.proposed, new Map([[path, expected]]));
+  });
+}
+
+for (const count of [0, 17]) {
+  test(`${count} 项编辑纠正一次后仍被拒绝，源码和归档无写入`, async t => {
+    const { workspace, target, file, initial, sources, edits } = await editCountWorkspace(t);
+    const initialSourceEntries = await readdir(workspace, { recursive: true });
+    const initialArchive = await readdir(target);
+    assert.deepEqual(initialArchive, []);
+    async function assertUnwritten() {
+      assert.deepEqual(await readFile(file), initial);
+      assert.deepEqual(await readdir(workspace, { recursive: true }), initialSourceEntries);
+      assert.deepEqual(await readdir(target), initialArchive);
+    }
+
+    const input = reply(edits.slice(0, count));
+    const expected = { code: "edit-count", count };
+    const generated: (PatchIssue | undefined)[] = [];
+    const repaired: PatchIssue[] = [];
+    await assert.rejects(prepareCodeProposal(target, sources, async issue => {
+      generated.push(issue);
+      if (issue) await assertUnwritten();
+      return input;
+    }, issue => repaired.push(issue)), (error: unknown) => {
+      assert.ok(error instanceof PatchRejection);
+      assert.deepEqual(error.issue, expected);
+      return true;
+    });
+    assert.deepEqual(generated, [undefined, expected]);
+    assert.deepEqual(repaired, [expected]);
+    await assertUnwritten();
+  });
+}
