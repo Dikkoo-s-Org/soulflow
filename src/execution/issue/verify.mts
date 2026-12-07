@@ -3,22 +3,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { codexTaskTimeoutMs } from "../../config/runtime.mts";
 import { scrubAuditText } from "../../audit/redaction.mts";
-import type { IssueDetail } from "../../connections/issue-tracker.mts";
+import { IssueVerificationUncertain, type VerifyIssue } from "../../delivery/execution-contracts.mts";
 import { startCodexReadOnlyTask } from "../codex/attempt.mts";
 import { codexDeadline } from "../codex/admission.mts";
-import { type AccountAssignment, type CodexAccountDispatch, withCodexAccount } from "../codex/accounts/dispatch.mts";
+import { type CodexAccountDispatch, withCodexAccount } from "../codex/accounts/dispatch.mts";
 import type { DispatchMonitor } from "../dispatch-monitor.mts";
 
-export type VerifyIssue = (issue: IssueDetail, connected: (id: string) => void, signal: AbortSignal,
-  assigned?: (account: AccountAssignment) => void) => Promise<string>;
-
-export class IssueVerificationUncertain extends Error {
-  readonly reason: "interrupted" | "needs-reconciliation" | "timeout";
-  constructor(reason: "interrupted" | "needs-reconciliation" | "timeout") {
-    super("工单核验中断或结果待核对。");
-    this.reason = reason;
-  }
-}
+export { IssueVerificationUncertain, type VerifyIssue } from "../../delivery/execution-contracts.mts";
 
 const reportSchema = {
   type: "object", additionalProperties: false, required: ["report"],

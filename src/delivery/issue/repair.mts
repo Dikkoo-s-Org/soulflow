@@ -1,5 +1,4 @@
-import type { CandidateFile } from "../../execution/code-worker/protocol.mts";
-import type { FailedReviewDraft } from "../../execution/candidate/failed-draft.mts";
+import type { CandidateFile, FailedReviewDraft } from "../candidate-evidence.mts";
 import type { DeliveryReviewReceipt } from "../../planning/delivery-review.mts";
 import type { PlannedIssueBatch } from "../execution-contracts.mts";
 

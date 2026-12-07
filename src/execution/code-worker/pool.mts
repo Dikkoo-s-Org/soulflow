@@ -5,10 +5,9 @@ import { isDeepStrictEqual } from "node:util";
 import type { Checkpoint, RecordEvents } from "../../audit/contracts.mts";
 import type { RemoteCodeEvent } from "../remote/events.mts";
 import { legacyCodeEditFileBytes, readCodeWorkerConfig } from "../../config/runtime.mts";
-import { IssueDeviceUnavailable } from "../../delivery/execution-contracts.mts";
+import { IssueDeviceUnavailable, IssueVerificationUncertain } from "../../delivery/execution-contracts.mts";
 import { contentDigest, type CodeOffer, type CodeReceipt, type CodeWork, type CodeWorkerDevice, type CodexInterval, type CodexTiming,
   readCodexInterval, readCodexTiming, validCodeWork, workerProtocolVersion } from "./protocol.mts";
-import { IssueVerificationUncertain } from "../issue/verify.mts";
 import { describePatchDiagnostics } from "../patch-diagnostics.mts";
 import { projectCodeWorkerSnapshot } from "./snapshot.mts";
 

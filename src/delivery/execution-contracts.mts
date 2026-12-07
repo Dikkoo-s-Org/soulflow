@@ -1,12 +1,35 @@
-import type { IssueCreation, IssuePublisher } from "../connections/issue-tracker.mts";
-import type { AccountAssignment } from "../execution/codex/accounts/dispatch.mts";
-import type { CandidateSnapshot, FailedReviewDraft, FailedReviewDraftEvidence, LocalCandidate } from "./candidate-evidence.mts";
-import type { CandidateFile, CodeWork, WorkerFailureStage } from "../execution/code-worker/protocol.mts";
+import type { IssueCreation, IssueDetail, IssuePublisher } from "../connections/issue-tracker.mts";
+import type { CandidateFile, CandidateSnapshot, FailedReviewDraft, FailedReviewDraftEvidence, LocalCandidate, PatchDiagnostic, PatchIssue } from "./candidate-evidence.mts";
 import type { SourceHandoff, SourceProducer } from "./source-handoff.mts";
-import type { IsolationEvidence } from "../execution/isolation-evidence.mts";
-import type { PatchIssue } from "../execution/local-code-changes.mts";
-import type { PatchDiagnostic } from "../execution/patch-diagnostics.mts";
 import type { DeliverySpec } from "./plan.mts";
+
+export type AccountAssignment = { label: string; plan?: string; remaining?: number; active: number; capacity: number; reason: string };
+export type WorkerFailureStage = "checkout" | "codex" | "patch" | "dependencies" | "tests";
+export type WorkerProof = {
+  repo: string;
+  issueRevision: string;
+  plan: { flowId: string; version: number; flowDigest: string; batchDigest: string };
+};
+
+export type IsolationEvidence = {
+  step: "dependencies" | "quality";
+  outcome: "exit" | "timeout" | "cancelled" | "infrastructure";
+  exitCode?: number;
+  diagnostics?: readonly string[];
+  diagnosticsIncomplete?: true;
+  reviewCheckout?: { head: string; base: string; tree: string; integrationRevision?: string; candidateHead?: string };
+};
+
+export type VerifyIssue = (issue: IssueDetail, connected: (id: string) => void, signal: AbortSignal,
+  assigned?: (account: AccountAssignment) => void) => Promise<string>;
+
+export class IssueVerificationUncertain extends Error {
+  readonly reason: "interrupted" | "needs-reconciliation" | "timeout";
+  constructor(reason: "interrupted" | "needs-reconciliation" | "timeout") {
+    super("工单核验中断或结果待核对。");
+    this.reason = reason;
+  }
+}
 
 export type PlannedIssueDraft = IssueCreation & { id: string; dependsOn: readonly string[] };
 export type PlannedIssueBatch = {
@@ -40,7 +63,7 @@ export type PrepareIssue = (input: {
   reviewTarget?: DeliveryTarget & { base: string; integrationRevision?: string; integrationTree?: string };
   beforeIntegratedModel?: () => void;
   repairing?: (issue: PatchIssue) => void;
-  workerProof?: Pick<CodeWork, "repo" | "issueRevision" | "plan">;
+  workerProof?: WorkerProof;
   requireDevice?: true;
   deferIfNoDevice?: true;
   recoverCheckedHead?: string;

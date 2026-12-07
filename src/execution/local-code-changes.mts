@@ -7,6 +7,9 @@ import { dirname, join, relative } from "node:path";
 import { promisify } from "node:util";
 import { codeEditFileBytes, codeEditFileHardLimit } from "../config/runtime.mts";
 
+import type { PatchIssue } from "../delivery/candidate-evidence.mts";
+
+export type { PatchIssue } from "../delivery/candidate-evidence.mts";
 export { deliveryPath } from "../delivery/plan.mts";
 
 const exec = promisify(execFile);
@@ -19,17 +22,6 @@ export const maxCodeProposalBytes = 320_000;
 type PatchFile = { path: string; before: string; after: string; mode: number };
 export type LocalCodePatch = { patchSha256: string; changes: PatchFile[] };
 type PatchRejectionReason = "format" | "scope" | "redacted" | "match" | "size" | "empty" | "apply";
-export type PatchIssue = {
-  code: "output-missing" | "output-too-large" | "json" | "envelope" | "edit-count" | "edit-fields"
-    | "unauthorized-file" | "redaction-marker" | "anchor-missing" | "anchor-ambiguous" | "file-size" | "patch-size" | "no-change"
-    | "workspace-changed" | "apply-failed" | "prepare-failed";
-  edit?: number;
-  count?: number;
-  bytes?: number;
-  limitBytes?: number;
-  fileState?: "empty";
-};
-
 export class PatchRejection extends Error {
   readonly reason: PatchRejectionReason;
   readonly issue: PatchIssue;

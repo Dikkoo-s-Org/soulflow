@@ -1,14 +1,9 @@
 import { readCodeWorkerConfig } from "../config/runtime.mts";
 import { deliveryPath } from "../delivery/plan.mts";
 
-export type IsolationEvidence = {
-  step: "dependencies" | "quality";
-  outcome: "exit" | "timeout" | "cancelled" | "infrastructure";
-  exitCode?: number;
-  diagnostics?: readonly string[];
-  diagnosticsIncomplete?: true;
-  reviewCheckout?: { head: string; base: string; tree: string; integrationRevision?: string; candidateHead?: string };
-};
+import type { IsolationEvidence } from "../delivery/execution-contracts.mts";
+
+export type { IsolationEvidence } from "../delivery/execution-contracts.mts";
 
 const assertionCode = "TEST:ERR_ASSERTION";
 const diagnosticCode = /^(src\/[^\s]+|tests\/[^\s]+):(\d+):(\d+) (TS\d{4,5}|BIOME:(?:error|warning|info):lint\/[a-zA-Z0-9/]+|TEST:ERR_ASSERTION)$/;
