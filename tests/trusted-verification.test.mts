@@ -9,9 +9,9 @@ import { setTimeout as delay } from "node:timers/promises";
 import test from "node:test";
 import { issueRevision, type DeliveryTracker, type IssueDetail } from "../src/connections/issue-tracker.mts";
 import { type DeliveryReviewer, type DeliveryReviewScope, reviewDelivery } from "../src/planning/delivery-review.mts";
-import { createGitHubDeliveryReviewer } from "../src/workbench/github-delivery-review.mts";
-import { createIssueDispatch, type Claim } from "../src/workbench/issue-dispatch.mts";
 import { createWorkbenchServer } from "../src/workbench/demo-server.mts";
+import { createGitHubDeliveryReviewer } from "../src/workbench/issue/pull-review.mts";
+import { createIssueDispatch, type Claim } from "../src/workbench/issue/dispatch.mts";
 import { loadTrustedVerification, loadTrustedVerifications, readTrustedVerificationConfig, readTrustedVerificationConfigs, verificationCriterionDigest,
   type VerificationBundle } from "../src/workbench/trusted-verification.mts";
 
@@ -141,7 +141,7 @@ test("旧对象和等价数组保持一致，CLI 和自定义启动整组拒绝�
   const cli = (value: unknown, enabled = true) => spawnSync(process.execPath,
     ["--experimental-strip-types", "--input-type=module", "--eval", `
       import assert from "node:assert/strict";
-      import { runWorkbenchCli } from ${JSON.stringify(new URL("../src/workbench/workbench-cli.mts", import.meta.url).href)};
+      import { runWorkbenchCli } from ${JSON.stringify(new URL("../src/workbench/cli.mts", import.meta.url).href)};
       process.argv.push("--codex");
       await runWorkbenchCli((_delay, _live, _path, options) => {
         assert.equal(process.env.SOULFLOW_GITHUB_VERIFICATION_EVIDENCE, undefined);

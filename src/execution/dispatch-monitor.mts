@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { isListOf, isPositiveInteger, isRecord, isText } from "../audit/checkpoint-validation.mts";
 import type { Checkpoint } from "../audit/contracts.mts";
 import { scrubAuditText } from "../audit/redaction.mts";
-import type { AccountAssignment } from "./codex-account-dispatch.mts";
+import type { AccountAssignment } from "./codex/accounts/dispatch.mts";
 
 type Target = {
   title: string;

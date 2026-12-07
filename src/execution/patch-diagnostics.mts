@@ -1,3 +1,4 @@
+import { codeEditFileHardLimit } from "../config/runtime.mts";
 import { maxCodeProposalBytes, type PatchIssue, PatchRejection } from "./local-code-changes.mts";
 
 export type PatchDiagnostic = PatchIssue & { attempt: 1 | 2 };
@@ -10,19 +11,31 @@ const codes: Record<PatchIssue["code"], string> = {
   "prepare-failed": "补丁准备失败",
 };
 
+function validDiagnosticNumber(value: unknown, min = 0, max = maxCodeProposalBytes): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= min && value <= max;
+}
+
 export function readPatchDiagnostics(value: unknown): PatchDiagnostic[] | undefined {
   if (!Array.isArray(value) || value.length < 1 || value.length > 2) return;
   const parsed: PatchDiagnostic[] = [];
   for (const [index, item] of value.entries()) {
     if (!item || typeof item !== "object" || Array.isArray(item)) return;
-    const { code, attempt, edit, count, bytes } = item;
+    const { code, attempt, edit, count, bytes, limitBytes, fileState } = item;
     if (typeof code !== "string" || !Object.hasOwn(codes, code) || attempt !== index + 1
-      || Object.keys(item).some(key => !["code", "attempt", "edit", "count", "bytes"].includes(key))
-      || [edit, count, bytes].some(number => number !== undefined
-        && (!Number.isSafeInteger(number) || number < 0 || number > maxCodeProposalBytes))
-      || (edit !== undefined && edit < 1)) return;
+      || Object.keys(item).some(key => !["code", "attempt", "edit", "count", "bytes", "limitBytes", "fileState"].includes(key))
+      || (edit !== undefined && !validDiagnosticNumber(edit, 1))
+      || (count !== undefined && !validDiagnosticNumber(count))) return;
+    if (fileState !== undefined && (code !== "file-size" || fileState !== "empty"
+      || bytes !== undefined || limitBytes !== undefined)) return;
+    // 设备上报执行时的容量，按协议硬上限校验，避免读取端配置变化影响历史回执。
+    if (limitBytes !== undefined) {
+      if (code !== "file-size" || !validDiagnosticNumber(limitBytes, 1, codeEditFileHardLimit)
+        || !validDiagnosticNumber(bytes, limitBytes + 1, limitBytes + maxCodeProposalBytes)) return;
+    } else if (bytes !== undefined && !validDiagnosticNumber(bytes)) return;
     parsed.push({ code: code as PatchIssue["code"], attempt: attempt as 1 | 2,
-      ...(edit === undefined ? {} : { edit }), ...(count === undefined ? {} : { count }), ...(bytes === undefined ? {} : { bytes }) });
+      ...(edit === undefined ? {} : { edit }), ...(count === undefined ? {} : { count }),
+      ...(bytes === undefined ? {} : { bytes }), ...(limitBytes === undefined ? {} : { limitBytes }),
+      ...(fileState === undefined ? {} : { fileState }) });
   }
   return parsed;
 }
@@ -44,8 +57,22 @@ export function createPatchOutputGuard() {
   };
 }
 
-export function describePatchDiagnostics(diagnostics: readonly PatchDiagnostic[]) {
-  return diagnostics.map(item => [item.attempt === 1 ? "首次补丁" : "自动修正补丁", codes[item.code], item.code,
+function describePatchIssue(item: PatchIssue) {
+  const fields = [item.code,
     ...(item.edit === undefined ? [] : [`第 ${item.edit} 项替换`]),
-    ...(item.count === undefined ? [] : [`${item.count} 项`]), ...(item.bytes === undefined ? [] : [`${item.bytes} 字节`])].join(" · ")).join("；");
+    ...(item.count === undefined ? [] : [`${item.count} 项`])];
+  if (item.bytes !== undefined && item.limitBytes !== undefined) {
+    return [...fields, "文件超过容量", `实际 ${item.bytes} 字节`, `上限 ${item.limitBytes} 字节`].join(" · ");
+  }
+  const reason = item.fileState === "empty" ? "文件为空" : codes[item.code];
+  return [reason, ...fields, ...(item.bytes === undefined ? [] : [`${item.bytes} 字节`])].join(" · ");
+}
+
+export function describeLegacyFileSize(issue: PatchIssue | undefined) {
+  if (issue?.code !== "file-size") return;
+  return describePatchIssue({ code: issue.code, ...(validDiagnosticNumber(issue.edit, 1) ? { edit: issue.edit } : {}) });
+}
+
+export function describePatchDiagnostics(diagnostics: readonly PatchDiagnostic[]) {
+  return diagnostics.map(item => [item.attempt === 1 ? "首次补丁" : "自动修正补丁", describePatchIssue(item)].join(" · ")).join("；");
 }

@@ -1,82 +1,55 @@
+import type { LiveOptions, WorkbenchOptions } from "./server-options.mts";
 import { createGitHubSelector } from "../planning/github-selection.mts";
-import { createConversationDelivery, type IssueProposal } from "./conversation-delivery.mts";
-import { createPlannedIssuePublication, type IssuePublication } from "./planned-issue-publication.mts";
+import { createConversationDelivery, type IssueProposal } from "./conversation/delivery.mts";
+import { createPlannedIssuePublication, type IssuePublication } from "./issue/publication.mts";
 import { X509Certificate } from "node:crypto";
-import { createIssueDeveloper } from "../execution/issue-delivery.mts";
+import { createIssueDeveloper } from "../execution/issue/deliver.mts";
 import { createDeliveryRecoveryHistory } from "../delivery/recovery-history.mts";
-import { createRepairCandidateInspector } from "../execution/repair-candidate-inspection.mts";
-import { createCodexDeliveryReviewer } from "../execution/codex-delivery-review.mts";
-import { createCodexQualityReviewer, createCodexTicketSourceReviewer } from "../execution/codex-quality-review.mts";
-import { qualitySources } from "../connections/git-sources.mts";
+import { createRepairCandidateInspector } from "../execution/candidate/repair-inspection.mts";
+import { createCodexDeliveryReviewer } from "../execution/codex/review/delivery.mts";
+import { createCodexQualityReviewer, createCodexTicketSourceReviewer } from "../execution/codex/review/quality.mts";
+import { qualitySources } from "../connections/git/sources.mts";
 import type { DeliveryReviewScope } from "../planning/delivery-review.mts";
-import type { QualityReviewer, TicketSourceReviewer } from "../planning/dispatch-quality.mts";
-import type { IssueTracker } from "../connections/issue-tracker.mts";
-import { createIssueVerifier, type VerifyIssue } from "../execution/issue-verification.mts";
-import { createIssueDispatch, type Claim, type IssueDeliveryOptions } from "./issue-dispatch.mts";
-import { createGitHubDeliveryReviewer } from "./github-delivery-review.mts";
-import { loadTrustedVerifications, type TrustedVerificationConfigs } from "./trusted-verification.mts";
-import { createPrePrAmendments, type PrePrAmendmentEvent } from "./pre-pr-amendment.mts";
+import { createIssueVerifier, } from "../execution/issue/verify.mts";
+import { createIssueDispatch, type Claim, type IssueDeliveryOptions } from "./issue/dispatch.mts";
+import { createGitHubDeliveryReviewer } from "./issue/pull-review.mts";
+import { loadTrustedVerifications } from "./trusted-verification.mts";
+import { createPrePrAmendments, type PrePrAmendmentEvent } from "./issue/amendment/record.mts";
 import { createServer, type Server } from "node:http";
 import { hostname } from "node:os";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { defaultAuditThresholds, openActivityStore } from "../audit/activity-store.mts";
+import { defaultAuditThresholds, openActivityStore } from "../audit/store.mts";
 import { scrubAuditText } from "../audit/redaction.mts";
-import { codeReviewOptions, createLocalDispatch, type Run } from "../execution/local-dispatch.mts";
+import { codeReviewOptions, createLocalDispatch, type Run } from "../execution/local-dispatch/batch.mts";
 import { createDispatchMonitor, dispatchOverview } from "../execution/dispatch-monitor.mts";
-import { createRemoteHandoff, type RemoteDevice, type RemoteJob } from "../execution/remote-handoff.mts";
-import { createCodeWorkerPool, type WorkerAttempt } from "../execution/code-worker-pool.mts";
+import { createRemoteHandoff, type RemoteDevice, type RemoteJob } from "../execution/remote/handoff.mts";
+import { createCodeWorkerPool, type WorkerAttempt } from "../execution/code-worker/pool.mts";
 import { readCodeWorkerConfig, runtimeInteger } from "../config/runtime.mts";
 import { dispatchConcurrency as readDispatchConcurrency,
   githubExecutionMode as readGitHubExecutionMode, inputLimits as readInputLimits, workbenchLimits } from "../config/workbench.mts";
 import { createLocalCodexRuntime } from "./local-codex-runtime.mts";
-import { codexDeadline } from "../execution/codex-admission.mts";
-import { startCodexQuestionAttempt } from "../execution/codex-command-attempt.mts";
-import { createRemoteWorkerIngress, type RemoteLanConfig } from "./remote-worker-ingress.mts";
-import type { CodexAccountDispatch } from "../execution/codex-account-dispatch.mts";
-import { createConversationFlows, currentDevelopmentPlan, maxArtifactTextLength, phases, type Flow, type StoredFlow } from "../planning/conversation-flow.mts";
-import { createProjectContextReader, readRelatedIssues, snapshotIssueCandidates, type ProjectSettings } from "../planning/project-context.mts";
-import { createCodexInbox } from "./codex-inbox.mts";
+import { codexDeadline } from "../execution/codex/admission.mts";
+import { startCodexQuestionAttempt } from "../execution/codex/attempt.mts";
+import { createRemoteWorkerIngress, } from "./device/ingress.mts";
+import { createConversationFlows, maxArtifactTextLength, phases, type Flow, type StoredFlow } from "../planning/conversation/flow.mts";
+import { createProjectContextReader, readRelatedIssues, snapshotIssueCandidates, } from "../planning/project-context.mts";
+import { createCodexInbox } from "./decisions/inbox.mts";
 import { freezePlanningSources } from "../execution/frozen-planning-sources.mts";
-import { createDecisionDemo, type DecisionCard } from "./demo-state.mts";
+import { createDecisionDemo, type DecisionCard } from "./decisions/demo.mts";
 import { createAcceptance, maxAcceptanceNote, type StoredAcceptance } from "./acceptance.mts";
-import { createMembers, type Member, type MemberKeys } from "./members.mts";
+import { createMembers, type Member, } from "./members.mts";
 import { bindWorkbench, lockWorkbench } from "./recovery.mts";
-import { createWorkbenchRequestHandler } from "./workbench-http.mts";
+import { createWorkbenchRequestHandler } from "./http/router.mts";
+import type { WorkbenchSnapshot } from "./http/options.mts";
 import { createPlanRevision } from "./plan-revision.mts";
-import { type CandidatePlanningScope, planDiscoveredIssues } from "./discovered-issue-planning.mts";
+import { planDiscoveredIssues } from "./issue/discovery.mts";
+import type { BusinessEvent } from "./business-events.mts";
 
 const address = "127.0.0.1";
 const recentMonitorRuns = 4;
 const defaultLimits = workbenchLimits({});
 const defaultInputLimits = readInputLimits({});
-
-type LiveOptions = [workspace: string, startAttempt?: Parameters<typeof createCodexInbox>[1]["startAttempt"]];
-type WorkbenchOptions = {
-  limits?: typeof defaultLimits;
-  inputLimits?: typeof defaultInputLimits;
-  auditThresholds?: typeof defaultAuditThresholds;
-  dispatchConcurrency?: number;
-  githubExecutionMode?: ReturnType<typeof readGitHubExecutionMode>;
-  dispatchAdapters?: Omit<NonNullable<Parameters<typeof createLocalDispatch>[2]>, "record" | "store" | "artifactRoot">;
-  project?: ProjectSettings;
-  members?: MemberKeys;
-  issueTracker?: IssueTracker;
-  verifyIssue?: VerifyIssue;
-  issueDelivery?: Omit<IssueDeliveryOptions, "prepare"> & { image: string; model?: string; planningModel?: string; timeoutMs: number;
-    verificationBundle?: TrustedVerificationConfigs };
-  memberTrackers?: ReadonlyMap<string, IssueTracker>;
-  candidateDiscovery?: boolean;
-  autoPlanIssues?: CandidatePlanningScope;
-  hostName?: string;
-  codexAccounts?: CodexAccountDispatch;
-  remoteLan?: RemoteLanConfig;
-  codeDevices?: ReadonlySet<string>;
-  createWorkers?: typeof createCodeWorkerPool;
-  qualityReviewer?: QualityReviewer;
-  ticketSourceReviewer?: TicketSourceReviewer;
-  qualityModel?: string;
-};
 
 export function createWorkbenchServer(receiptDelay?: number, live?: LiveOptions, auditPath?: string, {
   limits = defaultLimits, inputLimits = defaultInputLimits, auditThresholds = defaultAuditThresholds,
@@ -101,7 +74,7 @@ export function createWorkbenchServer(receiptDelay?: number, live?: LiveOptions,
   const release = database ? lockWorkbench(database) : undefined;
   const audit = (() => {
     try {
-      return openActivityStore(database, Date.now, auditThresholds);
+      return openActivityStore<BusinessEvent>(database, Date.now, auditThresholds);
     } catch (error) {
       release?.();
       throw error;
@@ -320,25 +293,9 @@ export function createWorkbenchServer(receiptDelay?: number, live?: LiveOptions,
       throw error;
     }
   })();
-  function replanFeedback(flow: ReturnType<typeof flows.list>[number], actor: string, member?: Member) {
-    if (!loadProject || !codex || flow.status !== "ready" || member?.id === "reviewer"
-      || (flow.requestedBy && flow.requestedBy !== actor) || (!flow.requestedBy && member)
-      || issuePlanning?.locks(flow.id) || dispatch?.isRunning(flow.id)) return;
-    const plan = currentDevelopmentPlan(flow);
-    if (!plan) return;
-    const runs = dispatch?.list() ?? [];
-    const decision = acceptance?.decision(flow, runs);
-    if (decision === "submitted" || decision === "accepted") return;
-    const remote = issuePlanning?.replanFeedback(flow, actor);
-    if (remote) return remote;
-    const run = runs.reverse().find(item => item.flowId === flow.id && item.kind === "code"
-      && item.plan.id === plan.id && item.plan.version === plan.version);
-    if (run?.status === "failed" && run.error && run.quality
-      && Object.values(run.quality.checks).some(check => check.status === "block")) {
-      return { batchId: run.id, findings: run.error };
-    }
-  }
-  const snapshot = (member?: Member) => {
+  const planRevision = createPlanRevision({ flows, dispatch, acceptance, issuePlanning,
+    replanEnabled: !!(loadProject && codex), record: audit.record });
+  const snapshot = (member?: Member): WorkbenchSnapshot => {
     const conversations = flows.list();
     const reviewCards = dispatch?.reviews().map(({ run, job, artifact, patchPath, successors }): DecisionCard => ({
       id: artifact.id,
@@ -368,9 +325,12 @@ export function createWorkbenchServer(receiptDelay?: number, live?: LiveOptions,
       ...state, requests: [...state.requests, ...reviewCards, ...issueCards, ...repairCards, ...(issueAmendments?.cards(actor) ?? [])],
       ...(issuePlanning ? { issuePlans: issuePlanning.statuses(conversations, actor) } : {}),
       ...(deliveryReviews.length ? { deliveryReviews } : {}),
-      flows: conversations.map(flow => ({ ...flow, ...(replanFeedback(flow, actor, member) ? { canReplan: true } : {}) })),
+      flows: conversations.map(flow => ({ ...flow, ...(planRevision.replanFeedback(flow, actor, member) ? { canReplan: true } : {}) })),
       phases: phases.map(phase => phase.title), inputLimits,
-      member, githubEnabled: !!github,
+      ...(member ? { member: {
+        id: member.id, label: member.label, ...(member.login !== undefined ? { login: member.login } : {}),
+      } } : {}),
+      githubEnabled: !!github,
       acceptanceNoteMaxLength: maxAcceptanceNote,
       planMaxLength: maxArtifactTextLength, dispatches: dispatch?.list().map(run =>
         acceptance ? { ...run, acceptance: acceptance.history(run.id) } : run) ?? [],
@@ -409,11 +369,10 @@ export function createWorkbenchServer(receiptDelay?: number, live?: LiveOptions,
       ...(code ? { codeWorkers: code.snapshot() } : {}),
     } : {}) };
   }
-  const planRevision = createPlanRevision({ flows, dispatch, acceptance, issuePlanning, record: audit.record });
   const server: Server = createServer(createWorkbenchRequestHandler({
     address, getAddress: () => server.address(), memberFor, workspace: live?.[0], audit, codexLimit: limits.codex,
     inputLimits, demo, codex, inbox, flows, dispatch, acceptance, github,
-    issuePlanning, issueAmendments, remoteLink, snapshot, dispatchStatus, replanFeedback, planRevision,
+    issuePlanning, issueAmendments, remoteLink, snapshot, dispatchStatus, replanFeedback: planRevision.replanFeedback, planRevision,
   }));
   if (remoteLink) server.once("listening", remoteLink.ingress.start);
   server.on("close", () => {
@@ -432,6 +391,6 @@ export function createWorkbenchServer(receiptDelay?: number, live?: LiveOptions,
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  const { runWorkbenchCli } = await import("./workbench-cli.mts");
+  const { runWorkbenchCli } = await import("./cli.mts");
   await runWorkbenchCli(createWorkbenchServer, address);
 }

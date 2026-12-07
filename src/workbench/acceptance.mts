@@ -1,10 +1,11 @@
 import { constants } from "node:fs";
 import { open } from "node:fs/promises";
 import { scrubAuditText } from "../audit/redaction.mts";
-import type { BusinessEvent, Checkpoint } from "../audit/contracts.mts";
-import type { createLocalDispatch } from "../execution/local-dispatch.mts";
+import type { Checkpoint } from "../audit/contracts.mts";
+import type { AcceptanceEvent } from "./events.mts";
+import type { createLocalDispatch } from "../execution/local-dispatch/batch.mts";
 import { readLocalCodePatch } from "../execution/local-code-changes.mts";
-import { currentDevelopmentPlan, type Flow } from "../planning/conversation-flow.mts";
+import { currentDevelopmentPlan, type Flow } from "../planning/conversation/flow.mts";
 import type { Member } from "./members.mts";
 
 type Run = ReturnType<ReturnType<typeof createLocalDispatch>["list"]>[number];
@@ -29,7 +30,7 @@ async function verifyReport(path: string, text: string) {
 
 export type StoredAcceptance = { id: string; history: Receipt[] };
 
-export function createAcceptance(record: (event: BusinessEvent) => boolean, store?: Checkpoint<StoredAcceptance>) {
+export function createAcceptance(record: (event: AcceptanceEvent) => boolean, store?: Checkpoint<StoredAcceptance, AcceptanceEvent>) {
   const receipts = new Map((store?.load() ?? []).map(({ id, history }) => [id, history]));
   const current = (run: Run) => receipts.get(run.id)?.at(-1)?.decision;
   return {
@@ -64,7 +65,7 @@ export function createAcceptance(record: (event: BusinessEvent) => boolean, stor
       if (!valid()) return 409;
       const receipt = { decision: actions[action], actor, at: new Date().toISOString(), note: scrubAuditText(note.trim()) };
       const history = [...(receipts.get(run.id) ?? []), receipt];
-      const event: BusinessEvent = { kind: "acceptance.decided", flowId: run.flowId, subject: run.id, details: {
+      const event: AcceptanceEvent = { kind: "acceptance.decided", flowId: run.flowId, subject: run.id, details: {
         ...receipt, plan: run.plan, revision: run.revision,
         artifacts: run.jobs.map(job => ({ ticketId: job.id, artifactId: job.artifact?.id, patchSha256: job.artifact?.patchSha256 })),
       } };

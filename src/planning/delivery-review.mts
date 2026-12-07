@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { Ajv } from "ajv";
 import { scrubAuditText } from "../audit/redaction.mts";
-import type { QualityBinding, Quote, Verification } from "./dispatch-quality.mts";
+import type { QualityBinding, Quote, Verification } from "./tickets/quality.mts";
 
 export type DeliveryReviewKey = {
   repo: string; issue: number; issueRevision: string; pull: number; head: string; mergeBase: string;
@@ -23,7 +23,10 @@ export type DeliveryReviewPacket = {
 type ReviewFinding = { status: "pass" | "block"; summary: string; evidence: Quote[] };
 const axes = ["implementation", "requirements"] as const;
 export type DeliveryReviewAxis = (typeof axes)[number];
-export type DeliveryReviewer = (axis: DeliveryReviewAxis, packet: DeliveryReviewPacket, signal: AbortSignal, flowId?: string) => Promise<string | undefined>;
+const quoteMismatchReason = "引用编号及引文长度有效，但引文未逐字出现在对应的固定证据中。";
+export type DeliveryReviewCorrection = { readonly criterionIds: readonly string[]; readonly reason: typeof quoteMismatchReason };
+export type DeliveryReviewer = (axis: DeliveryReviewAxis, packet: DeliveryReviewPacket, signal: AbortSignal, flowId?: string,
+  correction?: DeliveryReviewCorrection) => Promise<string | undefined>;
 type ImplementationReview = ReviewFinding;
 type RequirementsReview = { criteria: (ReviewFinding & { criterion: string })[] };
 export type DeliveryReviewReceipt = {
@@ -52,57 +55,62 @@ export function deliveryReviewSchema(axis: DeliveryReviewAxis) {
 
 const ajv = new Ajv({ coerceTypes: false, removeAdditional: false, useDefaults: false });
 const reviewValidators = {
-  implementation: ajv.compile<Record<string, unknown>>(deliveryReviewSchema("implementation")),
-  requirements: ajv.compile<Record<string, unknown>>(deliveryReviewSchema("requirements")),
+  implementation: ajv.compile<ImplementationReview>(deliveryReviewSchema("implementation")),
+  requirements: ajv.compile<RequirementsReview>(deliveryReviewSchema("requirements")),
 };
 
-function object(value: unknown): Record<string, unknown> {
-  if (!value || typeof value !== "object" || Array.isArray(value)) throw Error("复核记录格式无效。");
-  return value as Record<string, unknown>;
-}
-function parseFinding(value: Record<string, unknown>, references: ReadonlyMap<string, string>) {
+function parseFinding(value: ReviewFinding, references: ReadonlyMap<string, string>, onQuoteMismatch?: () => void) {
   const { status, summary, evidence } = value;
-  if ((status !== "pass" && status !== "block") || typeof summary !== "string" || !summary.trim()
-    || summary.length > deliveryReviewLimits.summary || !Array.isArray(evidence) || !evidence.length
+  if (!summary.trim() || summary.length > deliveryReviewLimits.summary || !evidence.length
     || evidence.length > deliveryReviewLimits.references) {
     throw Error("复核结论缺少有效说明或证据。");
   }
   const seen = new Set<string>();
-  const quotes = (evidence as unknown[]).map(item => {
-    const { ref, quote } = object(item);
-    if (typeof ref !== "string" || typeof quote !== "string" || quote.trim().length < 2 || quote.length > deliveryReviewLimits.quote
-      || !references.get(ref)?.includes(quote)) throw Error("复核引用无法在固定证据中找到。");
+  const quotes = evidence.map(({ ref, quote }) => {
+    const text = references.get(ref);
+    if (text === undefined || quote.trim().length < 2 || quote.length > deliveryReviewLimits.quote) {
+      throw Error("复核引用编号或引文长度无效。");
+    }
     const citation = JSON.stringify([ref, quote]);
     if (seen.has(citation)) throw Error("复核重复引用了同一条证据。");
     seen.add(citation);
+    if (!text.includes(quote)) {
+      if (!onQuoteMismatch) throw Error("复核引用无法在固定证据中找到。");
+      onQuoteMismatch();
+    }
     return { ref, quote };
   });
   return { status, summary: scrubAuditText(summary.trim()), evidence: quotes } satisfies ReviewFinding;
 }
 
-function parseReview(axis: "implementation", raw: string | undefined, packet: DeliveryReviewPacket): ImplementationReview;
-function parseReview(axis: "requirements", raw: string | undefined, packet: DeliveryReviewPacket): RequirementsReview;
-function parseReview(axis: DeliveryReviewAxis, raw: string | undefined, packet: DeliveryReviewPacket) {
+function parseReview<T>(raw: string | undefined, validate: (value: unknown) => value is T): T {
   const value: unknown = JSON.parse(raw ?? "null");
-  const validate = reviewValidators[axis];
   if (!validate(value)) throw Error("复核记录格式无效。");
+  return value;
+}
+
+function parseImplementation(raw: string | undefined, packet: DeliveryReviewPacket): ImplementationReview {
   const facts = new Map(packet.evidence.map(item => [item.id, item.text]));
-  if (axis === "implementation") {
-    const finding = parseFinding(value, facts);
-    if (!packet.evidence.some(item => item.kind === "change" && finding.evidence.some(quote => quote.ref === item.id))) {
-      throw Error("实现复核缺少当前提交的代码或测试证据。");
-    }
-    return finding;
+  const finding = parseFinding(parseReview(raw, reviewValidators.implementation), facts);
+  if (!packet.evidence.some(item => item.kind === "change" && finding.evidence.some(quote => quote.ref === item.id))) {
+    throw Error("实现复核缺少当前提交的代码或测试证据。");
   }
-  const expected = new Map(packet.criteria.map(item => [item.criterion, item.text]));
-  if (!Array.isArray(value.criteria) || value.criteria.length !== expected.size) throw Error("需求复核必须覆盖每项绑定验收。");
-  const criteria = (value.criteria as unknown[]).map(item => {
-    const row = object(item);
+  return finding;
+}
+
+function parseRequirements(value: RequirementsReview, packet: DeliveryReviewPacket,
+  scope = packet.criteria, onQuoteMismatch?: (id: string) => void): RequirementsReview {
+  const expected = new Map(scope.map(item => [item.criterion, item.text]));
+  const remaining = new Set(expected.keys());
+  if (value.criteria.length !== remaining.size || value.criteria.some(row => !remaining.delete(row.criterion))) {
+    throw Error("需求复核必须逐项覆盖指定验收编号，每项恰好一次。");
+  }
+  const facts = new Map(packet.evidence.map(item => [item.id, item.text]));
+  const criteria = value.criteria.map(row => {
     const id = row.criterion;
-    if (typeof id !== "string" || !expected.has(id)) throw Error("需求复核引用了未知或重复的验收项。");
     const criterionRef = `criterion:${id}`;
-    const finding = parseFinding(row, new Map([...facts, [criterionRef, expected.get(id) ?? ""]]));
-    expected.delete(id);
+    const finding = parseFinding(row, new Map(facts).set(criterionRef, expected.get(id) ?? ""),
+      onQuoteMismatch && (() => onQuoteMismatch(id)));
     if (!finding.evidence.some(quote => quote.ref === criterionRef)
       || (finding.status === "pass" && packet.evidence.some(evidence => evidence.kind === "verification"
         && evidence.criteria.includes(id) && (evidence.outcome === "partial" || evidence.outcome === "fail")))
@@ -112,6 +120,26 @@ function parseReview(axis: DeliveryReviewAxis, raw: string | undefined, packet: 
     return { criterion: id, ...finding };
   });
   return { criteria };
+}
+
+async function reviewRequirements(packet: DeliveryReviewPacket, run: DeliveryReviewer, signal: AbortSignal, flowId?: string) {
+  signal.throwIfAborted();
+  const raw = await run("requirements", structuredClone(packet), signal, flowId);
+  signal.throwIfAborted();
+  const original = parseReview(raw, reviewValidators.requirements);
+  const mismatches = new Set<string>();
+  const first = parseRequirements(original, packet, packet.criteria, id => mismatches.add(id));
+  if (!mismatches.size) return first;
+
+  // 其余校验必须全部通过才能追加复核。纠正调用只接收固定包、编号和服务端原因。
+  signal.throwIfAborted();
+  const correctedRaw = await run("requirements", structuredClone(packet), signal, flowId,
+    { criterionIds: [...mismatches], reason: quoteMismatchReason });
+  signal.throwIfAborted();
+  const corrected = parseReview(correctedRaw, reviewValidators.requirements);
+  parseRequirements(corrected, packet, packet.criteria.filter(item => mismatches.has(item.criterion)));
+  const replacements = new Map(corrected.criteria.map(row => [row.criterion, row]));
+  return parseRequirements({ criteria: original.criteria.map(row => replacements.get(row.criterion) ?? row) }, packet);
 }
 
 export function deliveryReviewPacketId(packet: DeliveryReviewPacket) {
@@ -127,8 +155,11 @@ export async function reviewDelivery(packet: DeliveryReviewPacket, run: Delivery
     || new Set(packet.evidence.map(item => item.id)).size !== packet.evidence.length
     || packet.evidence.some(item => item.id.startsWith("criterion:"))) return { packetId, key: packet.key, status: "incomplete" };
   const [implementation, requirements] = await Promise.allSettled([
-    Promise.resolve().then(() => run("implementation", structuredClone(packet), signal, flowId)).then(raw => parseReview("implementation", raw, packet)),
-    Promise.resolve().then(() => run("requirements", structuredClone(packet), signal, flowId)).then(raw => parseReview("requirements", raw, packet)),
+    Promise.resolve().then(async () => {
+      signal.throwIfAborted();
+      return parseImplementation(await run("implementation", structuredClone(packet), signal, flowId), packet);
+    }),
+    Promise.resolve().then(() => reviewRequirements(packet, run, signal, flowId)),
   ]);
   signal.throwIfAborted();
   const code = implementation.status === "fulfilled" ? implementation.value : undefined;

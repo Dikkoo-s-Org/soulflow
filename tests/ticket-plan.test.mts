@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { validateTicketPlan } from "../src/planning/validate-ticket-plan.mts";
+import { validateTicketPlan } from "../src/planning/tickets/validate.mts";
 
 const output = { id: "export", dependsOn: [], criteria: ["filtered"] };
 const order = { id: "sort", dependsOn: ["export"], criteria: ["ordered"] };

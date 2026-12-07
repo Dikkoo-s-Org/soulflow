@@ -1,20 +1,28 @@
 import assert from "node:assert/strict";
+import { getEventListeners } from "node:events";
 import test from "node:test";
-import { deliveryReviewPacketId, type DeliveryReviewPacket, type DeliveryReviewReceipt, reviewDelivery } from "../src/planning/delivery-review.mts";
+import { setImmediate as nextTurn } from "node:timers/promises";
+import { createCodexDeliveryReviewer } from "../src/execution/codex/review/delivery.mts";
+import { deliveryReviewPacketId, type DeliveryReviewer, type DeliveryReviewPacket, type DeliveryReviewReceipt,
+  reviewDelivery } from "../src/planning/delivery-review.mts";
 
 const sha = "a".repeat(40);
 const packet: DeliveryReviewPacket = {
   key: { repo: "test/souflow", issue: 33, issueRevision: "b".repeat(64), pull: 34, head: sha, mergeBase: "c".repeat(40),
-    plan: { id: "approved-plan", version: 2, quality: { policy: 1, flowDigest: "flow", batchDigest: "batch" } } },
+    plan: { id: "approved-plan", version: 2, quality: { policy: 1, flowDigest: "flow", batchDigest: "batch" } },
+    verification: { digest: "d".repeat(64), integration: "device-acceptance-v1", observedAt: "2026-12-01T00:00:00Z",
+      expiresAt: "2026-12-08T00:00:00Z" } },
   request: "让成员在自己的设备上连接工作台",
   criteria: [
     { criterion: "AC-1", text: "自己的设备重新上线", procedure: "关闭进程并重连", expected: "显示在线" },
     { criterion: "AC-2", text: "撤销的设备无法重连", procedure: "撤销凭据后重连", expected: "拒绝登录" },
+    { criterion: "AC-3", text: "连接详情显示设备名称", procedure: "打开已连接设备的详情", expected: "显示 Mac-2" },
   ],
   evidence: [
     { id: "src/devices.mts", kind: "change", text: "+if (isRevoked) return deny() // 403" },
-    { id: "reconnect", kind: "verification", criteria: ["AC-1"], text: "重连后显示在线" },
+    { id: "reconnect", kind: "verification", criteria: ["AC-1"], outcome: "pass", text: "重连后显示在线" },
     { id: "revocation", kind: "verification", criteria: ["AC-2"], text: "重连返回拒绝登录（403）" },
+    { id: "device-name", kind: "verification", criteria: ["AC-3"], outcome: "pass", text: "连接详情显示 Mac-2" },
   ],
 };
 
@@ -30,6 +38,8 @@ function requirements(status: "pass" | "block" = "pass", useWrongTest = false) {
       evidence: [{ ref: "criterion:AC-2", quote: "无法重连" }, ...(status === "block" ? [] : [
         useWrongTest ? { ref: "reconnect", quote: "显示在线" } : { ref: "revocation", quote: "拒绝登录" },
       ])] },
+    { criterion: "AC-3", status: "pass", summary: "设备详情有名称",
+      evidence: [{ ref: "criterion:AC-3", quote: "显示设备名称" }, { ref: "device-name", quote: "显示 Mac-2" }] },
   ] });
 }
 
@@ -137,4 +147,229 @@ test("同一 PR 的新提交或验收版本变化产生不同的复核标识", a
   const head = await reviewDelivery({ ...packet, key: { ...packet.key, head: "e".repeat(40) } }, run, signal);
   const plan = await reviewDelivery({ ...packet, key: { ...packet.key, plan: { ...packet.key.plan, version: 3 } } }, run, signal);
   assert.equal(new Set([first.packetId, head.packetId, plan.packetId]).size, 3);
+});
+
+function mismatch(raw: string, row: number, quote = 0) {
+  return editReply(raw, ["criteria", row, "evidence", quote], item => { item.quote = `错配引文 ${row}`; });
+}
+
+function selectRows(...ids: string[]) {
+  const { criteria }: NonNullable<DeliveryReviewReceipt["requirements"]> = JSON.parse(requirements());
+  return JSON.stringify({ criteria: ids.map(id => {
+    const row = criteria.find(item => item.criterion === id);
+    assert.ok(row);
+    return row;
+  }) });
+}
+
+function recordReviews(implementation: string, first: string, corrected?: string | (() => Promise<string | undefined>),
+  snapshot = packet) {
+  const calls: Parameters<DeliveryReviewer>[] = [];
+  const receipt = reviewDelivery(snapshot, async (...args) => {
+    calls.push(args);
+    if (args[0] === "implementation") return implementation;
+    if (!args[4]) return first;
+    return typeof corrected === "function" ? corrected() : corrected;
+  }, new AbortController().signal, "delivery-flow");
+  return { calls, receipt };
+}
+
+const correctionReason = "引用编号及引文长度有效，但引文未逐字出现在对应的固定证据中。";
+
+test("AC-1 单项错配只纠正目标，保留其余结论、顺序及固定版本", async () => {
+  const first = mismatch(requirements(), 1);
+  const { calls, receipt } = recordReviews(code(), first, selectRows("AC-2"));
+  const result = await receipt;
+  assert.deepEqual(calls.map(([axis, , , flowId, correction]) => [axis, flowId, correction]), [
+    ["implementation", "delivery-flow", undefined],
+    ["requirements", "delivery-flow", undefined],
+    ["requirements", "delivery-flow", { criterionIds: ["AC-2"], reason: correctionReason }],
+  ]);
+  assert.deepEqual(calls[2]?.[1], packet);
+  assert.deepEqual(result, expectedReceipt("pass", code(), requirements()));
+  const original = JSON.parse(first).criteria;
+  assert.deepEqual(result.requirements?.criteria.filter(row => row.criterion !== "AC-2"), [original[0], original[2]]);
+});
+
+test("AC-2 双项一次纠正并原位合并，已有阻塞保留，合法首答无需追加", async () => {
+  const twoMismatches = (raw: string) => mismatch(mismatch(raw, 0), 2, 1);
+  const corrected = selectRows("AC-3", "AC-1");
+  for (const status of ["pass", "block"] as const) {
+    const valid = requirements(status);
+    const { calls, receipt } = recordReviews(code(), twoMismatches(valid), corrected);
+    assert.deepEqual(await receipt, expectedReceipt(status, code(), valid));
+    assert.deepEqual(calls.map(call => call[0]), ["implementation", "requirements", "requirements"]);
+    assert.deepEqual(calls[2]?.[4]?.criterionIds, ["AC-1", "AC-3"]);
+  }
+  const valid = recordReviews(code(), requirements());
+  assert.deepEqual(await valid.receipt, expectedReceipt("pass", code(), requirements()));
+  assert.equal(valid.calls.length, 2);
+});
+
+test("AC-2 纠正失败后只保留实现回执，有效阻塞优先", async t => {
+  const reversed = selectRows("AC-3", "AC-1");
+  const cases = [
+    ["再次错配", mismatch(reversed, 0)],
+    ["缺项", selectRows("AC-1")],
+    ["重复", selectRows("AC-3", "AC-3")],
+    ["未知编号", editReply(reversed, ["criteria", 0], item => { item.criterion = "AC-9"; })],
+    ["夹带非目标项", selectRows("AC-3", "AC-2", "AC-1")],
+    ["超时", () => Promise.reject(Error("复核任务超时"))],
+    ["无输出", undefined],
+  ] as const;
+  for (const [name, corrected] of cases) {
+    await t.test(name, async () => {
+      for (const status of ["pass", "block"] as const) {
+        const { calls, receipt } = recordReviews(code(status), mismatch(mismatch(requirements(), 0), 2), corrected);
+        assert.deepEqual(await receipt, expectedReceipt(status === "block" ? "block" : "incomplete", code(status)));
+        assert.deepEqual(calls.map(call => call[0]), ["implementation", "requirements", "requirements"]);
+      }
+    });
+  }
+});
+
+test("AC-3 其他错误及混合错误禁止纠正，兼容同源不同引文和既有回执", async t => {
+  const raw = requirements();
+  const row = ["criteria", 1] as const;
+  const quote = [...row, "evidence", 1] as const;
+  const replace = (key: string, value: unknown) => editReply(raw, row, item => { item[key] = value; });
+  const withOutcome = (outcome: "partial" | "fail"): DeliveryReviewPacket => ({ ...packet,
+    evidence: packet.evidence.map(item => item.kind === "verification" && item.id === "revocation" ? { ...item, outcome } : item) });
+  const cases = [
+    ["缺少运行证据", replace("evidence", [{ ref: "criterion:AC-2", quote: "无法重连" }])],
+    ["证据错绑", requirements("pass", true)],
+    ["partial", raw, withOutcome("partial")],
+    ["fail", raw, withOutcome("fail")],
+    ["未知引用", editReply(raw, quote, item => { item.ref = "unknown"; })],
+    ["重复引文", editReply(raw, row, item => { const evidence = item.evidence as unknown[]; evidence.push(evidence[1]); })],
+    ["引文过短", editReply(raw, quote, item => { item.quote = "短"; })],
+    ["引文过长", editReply(raw, quote, item => { item.quote = "长".repeat(241); })],
+    ["错误字段", replace("summary", 42)],
+    ["非法结构", replace("evidence", {})],
+    ["重复编号", replace("criterion", "AC-1")],
+    ["未知编号", replace("criterion", "AC-9")],
+    ["缺少编号", selectRows("AC-1", "AC-3")],
+  ] as const;
+  for (const [name, invalid, snapshot = packet] of cases) {
+    await t.test(name, async () => {
+      const last = name === "缺少编号" ? 1 : 2;
+      for (const input of [invalid, mismatch(invalid, 0), mismatch(invalid, last)]) {
+        const { calls, receipt } = recordReviews(code(), input, undefined, snapshot);
+        assert.deepEqual(await receipt, { ...expectedReceipt("incomplete", code()), packetId: deliveryReviewPacketId(snapshot) });
+        assert.deepEqual(calls.map(call => call[0]), ["implementation", "requirements"]);
+      }
+    });
+  }
+  const wrongBinding = recordReviews(code(), mismatch(requirements("pass", true), 1));
+  assert.deepEqual(await wrongBinding.receipt, expectedReceipt("incomplete", code()));
+  assert.equal(wrongBinding.calls.length, 2);
+  const distinct = editReply(raw, row, item => {
+    const evidence = item.evidence as unknown[];
+    evidence.push({ ref: "revocation", quote: "403" });
+  });
+  const valid = recordReviews(code(), distinct);
+  assert.deepEqual(await valid.receipt, expectedReceipt("pass", code(), distinct));
+  assert.equal(valid.calls.length, 2);
+});
+
+type StartReviewAttempt = NonNullable<Parameters<typeof createCodexDeliveryReviewer>[3]>;
+type AttemptResult = Awaited<ReturnType<StartReviewAttempt>["finished"]>;
+
+function controlledReviewer() {
+  const attempts: { options: Parameters<StartReviewAttempt>[0]; complete: (reply: string) => void; closes: number }[] = [];
+  const startAttempt: StartReviewAttempt = options => {
+    let output: string | undefined;
+    let finish!: (result: AttemptResult) => void;
+    const finished = new Promise<AttemptResult>(resolve => { finish = resolve; });
+    const task = { options, closes: 0, complete(reply: string) { output = reply; finish("completed"); } };
+    attempts.push(task);
+    return { finished, output: () => output, close() { task.closes++; finish("failed" as AttemptResult); } } as ReturnType<StartReviewAttempt>;
+  };
+  return { attempts, reviewer: createCodexDeliveryReviewer("fixed-workspace", 60_000, "review-model", startAttempt) };
+}
+
+test("AC-3 首次调用前、纠正前和纠正中取消，关闭活动任务并清理监听", async t => {
+  for (const stage of ["首次调用前", "纠正前", "纠正中"] as const) {
+    await t.test(stage, async () => {
+      const controller = new AbortController();
+      const reason = Error(stage);
+      const { attempts, reviewer } = controlledReviewer();
+      if (stage === "首次调用前") controller.abort(reason);
+      const checked = assert.rejects(reviewDelivery(packet, async (...args) => {
+        const reply = await reviewer(...args);
+        if (stage === "纠正前" && args[0] === "requirements" && !args[4]) controller.abort(reason);
+        return reply;
+      }, controller.signal), error => error === reason);
+      try {
+        await nextTurn();
+        assert.equal(attempts.length, stage === "首次调用前" ? 0 : 2);
+        attempts[0]?.complete(code());
+        attempts[1]?.complete(mismatch(requirements(), 1));
+        if (stage === "纠正中") {
+          await nextTurn();
+          assert.equal(attempts.length, 3);
+          controller.abort(reason);
+        }
+        await checked;
+        assert.deepEqual(attempts.map(task => task.closes), stage === "首次调用前" ? [] : stage === "纠正前" ? [0, 0] : [0, 0, 1]);
+        assert.deepEqual(getEventListeners(controller.signal, "abort"), []);
+      } finally {
+        controller.abort(reason);
+      }
+    });
+  }
+});
+
+test("AC-4 实际 Codex 适配器并行启动独立首轮，纠正沿用固定上下文和只读配置", async () => {
+  const controller = new AbortController();
+  const { attempts, reviewer } = controlledReviewer();
+  const inputs: Parameters<DeliveryReviewer>[] = [];
+  const originalId = deliveryReviewPacketId(packet);
+  const result = reviewDelivery(packet, (...args) => {
+    inputs.push(args);
+    return reviewer(...args);
+  }, controller.signal, "delivery-flow");
+  try {
+    await nextTurn();
+    assert.deepEqual(inputs.map(input => input[0]), ["implementation", "requirements"]);
+    assert.equal(attempts.length, 2);
+    assert.deepEqual(inputs.map(input => input[1]), [packet, packet]);
+    assert.notEqual(inputs[0]?.[1], inputs[1]?.[1]);
+    assert.equal(attempts[0]?.options.untrustedContext, JSON.stringify({ key: packet.key, evidence: packet.evidence }));
+    attempts[0]?.complete(code());
+    await nextTurn();
+    assert.equal(attempts.length, 2);
+    attempts[1]?.complete(mismatch(requirements(), 1));
+    await nextTurn();
+    assert.deepEqual(inputs.map(input => input[0]), ["implementation", "requirements", "requirements"]);
+    assert.equal(attempts.length, 3);
+    const first = attempts[1]?.options;
+    const repair = attempts[2]?.options;
+    assert.ok(first && repair);
+    assert.equal(first.untrustedContext, JSON.stringify(packet));
+    assert.equal(repair.untrustedContext, first.untrustedContext);
+    assert.deepEqual(inputs[2]?.[1], packet);
+    assert.notEqual(inputs[2]?.[1], inputs[1]?.[1]);
+    assert.equal(repair.prompt, [first.prompt, `纠正原因：${correctionReason}`,
+      '只返回下列验收编号的完整结论，每个编号恰好一次：["AC-2"]。'].join("\n"));
+    for (const { options } of attempts) {
+      assert.equal(options.workspace, "fixed-workspace");
+      assert.equal(options.model, "review-model");
+      assert.equal(options.admissionGroup, "delivery-flow");
+      assert.equal(options.localLoginOnly, true);
+      assert.equal(options.disableWebSearch, true);
+    }
+    assert.deepEqual(repair.outputSchema, first.outputSchema);
+    assert.equal(repair.outputMaxBytes, first.outputMaxBytes);
+    attempts[2]?.complete(selectRows("AC-2"));
+    const receipt = await result;
+    assert.equal(deliveryReviewPacketId(packet), originalId);
+    assert.equal(receipt.packetId, originalId);
+    assert.deepEqual(receipt, expectedReceipt("pass", code(), requirements()));
+    assert.deepEqual(attempts.map(attempt => attempt.closes), [0, 0, 0]);
+    assert.deepEqual(getEventListeners(controller.signal, "abort"), []);
+  } finally {
+    controller.abort();
+    await result.catch(() => {});
+  }
 });

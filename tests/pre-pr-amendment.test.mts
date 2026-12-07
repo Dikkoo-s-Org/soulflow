@@ -5,15 +5,17 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setImmediate } from "node:timers/promises";
-import { openActivityStore, type Checkpoint } from "../src/audit/activity-store.mts";
+import { openActivityStore } from "../src/audit/store.mts";
+import type { Checkpoint } from "../src/audit/contracts.mts";
+import type { BusinessEvent } from "../src/workbench/business-events.mts";
 import { issueRevision, type DeliveryTracker, type IssueDetail, type IssuePull } from "../src/connections/issue-tracker.mts";
-import { currentDevelopmentPlan, type StoredFlow } from "../src/planning/conversation-flow.mts";
-import { qualityPacket, reviewQuality, reviewTicketSources, ticketSourceReviewReferenceLimit, type QualityTicket } from "../src/planning/dispatch-quality.mts";
-import { createConversationDelivery, type IssueProposal } from "../src/workbench/conversation-delivery.mts";
-import { createIssueDispatch, type Claim } from "../src/workbench/issue-dispatch.mts";
-import { createPlannedIssuePublication } from "../src/workbench/planned-issue-publication.mts";
-import { createPrePrAmendments, type PrePrAmendmentEvent } from "../src/workbench/pre-pr-amendment.mts";
-import { matchesSourceRefresh, readApprovedSourceRefresh } from "../src/workbench/approved-source-refresh.mts";
+import { currentDevelopmentPlan, type StoredFlow } from "../src/planning/conversation/flow.mts";
+import { qualityPacket, reviewQuality, reviewTicketSources, ticketSourceReviewReferenceLimit, type QualityTicket } from "../src/planning/tickets/quality.mts";
+import { createConversationDelivery, type IssueProposal } from "../src/workbench/conversation/delivery.mts";
+import { createIssueDispatch, type Claim } from "../src/workbench/issue/dispatch.mts";
+import { createPlannedIssuePublication } from "../src/workbench/issue/publication.mts";
+import { createPrePrAmendments, type PrePrAmendmentEvent } from "../src/workbench/issue/amendment/record.mts";
+import { matchesSourceRefresh, readApprovedSourceRefresh } from "../src/workbench/issue/recovery/source-refresh.mts";
 import { createWorkbenchServer } from "../src/workbench/demo-server.mts";
 import { passingQualityReview, readyQualityFlow, validation } from "./fixtures/planning-quality.mts";
 
@@ -26,7 +28,7 @@ const input = () => ({ id: amendmentId, requestId, issue: 2, version: 1, issueRe
   attemptId, blockedRevision: blocked, revision, testFiles: [extraTest], validation: extraValidation });
 const approve = { authorization: "授权补充测试、重新复核并续派原工单" };
 
-function memoryStore<T extends object>(rows = new Map<string, T>()): Checkpoint<T> {
+function memoryStore<T extends object>(rows = new Map<string, T>()): Checkpoint<T, BusinessEvent> {
   return { load: () => structuredClone([...rows.values()]), save(key, value) { rows.set(key, structuredClone(value)); return true; } };
 }
 

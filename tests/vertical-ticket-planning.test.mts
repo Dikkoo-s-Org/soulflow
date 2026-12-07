@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { startCodexReadOnlyTask } from "../src/execution/codex-command-attempt.mts";
-import { createCodexQualityReviewer } from "../src/execution/codex-quality-review.mts";
-import { readDispatchTickets } from "../src/execution/local-dispatch.mts";
-import { prepareVerifiedDraft, qualityBlock, qualityCurrent, reviewQuality } from "../src/planning/dispatch-quality.mts";
+import { startCodexReadOnlyTask } from "../src/execution/codex/attempt.mts";
+import { createCodexQualityReviewer } from "../src/execution/codex/review/quality.mts";
+import { readDispatchTickets } from "../src/execution/local-dispatch/batch.mts";
+import { prepareVerifiedDraft, qualityBlock, qualityCurrent, reviewQuality } from "../src/planning/tickets/quality.mts";
 import { deviceTicketPlan } from "./fixtures/device-ticket-plan.mts";
 import { qualityReviewOutput } from "./fixtures/planning-quality.mts";
 
@@ -103,7 +103,7 @@ test("逐单复核通过真实适配器协议完整接收超过旧上限的有�
   });
   const output = JSON.stringify({ ...original, breakdown }, undefined, 2);
   assert.ok(output.length > 16_384);
-  const appServer = fileURLToPath(new URL("./fixtures/codex-app-server.mjs", import.meta.url));
+  const appServer = fileURLToPath(new URL("./fixtures/codex/app-server.mjs", import.meta.url));
   const reviewer = createCodexQualityReviewer(process.cwd(), undefined, 5000, options =>
     startCodexReadOnlyTask({ ...options, command: [process.execPath, appServer, "quality-result", output] }));
   const receipt = await reviewQuality(packet, tickets, reviewer, new AbortController().signal);

@@ -1,0 +1,340 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { setImmediate } from "node:timers/promises";
+import { openActivityStore } from "../../src/audit/store.mts";
+import { createDeliveryRecoveryHistory } from "../../src/delivery/recovery-history.mts";
+import type { DeliveryFailure } from "../../src/delivery/execution-contracts.mts";
+import { repairContinuationLimit } from "../../src/config/runtime.mts";
+import { issueRevision, type DeliveryTracker, type IssueDetail, type IssuePull } from "../../src/connections/issue-tracker.mts";
+import { contentDigest } from "../../src/execution/code-worker/protocol.mts";
+import type { CandidateSnapshot } from "../../src/execution/candidate/snapshot.mts";
+import { IssueDeliveryFailed } from "../../src/execution/issue/deliver.mts";
+import { createIssueDispatch, type Claim } from "../../src/workbench/issue/dispatch.mts";
+import { repairFromReceipt } from "../../src/workbench/issue/repair/proposal.mts";
+import { createPlannedIssuePublication } from "../../src/workbench/issue/publication.mts";
+import { createRepairContinuation } from "../../src/workbench/issue/repair/continuation.mts";
+import { managedRepairRound, repairRoundComment, type RepairRound } from "../../src/workbench/issue/repair/lifecycle.mts";
+
+const head = "a".repeat(40), next = "b".repeat(40), hash = "c".repeat(64);
+const paths = ["src/main.mts", "tests/main.test.mts", "tests/other.test.mts"];
+const snapshot = (round: number): CandidateSnapshot => {
+  const files = paths.map(path => ({ path, before: hash, after: contentDigest(`candidate-${round}-${path}`), mode: 0o100644 as const }));
+  return { version: 1, head, artifact: `issue-7-candidate${round}`, sha256: contentDigest(`diff-${round}`), files,
+    digest: contentDigest(JSON.stringify(files)) };
+};
+
+test("固定集成续修只有停在模型启动之前才可使用新版本恢复", () => {
+  const audit = openActivityStore();
+  const history = createDeliveryRecoveryHistory(audit.readBusinessDetails);
+  try {
+    const subject = "a/b#7", repairId = hash, integrationRevision = "d".repeat(40);
+    const reviewFix = { from: head, repairId, testCheckFailed: false, state: "failed" } as const;
+    const failure = { stage: "tests", reason: "check-failed", candidateSnapshot: snapshot(0) } as const;
+    const record = (action: string, session: string, observed?: Omit<DeliveryFailure, "candidatePatch">) =>
+      audit.record({ kind: "github.issue", subject, details: { action, session, reviewFix,
+        repairContinuation: { repairId, head, rounds: [], integrationRevision }, ...(observed ? { failure: observed } : {}) } });
+    record("review-fix-started", "prior-session", failure);
+    record("review-fix-failed", "prior-session", { stage: "checkout", reason: "unavailable" });
+    assert.equal(history.integrationStoppedBeforeSession(subject, head, repairId, integrationRevision), true);
+    assert.equal(history.integrationStoppedBeforeSession(subject, head, repairId, next), false);
+    assert.deepEqual(history.integrationCheckoutFailureSource(subject, head, repairId, integrationRevision), failure);
+    record("review-fix-started", "prior-session");
+    record("review-fix-model-ready", "prior-session");
+    record("review-fix-failed", "prior-session");
+    assert.equal(history.integrationStoppedBeforeSession(subject, head, repairId, integrationRevision), false);
+    assert.equal(history.integrationCheckoutFailureSource(subject, head, repairId, integrationRevision), undefined);
+  } finally { audit.close(); }
+});
+
+test("历史回执形状无效时，不能作为旧测试失败或候选恢复证据", () => {
+  const subject = "a/b#7";
+  const revision = "d".repeat(40);
+  const reviewFix = { from: head, repairId: hash, testCheckFailed: false };
+  const repairContinuation = { integrationRevision: revision };
+  const started = { action: "review-fix-started", reviewFix, repairContinuation };
+  const failed = { action: "review-fix-failed", reviewFix, repairContinuation, failure: { stage: "tests", reason: "check-failed" } };
+  let rows: unknown[] = [failed, started];
+  const history = createDeliveryRecoveryHistory(() => rows);
+  assert.equal(history.legacyReviewTestFailure(subject, head, hash), true);
+  for (const malformed of [null, [], { action: "review-fix-failed", reviewFix: {} },
+    { ...failed, failure: { stage: "tests" } }, { ...failed, session: { id: "invalid" } }]) {
+    rows = [malformed, failed, started];
+    assert.equal(history.legacyReviewTestFailure(subject, head, hash), false);
+    assert.equal(history.hasIssueExecutionHistory(subject), true);
+  }
+  const checkout = { ...failed, failure: { stage: "checkout", reason: "unavailable" } };
+  const withCandidate = { ...started, failure: { ...failed.failure, candidateSnapshot: snapshot(0) } };
+  rows = [checkout, withCandidate];
+  assert.deepEqual(history.integrationCheckoutFailureSource(subject, head, hash, revision), withCandidate.failure);
+  rows = [checkout, { ...withCandidate, failure: { ...withCandidate.failure, candidateSnapshot: { files: [{}] } } }];
+  assert.equal(history.integrationCheckoutFailureSource(subject, head, hash, revision), undefined);
+  rows = [{ ...checkout, failure: { stage: "unknown-stage", reason: "unknown-reason" } }, withCandidate];
+  assert.equal(history.integrationStoppedBeforeSession(subject, head, hash, revision), false);
+  rows = [{ action: "unrecognized-old-event", failure: { stage: "preflight" } }];
+  assert.equal(history.hasIssueExecutionHistory(subject), true);
+});
+
+test("续修次数读取共享环境缺省值与覆盖值，非法预算不能启动", () => {
+  assert.equal(repairContinuationLimit({}), 3);
+  assert.equal(repairContinuationLimit({ SOULFLOW_GITHUB_REPAIR_MAX_ROUNDS: "2" }), 2);
+  for (const value of ["0", "17", "2.5", "no"]) assert.throws(() => repairContinuationLimit({ SOULFLOW_GITHUB_REPAIR_MAX_ROUNDS: value }));
+});
+
+test("正常派发入口从原批准修复单自动检查候选，有限修正不同诊断且不重建 Issue", async t => {
+  const oldLimit = process.env.SOULFLOW_GITHUB_REPAIR_MAX_ROUNDS;
+  t.after(() => { if (oldLimit === undefined) delete process.env.SOULFLOW_GITHUB_REPAIR_MAX_ROUNDS;
+    else process.env.SOULFLOW_GITHUB_REPAIR_MAX_ROUNDS = oldLimit; });
+  for (const scenario of ["different", "repeat", "prior-repeat", "budget", "configured-budget", "transient", "revoked", "changed-link", "changed-head", "outside", "info", "incomplete",
+    "managed-root", "managed-reused", "managed-changed-comment",
+    "restart-started", "restart-preflight", "concurrent", "save-failed", "integrated", "integrated-base-moved", "integrated-bad-repair",
+    "integrated-restart", "integrated-checkout-interrupted", "integrated-early", "integrated-early-model-ready", "integrated-early-outside",
+    "integrated-assertion", "integrated-assertion-again", "integrated-assertion-base-moved", "integrated-assertion-outside",
+    "integrated-assertion-candidate-mismatch", "integrated-assertion-pr-mismatch", "integrated-assertion-save-failed",
+    "integrated-assertion-interrupted", "integrated-assertion-base-moved-before-push", "integrated-assertion-revoked-before-push"] as const) await t.test(scenario, async () => {
+    const integrated = scenario.startsWith("integrated");
+    const integratedAssertion = scenario.startsWith("integrated-assertion");
+    const early = scenario.startsWith("integrated-early");
+    const baseRevision = "d".repeat(40);
+    process.env.SOULFLOW_GITHUB_REPAIR_MAX_ROUNDS = scenario === "configured-budget" ? "2" : "3";
+    const quality = { policy: 1, flowDigest: hash, batchDigest: hash };
+    const pull: IssuePull = { number: 8, url: "https://github.com/a/b/pull/8", state: "OPEN", head, baseName: "main" };
+    const issue: IssueDetail = { number: 7, title: "真实行为", body: "固定验收", state: "OPEN", assignees: ["member"],
+      url: "https://github.com/a/b/issues/7", pulls: [pull] };
+    const revision = issueRevision(issue);
+    const approval = { flowId: "flow", planId: "plan", version: 1, issueRevision: revision, quality };
+    const receipt = { packetId: hash, key: { repo: "a/b", issue: 7, issueRevision: revision, pull: 8, head, mergeBase: head,
+      plan: { id: "plan", version: 1, quality } }, status: "block" as const,
+      implementation: { status: "block" as const, summary: "修复断言", evidence: [] }, requirements: { criteria: [] } };
+    let stored: Claim = { ...issue, pull, requestId: "approved", claimedBy: "member", account: "member", phase: "submitted", syncedAt: 0,
+      target: { branch: "feat/7-123456789abc", head, base: "main" }, delivery: { files: paths, baseRevision: head, dependsOn: [], instructions: "原要求" },
+      approval, observedIssueRevision: revision, observedReviewLink: true,
+      deliveryReviews: [{ observed: JSON.stringify([8, head, "main", approval, revision, true, undefined]), receipt }] };
+    const repair = repairFromReceipt("a/b", stored, receipt);
+    assert.ok(repair && "fix" in repair);
+    if (scenario === "different") {
+      const previous: Claim = { ...stored, reviewFix: { from: head, repairId: "previous", state: "complete" },
+        repairContinuation: { head, repairId: "previous", rounds: [] } };
+      const continuation = createRepairContinuation({ current: () => previous, repair: () => repair,
+        signal: new AbortController().signal, start: () => assert.fail(), connection: () => assert.fail(),
+        save: () => assert.fail(), track: () => assert.fail() });
+      assert.equal(continuation.owns(previous), false, "旧授权的续修记录不能挡住当前提交的新卡");
+    }
+    let linked: IssueDetail | undefined;
+    let published = false;
+    let remotePull = { ...pull };
+    let inspections = 0, starts = 0, pushes = 0, scopeCurrent = true;
+    let rejectSave = scenario === "save-failed" || scenario === "integrated-assertion-save-failed", rejectedSaves = 0;
+    const integrationTree = "e".repeat(40);
+    let integrationFailure: DeliveryFailure | undefined;
+    let release = () => {};
+    const held = new Promise<void>(resolve => { release = resolve; });
+    const events: object[] = [];
+    const tracker: DeliveryTracker = { repo: "a/b", account: async () => "member", candidates: async () => [], assign: async () => assert.fail(),
+      read: async number => {
+        if (number === 9) { assert.ok(linked); return { ...linked, ...(published && scenario === "changed-link" ? { body: "changed" } : {}) }; }
+        assert.equal(number, 7); return { ...issue, pulls: [remotePull] };
+      }, creation: { create: async ({ title, body }) => { linked = { ...issue, number: 9, title, body, pulls: [] }; return 9; }, findCreated: async () => [] },
+      delivery: { find: async () => scenario === "changed-head" ? { ...remotePull, head: next } : remotePull,
+        currentRevision: async () => scenario === "integrated-base-moved"
+          || (scenario === "integrated-assertion-base-moved" && starts > 0)
+          || (scenario === "integrated-assertion-base-moved-before-push" && starts > 1) ? next : baseRevision,
+        checkout: async () => assert.fail(), checkoutPublished: async () => {}, publish: async () => assert.fail(),
+        updatePublished: async input => { assert.equal(input.pull, 8); assert.equal(input.from, head);
+          assert.equal(input.integrationRevision, integrated ? baseRevision : undefined);
+          assert.equal(input.base, "main");
+          pushes++;
+          remotePull = { ...pull, head: next }; return remotePull; } } };
+    const round: RepairRound = { id: repair.id, head, decision: "approved", at: 1, issue: 9 };
+    const rounds = [round];
+    let linkedBatch = repair.batch;
+    if (scenario === "managed-root") {
+      round.publication = managedRepairRound(repair);
+      linkedBatch = round.publication.batch;
+    } else if (scenario === "managed-reused" || scenario === "managed-changed-comment") {
+      const originalId = "0".repeat(64), originalHead = "e".repeat(40);
+      const originalRepair = { ...repair, id: originalId,
+        fix: { ...repair.fix, head: originalHead, instructions: "首次修复保存失败" },
+        batch: { ...repair.batch, id: originalId,
+          drafts: [{ id: "REPAIR", title: "首次修复", body: `首次修复 · ${originalHead}`, dependsOn: [] }] } };
+      const publication = managedRepairRound(originalRepair);
+      const root: RepairRound = { id: originalId, head: originalHead, issue: 9, completedHead: head, decision: "approved", at: 0, publication };
+      rounds.unshift(root);
+      round.publication = managedRepairRound(repair, root);
+      linkedBatch = publication.batch;
+      tracker.repairIssues = {
+        comment: async () => assert.fail("预检不发送评论"), close: async () => assert.fail(), containsCommit: async () => false,
+        async commentsWithMarker(number, marker, account) {
+          const expected = repairRoundComment(round);
+          assert.deepEqual([number, marker, account], [9, expected.marker, "member"]);
+          return [scenario === "managed-changed-comment" ? "已修改的评论" : expected.comment];
+        },
+      };
+    }
+    await createPlannedIssuePublication({ load: () => [], save: () => true })(linkedBatch, tracker, new AbortController().signal, "member");
+    published = true;
+    assert.ok(tracker.creation);
+    tracker.creation.create = async () => assert.fail("不能重新建单");
+    stored.reviewRepairs = rounds;
+    stored.reviewFix = { from: head, repairId: repair.id, state: "failed", testCheckFailed: true, retriedTests: true,
+      replayedDraft: { artifact: "issue-7-old", sha256: hash },
+      ...(scenario === "prior-repeat" ? { testFailureNote: "隔离质量检查 · 命令失败 · 退出码 2 · tests/main.test.mts:1:1 TS1345" } : {}) };
+    stored.failure = { stage: "tests", reason: "check-failed", candidateSnapshot: snapshot(0), candidatePatch: "PRIVATE PATCH", isolation: {
+      step: "quality", outcome: "exit", exitCode: 1 } };
+    let checkoutBasis: Claim["failure"];
+    if (integrated) {
+      const candidate = snapshot(0);
+      candidate.files = candidate.files.filter(file => file.path === "tests/main.test.mts");
+      candidate.digest = contentDigest(JSON.stringify(candidate.files));
+      stored.failure.candidateSnapshot = candidate;
+      stored.repairContinuation = { repairId: repair.id, head, rounds: [], stopped: "已停止诊断续修" };
+      if (early) {
+        delete stored.failure;
+        stored.repairContinuation = { repairId: "prior-repair", head, rounds: [], integrationRevision: next };
+      }
+      if (scenario === "integrated-checkout-interrupted") {
+        checkoutBasis = stored.failure;
+        stored.failure = { stage: "checkout", reason: "unavailable" };
+        stored.repairContinuation.integrationRevision = next;
+        stored.repairContinuation.integrationPreflightRetried = true;
+      }
+    }
+    for (let restart = 0; restart < 3; restart++) {
+      const dispatch = createIssueDispatch(tracker, { load: () => [stored], save(_key, value, event) {
+        if ((event?.details as { action?: string } | undefined)?.action === "review-fix-draft-replay-started" && rejectSave) {
+          rejectSave = false; rejectedSaves++; return false;
+        }
+        if (event) events.push(event); stored = structuredClone(value); return true;
+      } }, async () => assert.fail(), () => true, 2, new Map(), { specs: new Map(), conversation: true, pollMs: 60_000,
+        reviewScopeCurrent: () => scopeCurrent, publishRepair: async () => assert.fail("只能回读原修复单"),
+        ...(integrated ? { reviewIntegrationRetry: { issue: 7, repairId: scenario === "integrated-bad-repair" ? hash : repair.id,
+          revision: baseRevision, note: "断言失败", ...(early ? {
+            testFiles: [scenario === "integrated-early-outside" ? "tests/unapproved.test.mts" : "tests/main.test.mts"],
+          } : {}) } } : {}),
+        integrationStoppedBeforeSession: () => early && scenario !== "integrated-early-model-ready",
+        integrationCheckoutFailureSource: () => checkoutBasis,
+        inspectRepairCandidate: async input => {
+          assert.equal(integrated, false, "集成续修不能重复调用诊断续修");
+          inspections++;
+          if (scenario === "transient" && inspections === 1) throw Error("短暂环境故障");
+          if (["restart-preflight", "concurrent"].includes(scenario) && inspections === 1) await held;
+          if (scenario === "revoked") scopeCurrent = false;
+          const rule = ["repeat", "prior-repeat"].includes(scenario) ? "TS1345" : `BIOME:error:lint/correctness/rule${starts}`;
+          const diagnostic = scenario === "outside" ? "src/main.mts:2:1 TS1345"
+            : scenario === "info" ? "tests/main.test.mts:2:1 BIOME:info:lint/style/useTemplate"
+              : `tests/main.test.mts:${starts + 2}:1 ${rule}`;
+          assert.equal(input.head, head); assert.deepEqual(input.files, paths);
+          assert.ok(input.failure.candidateSnapshot);
+          return { candidate: input.failure.candidateSnapshot, isolation: { step: "quality", outcome: "exit", exitCode: 1,
+            diagnostics: [diagnostic], ...(scenario === "incomplete" ? { diagnosticsIncomplete: true as const } : {}) } };
+        },
+        prepare: async input => {
+          starts++;
+          if (integrated) {
+            assert.equal(input.reviewTarget?.integrationRevision, baseRevision);
+            assert.equal(stored.repairContinuation?.integrationRevision, baseRevision);
+            if (integratedAssertion) {
+              if (starts === 1) {
+                assert.deepEqual(input.spec.files, ["tests/main.test.mts"]);
+                assert.equal(input.reviewTarget.integrationTree, undefined);
+                assert.equal(stored.repairContinuation?.integrationAssertionRetry, undefined);
+                assert.ok(input.beforeIntegratedModel);
+                input.beforeIntegratedModel();
+                const candidate = snapshot(1);
+                candidate.head = "f".repeat(40);
+                candidate.files = candidate.files.filter(file => file.path === "tests/main.test.mts");
+                candidate.digest = contentDigest(JSON.stringify(candidate.files));
+                integrationFailure = { stage: "tests", reason: "check-failed", candidateSnapshot: candidate, isolation: {
+                  step: "quality", outcome: "exit", exitCode: 1,
+                  diagnostics: [scenario === "integrated-assertion-outside" ? "tests/unapproved.test.mts:3:1 TEST:ERR_ASSERTION"
+                    : "tests/main.test.mts:3:1 TEST:ERR_ASSERTION"],
+                  reviewCheckout: { head: scenario === "integrated-assertion-pr-mismatch" ? next : head,
+                    base: "main", tree: integrationTree, integrationRevision: baseRevision,
+                    candidateHead: scenario === "integrated-assertion-candidate-mismatch" ? head : candidate.head },
+                } };
+                throw new IssueDeliveryFailed(integrationFailure);
+              }
+              assert.equal(starts, 2, "固定集成只允许额外纠正一次");
+              assert.ok(integrationFailure?.candidateSnapshot);
+              assert.equal(input.reviewTarget.integrationTree, integrationTree);
+              assert.deepEqual(input.failedReviewDraft, { artifact: integrationFailure.candidateSnapshot.artifact,
+                sha256: integrationFailure.candidateSnapshot.sha256, evidence: integrationFailure.candidateSnapshot,
+                testFiles: ["tests/main.test.mts"] });
+              assert.match(input.spec.instructions, /tests\/main\.test\.mts:3:1 TEST:ERR_ASSERTION/);
+              assert.deepEqual(stored.repairContinuation?.integrationAssertionRetry, {
+                failure: contentDigest(JSON.stringify(stored.failure)), candidate: integrationFailure.candidateSnapshot.digest, tree: integrationTree,
+              }, "重试许可必须在第二次 prepare 前持久化");
+              assert.equal(stored.reviewFix?.state, "running");
+              assert.ok(input.beforeIntegratedModel);
+              input.beforeIntegratedModel();
+              if (scenario === "integrated-assertion-interrupted") throw Error("已开工模型中断，不能再开工");
+              if (scenario === "integrated-assertion-revoked-before-push") scopeCurrent = false;
+              if (scenario === "integrated-assertion-again") {
+                const candidate = snapshot(2);
+                candidate.head = "9".repeat(40);
+                const failure: DeliveryFailure = { stage: "tests", reason: "check-failed", candidateSnapshot: candidate, isolation: {
+                  step: "quality", outcome: "exit", exitCode: 1, diagnostics: ["tests/other.test.mts:7:1 TEST:ERR_ASSERTION"],
+                  reviewCheckout: { head, base: "main", tree: integrationTree, integrationRevision: baseRevision, candidateHead: candidate.head },
+                } };
+                assert.notEqual(contentDigest(JSON.stringify(failure)), contentDigest(JSON.stringify(integrationFailure)));
+                throw new IssueDeliveryFailed(failure);
+              }
+            } else {
+              assert.deepEqual(input.spec.files, ["tests/main.test.mts"]);
+              assert.match(input.spec.instructions, /断言失败/);
+            }
+            if (scenario === "integrated-restart") throw Error("集成开工后中断");
+            return { workspace: "fixture", branch: input.branch, head: next, base: "main" };
+          }
+          assert.deepEqual(input.failedReviewDraft?.testFiles, ["tests/main.test.mts"]);
+          assert.equal(input.failedReviewDraft?.evidence?.digest, snapshot(starts - 1).digest);
+          assert.equal(stored.repairContinuation?.rounds.length, starts);
+          if (scenario === "restart-started") throw Error("开工后中断，没有新失败证据");
+          if (["repeat", "budget", "configured-budget"].includes(scenario) || scenario === "different" && starts === 1) {
+            throw new IssueDeliveryFailed({ stage: "tests", reason: "check-failed", candidateSnapshot: snapshot(starts), candidatePatch: "PRIVATE PATCH",
+              isolation: { step: "quality", outcome: "exit", exitCode: 1 } });
+          }
+          return { workspace: "fixture", branch: input.branch, head: next, base: "main" };
+        } });
+      try {
+        for (let poll = 0; poll < 8; poll++) {
+          await dispatch.refresh(); await setImmediate();
+          if (["restart-preflight", "concurrent"].includes(scenario) && restart === 0 && poll === 0) {
+            await Promise.all([dispatch.refresh(), dispatch.refresh()]); await setImmediate();
+            assert.equal(inspections, 1); assert.equal(starts, 0);
+            if (scenario === "restart-preflight") { const stopped = dispatch.close(); release(); await stopped;
+              assert.equal(stored.repairContinuation, undefined); assert.equal(starts, 0); }
+            else release();
+          }
+        }
+      } finally { await dispatch.close(); }
+    }
+    const expected = ["different", "configured-budget", "integrated-assertion", "integrated-assertion-again",
+      "integrated-assertion-save-failed", "integrated-assertion-interrupted",
+      "integrated-assertion-base-moved-before-push", "integrated-assertion-revoked-before-push"].includes(scenario) ? 2 : scenario === "budget" ? 3
+      : ["repeat", "transient", "restart-started", "restart-preflight", "concurrent", "save-failed", "managed-root", "managed-reused", "integrated", "integrated-restart",
+        "integrated-checkout-interrupted", "integrated-early", "integrated-assertion-base-moved", "integrated-assertion-outside",
+        "integrated-assertion-candidate-mismatch", "integrated-assertion-pr-mismatch"].includes(scenario) ? 1 : 0;
+    assert.equal(starts, expected, JSON.stringify(events.map(event => (event as { details?: { action?: string } }).details?.action)));
+    assert.equal(pushes, ["different", "transient", "restart-preflight", "concurrent", "save-failed", "managed-root", "managed-reused", "integrated",
+      "integrated-checkout-interrupted", "integrated-early", "integrated-assertion", "integrated-assertion-save-failed"].includes(scenario) ? 1 : 0);
+    if (integratedAssertion) {
+      assert.equal(inspections, 0, "集成候选使用固定失败证据，不退回普通 PR 诊断");
+      assert.equal(events.filter(event => (event as { details?: { action?: string } }).details?.action === "review-fix-model-ready").length, expected);
+      assert.equal(events.filter(event => (event as { details?: { action?: string } }).details?.action === "review-fix-draft-replay-started").length,
+        expected === 2 ? 1 : 0);
+      assert.equal(rejectedSaves, scenario === "integrated-assertion-save-failed" ? 1 : 0);
+      if (expected === 2) assert.ok(stored.repairContinuation?.integrationAssertionRetry);
+      else assert.equal(stored.repairContinuation?.integrationAssertionRetry, undefined);
+      if (scenario === "integrated-assertion-again") {
+        assert.equal(stored.reviewFix?.state, "failed");
+        assert.deepEqual(stored.failure?.isolation?.diagnostics, ["tests/other.test.mts:7:1 TEST:ERR_ASSERTION"]);
+      }
+    }
+    assert.equal(stored.reviewRepairs?.[0]?.issue, 9);
+    assert.deepEqual(stored.approval, approval);
+    assert.ok(!JSON.stringify(events).includes("PRIVATE PATCH"));
+    if (["repeat", "prior-repeat", "budget", "configured-budget", "restart-started", "outside", "info", "incomplete", "changed-link", "managed-changed-comment", "revoked"].includes(scenario)) {
+      assert.ok(stored.repairContinuation?.stopped);
+    }
+  });
+});

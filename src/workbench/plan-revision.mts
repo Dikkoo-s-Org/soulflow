@@ -1,20 +1,47 @@
-import type { RecordBusiness } from "../audit/contracts.mts";
-import type { createLocalDispatch } from "../execution/local-dispatch.mts";
-import type { createConversationFlows, readPlanRevision } from "../planning/conversation-flow.mts";
+import type { RecordEvents } from "../audit/contracts.mts";
+import type { MemberEvent } from "./events.mts";
+import type { createLocalDispatch } from "../execution/local-dispatch/batch.mts";
+import { currentDevelopmentPlan, type createConversationFlows, type Flow, type readPlanRevision } from "../planning/conversation/flow.mts";
 import type { createAcceptance } from "./acceptance.mts";
-import type { createConversationDelivery } from "./conversation-delivery.mts";
+import type { createConversationDelivery } from "./conversation/delivery.mts";
 import type { Member } from "./members.mts";
 
 type Options = {
   flows: Pick<ReturnType<typeof createConversationFlows>, "list" | "reviseDocument">;
   dispatch: Pick<ReturnType<typeof createLocalDispatch>, "list" | "isRunning"> | undefined;
   acceptance: Pick<ReturnType<typeof createAcceptance>, "decision"> | undefined;
-  issuePlanning: Pick<ReturnType<typeof createConversationDelivery>, "locks"> | undefined;
-  record: RecordBusiness;
+  issuePlanning: Pick<ReturnType<typeof createConversationDelivery>, "locks" | "replanFeedback"> | undefined;
+  replanEnabled: boolean;
+  record: RecordEvents<MemberEvent>;
 };
 
-export function createPlanRevision({ flows, dispatch, acceptance, issuePlanning, record }: Options) {
-  return (id: string, kind: "prd" | "development-plan", actor: string, member?: Member) => {
+export function createPlanRevision({ flows, dispatch, acceptance, issuePlanning, replanEnabled, record }: Options) {
+  const hasBatchLock = (flowId: string) => issuePlanning?.locks(flowId) || dispatch?.isRunning(flowId);
+
+  function hasAcceptanceLock(flow: Flow, runs = dispatch?.list() ?? []) {
+    const decision = acceptance?.decision(flow, runs);
+    return decision === "submitted" || decision === "accepted";
+  }
+
+  function replanFeedback(flow: Flow, actor: string, member?: Member) {
+    if (!replanEnabled || flow.status !== "ready" || member?.id === "reviewer"
+      || (flow.requestedBy && flow.requestedBy !== actor) || (!flow.requestedBy && member)
+      || hasBatchLock(flow.id)) return;
+    const plan = currentDevelopmentPlan(flow);
+    if (!plan) return;
+    const runs = dispatch?.list() ?? [];
+    if (hasAcceptanceLock(flow, runs)) return;
+    const remote = issuePlanning?.replanFeedback(flow, actor);
+    if (remote) return remote;
+    const run = [...runs].reverse().find(item => item.flowId === flow.id && item.kind === "code"
+      && item.plan.id === plan.id && item.plan.version === plan.version);
+    if (run?.status === "failed" && run.error && run.quality
+      && Object.values(run.quality.checks).some(check => check.status === "block")) {
+      return { batchId: run.id, findings: run.error };
+    }
+  }
+
+  function revise(id: string, kind: "prd" | "development-plan", actor: string, member?: Member) {
     const isPrd = kind === "prd";
     const action = isPrd ? "prd.revise" : "plan.revise";
     if (member && member.id !== "implementer") {
@@ -30,8 +57,7 @@ export function createPlanRevision({ flows, dispatch, acceptance, issuePlanning,
     return {
       save(revision: NonNullable<ReturnType<typeof readPlanRevision>>) {
         // 读取请求正文期间批次可能进入执行或验收，此处按提交时状态核对。
-        const decision = acceptance?.decision(flow, dispatch?.list() ?? []);
-        if (issuePlanning?.locks(flow.id) || dispatch?.isRunning(flow.id) || decision === "submitted" || decision === "accepted") return 409;
+        if (hasBatchLock(flow.id) || hasAcceptanceLock(flow)) return 409;
         const status = flows.reviseDocument(flow, kind, revision);
         if (status === 200 && member) {
           const version = revision.version + 1;
@@ -41,5 +67,7 @@ export function createPlanRevision({ flows, dispatch, acceptance, issuePlanning,
         return status;
       },
     };
-  };
+  }
+
+  return Object.assign(revise, { replanFeedback });
 }

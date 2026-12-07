@@ -5,13 +5,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { setImmediate } from "node:timers/promises";
-import { openActivityStore } from "../src/audit/activity-store.mts";
+import { openActivityStore } from "../src/audit/store.mts";
 import { issueRevision, type IssueDetail } from "../src/connections/issue-tracker.mts";
-import { createConversationFlows, type StoredFlow } from "../src/planning/conversation-flow.mts";
+import { createConversationFlows, type StoredFlow } from "../src/planning/conversation/flow.mts";
 import { snapshotIssueCandidates } from "../src/planning/project-context.mts";
-import { createConversationDelivery, type IssueProposal } from "../src/workbench/conversation-delivery.mts";
+import { createConversationDelivery, type IssueProposal } from "../src/workbench/conversation/delivery.mts";
 import { createWorkbenchServer } from "../src/workbench/demo-server.mts";
-import { planDiscoveredIssues, readCandidatePlanningScope } from "../src/workbench/discovered-issue-planning.mts";
+import { planDiscoveredIssues, readCandidatePlanningScope } from "../src/workbench/issue/discovery.mts";
 import { readyQualityFlow } from "./fixtures/planning-quality.mts";
 
 const repo = "example/repo";

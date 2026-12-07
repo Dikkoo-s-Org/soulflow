@@ -18,7 +18,7 @@
 | --- | --- |
 | 拒绝补丁时区分首次与自动修正，并保留编辑序号 | [失败回执](negative/result.json) 绑定执行 `802f356e-2a8e-4168-96a7-0ee63b0c2807`。首次和修正均为 `file-size`、第 1 项替换，工作台显示「文件为空或超过容量」。[审计](negative/audit.txt) 为 offered → accepted → started → failed，只有一次 started。 |
 | 允许的补丁可以完成隔离检查并回报 | [成功回执](positive/result.json) 绑定执行 `ec8501d3-e3e9-46ee-a0c7-cccd0ed351d0`，状态 `tested`。[审计](positive/audit.txt) 为 offered → accepted → started → tested，只有一次 started。无网络容器的全量检查通过。 |
-| 重复回执不增加开工次数，诊断恢复后仍可查 | 由同一实现版本的 [tests/patch-diagnostics.test.mts](../../../tests/patch-diagnostics.test.mts) 自动化测试覆盖：真实 SQLite 恢复后诊断可查、开工及失败回执重放只记录一次；首次业务回调失败后可补齐且成功通知仅一次。两组原生试验的审计只证明各自实际开工一次，不声称进行了网络回执重放。 |
+| 重复回执不增加开工次数，诊断恢复后仍可查 | 自动化测试覆盖真实 SQLite 恢复后诊断可查、开工及失败回执重放只记录一次，以及首次业务回调失败后补齐且成功通知仅一次。两组原生试验各自记录了一次实际开工，网络回执重放由自动化用例验证。[补丁诊断回归](../../../tests/patch/diagnostics.test.mts) |
 | 日志不公开源码、提示或凭据 | 归档仅包含固定分类、序号、执行与设备标识及审计动作；三张原图已人工逐张检查，没有凭据、主机地址或本机目录。原始运行日志与数据库留在受控本机目录。格式、匹配、范围、容量和应用失败分类、自由文本拒绝及历史回执兼容性由上述自动化测试覆盖。 |
 
 ![失败用例：首次与自动修正均显示 file-size 和第 1 项替换](02-peer-rejected-edit.jpg)

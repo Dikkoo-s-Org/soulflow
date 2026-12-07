@@ -1,5 +1,5 @@
-import { createConversationFlows, type Flow } from "../../src/planning/conversation-flow.mts";
-import type { QualityPacket, QualityReviewer } from "../../src/planning/dispatch-quality.mts";
+import { createConversationFlows, type Flow } from "../../src/planning/conversation/flow.mts";
+import type { QualityPacket, QualityReviewer } from "../../src/planning/tickets/quality.mts";
 
 export const validation = [{ criterion: "AC-1", procedure: "按确认指引操作后检查产物", expected: "产物符合验收要求" }];
 
