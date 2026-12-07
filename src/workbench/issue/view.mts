@@ -1,0 +1,93 @@
+import { isDeepStrictEqual } from "node:util";
+import { type Claim, issuePhases, type RemoteIssueState } from "../../delivery/issue/state.mts";
+import { describeIsolationEvidence } from "../../execution/isolation-evidence.mts";
+import { describeLegacyFileSize, describePatchDiagnostics } from "../../execution/patch-diagnostics.mts";
+import type { IssueDeliveryOptions } from "./contracts.mts";
+
+const stageNames = { preflight: "工单状态核对", checkout: "工作区准备", codex: "Codex 运行", dependencies: "依赖安装",
+  patch: "补丁校验与应用", tests: "隔离检查", commit: "生成本地提交", publish: "远端发布", legacy: "旧版执行", device: "设备执行" };
+const reasonNames = { unavailable: "暂无更细的失败记录", format: "替换格式无效", scope: "涉及未授权文件", redacted: "涉及已脱敏字段",
+  apply: "补丁应用失败",
+  match: "替换原文无法唯一定位", size: "文件大小超出边界", empty: "没有实际代码差异", "check-failed": "质量命令退出失败",
+  "device-failed": "执行设备已确认失败", "receipt-too-large": "设备本机检查已通过，但回执超过大小限制" };
+
+function failureEvidence(failure: NonNullable<Claim["failure"]>) {
+  const patchSummary = failure.patchDiagnostics
+    ? describePatchDiagnostics(failure.patchDiagnostics) : describeLegacyFileSize(failure.patchIssue);
+  if (!failure.isolation && !patchSummary) return {};
+  return { failureEvidence: {
+    summary: [failure.isolation && describeIsolationEvidence(failure.isolation), patchSummary].filter(Boolean).join("；"),
+    diagnostics: failure.isolation?.diagnostics ?? [],
+    ...(failure.candidateDigest ? { candidateDigest: failure.candidateDigest } : {}),
+    ...(failure.candidateFiles ? { candidateFiles: failure.candidateFiles.map(({ path, before, after, mode }) => ({ path, before, after, mode })) } : {}),
+  } };
+}
+
+function waitingDependencyDetails(claims: ReadonlyMap<number, Claim>, number: number) {
+  const claim = claims.get(number);
+  const approval = claim?.approval;
+  const delivery = claim?.delivery;
+  if (claim?.state !== "OPEN" || !approval || !delivery?.dependsOn.length
+    || !["waiting", "checkingSources", "waitingDevice"].includes(claim.phase)) return;
+
+  return {
+    phase: claim.phase,
+    upstream: delivery.dependsOn.map(issue => {
+      const upstream = claims.get(issue);
+      const upstreamApproval = upstream?.approval;
+      // 同一工单可以关联多条 PR，指定 PR 以同批同身份的交付回执为准。
+      const sameBatch = !!(upstream && upstreamApproval && upstream.requestId === claim.requestId
+        && upstream.claimedBy === claim.claimedBy && upstream.account.toLowerCase() === claim.account.toLowerCase()
+        && upstreamApproval.flowId === approval.flowId && upstreamApproval.planId === approval.planId
+        && upstreamApproval.version === approval.version && isDeepStrictEqual(upstreamApproval.quality, approval.quality));
+      const pull = sameBatch ? upstream?.pull : undefined;
+      return {
+        id: JSON.stringify([approval.flowId, approval.planId, approval.version, claim.number, issue]),
+        issue,
+        paths: (delivery.sourceFrom ?? []).filter(source => source.issue === issue).map(source => source.path),
+        upstreamKnown: sameBatch,
+        ...(pull ? { pull: { number: pull.number, url: pull.url, state: pull.state, mergeCommit: pull.mergeCommit } } : {}),
+      };
+    }),
+  };
+}
+
+export function issueDispatchSnapshot(repo: string, claims: ReadonlyMap<number, Claim>, candidates: readonly RemoteIssueState[],
+  canClaim: boolean, delivery?: Pick<IssueDeliveryOptions, "conversation">, actor?: string) {
+  return { repo, canClaim: canClaim && !delivery?.conversation, ...(delivery ? { deliveryEnabled: true, conversationEnabled: delivery.conversation === true } : {}), items: [
+    ...[...claims.values()].reverse().map(({ requestId: _id, account: _account, phase, delivery, pull, approval, failure,
+      checked: _checked, deliveryReviews: _reviews, reviewRepairs: _repairs, repairAcceptance: _repairAcceptance,
+      sourceHandoff: _sourceHandoff, sourceRefresh: _sourceRefresh, handoffRelease, handoffReleaseNotRequired,
+      observedIssueRevision: _issueRevision, observedReviewLink: _reviewLink, retriedWorkerAttempt: _retriedWorkerAttempt,
+      pendingWorkerAttempt: _pendingWorkerAttempt, recoveryDispatchAttempt: _recoveryDispatchAttempt,
+      recoveredWorkerAttempts: _recoveredWorkerAttempts,
+      interruptedDevelopment: _interruptedDevelopment, prepared: _prepared, attemptedCheckedRecovery: _attemptedCheckedRecovery,
+      localCandidateRecovery,
+      reviewTestFiles: _reviewTestFiles,
+      deviceWait: _deviceWait,
+      ...item }) => ({ ...item,
+      ...(delivery ? { dependsOn: delivery.dependsOn, mode: "delivery" } : {}),
+      ...(actor === item.claimedBy ? { dependencyWait: waitingDependencyDetails(claims, item.number) } : {}),
+      ...(actor === item.claimedBy && handoffRelease ? { handoffRelease: {
+        id: handoffRelease.id,
+        releasedAt: handoffRelease.releasedAt,
+        planVersion: handoffRelease.planVersion,
+        upstream: handoffRelease.upstream.map(({ issue, pull, mergeCommit }) => ({ issue, pull, mergeCommit })),
+        executionRevision: handoffRelease.executionRevision,
+      } } : {}),
+      ...(actor === item.claimedBy && approval && delivery?.sourceFrom?.length && !handoffRelease && handoffReleaseNotRequired !== true
+        ? { handoffReleasePending: true as const } : {}),
+      ...(approval ? { flowId: approval.flowId } : {}),
+      ...(failure ? { failureMessage: `${stageNames[failure.workerStage ?? failure.stage]} · ${reasonNames[failure.reason]}`,
+        ...failureEvidence(failure) } : {}),
+      pulls: pull ? [...item.pulls.filter(other => other.number !== pull.number), pull] : item.pulls,
+      progress: item.state === "CLOSED" ? "已关闭"
+        : item.reviewFix?.state === "running" ? "Codex 正在续修 PR"
+        : item.reviewFix?.state === "publishing" ? "正在核对续修发布"
+        : item.reviewFix?.state === "failed" ? "PR 续修失败"
+        : phase === "developing" && localCandidateRecovery ? "正在复验本机候选"
+        : phase === "deliveryFailed" && failure?.reason === "receipt-too-large" ? "回执超限，交付未完成"
+        : phase === "waiting" && item.retryCount ? "等待自动重试" : issuePhases[phase] })),
+    ...candidates.filter(c => !claims.has(c.number)).map(c => ({ ...c, progress: "待认领" })),
+  ] };
+}

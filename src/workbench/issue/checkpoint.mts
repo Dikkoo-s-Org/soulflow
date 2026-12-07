@@ -1,0 +1,62 @@
+import { isListOf, isPositiveInteger, isRecord, isText } from "../../audit/checkpoint-validation.mts";
+import type { CheckpointRow } from "../../audit/contracts.mts";
+import { issuePhases } from "../../delivery/issue/state.mts";
+import { workerCommit, workerDigest } from "../../execution/code-worker/protocol.mts";
+
+function isStoredPull(value: unknown) {
+  return isRecord(value) && isPositiveInteger(value.number) && isText(value.state) && isText(value.url);
+}
+
+function isStoredSourceHandoff(value: unknown) {
+  if (!isRecord(value) || !isRecord(value.finding) || !isRecord(value.proof)) return false;
+  const proof = value.proof;
+  // 恢复发布会直接读取 proof 与上游列表；只检查结构，不替代源码复核和授权核对。
+  return isText(proof.original) && isText(proof.execution) && isListOf(proof.changedPaths, isText)
+    && isListOf(proof.blobs, blob => isRecord(blob) && isText(blob.path) && isText(blob.mode) && isText(blob.sha))
+    && isListOf(proof.producers, producer => isRecord(producer) && isPositiveInteger(producer.issue)
+      && isPositiveInteger(producer.pull) && isText(producer.head) && isText(producer.merge) && isText(producer.baseName)
+      && isListOf(producer.files, isText) && isListOf(producer.sources, isText));
+}
+
+function isStoredRepairContinuation(value: unknown) {
+  // 续修调度会同步读取 rounds.length/some，损坏记录须在任何恢复写入前拒绝。
+  return isRecord(value) && isText(value.repairId) && isText(value.head)
+    && isListOf(value.rounds, round => isRecord(round) && isText(round.failure)
+      && isListOf(round.diagnostics, isText) && isText(round.candidate));
+}
+
+export function storedClaimField(value: unknown, { id }: CheckpointRow): string | undefined {
+  if (!isRecord(value)) return "claim";
+  if (!isPositiveInteger(value.number) || String(value.number) !== id) return "number";
+  for (const field of ["requestId", "claimedBy", "account", "title", "url", "state"] as const) {
+    if (!isText(value[field])) return field;
+  }
+  if (!isText(value.phase) || !Object.hasOwn(issuePhases, value.phase)) return "phase";
+  if (typeof value.syncedAt !== "number" || !Number.isFinite(value.syncedAt)) return "syncedAt";
+  if (!isListOf(value.assignees, isText)) return "assignees";
+  if (!isListOf(value.pulls, isStoredPull)) return "pulls";
+  if (value.pull !== undefined && !isStoredPull(value.pull)) return "pull";
+  const approval = value.approval;
+  if (approval !== undefined && (!isRecord(approval) || !isText(approval.flowId) || !approval.flowId
+    || !isText(approval.planId) || !approval.planId || !isPositiveInteger(approval.version) || !isText(approval.issueRevision))) return "approval";
+  const delivery = value.delivery;
+  if (delivery !== undefined && (!isRecord(delivery) || !isText(delivery.instructions) || !isListOf(delivery.files, isText)
+    || !isListOf(delivery.dependsOn, isPositiveInteger) || (delivery.sourcePaths !== undefined && !isListOf(delivery.sourcePaths, isText))
+    || (delivery.sourceFrom !== undefined && !isListOf(delivery.sourceFrom, source => isRecord(source)
+      && isText(source.path) && isPositiveInteger(source.issue))))) return "delivery";
+  for (const field of ["prePrAmendments", "reviewRepairs", "deliveryReviews"] as const) {
+    if (value[field] !== undefined && !isListOf(value[field], isRecord)) return field;
+  }
+  if (value.sourceHandoff !== undefined && !isStoredSourceHandoff(value.sourceHandoff)) return "sourceHandoff";
+  if (value.repairContinuation !== undefined && !isStoredRepairContinuation(value.repairContinuation)) return "repairContinuation";
+  const release = value.handoffRelease;
+  if (release !== undefined && (!isRecord(release) || !isText(release.id) || !release.id
+    || typeof release.releasedAt !== "number" || !Number.isFinite(release.releasedAt)
+    || !isPositiveInteger(release.planVersion) || !isText(release.executionRevision) || !workerCommit.test(release.executionRevision)
+    || !isListOf(release.upstream, item => isRecord(item) && isPositiveInteger(item.issue) && isPositiveInteger(item.pull)
+      && isText(item.mergeCommit) && workerCommit.test(item.mergeCommit)))) return "handoffRelease";
+  const local = value.localCandidateRecovery;
+  if (local !== undefined && (!isRecord(local) || !isText(local.revision) || !workerCommit.test(local.revision)
+    || !isText(local.sha256) || !workerDigest.test(local.sha256))) return "localCandidateRecovery";
+  return undefined;
+}

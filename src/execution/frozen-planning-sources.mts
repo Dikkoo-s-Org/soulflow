@@ -4,7 +4,7 @@ import { basename } from "node:path";
 import { promisify } from "node:util";
 import { localGitTimeoutMs, planningSnapshotTimeoutMs, qualitySourceInputBytes, runtimeInteger } from "../config/runtime.mts";
 import type { ProjectEvidence, PlanningSourceFile } from "../planning/project-context.mts";
-import { qualitySourcePath, qualitySources } from "../connections/git-sources.mts";
+import { qualitySourcePath, qualitySources } from "../connections/git/sources.mts";
 
 const git = promisify(execFile);
 const sourceName = /(?<![\w./\\])(?:[a-z\d_.-]+\/)*(?:AGENTS\.md|[a-z\d_-][a-z\d_.-]*\.(?:mts|mjs|md|html|css|ts|js|json))(?![\w./\\])/gi;

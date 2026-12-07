@@ -1,4 +1,4 @@
-import { gitFileMode } from "../connections/git-file-mode.mts";
+import { gitFileMode } from "../connections/git/file-mode.mts";
 import { sha256Hex } from "../integrity/sha256.mts";
 import { execFile } from "node:child_process";
 import { constants } from "node:fs";

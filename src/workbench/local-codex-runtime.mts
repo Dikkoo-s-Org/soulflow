@@ -1,5 +1,5 @@
-import { createCodexAdmission } from "../execution/codex-admission.mts";
-import { startCodexQuestionAttempt, startCodexReadOnlyTask } from "../execution/codex-command-attempt.mts";
+import { createCodexAdmission } from "../execution/codex/admission.mts";
+import { startCodexQuestionAttempt, startCodexReadOnlyTask } from "../execution/codex/attempt.mts";
 
 export function createLocalCodexRuntime(capacity: number) {
   const admission = createCodexAdmission(capacity);

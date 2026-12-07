@@ -3,9 +3,9 @@ import { once } from "node:events";
 import { createServer } from "node:http";
 import test from "node:test";
 import type { IssueDetail } from "../src/connections/issue-tracker.mts";
-import { startCodexReadOnlyTask } from "../src/execution/codex-command-attempt.mts";
+import { startCodexReadOnlyTask } from "../src/execution/codex/attempt.mts";
 import { createDispatchMonitor } from "../src/execution/dispatch-monitor.mts";
-import { createIssueVerifier, IssueVerificationUncertain } from "../src/execution/issue-verification.mts";
+import { createIssueVerifier, IssueVerificationUncertain } from "../src/execution/issue/verify.mts";
 
 const issue: IssueDetail = { number: 1, title: "测试工单", body: "核验工单的验收步骤", state: "OPEN", assignees: [], pulls: [],
   url: "https://github.com/example/repo/issues/1" };

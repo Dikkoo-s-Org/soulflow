@@ -16,20 +16,23 @@
 
 ### 从代码定位模块
 
+同一能力内的文件以目录表达归属，文件名表达具体职责。例如对话规划在 `src/planning/conversation/` 下维护流程、检查点和事件。工作台接入与浏览器视图沿各自层级组织，场景专用测试夹具放在对应测试目录。
+
 | 要改的行为 | 源码入口与依赖方向 |
 | --- | --- |
-| 事件、检查点与脱敏 | [审计契约](../src/audit/contracts.mts)定义通用事件和检查点。规划、执行、交付和工作台定义各自的载荷，[工作台](../src/workbench/business-events.mts)在装配时汇总事件类型。[SQLite 存储](../src/audit/activity-store.mts)负责事务写入，[查询](../src/audit/activity-report.mts)读取历史和报表数据，[工作台报表](../src/workbench/audit-report-view.mts)补充派发汇总。 |
-| 选单与交付计划 | [GitHub 选单](../src/planning/github-selection.mts)与[交付执行器](../src/execution/issue-delivery.mts)共用[交付计划契约](../src/delivery/plan.mts)，其中定义可编辑路径、工单字段与无环依赖校验。工作台为选单注入只读模型调用，由执行层处理准入和单次调用超时。 |
-| 读取固定版本的源码 | [Git 源码读取器](../src/connections/git-sources.mts)从指定提交读取普通文件，执行路径、字节预算与脱敏检查。派发和复核共用它。[Codex 质量复核](../src/execution/codex-quality-review.mts)负责组装提示及解释复核结果。 |
-| 本机模型任务 | 工作台装配[共享准入队列](../src/execution/codex-admission.mts)。[本机批次](../src/execution/local-dispatch.mts)持有检查点、关闭信号和进行中的任务。[工单规划](../src/execution/local-dispatch-plan.mts)固定资料并生成待复核工单，[本机执行](../src/execution/local-dispatch-execution.mts)建立隔离目录和产物，[补丁验收](../src/execution/local-dispatch-review.mts)核对产物及当前计划。[工单调度](../src/execution/local-job-scheduler.mts)按依赖和验收状态推进。 |
-| 交付状态与恢复 | [工单记录](../src/delivery/issue-state.mts)组合[授权](../src/delivery/issue-authorization-state.mts)、[开发与设备恢复](../src/delivery/issue-development-state.mts)、[PR 评审与续修](../src/delivery/issue-repair-state.mts)及[源码交接](../src/delivery/issue-handoff-state.mts)的状态类型。[检查点校验](../src/workbench/issue-dispatch-checkpoint.mts)读取扁平 v1 记录，[重启恢复策略](../src/delivery/issue-recovery.mts)处理可恢复状态，[审计恢复规则](../src/delivery/recovery-history.mts)解释历史证据。 |
-| 工作台启动和接口 | [命令行启动](../src/workbench/workbench-cli.mts)读取本机配置和凭据，[工作台入口](../src/workbench/demo-server.mts)装配业务服务、构造状态视图并管理进程内资源。[HTTP 入口](../src/workbench/workbench-http.mts)集中校验本机地址、成员身份和 POST 请求来源，交给需求、决策、GitHub、交付、审计及设备各自的路由模块处理。路由通过同一成员角色校验函数执行操作权限。[规划修订服务](../src/workbench/plan-revision.mts)负责修订权限、交付锁定、验收期限与审计。 |
-| Issue 调度 | [调度入口](../src/workbench/issue-dispatch.mts)持有工单检查点、共享执行配额和关闭信号。[认领服务](../src/workbench/issue-claims.mts)负责认领去重及回读授权。[就绪队列](../src/workbench/issue-ready-queue.mts)检查派发条件，[PR 回读](../src/workbench/issue-delivery-poll.mts)核对远端状态，[交付复核](../src/workbench/issue-delivery-reviews.mts)管理复核与关联修复验收。[常规开发](../src/workbench/issue-development.mts)和[续修](../src/workbench/issue-review-repairs.mts)沿用同一个入口保存工单与审计事件。 |
-| 浏览器视图 | [页面入口](../src/workbench/public/app.mjs)管理身份、导航和快照刷新。[需求输入与活动](../src/workbench/public/workflow-composer.mjs)、[对话内容](../src/workbench/public/conversation-view.mjs)和[决策抽屉](../src/workbench/public/decision-view.mjs)负责各自的展示与交互。[调度监控](../src/workbench/public/dispatch-monitor.mjs)管理轮询与可见状态，[布局](../src/workbench/public/dispatch-monitor-layout.mjs)绘制拓扑和工单，[节点详情](../src/workbench/public/dispatch-monitor-detail.mjs)维护选中节点和历史。 |
+| 事件、检查点与脱敏 | [审计契约](../src/audit/contracts.mts)定义通用事件和检查点。规划、执行、交付和工作台定义各自的载荷，[工作台](../src/workbench/business-events.mts)在装配时汇总事件类型。[SQLite 存储](../src/audit/store.mts)负责事务写入，[查询](../src/audit/report.mts)读取历史和报表数据，[工作台报表](../src/workbench/audit-report-view.mts)补充派发汇总。 |
+| 对话规划 | [流程](../src/planning/conversation/flow.mts)推进规划阶段，[检查点](../src/planning/conversation/checkpoint.mts)核对历史记录，[事件](../src/planning/conversation/events.mts)定义规划审计载荷。[对话交付](../src/workbench/conversation/delivery.mts)装配选单复核和发布流程。 |
+| 选单与交付计划 | [GitHub 选单](../src/planning/github-selection.mts)与[交付执行器](../src/execution/issue/deliver.mts)共用[交付计划契约](../src/delivery/plan.mts)，其中定义可编辑路径、工单字段与无环依赖校验。工作台为选单注入只读模型调用，由执行层处理准入和单次调用超时。 |
+| 读取固定版本的源码 | [Git 源码读取器](../src/connections/git/sources.mts)从指定提交读取普通文件，执行路径、字节预算与脱敏检查。派发和复核共用它。[Codex 质量复核](../src/execution/codex/review/quality.mts)负责组装提示及解释复核结果。 |
+| 本机模型任务 | 工作台装配[共享准入队列](../src/execution/codex/admission.mts)。[本机批次](../src/execution/local-dispatch/batch.mts)持有检查点、关闭信号和进行中的任务。[工单规划](../src/execution/local-dispatch/plan.mts)固定资料并生成待复核工单，[本机执行](../src/execution/local-dispatch/execute.mts)建立隔离目录和产物，[补丁验收](../src/execution/local-dispatch/review.mts)核对产物及当前计划。[工单调度](../src/execution/local-dispatch/schedule.mts)按依赖和验收状态推进。 |
+| 交付状态与恢复 | [工单记录](../src/delivery/issue/state.mts)组合[授权](../src/delivery/issue/authorization.mts)、[开发与设备恢复](../src/delivery/issue/development.mts)、[PR 评审与续修](../src/delivery/issue/repair.mts)及[源码交接](../src/delivery/issue/handoff.mts)的状态类型。[检查点校验](../src/workbench/issue/checkpoint.mts)读取扁平 v1 记录，[重启恢复策略](../src/delivery/issue/recovery.mts)处理可恢复状态，[审计恢复规则](../src/delivery/recovery-history.mts)解释历史证据。 |
+| 工作台启动和接口 | [命令行启动](../src/workbench/cli.mts)读取本机配置和凭据，[工作台入口](../src/workbench/demo-server.mts)装配业务服务、构造状态视图并管理进程内资源。[HTTP 入口](../src/workbench/http/router.mts)集中校验本机地址、成员身份和 POST 请求来源，交给需求、决策、GitHub、交付、审计及设备各自的路由模块处理。路由通过同一成员角色校验函数执行操作权限。[规划修订服务](../src/workbench/plan-revision.mts)负责修订权限、交付锁定、验收期限与审计。 |
+| Issue 调度 | [调度入口](../src/workbench/issue/dispatch.mts)持有工单检查点、共享执行配额和关闭信号。[认领服务](../src/workbench/issue/claims.mts)负责认领去重及回读授权。[就绪队列](../src/workbench/issue/ready-queue.mts)检查派发条件，[PR 回读](../src/workbench/issue/poll.mts)核对远端状态，[交付复核](../src/workbench/issue/reviews.mts)管理复核与关联修复验收。[常规开发](../src/workbench/issue/development.mts)和[续修](../src/workbench/issue/repair/dispatch.mts)沿用同一个入口保存工单与审计事件。 |
+| 浏览器视图 | [页面入口](../src/workbench/public/app.mjs)管理身份、导航和快照刷新。[需求输入与活动](../src/workbench/public/conversation/composer.mjs)、[对话内容](../src/workbench/public/conversation/view.mjs)和[决策抽屉](../src/workbench/public/decision-view.mjs)负责各自的展示与交互。[调度监控](../src/workbench/public/monitor/view.mjs)管理轮询与可见状态，[布局](../src/workbench/public/monitor/layout.mjs)绘制拓扑和工单，[节点详情](../src/workbench/public/monitor/detail.mjs)维护选中节点和历史。 |
 
 启动时，SQLite 核对检查点存储版本和 JSON，业务模块校验对话、GitHub 认领和选单的恢复字段。每个区先校验所有记录，再按该区的恢复规则回写。损坏记录中止启动，诊断包含区、行 ID、存储版本以及可识别的字段，载荷留在数据库中。检查点和对应审计事件仍在同一个事务中写入。
 
-[模块依赖回归](../tests/module-boundaries.test.mts)检查审计层的依赖方向，并扫描生产源码内可静态解析的运行时和类型依赖。发现循环会输出依赖链。回归还加载规划、交付规则和恢复策略，核对它们与 SQLite、交付执行器和 Codex 质量复核适配器的边界。
+[模块依赖回归](../tests/modules/boundaries.test.mts)检查审计层的依赖方向，并扫描生产源码内可静态解析的运行时和类型依赖。发现循环会输出依赖链。回归还加载规划、交付规则和恢复策略，核对它们与 SQLite、交付执行器和 Codex 质量复核适配器的边界。
 
 ### 复用现有实现
 
@@ -58,7 +61,7 @@
 
 审批展示 App Server 对该请求提供的一次性选项。`accept` 是同意本次命令，`decline` 是拒绝当前命令，`cancel` 是取消本轮。工作台应把取消本轮作为明确的操作。旧响应省略选项时，适配器保留同意和拒绝两项。
 
-账号状态和设备登录探测共用只读握手。其请求参数类型取自 Codex CLI `0.171.0-alpha.13.2` 的官方生成结果。升级时执行 `codex app-server generate-ts --experimental --out <临时目录>`，将 `ClientInfo.ts` 和 `v2/` 中的 `GetAccountParams.ts`、`GetAccountRateLimitsParams.ts` 原样更新到[生成类型目录](../src/execution/codex-app-server-types)，再运行账号和设备探测用例。
+账号状态和设备登录探测共用只读握手。其请求参数类型取自 Codex CLI `0.171.0-alpha.13.2` 的官方生成结果。升级时执行 `codex app-server generate-ts --experimental --out <临时目录>`，将 `ClientInfo.ts` 和 `v2/` 中的 `GetAccountParams.ts`、`GetAccountRateLimitsParams.ts` 原样更新到[生成类型目录](../src/execution/codex/app-server/types)，再运行账号和设备探测用例。
 
 连接中断时，待答审批失效，已投递且缺少回执的答复进入待核对。Codex 的 `serverRequest/resolved` 表示原请求已关闭。命令结果和整个轮次的结果分别以各自的执行事件为依据。
 
@@ -69,7 +72,7 @@
 在仓库根目录使用 Node 22.17.1，并确保 `git` 和 `codex` 可执行。测试沿用本机 Codex 配置，为临时工作区单独设置模型端点和触发审批的命令规则。
 
 ```sh
-SOULFLOW_TEST_NATIVE_CODEX=1 node --experimental-strip-types --test tests/codex-app-server.test.mts
+SOULFLOW_TEST_NATIVE_CODEX=1 node --experimental-strip-types --test tests/codex/app-server.test.mts
 ```
 
 在 Codex CLI 0.171.0-alpha.13 上，两个真实 App Server 进程在独立临时工作区收到回环服务生成的合成命令，均发出 `accept`、`cancel` 两项审批选项。测试先取消 B，再核对 A 仍在等待，最后取消 A。两次取消各自收到原生清理回执，轮次均变为 `interrupted`。第三次尝试主动关闭连接，待答审批失效，执行状态进入待核对。重复选择和跨会话选择均被拒绝。
@@ -334,7 +337,7 @@ node --experimental-strip-types src/workbench/code-device.mts
 两位成员模式只在同一主机的回环地址上使用。此处验证两个独立应用身份，远程成员登录及双机接入在后续验证。验收操作在当前进程内生效，SQLite 负责保留审计证据。软件内的「最终验收已通过」对应这一个本地批次，项目发布状态在相应发布工作流中登记。
 
 ```sh
-SOULFLOW_TEST_NATIVE_CODEX=1 node --experimental-strip-types --test tests/codex-decision-inbox.test.mts
+SOULFLOW_TEST_NATIVE_CODEX=1 node --experimental-strip-types --test tests/codex/decision-inbox.test.mts
 ```
 
 原生用例使用 Codex CLI 0.171.0-alpha.13 与本地回环模型夹具。两个真实 App Server 分别派发相同问题 ID，测试通过工作台接口按 B、A 顺序答复，并在各自模型请求中核对返还的答案。随后测试从对话入口推进五个阶段，核对澄清前只启动前两阶段，回答后得到 PRD 和工单草稿。

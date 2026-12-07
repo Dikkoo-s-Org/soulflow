@@ -1,9 +1,9 @@
 import type { RecordEvents } from "../audit/contracts.mts";
-import type { MemberEvent } from "./workbench-events.mts";
-import type { createLocalDispatch } from "../execution/local-dispatch.mts";
-import type { createConversationFlows, readPlanRevision } from "../planning/conversation-flow.mts";
+import type { MemberEvent } from "./events.mts";
+import type { createLocalDispatch } from "../execution/local-dispatch/batch.mts";
+import type { createConversationFlows, readPlanRevision } from "../planning/conversation/flow.mts";
 import type { createAcceptance } from "./acceptance.mts";
-import type { createConversationDelivery } from "./conversation-delivery.mts";
+import type { createConversationDelivery } from "./conversation/delivery.mts";
 import type { Member } from "./members.mts";
 
 type Options = {

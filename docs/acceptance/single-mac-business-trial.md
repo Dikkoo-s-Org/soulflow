@@ -38,8 +38,8 @@ B3 已验证实施成员与验收成员可以在同一台机器提交、退回�
 此轮模块调整基于 `71e7030`。保留单协调进程、SQLite 和多独立执行会话的 TypeScript 模块化单体。
 
 - 规划和执行共用[交付计划契约](../../src/delivery/plan.mts)。固定提交取证独立于 Codex 复核，SQLite 由工作台入口装配。
-- [本机准入](../../src/execution/codex-admission.mts)协调各对话的规划、拆单、核验、开发与复核。每个本地批次管理自己的工单、工作区和验收状态。
-- [工单重启状态](../../src/delivery/issue-recovery.mts)和[历史证据解释](../../src/delivery/recovery-history.mts)由交付模块负责。审计存储提供通用明细查询，工单调度调用交付策略。[模块边界测试](../../tests/module-boundaries.test.mts)将恢复策略、交付契约与存储和执行实现隔开。
+- [本机准入](../../src/execution/codex/admission.mts)协调各对话的规划、拆单、核验、开发与复核。每个本地批次管理自己的工单、工作区和验收状态。
+- [工单重启状态](../../src/delivery/issue/recovery.mts)和[历史证据解释](../../src/delivery/recovery-history.mts)由交付模块负责。审计存储提供通用明细查询，工单调度调用交付策略。[模块边界测试](../../tests/modules/boundaries.test.mts)将恢复策略、交付契约与存储和执行实现隔开。
 
 参考 GitHub Actions 的并发策略，显式限制同时运行的工作，并为等待保留可见状态。参考 Temporal 的任务队列与执行历史，保留尝试、回执和恢复记录。现阶段继续用进程内队列和现有 SQLite。需要常驻、多主机接管并能用真实故障数据证明收益时，再评估持久化任务引擎。 [GitHub Actions 并发](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/control-workflow-concurrency) · [Temporal 持久化执行](https://docs.temporal.io/durable-execution)
 

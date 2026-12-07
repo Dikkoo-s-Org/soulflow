@@ -1,6 +1,6 @@
-import { contentDigest, workerDigest } from "../execution/code-worker-protocol.mts";
-import { qualityBindingCurrent } from "../planning/dispatch-quality.mts";
-import type { Claim } from "./issue-state.mts";
+import { contentDigest, workerDigest } from "../execution/code-worker/protocol.mts";
+import { qualityBindingCurrent } from "../planning/tickets/quality.mts";
+import type { Claim } from "./issue/state.mts";
 
 export type LegacyDeviceWait = { issue: number; claimDigest: string; originalMode: "device" };
 export type DeviceWaitPolicy = {

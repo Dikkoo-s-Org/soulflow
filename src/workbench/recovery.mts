@@ -1,5 +1,5 @@
 import { DatabaseSync } from "node:sqlite";
-import { type openActivityStore, secureDatabaseFile } from "../audit/activity-store.mts";
+import { type openActivityStore, secureDatabaseFile } from "../audit/store.mts";
 
 export function lockWorkbench(path: string) {
   // 单独的 SQLite 锁保护业务数据库的内存状态，进程退出时由操作系统释放。

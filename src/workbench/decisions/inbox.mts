@@ -1,0 +1,280 @@
+import { randomUUID } from "node:crypto";
+import { auditDecisionAnswers, scrubAuditText } from "../../audit/redaction.mts";
+import type { Checkpoint, RecordEvents } from "../../audit/contracts.mts";
+import type { CodexInboxEvent } from "../events.mts";
+import { readDecisionAnswers } from "../../decisions/questions.mts";
+import { startCodexQuestionAttempt, type CodexAttemptEvent } from "../../execution/codex/attempt.mts";
+import type { DispatchMonitor } from "../../execution/dispatch-monitor.mts";
+import { frozenPlanningInput } from "../../execution/frozen-planning-sources.mts";
+import { clarificationOrigin, type Flow, makePhasePrompt, type Phase, type PhaseTarget, readPhaseOutput } from "../../planning/conversation/flow.mts";
+import type { DecisionCard } from "./demo.mts";
+
+type Attempt = ReturnType<typeof startCodexQuestionAttempt> & {
+  slot?: { yield(): boolean; resume(ready: () => void): boolean; cancelResume(): void };
+};
+type Start = (options: Parameters<typeof startCodexQuestionAttempt>[0]) => Attempt;
+type Answers = NonNullable<ReturnType<typeof readDecisionAnswers>>;
+const at = (label: string) => ({ label, at: new Date().toISOString() });
+const terminal = {
+  "question-cleared": { status: "closed", label: "原提问已关闭" },
+  "question-expired": { status: "expired", label: "待答问题已失效" },
+  "question-uncertain": { status: "uncertain", label: "答复回执待核对" },
+} as const;
+
+export function createCodexInbox(workspace: string, options: {
+  limit: number;
+  answerMaxLength: number;
+  startAttempt?: Start | undefined;
+  record?: RecordEvents<CodexInboxEvent>;
+  monitor?: DispatchMonitor;
+  store?: Checkpoint<DecisionCard, CodexInboxEvent>;
+  onParkingChange?: (flowId: string | undefined, parked: boolean) => void;
+}) {
+  const { limit, answerMaxLength, startAttempt = startCodexQuestionAttempt, record, monitor, store, onParkingChange } = options;
+  const requests = store?.load() ?? [];
+  const routes = new Map<string, (answers: Answers) => boolean>();
+  const unsavedTerminals = new Map<DecisionCard, { card: DecisionCard; event: CodexInboxEvent }>();
+  const active = new Set<Attempt>();
+  const parkedAttempts = new Set<Attempt>();
+  let sequence = 0;
+  let lastMessage = "";
+  let closed = false;
+  // 待答原连接保留资源，新增工作按运行数准入，同时限制存活连接总数。
+  const canBegin = () => !closed && active.size - parkedAttempts.size < limit && active.size < limit * 2;
+
+  function save(request: DecisionCard, event: CodexInboxEvent) {
+    if (store) return store.save(request.id, {
+        ...request, title: scrubAuditText(request.title), prompt: scrubAuditText(request.prompt),
+        questions: request.questions.map(question => ({ ...question, title: scrubAuditText(question.title),
+          prompt: scrubAuditText(question.prompt), options: question.options.map(option => ({
+            label: scrubAuditText(option.label), description: scrubAuditText(option.description),
+          })) })),
+      }, event);
+    record?.(event);
+    return true;
+  }
+
+  function transition(request: DecisionCard, status: DecisionCard["status"], label: string) {
+    // 原连接已结束，关闭路由与数据库是否可写无关。
+    routes.delete(request.id);
+    const card = { ...request, status, timeline: [...request.timeline, at(label)] };
+    const event: CodexInboxEvent = { kind: "decision.updated", flowId: request.flowId, attemptId: request.attemptId,
+      subject: request.id, details: { status } };
+    if (!save(card, event)) {
+      unsavedTerminals.set(request, { card, event });
+      return false;
+    }
+    Object.assign(request, card);
+    return true;
+  }
+
+  function retryTerminals() {
+    for (const [request, { card, event }] of unsavedTerminals) {
+      if (!save(card, event)) break;
+      Object.assign(request, card);
+      unsavedTerminals.delete(request);
+    }
+  }
+
+  for (const request of requests) {
+    if (request.status !== "pending" && request.status !== "submitted") continue;
+    const update = request.status === "pending" ? terminal["question-expired"] : terminal["question-uncertain"];
+    transition(request, update.status, `工作台重启 · ${update.label}`);
+  }
+
+  function begin(prompt: string, step?: { flow: Flow; phase: Phase; targets: readonly PhaseTarget[];
+    sourceInput?: string;
+    complete: (output: string | undefined, interrupted: boolean) => void }): 200 | 409 | 503 {
+    if (!canBegin()) return 409;
+    const attemptId = randomUUID();
+    const flowId = step?.flow.id;
+    const trace = { attemptId, flowId };
+    const session = `Codex · 会话 ${++sequence}`;
+    const title = [...prompt.split("\n")[0] ?? prompt].slice(0, 40).join("");
+    const monitored = monitor?.begin({ title: step?.flow.title ?? title, task: step?.phase.title ?? "直接澄清", flowId });
+    let asked = false;
+    let unanswered = false;
+    let attempt: Attempt;
+    let parked = false;
+    const waiting = new Map<string, DecisionCard>();
+    const queuedAnswers = new Map<string, { request: DecisionCard; answers: Answers }>();
+
+    function setParked(value: boolean) {
+      if (parked === value) return;
+      parked = value;
+      if (value) parkedAttempts.add(attempt);
+      else parkedAttempts.delete(attempt);
+      onParkingChange?.(flowId, value);
+    }
+
+    function parkWhileWaiting() {
+      if (!closed && !parked && waiting.size && [...waiting.values()].every(card => card.status === "pending")) {
+        if (attempt.slot?.yield()) setParked(true);
+      }
+    }
+
+    function finishQuestion(request: DecisionCard, status: DecisionCard["status"], label: string) {
+      waiting.delete(request.id);
+      queuedAnswers.delete(request.id);
+      if (parked && !queuedAnswers.size) attempt.slot?.cancelResume();
+      if (!transition(request, status, label)) unanswered = true;
+      monitored?.waiting(waiting.size > 0);
+    }
+
+    function failAnswer(request: DecisionCard) {
+      unanswered = true;
+      if (waiting.has(request.id)) finishQuestion(request, "uncertain", "原会话已不可答复");
+      attempt.close();
+      return false;
+    }
+
+    function deliverAnswer(request: DecisionCard, answers: Answers) {
+      try {
+        if (attempt.answerQuestions(request.id, answers)) return true;
+      } catch {
+        // 投递发生异常时，原连接可能已经收到答复。
+      }
+      return failAnswer(request);
+    }
+
+    function resumeAnswers() {
+      setParked(false);
+      for (const [id, { request, answers }] of queuedAnswers) {
+        queuedAnswers.delete(id);
+        if (!deliverAnswer(request, answers)) break;
+      }
+    }
+
+    function routeAnswer(request: DecisionCard, answers: Answers) {
+      if (!parked) return deliverAnswer(request, answers);
+      const alreadyQueued = queuedAnswers.size > 0;
+      queuedAnswers.set(request.id, { request, answers });
+      if (alreadyQueued || attempt.slot?.resume(resumeAnswers)) return true;
+      return failAnswer(request);
+    }
+
+    const onEvent = (event: CodexAttemptEvent) => {
+      if (!("requestId" in event) || !active.has(attempt)) return;
+      if (event.kind === "question-requested") {
+        if (closed) return;
+        const origin = step && clarificationOrigin(step.flow, step.phase, step.targets);
+        const request: DecisionCard = {
+          id: event.requestId, session: step?.phase.title ?? session, title: step?.flow.title ?? title,
+          prompt: step?.flow.prompt ?? scrubAuditText(prompt), questions: event.questions,
+          ...(step ? { flowId: step.flow.id } : {}),
+          ...(origin ? { clarificationOrigin: origin } : {}),
+          attemptId,
+          status: "pending", timeline: [at("Codex 已发出提问")],
+        };
+        if (!save(request, { kind: "decision.opened", ...trace, subject: event.requestId,
+          details: { phase: step?.phase.title, count: event.questions.length, ...(origin ? { origin } : {}) } })) {
+          unanswered = true;
+          attempt.close();
+          return;
+        }
+        monitored?.waiting(true);
+        asked = true;
+        waiting.set(request.id, request);
+        routes.set(request.id, answers => routeAnswer(request, answers));
+        requests.push(request);
+        // 原卡落库后才让位，连接继续等待答复。
+        parkWhileWaiting();
+        return;
+      }
+      if (event.kind === "question-submitted") return;
+      const request = waiting.get(event.requestId);
+      if (!request) return;
+      const kind = parked && event.kind === "question-cleared" ? "question-expired" : event.kind;
+      if (kind !== "question-cleared") unanswered = true;
+      const update = terminal[kind];
+      finishQuestion(request, update.status, update.label);
+      if (kind === "question-cleared") parkWhileWaiting();
+      if (parked && !waiting.size) attempt.close();
+    };
+    try {
+      const fields = step?.phase.fields;
+      attempt = startAttempt({ workspace, prompt, onEvent, answerMaxLength, admissionGroup: flowId,
+        ...(step?.flow.project ? { disableWebSearch: true } : {}),
+        ...(step?.sourceInput ? { untrustedContext: step.sourceInput } : {}),
+        ...(monitored ? { onThread: monitored.connected, onAccount: monitored.account } : {}),
+        onModel: model => {
+          monitored?.model(model);
+          record?.({ kind: "model.started", ...trace, details: { model, phase: step?.phase.title } });
+        },
+        ...(fields ? { outputSchema: {
+        type: "object", additionalProperties: false, required: fields,
+        properties: Object.fromEntries(fields.map(key => [key, { type: "string" }])),
+      } } : {}) });
+    } catch {
+      monitored?.finish("failed");
+      return 503;
+    }
+    if (!step) record?.({ kind: "request.submitted", ...trace, details: { text: prompt } });
+    const recordStart = () => record?.({ kind: "attempt.started", ...trace, details: { phase: step?.phase.title } });
+    if (attempt.started) void attempt.started.then(started => { if (started) recordStart(); });
+    else recordStart();
+    active.add(attempt);
+    lastMessage = "";
+    void attempt.finished.then(outcome => {
+      active.delete(attempt);
+      attempt.slot?.cancelResume();
+      setParked(false);
+      for (const request of waiting.values()) {
+        unanswered = true;
+        const update = request.status === "pending" ? terminal["question-expired"] : terminal["question-uncertain"];
+        finishQuestion(request, update.status, update.label);
+      }
+      monitored?.finish(outcome);
+      record?.({ kind: "attempt.finished", ...trace, details: { outcome } });
+      if (step) step.complete(outcome === "completed" && !unanswered ? attempt.output() : undefined,
+        unanswered || outcome === "needs-reconciliation" || outcome === "interrupted" || closed);
+      else if (outcome !== "completed") lastMessage = `${session} 已结束，状态需核对。`;
+      else if (!asked) lastMessage = `${session} 本轮未发出结构化提问。`;
+    });
+    return 200;
+  }
+
+  return {
+    snapshot() {
+      retryTerminals();
+      return { requests: requests.map(card => unsavedTerminals.has(card)
+        ? { ...card, status: "uncertain" as const, terminalSavePending: true as const } : card),
+      mode: "codex" as const, active: active.size, lastMessage };
+    },
+    begin,
+    canBegin,
+    async runPhase(flow: Flow, phase: Phase, targets: readonly PhaseTarget[], planText?: string) {
+      const sourceInput = await frozenPlanningInput(workspace, flow.project);
+      return new Promise<string[] | "interrupted" | undefined>(resolve => {
+        const status = begin(makePhasePrompt(flow, phase, targets, planText), {
+          flow, phase, targets, ...(sourceInput ? { sourceInput } : {}),
+          complete: (output, interrupted) => resolve(interrupted ? "interrupted" : readPhaseOutput(phase, output)),
+        });
+        if (status !== 200) resolve(status === 409 ? "interrupted" : undefined);
+      });
+    },
+    submit(id: string, input: unknown): 200 | 404 | 409 | 422 | 503 {
+      const request = requests.find(card => card.id === id);
+      if (!request) return 404;
+      const reply = routes.get(id);
+      if (!reply || request.status !== "pending") return 409;
+      const answers = readDecisionAnswers(request.questions, input, answerMaxLength);
+      if (!answers) return 422;
+      const recordedAnswers = Object.fromEntries(Object.entries(auditDecisionAnswers(request.questions, answers))
+        .flatMap(([key, value]) => value === undefined ? [] : [[key, scrubAuditText(value)]]));
+      const updated: DecisionCard = { ...request, status: "submitted", answers: recordedAnswers,
+        timeline: [...request.timeline, at("已提交回答")] };
+      // 先持久化答复意图。若进程在投递与确认之间退出，重启只显示待核对。
+      if (!save(updated, { kind: "decision.answered", flowId: request.flowId, attemptId: request.attemptId,
+        subject: id, details: { answers: recordedAnswers, ...(request.clarificationOrigin ? { origin: request.clarificationOrigin } : {}) } })) return 503;
+      Object.assign(request, updated);
+      return reply(answers) ? 200 : 409;
+    },
+    close() {
+      closed = true;
+      const attempts = [...active];
+      for (const attempt of attempts) attempt.close();
+      return Promise.allSettled(attempts.map(attempt => attempt.finished)).then(retryTerminals);
+    },
+  };
+}

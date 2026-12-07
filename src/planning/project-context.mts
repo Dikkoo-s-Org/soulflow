@@ -1,4 +1,4 @@
-import { matchesGitHubOrigin, validateGitHubRepo } from "../connections/github.mts";
+import { matchesGitHubOrigin, validateGitHubRepo } from "../connections/github/tracker.mts";
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { promisify } from "node:util";

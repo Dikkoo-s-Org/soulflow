@@ -5,13 +5,13 @@ import { request } from "node:https";
 import { join, resolve } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { promisify } from "node:util";
-import { openActivityStore } from "../audit/activity-store.mts";
+import { openActivityStore } from "../audit/store.mts";
 import { codeEditFileBytes, type CodeWorkerConfig, loadLocalEnv, readCodeWorkerConfig, runtimeInteger, runtimeSetting } from "../config/runtime.mts";
-import { probeCodeDeviceLogin } from "../execution/code-device-login.mts";
-import { startCodexReadOnlyTask } from "../execution/codex-command-attempt.mts";
+import { probeCodeDeviceLogin } from "../execution/code-worker/login.mts";
+import { startCodexReadOnlyTask } from "../execution/codex/attempt.mts";
 import { compactCodeFailure, contentDigest, readCodeOffer, readWorkerCapacity, workerDigest, workerId,
-  workerProtocolVersion, type CodeOffer, type CodeReceipt, type CodexTiming, type WorkerFailureStage } from "../execution/code-worker-protocol.mts";
-import { isolatedIssueCheck, IssueDeliveryFailed } from "../execution/issue-delivery.mts";
+  workerProtocolVersion, type CodeOffer, type CodeReceipt, type CodexTiming, type WorkerFailureStage } from "../execution/code-worker/protocol.mts";
+import { isolatedIssueCheck, IssueDeliveryFailed } from "../execution/issue/deliver.mts";
 import { applyCheckedCodeChanges, codeResultSchema, maxCodeProposalBytes, maxEdits, prepareCodeProposal,
   readEditableFiles } from "../execution/local-code-changes.mts";
 import { lockWorkbench } from "./recovery.mts";

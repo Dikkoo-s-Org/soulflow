@@ -1,0 +1,20 @@
+import type { EventOf } from "../../audit/contracts.mts";
+import type { ArtifactVersion, Flow, PhaseTarget } from "./state.mts";
+
+type DocumentRevision = {
+  previousVersion: number; version: number; upstream: readonly ArtifactVersion[]; archivedDrafts: ArtifactVersion[];
+};
+type AdmissionPhase = { phaseOrdinal: number; requestVersion: number; targetVersion: number };
+
+export type ConversationDetails = {
+  "request.submitted": { text: string; status?: Flow["status"] };
+  "phase.started": AdmissionPhase | undefined;
+  "phase.completed": { artifacts: readonly PhaseTarget[]; clarificationInputs?: { cardId: string; questionId: string }[] };
+  "flow.finished": { status: Flow["status"] | "reset"; phase?: string | undefined; reason?: "restart" | "before-claim-failed" };
+  "flow.resumed": { completedPhases: number } | { action: "replan"; previousRevision?: string | undefined; retainedArtifacts?: number | undefined }
+    | ({ action: "admission-claimed" } & AdmissionPhase);
+  "plan.revised": DocumentRevision;
+  "prd.revised": DocumentRevision;
+};
+
+export type ConversationEvent = EventOf<ConversationDetails>;

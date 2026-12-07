@@ -1,11 +1,11 @@
-import { createConversationView, workflowAction } from "./conversation-view.mjs";
+import { createConversationView, workflowAction } from "./conversation/view.mjs";
 import { createDecisionView, pendingDecisions } from "./decision-view.mjs";
-import { createWorkflowComposer } from "./workflow-composer.mjs";
-import { createArchive } from "./archive.mjs";
-import { createArchiveReferences } from "./archive-references.mjs";
+import { createWorkflowComposer } from "./conversation/composer.mjs";
+import { createArchive } from "./archive/view.mjs";
+import { createArchiveReferences } from "./archive/references.mjs";
 import { createAuditView } from "./audit.mjs";
 import { createDispatchPanel } from "./dispatch.mjs";
-import { createMonitorView } from "./dispatch-monitor.mjs";
+import { createMonitorView } from "./monitor/view.mjs";
 import { createGithubPanel } from "./github-issues.mjs";
 import { renderDeliveryReviews, renderQualityDetails } from "./quality-details.mjs";
 

@@ -1,0 +1,343 @@
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { mkdtemp, rm, } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import test from "node:test";
+import { openActivityStore } from "../../src/audit/store.mts";
+import type { IssueTracker } from "../../src/connections/issue-tracker.mts";
+import type { CodexAttemptEvent } from "../../src/execution/codex/attempt.mts";
+import { createConversationFlows, type Flow, type StoredFlow } from "../../src/planning/conversation/flow.mts";
+import { createCodexInbox } from "../../src/workbench/decisions/inbox.mts";
+import { createConversationDelivery, type IssueProposal } from "../../src/workbench/conversation/delivery.mts";
+import type { DecisionCard } from "../../src/workbench/decisions/demo.mts";
+import { createIssueDispatch, type Claim } from "../../src/workbench/issue/dispatch.mts";
+
+test("生成版的仓库来源固定在产物本身并跨两次重规划和重启", async t => {
+  const directory = await mkdtemp(join(tmpdir(), "souflow-artifact-provenance-"));
+  t.after(() => rm(directory, { force: true, recursive: true }));
+  const file = join(directory, "workbench.sqlite");
+  const roots = [
+    { repo: "fixture/first", revision: "a".repeat(40) },
+    { repo: "fixture/second", revision: "b".repeat(40) },
+    { repo: "fixture/third", revision: "c".repeat(40) },
+  ];
+  let baseline = roots[0];
+  const open = (audit: ReturnType<typeof openActivityStore>) => createConversationFlows(
+    async (_flow, phase) => phase.fields.map(field => field), 1, audit.record, async () => ({
+      evidence: { plan: { status: "read" }, github: { status: "read", ...(baseline ? { repo: baseline.repo } : {}) },
+        ...(baseline ? { repository: { revision: baseline.revision, commits: [] } } : {}) },
+    }), audit.checkpoint<StoredFlow>("flows"));
+  const audit = openActivityStore(file);
+  const flows = open(audit);
+  try {
+    const flow = flows.begin("核对基线来源", "implementer");
+    assert.ok(flow);
+    await flows.settled();
+    for (const next of roots.slice(1)) {
+      baseline = next;
+      assert.equal(flows.replan(flow, { batchId: randomUUID(), findings: "重新核对范围" }, "implementer"), 200);
+      await flows.settled();
+    }
+  } finally { audit.close(); }
+  const reopened = openActivityStore(file);
+  try {
+    const [flow] = open(reopened).list();
+    assert.ok(flow);
+    const versions = [...(flow.planHistory ?? []), ...flow.outputs.flatMap(output => output.artifacts)]
+      .filter(artifact => artifact.kind === "requirements").map(artifact => artifact.repositorySource);
+    assert.deepEqual(versions, roots);
+  } finally { reopened.close(); }
+});
+
+test("损坏的对话状态能定位到 SQLite 行，且整区校验前不回写旧记录", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "souflow-invalid-checkpoint-"));
+  const database = join(directory, "workbench.sqlite");
+  const audit = openActivityStore(database);
+  try {
+    const checkpoint = audit.checkpoint<StoredFlow>("flows");
+    const old: StoredFlow = { flow: {
+      id: "original", title: "旧对话", prompt: "原需求", status: "running", outputs: [],
+      source: { id: "original/request", kind: "request", version: 1, upstream: [] },
+    } };
+    assert.ok(checkpoint.save(old.flow.id, old));
+    const writer = new DatabaseSync(database);
+    try {
+      const insert = writer.prepare("INSERT INTO workbench_checkpoints (area, id, version, payload) VALUES (?, ?, ?, ?)");
+      const restore = () => createConversationFlows(async () => undefined, 1, audit.record, undefined, checkpoint);
+      const remove = writer.prepare("DELETE FROM workbench_checkpoints WHERE area = ? AND id = ?");
+      for (const { flow, field } of [
+        { flow: { id: "broken" }, field: "flow.prompt" },
+        { flow: { ...old.flow, id: "broken", project: {} }, field: "flow.project.plan" },
+        { flow: { ...old.flow, id: "broken", project: {
+          plan: { status: "unconfigured" }, github: { status: "unconfigured" }, relatedIssues: [null],
+        } }, field: "flow.project.relatedIssues" },
+      ]) {
+        insert.run("flows", "broken", 1, JSON.stringify({ flow, raw: "fixture-private-payload" }));
+        assert.throws(restore, (error: Error) => error.message.endsWith(`area="flows" id="broken" version=1 field=${field}`)
+          && !error.message.includes("fixture-private-payload"));
+        assert.deepEqual(checkpoint.load()[0], old);
+        remove.run("flows", "broken");
+      }
+      insert.run("flows", "future", 9007199254740993n, "{}");
+      assert.throws(restore, /版本不兼容。area="flows" id="future" version=9007199254740993/);
+      remove.run("flows", "future");
+      restore();
+      assert.equal(checkpoint.load()[0]?.flow.status, "interrupted");
+    } finally {
+      writer.close();
+    }
+  } finally {
+    audit.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("旧认领和选单沿用原授权，损坏的版本引用拦截本区恢复写入", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "souflow-github-checkpoints-"));
+  const database = join(directory, "workbench.sqlite");
+  let audit = openActivityStore(database);
+  const tracker: IssueTracker = {
+    repo: "a/b", candidates: async () => assert.fail("重启读取不应调用 GitHub"),
+    read: async () => assert.fail("重启读取不应调用 GitHub"), account: async () => assert.fail("重启读取不应调用 GitHub"),
+    assign: async () => assert.fail("重启读取不应重复指派"),
+  };
+  const approval = { flowId: "flow", planId: "flow/development-plan", version: 3, issueRevision: "revision" };
+  const claim: Claim = { number: 1, title: "原 Issue", url: "https://github.com/a/b/issues/1", state: "OPEN", assignees: ["owner"],
+    pulls: [], syncedAt: 0, requestId: "approved", phase: "claiming", claimedBy: "owner", account: "owner", approval };
+  const approved: IssueProposal = { id: "approved", flowId: approval.flowId, actor: "owner", planId: approval.planId,
+    version: approval.version, base: "base", status: "authorizing", createdAt: 0, approvedAt: 1, items: [1, 3].map(number => ({
+      number, reason: "原范围", title: `Issue ${number}`, revision: approval.issueRevision, files: ["src/example.mts"],
+      instructions: "原说明", dependsOn: [], issueText: "原正文", criteria: [], validation: [],
+    })) };
+  const unapproved: IssueProposal = { ...approved, id: "unapproved", flowId: "other", planId: "other/development-plan",
+    status: "pending", items: [] };
+  delete unapproved.approvedAt;
+  const claims = () => audit.checkpoint<Claim>("github-issues:a/b");
+  const proposals = () => audit.checkpoint<IssueProposal>("github-proposals:a/b");
+  const restoreClaims = () => createIssueDispatch(tracker, claims(), async () => assert.fail("重启读取不应派发"), audit.record, 1);
+  const restoreSelection = () => createConversationDelivery({ permits: () => true,
+    suggest: async () => assert.fail("重启读取不应选单"), claimApproved: async () => assert.fail("重启读取不应认领"),
+  }, proposals(), async () => assert.fail("重启读取不应调用选单模型"), async () => undefined, async () => ({}));
+  try {
+    assert.ok(claims().save("1", claim));
+    assert.ok(proposals().save(approved.id, approved));
+    assert.ok(proposals().save(unapproved.id, unapproved));
+    audit.close();
+    audit = openActivityStore(database);
+
+    const writer = new DatabaseSync(database);
+    try {
+      const insert = writer.prepare("INSERT INTO workbench_checkpoints (area, id, version, payload) VALUES (?, ?, ?, ?)");
+      const remove = writer.prepare("DELETE FROM workbench_checkpoints WHERE area = ? AND id = ?");
+      const privatePayload = { private: "fixture-private-payload" };
+      insert.run("github-issues:a/b", "2", 1, JSON.stringify({ ...claim, ...privatePayload }));
+      assert.throws(restoreClaims, (error: Error) => error.message.endsWith('area="github-issues:a/b" id="2" version=1 field=number')
+        && !error.message.includes(privatePayload.private));
+      assert.deepEqual(claims().load()[0], claim);
+      remove.run("github-issues:a/b", "2");
+
+      const release = { id: "receipt", releasedAt: 0, planVersion: 3, executionRevision: "a".repeat(40) };
+      for (const handoffRelease of [{}, { ...release, upstream: [null] }]) {
+        insert.run("github-issues:a/b", "2", 1, JSON.stringify({ ...claim, number: 2, handoffRelease, ...privatePayload }));
+        assert.throws(restoreClaims, (error: Error) => error.message.endsWith('area="github-issues:a/b" id="2" version=1 field=handoffRelease')
+          && !error.message.includes(privatePayload.private));
+        assert.deepEqual(claims().load()[0], claim);
+        remove.run("github-issues:a/b", "2");
+      }
+
+      const proof = { original: "base", execution: "revision", producers: [], changedPaths: [], blobs: [] };
+      const continuation = { repairId: "repair", head: "head", rounds: [] };
+      const damagedRecovery = [
+        ["sourceHandoff", { finding: {} }],
+        ["sourceHandoff", { finding: {}, proof: { ...proof, producers: [null] } }],
+        ["sourceHandoff", { finding: {}, proof: { ...proof, changedPaths: null } }],
+        ["repairContinuation", { ...continuation, rounds: undefined }],
+        ["repairContinuation", { ...continuation, rounds: [null] }],
+      ] as const;
+      for (const [field, value] of damagedRecovery) {
+        insert.run("github-issues:a/b", "2", 1, JSON.stringify({ ...claim, number: 2, [field]: value, ...privatePayload }));
+        assert.throws(restoreClaims, (error: Error) => error.message.endsWith(`area="github-issues:a/b" id="2" version=1 field=${field}`)
+          && !error.message.includes(privatePayload.private));
+        assert.deepEqual(claims().load()[0], claim);
+        assert.deepEqual(audit.report(1).recent, []);
+        remove.run("github-issues:a/b", "2");
+      }
+
+      insert.run("github-proposals:a/b", "broken", 1, JSON.stringify({ ...approved, ...privatePayload, id: "broken", version: 0 }));
+      assert.throws(restoreSelection, (error: Error) => error.message.endsWith('area="github-proposals:a/b" id="broken" version=1 field=version')
+        && !error.message.includes(privatePayload.private));
+      assert.deepEqual(proposals().load().slice(0, 2), [approved, unapproved]);
+      assert.deepEqual(audit.report(1).recent, []);
+      remove.run("github-proposals:a/b", "broken");
+    } finally {
+      writer.close();
+    }
+
+    const dispatch = restoreClaims();
+    const selection = restoreSelection();
+    assert.deepEqual(dispatch.amendmentClaim(1), { ...claim, phase: "uncertain", claimUncertain: true });
+    for (const field of ["deviceWait", "sourceHandoff", "reviewFix", "repairContinuation", "handoffRelease"] as const) {
+      assert.equal(Object.hasOwn(claims().load()[0] ?? {}, field), false);
+    }
+    assert.equal(selection.publicationNeedsCheck(approved.id, approved.actor), true);
+    assert.equal(selection.publicationNeedsCheck(unapproved.id, unapproved.actor), false);
+    const flowFor = (proposal: IssueProposal): Flow => ({
+      id: proposal.flowId, title: "旧需求", prompt: "原需求", status: "ready",
+      source: { kind: "request", id: `${proposal.flowId}/request`, version: 1, upstream: [] },
+      outputs: [{ title: "计划", artifacts: [{ kind: "development-plan", id: proposal.planId,
+        version: proposal.version, upstream: [], sections: [] }] }],
+    });
+    assert.deepEqual(selection.statuses([flowFor(approved), flowFor(unapproved)], "owner")
+      .map(({ flowId, approved, issues }) => ({ flowId, approved, issues })), [
+      { flowId: approved.flowId, approved: true, issues: [1, 3] },
+      { flowId: unapproved.flowId, approved: false, issues: [] },
+    ]);
+    const [restoredApproved, restoredUnapproved] = proposals().load();
+    assert.deepEqual(restoredApproved, { ...approved, status: "uncertain", error: restoredApproved?.error });
+    assert.deepEqual(restoredUnapproved, { ...unapproved, status: "uncertain", error: restoredUnapproved?.error });
+    await selection.close();
+    await dispatch.close();
+  } finally {
+    audit.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("扁平 v1 认领恢复保留交接证据与续修可选字段的缺失语义", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "souflow-claim-state-"));
+  const database = join(directory, "workbench.sqlite");
+  let audit = openActivityStore(database);
+  const tracker: IssueTracker = {
+    repo: "a/b", candidates: async () => assert.fail("重启读取不应调用 GitHub"),
+    read: async () => assert.fail("重启读取不应调用 GitHub"), account: async () => assert.fail("重启读取不应调用 GitHub"),
+    assign: async () => assert.fail("重启读取不应重复指派"),
+  };
+  const claim: Claim = { number: 1, title: "旧续修", url: "https://github.com/a/b/issues/1", state: "OPEN", assignees: ["owner"],
+    pulls: [], syncedAt: 0, requestId: "approved", phase: "submitted", claimedBy: "owner", account: "owner",
+    approval: { flowId: "flow", planId: "plan", version: 1, issueRevision: "revision" },
+    reviewFix: { from: "head", state: "running" },
+    repairContinuation: { repairId: "repair", head: "head", rounds: [{ failure: "failure", diagnostics: [], candidate: "candidate" }] },
+    sourceHandoff: {
+      proof: { original: "base", execution: "revision", producers: [], changedPaths: [], blobs: [] },
+      finding: { status: "pass", summary: "旧复核", evidence: [], ticket: "T1", revision: "revision", paths: [], sourceDigest: "digest" },
+    },
+  };
+  try {
+    assert.ok(audit.checkpoint<Claim>("github-issues:a/b").save("1", claim));
+    audit.close();
+    audit = openActivityStore(database);
+    const checkpoint = audit.checkpoint<Claim>("github-issues:a/b");
+    const dispatch = createIssueDispatch(tracker, checkpoint, async () => assert.fail("重启读取不应派发"), audit.record, 1);
+    try {
+      const restored = dispatch.amendmentClaim(1);
+      assert.deepEqual(restored, { ...claim, reviewFix: { from: "head", state: "failed" } });
+      assert.deepEqual(checkpoint.load(), [restored]);
+      assert.equal(Object.hasOwn(restored ?? {}, "deviceWait"), false);
+      assert.equal(Object.hasOwn(restored?.sourceHandoff ?? {}, "upstreamIssueRevisions"), false);
+      assert.equal(Object.hasOwn(restored?.reviewFix ?? {}, "replayedCandidate"), false);
+      assert.equal(Object.hasOwn(restored?.repairContinuation ?? {}, "integrationRevision"), false);
+    } finally { await dispatch.close(); }
+  } finally {
+    audit.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("SQLite 审计事件写入失败时回滚同一次状态更新", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "souflow-checkpoint-atomic-"));
+  const database = join(directory, "workbench.sqlite");
+  const audit = openActivityStore(database);
+  const writer = new DatabaseSync(database);
+  try {
+    const checkpoint = audit.checkpoint<{ value: string }>("atomic");
+    assert.ok(checkpoint.save("row", { value: "original" }, { kind: "request.submitted", details: { text: "原需求" } }));
+    writer.exec(`CREATE TRIGGER fail_audit BEFORE INSERT ON activity_events
+      WHEN NEW.kind = 'phase.started' BEGIN SELECT RAISE(ABORT, 'fixture'); END`);
+    assert.equal(checkpoint.save("row", { value: "changed" }, { kind: "phase.started" }), false);
+    assert.deepEqual(checkpoint.load(), [{ value: "original" }]);
+    assert.deepEqual(audit.report(1).recent.map(event => event.kind), ["request.submitted"]);
+    writer.exec("DROP TRIGGER fail_audit");
+    assert.ok(checkpoint.save("row", { value: "changed" }, { kind: "phase.started" }));
+    assert.deepEqual(checkpoint.load(), [{ value: "changed" }]);
+    assert.deepEqual(audit.report(1).recent.map(event => event.kind), ["phase.started", "request.submitted"]);
+  } finally {
+    writer.close();
+    audit.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("决策终态写入失败时关闭原路由，恢复存储后只补写一次", async t => {
+  const directory = await mkdtemp(join(tmpdir(), "souflow-decision-terminal-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const database = join(directory, "audit.sqlite");
+  const audit = openActivityStore(database);
+  const writer = new DatabaseSync(database);
+  t.after(() => { writer.close(); audit.close(); });
+  const store = audit.checkpoint<DecisionCard>("decisions");
+  const requestId = randomUUID();
+  let publish: (event: CodexAttemptEvent) => void = () => assert.fail("会话尚未启动");
+  let deliveries = 0;
+  const createInbox = () => createCodexInbox(directory, { limit: 1, answerMaxLength: 100, store, startAttempt: options => {
+    publish = options.onEvent;
+    return { answerQuestions() { deliveries += 1; return true; }, output: () => undefined,
+      finished: new Promise(() => {}), close() {} };
+  } });
+  const inbox = createInbox();
+  assert.equal(inbox.begin("核对决策终态"), 200);
+  publish({ kind: "question-requested", requestId,
+    questions: [{ id: "choice", title: "选项", prompt: "选一个", options: [], allowCustom: true }] });
+  writer.exec(`CREATE TRIGGER fail_decision_answer BEFORE INSERT ON activity_events
+    WHEN NEW.kind = 'decision.answered' BEGIN SELECT RAISE(FAIL, 'test'); END;`);
+  assert.equal(inbox.submit(requestId, { choice: "选择" }), 503);
+  assert.equal(inbox.snapshot().requests[0]?.status, "pending");
+  assert.equal(deliveries, 0);
+  writer.exec("DROP TRIGGER fail_decision_answer");
+  assert.equal(inbox.submit(requestId, { choice: "选择" }), 200);
+  writer.exec(`CREATE TRIGGER fail_decision_terminal BEFORE INSERT ON activity_events
+    WHEN NEW.kind = 'decision.updated' BEGIN SELECT RAISE(FAIL, 'test'); END;`);
+  publish({ kind: "question-cleared", requestId });
+  assert.equal(inbox.snapshot().requests[0]?.status, "uncertain");
+  assert.equal(inbox.snapshot().requests[0]?.terminalSavePending, true);
+  assert.equal(store.load()[0]?.status, "submitted");
+  assert.equal(inbox.submit(requestId, { choice: "重复" }), 409);
+  assert.equal(deliveries, 1);
+  writer.exec("DROP TRIGGER fail_decision_terminal");
+  assert.equal(inbox.snapshot().requests[0]?.status, "closed");
+  assert.equal(inbox.snapshot().requests[0]?.terminalSavePending, undefined);
+  assert.equal(store.load()[0]?.status, "closed");
+  assert.equal(createInbox().snapshot().requests[0]?.status, "closed");
+  assert.equal(audit.report(1).recent.filter(event => event.kind === "decision.updated").length, 1);
+  assert.equal(deliveries, 1);
+});
+
+test("重启后存储仍不可写时，从最后保存的答复意图显示待核对", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "souflow-decision-restart-"));
+  const database = join(directory, "audit.sqlite");
+  const audit = openActivityStore(database);
+  const writer = new DatabaseSync(database);
+  try {
+    const store = audit.checkpoint<DecisionCard>("decisions");
+    const id = randomUUID();
+    assert.ok(store.save(id, { id, session: "原会话", title: "已提交问题", prompt: "验收请求",
+      questions: [], status: "submitted", answers: { choice: "命中原会话" }, timeline: [] }));
+    writer.exec(`CREATE TRIGGER fail_recovered_terminal BEFORE INSERT ON activity_events
+      WHEN NEW.kind = 'decision.updated' BEGIN SELECT RAISE(FAIL, 'test'); END;`);
+    const inbox = createCodexInbox(directory, { limit: 1, answerMaxLength: 100, store,
+      startAttempt: () => assert.fail("重启不得启动原决策会话") });
+    assert.equal(inbox.snapshot().requests[0]?.status, "uncertain");
+    assert.equal(inbox.snapshot().requests[0]?.terminalSavePending, true);
+    assert.equal(store.load()[0]?.status, "submitted");
+    assert.equal(inbox.submit(id, {}), 409);
+    writer.exec("DROP TRIGGER fail_recovered_terminal");
+    assert.equal(inbox.snapshot().requests[0]?.terminalSavePending, undefined);
+    assert.equal(store.load()[0]?.status, "uncertain");
+    assert.equal(audit.report(1).recent.filter(event => event.kind === "decision.updated").length, 1);
+  } finally {
+    writer.close();
+    audit.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});

@@ -7,9 +7,9 @@ import test from "node:test";
 import { promisify } from "node:util";
 import type { PlanningReference } from "../src/connections/issue-tracker.mts";
 import { freezePlanningSources, frozenPlanningInput } from "../src/execution/frozen-planning-sources.mts";
-import { createConversationFlows, makePhasePrompt, phases } from "../src/planning/conversation-flow.mts";
+import { createConversationFlows, makePhasePrompt, phases } from "../src/planning/conversation/flow.mts";
 import { createProjectContextReader, readRelatedIssues, snapshotIssueCandidates } from "../src/planning/project-context.mts";
-import { createCodexInbox } from "../src/workbench/codex-inbox.mts";
+import { createCodexInbox } from "../src/workbench/decisions/inbox.mts";
 
 test("先读明确前置和已关闭的关联工单，保持候选边界与来源版本", async () => {
   const issue = (number: number, body: string, state = "OPEN", assignees: string[] = []) => ({

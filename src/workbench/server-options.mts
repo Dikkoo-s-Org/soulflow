@@ -1,0 +1,45 @@
+import type { Server } from "node:http";
+import type { defaultAuditThresholds } from "../audit/report.mts";
+import type { githubExecutionMode as readGitHubExecutionMode, inputLimits as readInputLimits, workbenchLimits } from "../config/workbench.mts";
+import type { IssueTracker } from "../connections/issue-tracker.mts";
+import type { CodexAccountDispatch } from "../execution/codex/accounts/dispatch.mts";
+import type { createCodeWorkerPool } from "../execution/code-worker/pool.mts";
+import type { VerifyIssue } from "../execution/issue/verify.mts";
+import type { createLocalDispatch } from "../execution/local-dispatch/batch.mts";
+import type { QualityReviewer, TicketSourceReviewer } from "../planning/tickets/quality.mts";
+import type { ProjectSettings } from "../planning/project-context.mts";
+import type { createCodexInbox } from "./decisions/inbox.mts";
+import type { CandidatePlanningScope } from "./issue/discovery.mts";
+import type { IssueDeliveryOptions } from "./issue/contracts.mts";
+import type { MemberKeys } from "./members.mts";
+import type { RemoteLanConfig } from "./device/ingress.mts";
+import type { TrustedVerificationConfig } from "./trusted-verification.mts";
+
+export type LiveOptions = [workspace: string, startAttempt?: Parameters<typeof createCodexInbox>[1]["startAttempt"]];
+export type WorkbenchOptions = {
+  limits?: ReturnType<typeof workbenchLimits>;
+  inputLimits?: ReturnType<typeof readInputLimits>;
+  auditThresholds?: typeof defaultAuditThresholds;
+  dispatchConcurrency?: number;
+  githubExecutionMode?: ReturnType<typeof readGitHubExecutionMode>;
+  dispatchAdapters?: Omit<NonNullable<Parameters<typeof createLocalDispatch>[2]>, "record" | "store" | "artifactRoot">;
+  project?: ProjectSettings;
+  members?: MemberKeys;
+  issueTracker?: IssueTracker;
+  verifyIssue?: VerifyIssue;
+  issueDelivery?: Omit<IssueDeliveryOptions, "prepare"> & { image: string; model?: string; planningModel?: string; timeoutMs: number;
+    verificationBundle?: TrustedVerificationConfig };
+  memberTrackers?: ReadonlyMap<string, IssueTracker>;
+  candidateDiscovery?: boolean;
+  autoPlanIssues?: CandidatePlanningScope;
+  hostName?: string;
+  codexAccounts?: CodexAccountDispatch;
+  remoteLan?: RemoteLanConfig;
+  codeDevices?: ReadonlySet<string>;
+  createWorkers?: typeof createCodeWorkerPool;
+  qualityReviewer?: QualityReviewer;
+  ticketSourceReviewer?: TicketSourceReviewer;
+  qualityModel?: string;
+};
+
+export type StartWorkbench = (receiptDelay?: number, live?: LiveOptions, auditPath?: string, options?: WorkbenchOptions) => Server;
