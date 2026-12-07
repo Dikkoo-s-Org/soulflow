@@ -6,7 +6,7 @@ import type { IssueReadyQueueCapabilities } from "./contracts.mts";
 import { isLegacyWorkerWait } from "../../delivery/issue/recovery.mts";
 import { type queueWorkerRecovery, workerScope } from "./recovery/worker.mts";
 import { canWaitForDevice, deviceWaitBinding, restoreDeviceWait } from "../../delivery/device-wait.mts";
-import { qualityBindingCurrent } from "../../planning/tickets/quality.mts";
+import { qualityBindingCurrent } from "../../planning/tickets/quality/policy.mts";
 import { matchesSourceRefresh } from "./recovery/source-refresh.mts";
 import { matchesLocalCandidate } from "./recovery/local-candidate.mts";
 import { activePrePrAmendment, amendedSpec } from "./amendment/record.mts";

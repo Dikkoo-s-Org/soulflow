@@ -4,7 +4,7 @@ import { issuePublisher, type DeliveryTracker, type IssueDetail, type IssuePull,
 import { IssueDeliveryFailed, type DeliveryFailure, type DeliveryTarget } from "../../../delivery/execution-contracts.mts";
 import type { Claim } from "../../../delivery/issue/state.mts";
 import { describeIsolationEvidence } from "../../../execution/isolation-evidence.mts";
-import { qualityBindingCurrent } from "../../../planning/tickets/quality.mts";
+import { qualityBindingCurrent } from "../../../planning/tickets/quality/policy.mts";
 import type { ApprovedReviewFix, ReviewIntegrationRetry } from "./approval.mts";
 import { selectApprovedRepairReplay } from "./replay.mts";
 import { approvedRepairFiles, repairFromApproval, type ReviewRepair } from "./proposal.mts";

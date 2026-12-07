@@ -2,7 +2,8 @@ import { scrubAuditText } from "../../audit/redaction.mts";
 import { dispatchTicketOutputBytes } from "../../config/runtime.mts";
 import { deliveryPlanMaxFiles } from "../../delivery/plan.mts";
 import { currentDevelopmentPlan, type Flow } from "../conversation/flow.mts";
-import { batchAcceptanceSchema, readVerification, verificationSchema, type QualityTicket, type Verification } from "./quality.mts";
+import { batchAcceptanceSchema, readVerification, verificationSchema, type Verification } from "./quality/acceptance.mts";
+import type { QualityTicket } from "./quality/packet.mts";
 import { readTicketDelivery, ticketDeliverySchema, type TicketDelivery, validateDeliveryOrder } from "./delivery.mts";
 import { ancestorsOf, type TicketDraft, validateTicketPlan } from "./validate.mts";
 

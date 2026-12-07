@@ -1,5 +1,5 @@
 import { contentDigest, workerDigest } from "../execution/code-worker/protocol.mts";
-import { qualityBindingCurrent } from "../planning/tickets/quality.mts";
+import { qualityBindingCurrent } from "../planning/tickets/quality/policy.mts";
 import type { Claim } from "./issue/state.mts";
 
 export type LegacyDeviceWait = { issue: number; claimDigest: string; originalMode: "device" };

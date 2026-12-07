@@ -6,7 +6,7 @@ import { isDeepStrictEqual } from "node:util";
 import { evidenceGitTimeoutMs } from "../config/runtime.mts";
 import { scrubAuditText } from "../audit/redaction.mts";
 import { contentDigest, workerCommit, workerDigest } from "../execution/code-worker/protocol.mts";
-import { qualityBindingCurrent } from "../planning/tickets/quality.mts";
+import { qualityBindingCurrent } from "../planning/tickets/quality/policy.mts";
 import type { DeliveryCriterion, DeliveryEvidence, DeliveryReviewKey, DeliveryReviewScope } from "../planning/delivery-review.mts";
 import type { Claim } from "../delivery/issue/state.mts";
 
