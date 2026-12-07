@@ -7,7 +7,7 @@ import { isLegacyWorkerWait } from "../../delivery/issue/recovery.mts";
 import { type queueWorkerRecovery, workerScope } from "./recovery/worker.mts";
 import { canWaitForDevice, deviceWaitBinding, restoreDeviceWait } from "../../delivery/device-wait.mts";
 import { qualityBindingCurrent } from "../../planning/tickets/quality/policy.mts";
-import { matchesSourceRefresh } from "./recovery/source-refresh.mts";
+import { matchesSourceRefresh, retriesApprovedDeviceBase } from "./recovery/source-refresh.mts";
 import { matchesLocalCandidate } from "./recovery/local-candidate.mts";
 import { activePrePrAmendment, amendedSpec } from "./amendment/record.mts";
 
@@ -53,7 +53,8 @@ export function createIssueReadyQueue({ tracker, delivery, claims, signal, maxAc
       if (!c.delivery || c.requestId === pendingRequest()) continue;
       const claimTracker = connectionFor(c.claimedBy);
       const requested = delivery.sourceRefresh;
-      const refresh = !startedSourceRefresh && requested && delivery.reviewSourceHandoff
+      const retryApprovedBase = receiptReady && retriesApprovedDeviceBase(c, requested);
+      const refresh = !startedSourceRefresh && requested && (delivery.reviewSourceHandoff || retryApprovedBase)
         && (c.pendingWorkerAttempt
           ? receiptReady
           : !requested.attemptId && matchesSourceRefresh(c, requested) && delivery.reviewScopeCurrent?.(c)
@@ -106,11 +107,12 @@ export function createIssueReadyQueue({ tracker, delivery, claims, signal, maxAc
         localCandidateRecovery: { revision: localCandidate.revision, sha256: localCandidate.sha256 } }
         : recoverCheckedHead ? { ...c, attemptedCheckedRecovery: true, phase: "developing" }
         : c.phase === "readyToPublish" ? c : { ...(checkSources ? freshSourceCheck : c),
-          ...(refresh ? { sourceRefresh: { ...c.sourceRefresh, revision: refresh.revision, state: "reviewing" } } : {}),
+          ...(refresh && !retryApprovedBase ? { sourceRefresh: { ...c.sourceRefresh, revision: refresh.revision, state: "reviewing" } } : {}),
           ...(refresh && amendment ? { sourceRefresh: { ...c.sourceRefresh, revision: refresh.revision,
             state: "reviewing", amendmentId: amendment.id } } : {}),
           ...(deviceWait ? { deviceWait } : {}), phase: checkSources ? "checkingSources" : deviceWait ? "waitingDevice" : "developing" };
-      if (selected !== c) save(selected, localCandidate ? "local-candidate-recheck" : refresh ? "approved-source-refresh" : recoverCheckedHead ? "checked-recovery-queued" : checkSources ? "dependency-source-checking"
+      if (selected !== c) save(selected, localCandidate ? "local-candidate-recheck" : retryApprovedBase ? "approved-base-retry"
+        : refresh ? "approved-source-refresh" : recoverCheckedHead ? "checked-recovery-queued" : checkSources ? "dependency-source-checking"
         : c.retriedWorkerAttempt ? "worker-redispatched" : upstream.length ? "woken" : "dispatched");
       if (refresh) startedSourceRefresh = true;
       deliveries.add(c.number);

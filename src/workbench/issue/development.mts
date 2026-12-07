@@ -9,6 +9,7 @@ import type { LocalCandidate } from "../../execution/candidate/local-recovery.mt
 import type { SourceHandoff, SourceProducer } from "../../execution/issue/source-handoff.mts";
 import type { IssueDeliveryOptions, SaveIssueClaim } from "./contracts.mts";
 import { amendmentRecoveryBound } from "./amendment/record.mts";
+import { retriesApprovedDeviceBase } from "./recovery/source-refresh.mts";
 import { workerScope } from "./recovery/worker.mts";
 
 type IssueDevelopmentOptions = {
@@ -88,6 +89,8 @@ export function createIssueDevelopment({ delivery, claims, abortSignal, connecti
         throw new IssueDeliverySourcesChanged();
       }
       const scope = workerScope(connection.repo, c);
+      const recoveryReady = (claim: Claim) => claim.sourceRefresh?.state === "passed"
+        || retriesApprovedDeviceBase(claim, delivery.sourceRefresh);
       const branch = c.prepared?.branch ?? `feat/${c.number}-${randomUUID().replaceAll("-", "").slice(0, 12)}`;
       const reuseApprovedRevision = c.pendingWorkerAttempt && c.recoveryDispatchAttempt === c.pendingWorkerAttempt && c.sourceRefresh
         && amendmentRecoveryBound(c, c.pendingWorkerAttempt, c.sourceRefresh.revision);
@@ -176,7 +179,7 @@ export function createIssueDevelopment({ delivery, claims, abortSignal, connecti
               const sourceReady = claim.phase === "checkingSources" && claim.sourceRefresh?.state === "reviewing"
                 && claim.sourceHandoff?.finding.status === "pass"
                 || (claim.phase === "developing" || claim.phase === "waitingDevice" && !!claim.deviceWait)
-                  && claim.sourceRefresh?.state === "passed";
+                  && recoveryReady(claim);
               if (!recoveryScope || delivery.failedWorkerAttempt?.(recoveryScope)?.id !== claim.pendingWorkerAttempt
                 || !delivery.recoverDeviceTestAttempts?.has(claim.pendingWorkerAttempt)
                 || claim.deviceWait && claim.deviceWait.offered !== claim.pendingWorkerAttempt
@@ -190,7 +193,7 @@ export function createIssueDevelopment({ delivery, claims, abortSignal, connecti
           const latest = current();
           if (!pendingAttempt || latest.pendingWorkerAttempt !== pendingAttempt
             || (latest.phase !== "developing" && !(latest.phase === "waitingDevice" && latest.deviceWait?.offered === pendingAttempt))
-            || latest.sourceRefresh?.state !== "passed") throw new IssueDeliverySourcesChanged();
+            || !recoveryReady(latest)) throw new IssueDeliverySourcesChanged();
           const { pendingWorkerAttempt: _pendingWorkerAttempt, ...confirmed } = latest;
           // 明确批准的失败回执沿原恢复门槛消费；新 offer 与旧回执在同次保存中交接。
           save({ ...confirmed, retriedWorkerAttempt: pendingAttempt, recoveryDispatchAttempt: attemptId,

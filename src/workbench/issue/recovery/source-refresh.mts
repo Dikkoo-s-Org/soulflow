@@ -21,18 +21,29 @@ export function readApprovedSourceRefresh(raw: string): ApprovedSourceRefresh {
     ...(value.requireAmendment ? { requireAmendment: true } : {}) };
 }
 
+// 独立工单恢复只沿用原先复核过的提交，不产生上游交接或扩大范围。
+export function retriesApprovedDeviceBase(claim: Claim, requested: ApprovedSourceRefresh | undefined) {
+  const spec = claim.delivery;
+  return !!requested?.attemptId && requested.attemptId === claim.pendingWorkerAttempt
+    && !!spec?.baseRevision && requested.revision === spec.baseRevision
+    && !spec.dependsOn.length && !spec.sourceFrom?.length && !requested.requireAmendment
+    && !claim.sourceRefresh && !claim.sourceHandoff && !claim.prePrAmendments?.length;
+}
+
 export function matchesSourceRefresh(claim: Claim, requested: ApprovedSourceRefresh) {
   const amendment = activePrePrAmendment(claim);
   const sameApproval = claim.number === requested.issue && claim.requestId === requested.requestId
     && claim.approval?.version === requested.version && claim.approval.issueRevision === requested.issueRevision
-    && !!claim.approval.quality && !!claim.delivery?.baseRevision && claim.delivery.baseRevision !== requested.revision
-    && !!claim.delivery.sourceFrom?.length && !claim.claimUncertain && !claim.interruptedDevelopment
+    && !!claim.approval.quality && !!claim.delivery?.baseRevision
+    && !claim.claimUncertain && !claim.interruptedDevelopment
     && !claim.target && !claim.prepared && !claim.checked && !claim.pull && !claim.pulls.length && !claim.reviewFix
     && (claim.sourceRefresh?.state !== "blocked"
       || claim.sourceRefresh.revision !== requested.revision && !requested.requireAmendment
       || !!amendment && amendment.attemptId === requested.attemptId && amendment.revision === requested.revision
         && claim.sourceRefresh.amendmentId !== amendment.id);
   if (!sameApproval) return false;
+  if (!retriesApprovedDeviceBase(claim, requested)
+    && (claim.delivery?.baseRevision === requested.revision || !claim.delivery?.sourceFrom?.length)) return false;
   // 追加测试授权固定了源码版本，后续恢复不得因换版本而悄悄退回原文件范围。
   if (claim.prePrAmendments?.length && (!requested.attemptId
     || !amendmentRecoveryBound(claim, requested.attemptId, requested.revision))) return false;
