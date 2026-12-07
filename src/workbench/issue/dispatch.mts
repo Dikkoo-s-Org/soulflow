@@ -77,6 +77,21 @@ export function createIssueDispatch(tracker: IssueTracker, store: Checkpoint<Cla
     } } : undefined)) throw new IssueActionError(503, "无法保存 GitHub 工单状态。");
     claims.set(c.number, c);
   }
+  function saveStopped(owner: Claim, stopped: Claim, event: string, retryDevelopment = false) {
+    const previous = claims.get(owner.number);
+    if (!previous || stopped.number !== owner.number || previous.requestId !== owner.requestId
+      || previous.claimedBy !== owner.claimedBy || previous.account !== owner.account) return false;
+    try {
+      save(stopped, event);
+      if (retryDevelopment) queueRetry(stopped);
+      return true;
+    } catch {
+      // 重试入队也可能写失败。只替换本次补偿前的记录或刚保存的停止记录。
+      const latest = claims.get(owner.number);
+      if (latest === previous || latest === stopped) claims.set(owner.number, { ...stopped, phase: "uncertain" });
+      return false;
+    }
+  }
   const reviews = createIssueDeliveryReviews({ claims, delivery, repo: tracker.repo, signal: abort.signal, maxActive,
     connectionFor, save, log, permits, syncDelivery: () => syncDelivery() });
   const { activeReviewScope, currentRepair, queueReview, markRepairClosed } = reviews;
@@ -138,7 +153,8 @@ export function createIssueDispatch(tracker: IssueTracker, store: Checkpoint<Cla
     candidates = available.map(item => observeRemoteIssue({ ...item, pulls: [] }));
   }
   const develop = createIssueDevelopment({ delivery, claims, abortSignal: abort.signal, connectionFor,
-    save, permits, stillAssignee, queueRetry,
+    save, permits, stillAssignee,
+    saveStoppedAndRetry: (owner, stopped, event) => saveStopped(owner, stopped, event, true),
     recordDeferredCleanup(c, artifact) {
       const issue = subject(c.number);
       const action = "device-wait-cleanup-failed";
@@ -148,7 +164,7 @@ export function createIssueDispatch(tracker: IssueTracker, store: Checkpoint<Cla
     },
   });
   const claiming = createIssueClaims({ claims, jobs, maxActive, delivery, allowedIssues, signal: abort.signal,
-    connectionFor, permits, save, log, verify, dispatchReady: () => dispatchReady() });
+    connectionFor, permits, save, saveStopped, log, verify, dispatchReady: () => dispatchReady() });
   const dispatchReady = createIssueReadyQueue({
     tracker, delivery, claims, signal: abort.signal, maxActive, jobs, deliveries, pendingRequest: claiming.pendingRequest,
     dispatchReviewFix, queueWorkerRetry, connectionFor, save, permits, hasAvailableDevice, develop,

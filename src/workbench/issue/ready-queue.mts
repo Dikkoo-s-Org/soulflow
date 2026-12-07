@@ -2,9 +2,10 @@ import { isDeepStrictEqual } from "node:util";
 import type { IssueTracker } from "../../connections/issue-tracker.mts";
 import type { Claim } from "../../delivery/issue/state.mts";
 import type { createIssueDevelopment } from "./development.mts";
-import type { IssueDeliveryOptions } from "./contracts.mts";
-import { workerScope } from "./recovery/worker.mts";
-import { canWaitForDevice, deviceWaitBinding } from "../../delivery/device-wait.mts";
+import type { IssueReadyQueueCapabilities } from "./contracts.mts";
+import { isLegacyWorkerWait } from "../../delivery/issue/recovery.mts";
+import { type queueWorkerRecovery, workerScope } from "./recovery/worker.mts";
+import { canWaitForDevice, deviceWaitBinding, restoreDeviceWait } from "../../delivery/device-wait.mts";
 import { qualityBindingCurrent } from "../../planning/tickets/quality.mts";
 import { matchesSourceRefresh } from "./recovery/source-refresh.mts";
 import { matchesLocalCandidate } from "./recovery/local-candidate.mts";
@@ -12,7 +13,7 @@ import { activePrePrAmendment, amendedSpec } from "./amendment/record.mts";
 
 type Options = {
   tracker: IssueTracker;
-  delivery: IssueDeliveryOptions | undefined;
+  delivery: IssueReadyQueueCapabilities | undefined;
   claims: ReadonlyMap<number, Claim>;
   signal: AbortSignal;
   maxActive: number;
@@ -20,7 +21,7 @@ type Options = {
   deliveries: Set<number>;
   pendingRequest: () => string | undefined;
   dispatchReviewFix: (retry: boolean) => void;
-  queueWorkerRetry: (claim: Claim) => Claim;
+  queueWorkerRetry: (claim: Claim) => ReturnType<typeof queueWorkerRecovery>;
   connectionFor: (actor: string) => IssueTracker;
   save: (claim: Claim, event: string) => void;
   permits: (actor: string) => boolean;
@@ -48,25 +49,18 @@ export function createIssueReadyQueue({ tracker, delivery, claims, signal, maxAc
     for (const item of queue) {
       if (jobs.size >= maxActive) break;
       if ((delivery.conversation && item.state === "CLOSED") || deliveries.has(item.number)) continue;
-      const c = queueWorkerRetry(item);
+      const { claim: c, ready: receiptReady } = queueWorkerRetry(item);
       if (!c.delivery || c.requestId === pendingRequest()) continue;
-      const requestedRecoveryAttempt = delivery.sourceRefresh?.attemptId;
       const claimTracker = connectionFor(c.claimedBy);
-      const recoveryScope = c.pendingWorkerAttempt ? workerScope(claimTracker.repo, c) : undefined;
-      const pendingRecoveryReady = !c.pendingWorkerAttempt || (!!requestedRecoveryAttempt
-        && requestedRecoveryAttempt === c.pendingWorkerAttempt
-        && delivery.recoverDeviceTestAttempts?.has(c.pendingWorkerAttempt)
-        && recoveryScope
-        && delivery.failedWorkerAttempt?.(recoveryScope)?.id === c.pendingWorkerAttempt);
-      const refresh = !startedSourceRefresh && pendingRecoveryReady && delivery.sourceRefresh && matchesSourceRefresh(c, delivery.sourceRefresh)
-        && delivery.reviewScopeCurrent?.(c) && delivery.reviewSourceHandoff
-        && (delivery.sourceRefresh.attemptId ? c.pendingWorkerAttempt === delivery.sourceRefresh.attemptId
-          : delivery.hasWorkerAttempt?.(tracker.repo, c.number) === false) ? delivery.sourceRefresh : undefined;
+      const requested = delivery.sourceRefresh;
+      const refresh = !startedSourceRefresh && requested && delivery.reviewSourceHandoff
+        && (c.pendingWorkerAttempt
+          ? receiptReady
+          : !requested.attemptId && matchesSourceRefresh(c, requested) && delivery.reviewScopeCurrent?.(c)
+            && delivery.hasWorkerAttempt?.(tracker.repo, c.number) === false) ? requested : undefined;
       // 旧版重派记录没有单独的 pending 标记。无论当前失败阶段或重试计数如何，
       // 只要旧尝试尚未确认完成源码复核后的新派发，就不能落入普通派发路径。
-      const legacyRecovery = !c.recoveryDispatchAttempt && ["waiting", "uncertain"].includes(c.phase)
-        && !!c.retriedWorkerAttempt;
-      if ((c.pendingWorkerAttempt || legacyRecovery) && (delivery.executionMode === "local" || !refresh)) {
+      if ((c.pendingWorkerAttempt || isLegacyWorkerWait(c)) && (delivery.executionMode === "local" || !refresh)) {
         if (c.phase !== "uncertain") save({ ...c, phase: "uncertain" }, "worker-recovery-configuration-required");
         continue;
       }
@@ -79,8 +73,7 @@ export function createIssueReadyQueue({ tracker, delivery, claims, signal, maxAc
         && matchesLocalCandidate(claimTracker.repo, c, requestedCandidate) && permits(c.claimedBy)
         && delivery.reviewScopeCurrent?.(c) && delivery.hasAnyWorkerAttempt?.(claimTracker.repo, c.number) === false ? requestedCandidate : undefined;
       if (c.phase !== "waiting" && c.phase !== "waitingDevice" && c.phase !== "readyToPublish" && !recoverCheckedHead && !refresh && !localCandidate) continue;
-      if (c.phase === "waitingDevice" && c.deviceWait && (!canWaitForDevice(claimTracker.repo, c, delivery)
-        || c.deviceWait.binding !== deviceWaitBinding(claimTracker.repo, c))) continue;
+      if (c.phase === "waitingDevice" && c.deviceWait && !restoreDeviceWait(claimTracker.repo, c, delivery)) continue;
       if (c.approval && !delivery.conversation) continue;
       if (delivery.requireQuality && !qualityBindingCurrent(c.approval?.quality)) {
         save({ ...c, phase: "uncertain" }, "quality-check-required");

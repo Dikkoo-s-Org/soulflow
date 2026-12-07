@@ -14,17 +14,17 @@ import { workerScope } from "./recovery/worker.mts";
 
 type IssueDevelopmentOptions = {
   delivery: IssueDeliveryOptions | undefined;
-  claims: Map<number, Claim>;
+  claims: ReadonlyMap<number, Claim>;
   abortSignal: AbortSignal;
   connectionFor: (actor: string) => IssueTracker;
   save: SaveIssueClaim;
   permits: (actor: string) => boolean;
   stillAssignee: (claim: Claim, issue: IssueDetail) => boolean;
-  queueRetry: (claim: Claim) => void;
+  saveStoppedAndRetry: (owner: Claim, stopped: Claim, event: string) => void;
   recordDeferredCleanup: (claim: Claim, artifact: string) => void;
 };
 
-export function createIssueDevelopment({ delivery, claims, abortSignal, connectionFor, save, permits, stillAssignee, queueRetry,
+export function createIssueDevelopment({ delivery, claims, abortSignal, connectionFor, save, permits, stillAssignee, saveStoppedAndRetry,
   recordDeferredCleanup }: IssueDevelopmentOptions) {
   return async function develop(c: Claim, spec: DeliverySpec, upstream: string[], recoverCheckedHead?: string, deferIfNoDevice = false,
     localCandidate?: LocalCandidate) {
@@ -258,11 +258,7 @@ export function createIssueDevelopment({ delivery, claims, abortSignal, connecti
       const stopped: Claim = { ...last, phase: uncertain ? "uncertain" : "deliveryFailed", failure };
       if (last.sourceRefresh?.state === "reviewing" && last.sourceHandoff?.proof.execution === last.sourceRefresh.revision
         && last.sourceHandoff.finding.status === "block") stopped.sourceRefresh = { ...last.sourceRefresh, state: "blocked" };
-      try {
-        save(stopped, stale ? "quality-source-changed" : uncertain ? "reconcile" : "failed");
-        queueRetry(stopped);
-      }
-      catch { claims.set(c.number, { ...stopped, phase: "uncertain" }); }
+      saveStoppedAndRetry(c, stopped, stale ? "quality-source-changed" : uncertain ? "reconcile" : "failed");
     }
   };
 }

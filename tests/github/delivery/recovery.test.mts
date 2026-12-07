@@ -20,14 +20,14 @@ test("交付失败留存可用诊断，仅在原授权内重试一次", async t 
     phase: "waiting", delivery: { ...spec, baseRevision }, approval: { flowId: "flow", planId: "plan", version: 1,
       issueRevision: issueRevision(issue), quality: { policy: 1, flowDigest: hash, batchDigest: hash } } };
 
-  for (const scenario of ["normal", "legacy", "scope", "reassigned", "changed", "linked", "published", "unconfigured", "worker-recheck-failed",
+  for (const scenario of ["normal", "retry-save-failed", "legacy", "scope", "reassigned", "changed", "linked", "published", "unconfigured", "worker-recheck-failed",
     "old-format", "old-format-unconfigured", "new-format"] as const) {
     await t.test(scenario, async sub => {
       const directory = await mkdtemp(join(tmpdir(), "souflow-delivery-retry-"));
       sub.after(() => rm(directory, { recursive: true, force: true }));
       const path = join(directory, "audit.sqlite");
       let stored = structuredClone(first);
-      if (scenario !== "normal" && scenario !== "scope" && scenario !== "worker-recheck-failed") stored.phase = "deliveryFailed";
+      if (!["normal", "retry-save-failed", "scope", "worker-recheck-failed"].includes(scenario)) stored.phase = "deliveryFailed";
       if (scenario === "published") stored.target = { branch: "feat/7-existing", head: baseRevision };
       if (scenario.includes("format")) {
         stored.retryCount = 1;
@@ -54,7 +54,13 @@ test("交付失败留存可用诊断，仅在原授权内重试一次", async t 
       const run = async () => {
         const audit = openActivityStore(path);
         const checkpoint = audit.checkpoint<Claim>("github-issues:a/b");
-        const dispatch = createIssueDispatch(tracker, checkpoint, async () => assert.fail("不能改走另一类派发"),
+        const rejectRetrySave = scenario === "retry-save-failed" && attempts.length === 0;
+        let rejected = 0;
+        const dispatch = createIssueDispatch(tracker, { ...checkpoint, save(key, value, event) {
+          const action = (event?.details as { action?: string } | undefined)?.action;
+          if (rejectRetrySave && action === "retry-queued") { rejected++; return false; }
+          return checkpoint.save(key, value, event);
+        } }, async () => assert.fail("不能改走另一类派发"),
           audit.record, 1, new Map([["member", tracker]]), {
             specs: new Map(), conversation: true, requireQuality: true, pollMs: 60_000,
             ...(scenario === "worker-recheck-failed" ? { hasWorkerAttempt: () => true } : {}),
@@ -72,9 +78,20 @@ test("交付失败留存可用诊断，仅在原授权内重试一次", async t 
             },
           });
         try {
-          for (let i = 0; i < 3; i++) {
+          for (let i = 0; i < (rejectRetrySave ? 1 : 3); i++) {
             await dispatch.refresh();
             await setImmediate();
+          }
+          if (rejectRetrySave) {
+            assert.equal(rejected, 1);
+            assert.equal(attempts.length, 1, "入队写失败时不开始第二次执行");
+            const [persisted] = checkpoint.load();
+            assert.equal(persisted?.phase, "deliveryFailed", "SQLite 保留已提交的停止状态");
+            assert.deepEqual(persisted?.failure, { stage: "patch", reason: "match" });
+            assert.equal(persisted?.retryCount, undefined, "失败的入队没有消耗重试次数");
+            assert.deepEqual(dispatch.amendmentClaim(7), { ...persisted, phase: "uncertain" });
+            assert.equal(dispatch.snapshot(true).items[0]?.progress, "待核对");
+            assert.equal(audit.report(1).recent.some(event => (event.details as { action?: string } | null)?.action === "retry-queued"), false);
           }
         } finally {
           await dispatch.close();
@@ -87,7 +104,7 @@ test("交付失败留存可用诊断，仅在原授权内重试一次", async t 
       };
       await run();
       await run();
-      assert.deepEqual(attempts, scenario === "normal" ? [undefined, { stage: "patch", reason: "match" }]
+      assert.deepEqual(attempts, scenario === "normal" || scenario === "retry-save-failed" ? [undefined, { stage: "patch", reason: "match" }]
         : scenario === "worker-recheck-failed" ? [undefined]
         : scenario === "legacy" ? [{ stage: "legacy", reason: "unavailable" }] : scenario === "scope" ? [undefined]
         : scenario === "old-format" ? [{ stage: "patch", reason: "format" }] : []);
@@ -102,7 +119,7 @@ test("交付失败留存可用诊断，仅在原授权内重试一次", async t 
           assert.deepEqual(recent.find(details => details?.action === "patch-repair")?.patchCheck, { code: "edit-count", count: 17 });
         } finally { audit.close(); }
       }
-      assert.equal(retries, ["normal", "legacy", "reassigned", "changed", "linked"].includes(scenario) ? 1 : 0);
+      assert.equal(retries, ["normal", "retry-save-failed", "legacy", "reassigned", "changed", "linked"].includes(scenario) ? 1 : 0);
     });
   }
 });
@@ -223,7 +240,7 @@ test("当前主干复核续派沿用原工单，重复刷新及重启只开工�
   const sourceRefresh = { issue: 2, requestId, version: 14, issueRevision: issueRevision(downstream), revision };
   for (const scenario of ["passed", "prior-offer", "scope-changed", "source-block", "issue-changed", "restart-before-offer", "transient-review",
     "recovery-after-worker-failure", "recovery-wrong-attempt", "recovery-no-paired-config", "recovery-newer-attempt",
-    "recovery-transient-review", "recovery-restarted-after-review", "recovery-legacy-waiting", "recovery-legacy-no-paired-config",
+    "recovery-transient-review", "recovery-restarted-after-review", "recovery-legacy-waiting", "recovery-legacy-migrated-waiting", "recovery-legacy-no-paired-config",
     "recovery-legacy-newer-attempt", "recovery-legacy-retry-exhausted", "recovery-legacy-independent", "recovery-pending-revoked",
     "recovery-source-block", "recovery-publish-read-retry"] as const) {
     await t.test(scenario, async () => {
@@ -238,7 +255,8 @@ test("当前主干复核续派沿用原工单，重复刷新及重启只开工�
         delivery: { ...spec, files: [source], baseRevision } });
       const recovery = scenario.startsWith("recovery-");
       const preReviewRestart = scenario === "recovery-restarted-after-review";
-      const legacyWaiting = ["recovery-legacy-waiting", "recovery-legacy-no-paired-config", "recovery-legacy-newer-attempt",
+      const migratedLegacy = scenario === "recovery-legacy-migrated-waiting";
+      const legacyWaiting = migratedLegacy || ["recovery-legacy-waiting", "recovery-legacy-no-paired-config", "recovery-legacy-newer-attempt",
         "recovery-legacy-retry-exhausted", "recovery-legacy-independent"].includes(scenario);
       const revokedPending = scenario === "recovery-pending-revoked";
       records.set("2", { ...make(downstream), phase: preReviewRestart ? "developing"
@@ -246,7 +264,7 @@ test("当前主干复核续派沿用原工单，重复刷新及重启只开工�
         failure: scenario.startsWith("recovery-") ? { stage: "device", reason: "device-failed",
           workerStage: scenario === "recovery-legacy-newer-attempt" ? "codex" : "tests" }
           : { stage: "preflight", reason: "unavailable" },
-        ...(preReviewRestart || revokedPending ? { pendingWorkerAttempt: attemptId } : {}),
+        ...(preReviewRestart || revokedPending || migratedLegacy ? { pendingWorkerAttempt: attemptId } : {}),
         ...(legacyWaiting ? { retryCount: scenario === "recovery-legacy-retry-exhausted" ? 2 : 1, retriedWorkerAttempt: attemptId } : {}),
         delivery: { ...spec, baseRevision, dependsOn: [1], sourcePaths: [source],
           ...(scenario === "recovery-legacy-independent" ? {} : { sourceFrom: [{ path: source, issue: 1 }] }) },
@@ -282,10 +300,10 @@ test("当前主干复核续派沿用原工单，重复刷新及重启只开工�
           return true;
         } }, async () => assert.fail("不能改走只读核验"), () => true, 2, new Map(), {
           specs: new Map(), conversation: true, requireQuality: true, pollMs: 60_000, sourceRefresh: requestedRefresh,
-          ...(["recovery-after-worker-failure", "recovery-wrong-attempt", "recovery-transient-review", "recovery-no-paired-config",
+          ...((migratedLegacy || ["recovery-after-worker-failure", "recovery-wrong-attempt", "recovery-transient-review", "recovery-no-paired-config",
             "recovery-newer-attempt", "recovery-restarted-after-review", "recovery-legacy-waiting", "recovery-legacy-no-paired-config",
             "recovery-legacy-newer-attempt", "recovery-legacy-retry-exhausted", "recovery-legacy-independent", "recovery-pending-revoked",
-            "recovery-source-block", "recovery-publish-read-retry"].includes(scenario) ? {
+            "recovery-source-block", "recovery-publish-read-retry"].includes(scenario)) ? {
             recoverDeviceTestAttempts: new Set(scenario === "recovery-pending-revoked" ? [] : [attemptId]),
           failedWorkerAttempt: () => ({ id: ["recovery-newer-attempt", "recovery-legacy-newer-attempt"].includes(scenario)
             ? "00000000-0000-4000-8000-000000000004" : attemptId,
@@ -328,7 +346,7 @@ test("当前主干复核续派沿用原工单，重复刷新及重启只开工�
         try { for (let count = 0; count < 3; count++) { await dispatch.refresh(); await setImmediate(); } }
         finally { await dispatch.close(); }
       }
-      const expected = ["passed", "restart-before-offer", "transient-review", "recovery-after-worker-failure", "recovery-transient-review",
+      const expected = migratedLegacy || ["passed", "restart-before-offer", "transient-review", "recovery-after-worker-failure", "recovery-transient-review",
         "recovery-restarted-after-review", "recovery-legacy-waiting", "recovery-publish-read-retry"].includes(scenario) ? 1 : 0;
       assert.equal(starts, expected);
       assert.equal(publications, expected);
@@ -337,7 +355,7 @@ test("当前主干复核续派沿用原工单，重复刷新及重启只开工�
       assert.equal(events.filter(action => action === "source-refresh-resumed").length,
         scenario === "restart-before-offer" ? 1 : 0);
       assert.equal(events.filter(action => action === "worker-redispatched").length,
-        ["recovery-after-worker-failure", "recovery-transient-review", "recovery-restarted-after-review", "recovery-legacy-waiting",
+        migratedLegacy || ["recovery-after-worker-failure", "recovery-transient-review", "recovery-restarted-after-review", "recovery-legacy-waiting",
           "recovery-publish-read-retry"].includes(scenario) ? 1 : 0);
       assert.equal(events.filter(action => action === "approved-source-refresh").length,
         ["transient-review", "issue-changed"].includes(scenario) ? 2
@@ -357,7 +375,7 @@ test("当前主干复核续派沿用原工单，重复刷新及重启只开工�
         assert.equal(events.filter(action => action === "worker-recovery-configuration-required").length, 1);
         assert.equal(events.filter(action => action === "worker-retry-resumed").length, 0);
       }
-      if (["recovery-after-worker-failure", "recovery-transient-review", "recovery-restarted-after-review", "recovery-legacy-waiting"].includes(scenario)) {
+      if (migratedLegacy || ["recovery-after-worker-failure", "recovery-transient-review", "recovery-restarted-after-review", "recovery-legacy-waiting"].includes(scenario)) {
         assert.equal(records.get("2")?.retriedWorkerAttempt, attemptId);
         assert.equal(records.get("2")?.recoveryDispatchAttempt, "new-attempt-id");
         assert.equal(records.get("2")?.pendingWorkerAttempt, undefined);

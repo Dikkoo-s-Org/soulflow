@@ -116,13 +116,14 @@ test("源码交接放行回执", async t => {
           claims.set(upstream.number, { ...upstream, approval: { ...upstream.approval, issueRevision: revision } });
         }
         if (preparedUpstreamIssue) reviseApproval(issueRevision(preparedUpstreamIssue));
+        function save(claim: Claim, action?: string) {
+          assert.ok(store.save(String(claim.number), claim));
+          claims.set(claim.number, claim);
+          saved.push({ action, claim: structuredClone(claim) });
+        }
         const develop = createIssueDevelopment({ claims, abortSignal: signal, connectionFor: () => connection, permits: () => true,
-          stillAssignee: (claim, issue) => issue.assignees.includes(claim.account), queueRetry() {}, recordDeferredCleanup() {},
-          save(claim, action) {
-            assert.ok(store.save(String(claim.number), claim));
-            claims.set(claim.number, claim);
-            saved.push({ action, claim: structuredClone(claim) });
-          },
+          stillAssignee: (claim, issue) => issue.assignees.includes(claim.account), recordDeferredCleanup() {},
+          save, saveStoppedAndRetry: (_owner, stopped, action) => save(stopped, action),
           delivery: { specs: new Map(), pollMs: 60_000, reviewScopeCurrent: () => inScope,
             ...(recovery ? {
               sourceRefresh: { issue: initial.number, revision: mergeCommit, attemptId: recovery.attemptId } as NonNullable<DeliveryOptions["sourceRefresh"]>,
