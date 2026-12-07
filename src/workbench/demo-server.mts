@@ -21,8 +21,8 @@ import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { defaultAuditThresholds, openActivityStore } from "../audit/store.mts";
 import { scrubAuditText } from "../audit/redaction.mts";
-import { codeReviewOptions, createLocalDispatch, type Run } from "../execution/local-dispatch/batch.mts";
-import { createDispatchMonitor, dispatchOverview } from "../execution/dispatch-monitor.mts";
+import { createLocalDispatch, type Run } from "../execution/local-dispatch/batch.mts";
+import { createDispatchMonitor } from "../execution/dispatch-monitor.mts";
 import { createRemoteHandoff, type RemoteDevice, type RemoteJob } from "../execution/remote/handoff.mts";
 import { createCodeWorkerPool, type WorkerAttempt } from "../execution/code-worker/pool.mts";
 import { readCodeWorkerConfig, runtimeInteger } from "../config/runtime.mts";
@@ -32,23 +32,23 @@ import { createLocalCodexRuntime } from "./local-codex-runtime.mts";
 import { codexDeadline } from "../execution/codex/admission.mts";
 import { startCodexQuestionAttempt } from "../execution/codex/attempt.mts";
 import { createRemoteWorkerIngress, } from "./device/ingress.mts";
-import { createConversationFlows, maxArtifactTextLength, phases, type Flow, type StoredFlow } from "../planning/conversation/flow.mts";
+import { createConversationFlows, type Flow, type StoredFlow } from "../planning/conversation/flow.mts";
 import { readRelatedIssues, snapshotIssueCandidates } from "../planning/project-context.mts";
 import { createWorkbenchProjectContext } from "./project-sources.mts";
 import { createCodexInbox } from "./decisions/inbox.mts";
 import { freezePlanningSources } from "../execution/frozen-planning-sources.mts";
 import { createDecisionDemo, type DecisionCard } from "./decisions/demo.mts";
 import { createAcceptance, maxAcceptanceNote, type StoredAcceptance } from "./acceptance.mts";
-import { createMembers, type Member, } from "./members.mts";
+import { createMembers } from "./members.mts";
 import { bindWorkbench, lockWorkbench } from "./recovery.mts";
 import { createWorkbenchRequestHandler } from "./http/router.mts";
-import type { WorkbenchSnapshot } from "./http/options.mts";
+import { createWorkbenchSnapshot } from "./snapshot/page.mts";
+import { createDispatchStatus } from "./snapshot/dispatch.mts";
 import { createPlanRevision } from "./plan-revision.mts";
 import { planDiscoveredIssues } from "./issue/discovery.mts";
 import type { BusinessEvent } from "./business-events.mts";
 
 const address = "127.0.0.1";
-const recentMonitorRuns = 4;
 const defaultLimits = workbenchLimits({});
 const defaultInputLimits = readInputLimits({});
 
@@ -296,80 +296,9 @@ export function createWorkbenchServer(receiptDelay?: number, live?: LiveOptions,
   })();
   const planRevision = createPlanRevision({ flows, dispatch, acceptance, issuePlanning,
     replanEnabled: !!(loadProject && codex), record: audit.record });
-  const snapshot = (member?: Member): WorkbenchSnapshot => {
-    const conversations = flows.list();
-    const reviewCards = dispatch?.reviews().map(({ run, job, artifact, patchPath, successors }): DecisionCard => ({
-      id: artifact.id,
-      kind: "code-review",
-      flowId: run.flowId,
-      title: `${job.id} ${job.title} · ${conversations.find(flow => flow.id === run.flowId)?.title ?? ""}`,
-      session: `代码产物验收 · 计划 v${run.plan.version}`,
-      prompt: [job.report, `本地补丁 ${patchPath}`, `SHA-256 ${artifact.patchSha256}`].filter(Boolean).join("\n"),
-      status: "pending",
-      questions: [{
-        id: "review", title: "代码产物验收", prompt: `复核这份补丁，通过后可继续 ${successors.map(item => item.id).join("、")}。`,
-        allowCustom: false,
-        options: [{ label: codeReviewOptions[0], description: "仅允许后续工单使用这一版补丁。" },
-          { label: codeReviewOptions[1], description: "阻止依赖这份补丁的工单。" }],
-      }],
-      timeline: [{ label: "前置补丁已就绪", at: new Date(job.finishedAt ?? 0).toISOString() }],
-    })) ?? [];
-    const state = inbox.snapshot();
-    const actor = member?.login ?? member?.id ?? "personal";
-    const issueCards = issuePlanning?.cards(conversations, actor) ?? [];
-    const repairCards = github?.repairCards(actor) ?? [];
-    const deliveryReviews = github ? conversations.flatMap(flow => {
-      const reviews = github.reviewStatus(flow.id, actor, member?.id === "reviewer");
-      return reviews.length ? [{ flowId: flow.id, reviews }] : [];
-    }) : [];
-    return {
-      ...state, requests: [...state.requests, ...reviewCards, ...issueCards, ...repairCards, ...(issueAmendments?.cards(actor) ?? [])],
-      ...(issuePlanning ? { issuePlans: issuePlanning.statuses(conversations, actor) } : {}),
-      ...(deliveryReviews.length ? { deliveryReviews } : {}),
-      flows: conversations.map(flow => ({ ...flow, ...(planRevision.replanFeedback(flow, actor, member) ? { canReplan: true } : {}) })),
-      phases: phases.map(phase => phase.title), inputLimits,
-      ...(member ? { member: {
-        id: member.id, label: member.label, ...(member.login !== undefined ? { login: member.login } : {}),
-      } } : {}),
-      githubEnabled: !!github,
-      acceptanceNoteMaxLength: maxAcceptanceNote,
-      planMaxLength: maxArtifactTextLength, dispatches: dispatch?.list().map(run =>
-        acceptance ? { ...run, acceptance: acceptance.history(run.id) } : run) ?? [],
-    };
-  };
-  function dispatchStatus(member?: Member) {
-    if (!monitor || !dispatch) return;
-    const names = new Map(flows.list().map(flow => [flow.id, scrubAuditText(flow.title)]));
-    const reviewing = new Set(dispatch.reviews().map(item => item.artifact.id));
-    const runs = dispatch.list().filter(run => run.status !== "ready" && run.status !== "preparing");
-    const jobs = runs.filter((run, index) => index >= runs.length - recentMonitorRuns || run.status === "running" || run.status === "waiting")
-      .flatMap(run => {
-        const byId = new Map(run.jobs.map(job => [job.id, job]));
-        return run.jobs.map(job => {
-          // 旧批次拦截时可能保留草稿状态。批次已失败，这些草稿只作为历史展示。
-          const blockedByBatch = run.status === "failed" && job.status === "queued";
-          const status = blockedByBatch ? "blocked" as const : job.status;
-          return {
-            flowId: run.flowId, batchId: run.id, planVersion: run.plan.version, ticketId: job.id, task: scrubAuditText(job.title),
-            title: names.get(run.flowId), dependsOn: job.dependsOn, status, ...(blockedByBatch ? { blockedByBatch } : {}),
-            waitingOn: status === "queued" ? job.dependsOn.filter(id => {
-              const input = byId.get(id);
-              return input?.status !== "ready" || (run.kind === "code" && input.artifact?.review !== "accepted");
-            }) : [],
-            startedAt: job.startedAt, finishedAt: job.finishedAt, accountRef: job.accountRef, accountAssignment: job.accountAssignment,
-            reviewing: job.artifact ? reviewing.has(job.artifact.id) : false, review: job.artifact?.review,
-          };
-        });
-      });
-    const remote = remoteLink?.handoff.snapshot();
-    const code = remoteLink?.code;
-    return { ...monitor.snapshot(), localCodex: localCodex.snapshot(), jobs, overview: dispatchOverview(jobs, remote?.jobs ?? []),
-      waiting: jobs.filter(job => job.status === "queued"), ...(remoteLink ? {
-      remote: { ...remote, devices: remote?.devices.map(device => ({ ...device, code: code?.permits(device.id) ?? false })),
-        endpoint: remoteLink.ingress.endpoint(), canManage: !member || member.id === "implementer" },
-      ...(code ? { codeWorkers: code.snapshot() } : {}),
-    } : {}) };
-  }
+  const snapshot = createWorkbenchSnapshot({ flows, dispatch, inbox, acceptance, github, issuePlanning, issueAmendments,
+    replanFeedback: planRevision.replanFeedback, inputLimits, acceptanceNoteMaxLength: maxAcceptanceNote });
+  const dispatchStatus = createDispatchStatus({ flows, dispatch, monitor, localCodex, remoteLink });
   const server: Server = createServer(createWorkbenchRequestHandler({
     address, getAddress: () => server.address(), memberFor, workspace: live?.[0], audit, codexLimit: limits.codex,
     inputLimits, demo, codex, inbox, flows, dispatch, acceptance, github,
