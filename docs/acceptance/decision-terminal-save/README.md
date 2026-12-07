@@ -4,4 +4,4 @@
 
 使用模拟 Codex 会话和临时 SQLite。提交一次答复后，SQLite 触发器拒绝写入 `decision.updated`。Chromium 显示「终态尚未保存，原会话已关闭，答复不会重发」，待答为零。[桌面](01-pending.jpg) · [390 像素窄屏](02-mobile.jpg)
 
-`tests/workbench-recovery.test.mts` 验证旧答复返回 409、原答复只投递一次、数据库恢复后终态和审计只补写一次，以及进程重启后按已保存意图安全恢复。
+自动化用例验证旧答复返回 409、原答复只投递一次、数据库恢复后终态和审计只补写一次，以及进程重启后按已保存意图安全恢复。[数据恢复测试](../../../tests/workbench/data-recovery.test.mts) · [规划恢复测试](../../../tests/workbench/planning-recovery.test.mts)

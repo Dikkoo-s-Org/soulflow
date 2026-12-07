@@ -1,4 +1,4 @@
-import type { openActivityStore } from "../audit/activity-store.mts";
+import type { openActivityStore } from "../audit/store.mts";
 
 type ActivityReport = ReturnType<ReturnType<typeof openActivityStore>["report"]>;
 

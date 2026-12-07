@@ -11,7 +11,7 @@
     "typecheck": "tsc --noEmit",
     "lint": "biome lint --error-on-warnings src tests",
     "check:hardcoding": "node scripts/check-hardcoding.mjs",
-    "check:module-size": "node --experimental-strip-types --test tests/module-size.test.mts",
+    "check:module-size": "node --experimental-strip-types --test tests/modules/size.test.mts",
     "test": "node --experimental-strip-types --test \"tests/**/*.test.mts\"",
     "check": "npm run typecheck && npm run lint && npm test"
   },

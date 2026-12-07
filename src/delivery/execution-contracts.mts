@@ -1,7 +1,7 @@
 import type { IssueCreation, IssuePublisher } from "../connections/issue-tracker.mts";
-import type { AccountAssignment } from "../execution/codex-account-dispatch.mts";
+import type { AccountAssignment } from "../execution/codex/accounts/dispatch.mts";
 import type { CandidateSnapshot, FailedReviewDraft, FailedReviewDraftEvidence, LocalCandidate } from "./candidate-evidence.mts";
-import type { CandidateFile, CodeWork, WorkerFailureStage } from "../execution/code-worker-protocol.mts";
+import type { CandidateFile, CodeWork, WorkerFailureStage } from "../execution/code-worker/protocol.mts";
 import type { SourceHandoff, SourceProducer } from "./source-handoff.mts";
 import type { IsolationEvidence } from "../execution/isolation-evidence.mts";
 import type { PatchIssue } from "../execution/local-code-changes.mts";

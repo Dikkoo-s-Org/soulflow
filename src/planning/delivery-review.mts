@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { Ajv } from "ajv";
 import { scrubAuditText } from "../audit/redaction.mts";
-import type { QualityBinding, Quote, Verification } from "./dispatch-quality.mts";
+import type { QualityBinding, Quote, Verification } from "./tickets/quality.mts";
 
 export type DeliveryReviewKey = {
   repo: string; issue: number; issueRevision: string; pull: number; head: string; mergeBase: string;

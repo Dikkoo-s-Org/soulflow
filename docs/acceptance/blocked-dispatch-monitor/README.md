@@ -6,4 +6,4 @@
 - 在原对话打开「本地执行工单」，选择「编写代码」和 v1 历史批次。页面显示具体拦截原因，并保留新版计划入口。[批次历史](02-history-reason.jpg)
 - `/api/dispatch-status` 的当前等待队列为空，历史记录仍有 v1 的 T1。回归测试同时确认原批次不能启动。
 
-对应 [Issue #74](https://github.com/DikkooXie/souflow/issues/74)。接口回归位于 `tests/workbench-demo.test.mts`。
+接口回归核对旧批次的可见状态及新版计划。[Issue #74](https://github.com/DikkooXie/souflow/issues/74) · [计划修订回归](../../../tests/workbench/plan-revision.test.mts)

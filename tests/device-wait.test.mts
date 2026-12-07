@@ -2,13 +2,13 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { setImmediate } from "node:timers/promises";
 import test from "node:test";
-import { openActivityStore } from "../src/audit/activity-store.mts";
+import { openActivityStore } from "../src/audit/store.mts";
 import { createDeliveryRecoveryHistory } from "../src/delivery/recovery-history.mts";
 import { issueRevision, type DeliveryTracker, type IssueDetail } from "../src/connections/issue-tracker.mts";
-import { createCodeWorkerPool, type WorkerAttempt } from "../src/execution/code-worker-pool.mts";
-import { createIssueDeveloper } from "../src/execution/issue-delivery.mts";
+import { createCodeWorkerPool, type WorkerAttempt } from "../src/execution/code-worker/pool.mts";
+import { createIssueDeveloper } from "../src/execution/issue/deliver.mts";
 import { createDispatchMonitor } from "../src/execution/dispatch-monitor.mts";
-import { createIssueDispatch, type Claim, type IssueDeliveryOptions } from "../src/workbench/issue-dispatch.mts";
+import { createIssueDispatch, type Claim, type IssueDeliveryOptions } from "../src/workbench/issue/dispatch.mts";
 import { deviceWaitBinding, legacyDeviceWaitDigest, readLegacyDeviceWait, restoreDeviceWait } from "../src/delivery/device-wait.mts";
 
 const repo = "owner/repo", hash = "a".repeat(64), base = "b".repeat(40);

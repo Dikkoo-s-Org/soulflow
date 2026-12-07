@@ -4,10 +4,10 @@ import { scrubAuditText } from "../audit/redaction.mts";
 import { issueRevision, type IssueDetail } from "../connections/issue-tracker.mts";
 import { deliveryPath, parseDeliveryPlan } from "../delivery/plan.mts";
 import { codeEditFileBytes, qualitySourceFileBytes, qualitySourceGitTimeoutMs } from "../config/runtime.mts";
-import { currentDevelopmentPlan, type Flow } from "./conversation-flow.mts";
-import { acceptanceCriteria, prepareVerifiedDraft, readVerification, verificationSchema, type Verification } from "./dispatch-quality.mts";
+import { currentDevelopmentPlan, type Flow } from "./conversation/flow.mts";
+import { acceptanceCriteria, prepareVerifiedDraft, readVerification, verificationSchema, type Verification } from "./tickets/quality.mts";
 import { snapshotIssueCandidates } from "./project-context.mts";
-import { validateTicketPlan } from "./validate-ticket-plan.mts";
+import { validateTicketPlan } from "./tickets/validate.mts";
 
 const exec = promisify(execFile);
 export type Selection = { number: number; reason: string; title: string; revision: string; files: string[]; instructions: string; dependsOn: number[];

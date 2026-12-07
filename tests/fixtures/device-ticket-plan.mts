@@ -1,5 +1,5 @@
-import { createConversationFlows } from "../../src/planning/conversation-flow.mts";
-import { type PlannedTicket, type QualityTicket, qualityPacket } from "../../src/planning/dispatch-quality.mts";
+import { createConversationFlows } from "../../src/planning/conversation/flow.mts";
+import { type PlannedTicket, type QualityTicket, qualityPacket } from "../../src/planning/tickets/quality.mts";
 
 export async function deviceTicketPlan() {
   const prompt = "让新成员从个人主页查看自己的设备，并能撤销自己的设备连接。先交付设备列表，再交付撤销操作。两项都可以从已有登录入口独立验证。";

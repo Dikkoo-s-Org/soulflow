@@ -8,8 +8,8 @@ import { setTimeout as delay } from "node:timers/promises";
 import test from "node:test";
 import { issueRevision, type DeliveryTracker, type IssueDetail } from "../src/connections/issue-tracker.mts";
 import { type DeliveryReviewer, type DeliveryReviewScope, reviewDelivery } from "../src/planning/delivery-review.mts";
-import { createGitHubDeliveryReviewer } from "../src/workbench/github-delivery-review.mts";
-import { createIssueDispatch, type Claim } from "../src/workbench/issue-dispatch.mts";
+import { createGitHubDeliveryReviewer } from "../src/workbench/issue/pull-review.mts";
+import { createIssueDispatch, type Claim } from "../src/workbench/issue/dispatch.mts";
 import { loadTrustedVerification, readTrustedVerificationConfig, verificationCriterionDigest,
   type VerificationBundle } from "../src/workbench/trusted-verification.mts";
 
