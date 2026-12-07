@@ -4,7 +4,7 @@ import { setImmediate } from "node:timers/promises";
 import type { CodeWorkerPool, } from "../../src/execution/code-worker/pool.mts";
 import { contentDigest, type CodeWork } from "../../src/execution/code-worker/protocol.mts";
 import { deviceWaitBinding } from "../../src/delivery/device-wait.mts";
-import { queueRepo, workerTimeout, fileFor, fileText, type QueueDevice, queueDevice, nextOffer, acceptOffer, finishOffer, queueFixture } from "./fixtures.mts";
+import { queueRepo, workerTimeout, fileFor, fileText, type QueueDevice, queueDevice, nextOffer, acceptOffer, startOffer, submitTestedOffer, finishOffer, queueFixture } from "./fixtures.mts";
 
 async function occupyWorker(workers: CodeWorkerPool, device: QueueDevice, work: CodeWork) {
   const signal = AbortSignal.timeout(workerTimeout);
@@ -284,6 +284,131 @@ test("AC-1 两张工单依次让出同一执行位，持续就绪的 C 先派发
     }
     assert.deepEqual(prepares, [1, 2, 3, 1, 2]);
     assert.deepEqual(fixture.writes, [3, 1, 2]);
+  } finally {
+    stop.abort();
+    await session.close();
+  }
+});
+
+test("AC-1、AC-2、AC-3、AC-4 五单同时运行，第六单满载等待并补位一次，六单各交付一次", async () => {
+  const firstFive = [1, 2, 3, 4, 5];
+  const sixth = 6;
+  const numbers = [...firstFive, sixth];
+  const fixture = await queueFixture(numbers, "e68653efe22bd168942eed32ca2f1bc19bfc4f86");
+  const devices = new Map(numbers.map(number => [number, queueDevice(`device-${number}`)] as const));
+  fixture.grants.clear();
+  for (const [number, device] of devices) fixture.grants.set(device.id, new Set([number]));
+  // 每单使用独立的模拟提交，让发布回查能区分同一基线上的不同补丁。
+  const headFor = (number: number) => contentDigest(fileFor(number)).slice(0, 40);
+  const session = fixture.open({ maxActive: 5, headFor });
+  const { workers, dispatch, prepares, starts } = session;
+  const stop = new AbortController();
+  const signal = AbortSignal.any([stop.signal, AbortSignal.timeout(workerTimeout)]);
+  const requiredBytes = Buffer.byteLength(fileText);
+  const orderedNumbers = (entries: number[]) => [...entries].sort((a, b) => a - b);
+  const runningIssues = () => orderedNumbers([...fixture.attempts.values()]
+    .filter(attempt => attempt.state === "started").map(attempt => attempt.issue));
+
+  try {
+    let sixthPollSettled = false;
+    const polls = new Map([...devices].map(([number, device]) => [number, workers.poll(device, signal).then(response => {
+      if (number === sixth) sixthPollSettled = true;
+      return response;
+    })] as const));
+    for (const number of numbers) {
+      assert.equal(workers.hasAvailableDevice(queueRepo, number, fixture.flow.id, requiredBytes), true);
+    }
+
+    async function start(number: number) {
+      const device = devices.get(number);
+      const poll = polls.get(number);
+      assert.ok(device && poll);
+      const offer = await nextOffer(poll);
+      assert.deepEqual(offer.work, fixture.work(number));
+      const attempt = fixture.attempts.get(offer.id);
+      assert.ok(attempt);
+      assert.equal(attempt.id, offer.id);
+      assert.equal(attempt.issue, number);
+      assert.equal(attempt.device, device.id);
+      assert.equal(attempt.instance, device.instance);
+      assert.equal(attempt.digest, offer.digest);
+      assert.equal(attempt.state, "offered");
+      assert.equal(await acceptOffer(workers, device, offer), 200);
+      assert.equal(fixture.attempts.get(offer.id)?.state, "accepted");
+      const thread = startOffer(workers, device, offer);
+      await session.waitForStart(thread, signal);
+      assert.equal(fixture.attempts.get(offer.id)?.receipt?.thread, thread);
+      return { number, device, offer, thread };
+    }
+
+    await dispatch.refresh();
+    const initial = await Promise.all(firstFive.map(start));
+    const [first, ...others] = initial;
+    assert.ok(first);
+    assert.deepEqual(runningIssues(), firstFive);
+    assert.deepEqual(fixture.tested, []);
+
+    await dispatch.refresh();
+    assert.equal(fixture.claims.get(String(sixth))?.phase, "waiting");
+    assert.deepEqual(orderedNumbers(prepares), firstFive);
+    assert.equal(fixture.attempts.size, firstFive.length);
+    assert.deepEqual([...fixture.accepted].sort(), initial.map(({ offer }) => offer.id).sort());
+    assert.deepEqual([...starts].sort(), initial.map(({ thread }) => thread).sort());
+    assert.equal(new Set(starts).size, firstFive.length);
+    assert.deepEqual(fixture.tested, []);
+    assert.deepEqual(fixture.writes, []);
+    assert.deepEqual(runningIssues(), firstFive);
+    assert.equal(signal.aborted, false);
+    assert.equal(sixthPollSettled, false);
+    assert.equal(workers.hasAvailableDevice(queueRepo, sixth, fixture.flow.id, requiredBytes), true);
+
+    submitTestedOffer(workers, first.device, first.offer);
+    await session.waitForDelivery(first.number, signal);
+    assert.deepEqual(fixture.tested, [first.offer.id]);
+    assert.deepEqual(fixture.writes, [first.number]);
+    assert.deepEqual(runningIssues(), firstFive.slice(1));
+
+    do {
+      signal.throwIfAborted();
+      await dispatch.refresh();
+      await setImmediate(undefined, { signal });
+    } while (!sixthPollSettled);
+    const last = await start(sixth);
+    await dispatch.refresh();
+    assert.deepEqual(orderedNumbers(prepares), numbers);
+    assert.deepEqual([...fixture.attempts.values()].filter(attempt => attempt.issue === sixth).map(attempt => attempt.id), [last.offer.id]);
+    assert.equal(fixture.accepted.filter(id => id === last.offer.id).length, 1);
+    assert.equal(starts.filter(thread => thread === last.thread).length, 1);
+    assert.deepEqual(runningIssues(), numbers.slice(1));
+    assert.deepEqual(fixture.tested, [first.offer.id]);
+    assert.deepEqual(fixture.writes, [first.number]);
+
+    const remaining = [...others, last];
+    for (const { device, offer } of remaining) submitTestedOffer(workers, device, offer);
+    await Promise.all(remaining.map(({ number }) => session.waitForDelivery(number, signal)));
+
+    const delivered = [...initial, last];
+    const ids = delivered.map(({ offer }) => offer.id).sort();
+    assert.equal(new Set(ids).size, numbers.length);
+    assert.deepEqual(orderedNumbers(prepares), numbers);
+    assert.equal(fixture.attempts.size, numbers.length);
+    assert.deepEqual([...fixture.accepted].sort(), ids);
+    assert.deepEqual([...starts].sort(), delivered.map(({ thread }) => thread).sort());
+    assert.deepEqual([...fixture.tested].sort(), ids);
+    assert.deepEqual(orderedNumbers(fixture.writes), numbers);
+    for (const { number, device, offer, thread } of delivered) {
+      const attempt = fixture.attempts.get(offer.id);
+      assert.ok(attempt);
+      assert.equal(attempt.id, offer.id);
+      assert.equal(attempt.issue, number);
+      assert.equal(attempt.device, device.id);
+      assert.equal(attempt.digest, offer.digest);
+      assert.equal(attempt.state, "tested");
+      assert.equal(attempt.receipt?.thread, thread);
+      const pull = fixture.claims.get(String(number))?.pull;
+      assert.equal(pull?.number, number + 10);
+      assert.equal(pull?.head, headFor(number));
+    }
   } finally {
     stop.abort();
     await session.close();

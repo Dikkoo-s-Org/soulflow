@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { EventEmitter, once } from "node:events";
+import { setImmediate } from "node:timers/promises";
 import { issueRevision, type DeliveryTracker, type IssueDetail, type IssuePull } from "../../src/connections/issue-tracker.mts";
 import { IssueDeviceUnavailable } from "../../src/delivery/execution-contracts.mts";
 import { createCodeWorkerPool, type CodeWorkerPool, type WorkerAttempt } from "../../src/execution/code-worker/pool.mts";
@@ -47,25 +49,36 @@ export async function acceptOffer(workers: CodeWorkerPool, device: QueueDevice, 
   return status === 200 ? workers.receipt(device, receipt) : status;
 }
 
-export function finishOffer(workers: CodeWorkerPool, device: QueueDevice, offer: CodeOffer) {
+export function startOffer(workers: CodeWorkerPool, device: QueueDevice, offer: CodeOffer) {
+  const thread = `thread-${offer.id}`;
+  assert.equal(workers.receipt(device, { id: offer.id, digest: offer.digest, at: 2, phase: "started", thread }), 200);
+  return thread;
+}
+
+export function submitTestedOffer(workers: CodeWorkerPool, device: QueueDevice, offer: CodeOffer) {
   const receipt = { id: offer.id, digest: offer.digest };
-  assert.equal(workers.receipt(device, { ...receipt, at: 2, phase: "started", thread: `thread-${offer.id}` }), 200);
   const output = JSON.stringify({ report: "测试候选补丁", edits: [{ path: fileFor(offer.work.issue), before: "false", after: "true" }] });
   assert.equal(workers.receipt(device, { ...receipt, at: 3, phase: "tested", patch: contentDigest(output), output }), 200);
 }
 
+export function finishOffer(workers: CodeWorkerPool, device: QueueDevice, offer: CodeOffer) {
+  startOffer(workers, device, offer);
+  submitTestedOffer(workers, device, offer);
+}
+
 export async function queueFixture(numbers: number[], baseRevision = base) {
+  const issueNumbers = [...new Set([1, 2, 3, ...numbers])];
   const flow = await readyQualityFlow();
   flow.project = { repository: { revision: baseRevision, commits: [] }, plan: { status: "read" }, github: { status: "read" } };
   const plan = currentDevelopmentPlan(flow);
   assert.ok(plan);
   const planVersion = plan.version;
-  const drafts: QualityTicket[] = [1, 2, 3].map(number => ({ id: `T${number}`, title: `工单 ${number}`, instructions: `开发 ${number}`,
+  const drafts: QualityTicket[] = issueNumbers.map(number => ({ id: `T${number}`, title: `工单 ${number}`, instructions: `开发 ${number}`,
     paths: [fileFor(number)], criteria: ["AC-1"], dependsOn: [], validation }));
   const quality = await reviewQuality(qualityPacket(flow, baseRevision, id(1), drafts),
     { id: id(1), base: baseRevision, items: drafts }, passingQualityReview, new AbortController().signal);
   const binding = { policy: quality.policy, flowDigest: quality.flowDigest, batchDigest: quality.batchDigest };
-  const issues = new Map<number, IssueDetail>([1, 2, 3].map(number => [number, {
+  const issues = new Map<number, IssueDetail>(issueNumbers.map(number => [number, {
     number, title: `工单 ${number}`, body: `开发 ${number}`, url: `https://github.com/${queueRepo}/issues/${number}`,
     state: "OPEN", assignees: [queueOwner], pulls: [],
   }]));
@@ -80,6 +93,7 @@ export async function queueFixture(numbers: number[], baseRevision = base) {
   const claims = new Map(numbers.map(number => [String(number), claim(number)]));
   const attempts = new Map<string, WorkerAttempt>();
   const accepted: string[] = [];
+  const tested: string[] = [];
   const waiting: number[] = [];
   const writes: number[] = [];
   const grants = new Map<string, ReadonlySet<number>>([["a", new Set([1])], ["b", new Set([2])]]);
@@ -103,10 +117,13 @@ export async function queueFixture(numbers: number[], baseRevision = base) {
   }
   function open(options: { query?: boolean; delivery?: Partial<IssueDeliveryOptions>; beforeExecute?: (issue: number) => Promise<void>;
     beforeOffer?: (issue: number) => Promise<void>; retainedArtifactOnDeferral?: string; rejectCleanupAudit?: boolean;
-    checkout?: (request: QueuePrepare) => Promise<string> } = {}) {
+    checkout?: (request: QueuePrepare) => Promise<string>; maxActive?: number; headFor?: (issue: number) => string } = {}) {
+    const events = new EventEmitter();
     const workers = createCodeWorkerPool({ load: memory(attempts).load, save(key, row) {
-      if (row.state === "accepted") accepted.push(row.id);
-      return memory(attempts).save(key, row);
+      const saved = memory(attempts).save(key, row);
+      if (saved && row.state === "accepted") accepted.push(row.id);
+      if (saved && row.state === "tested") tested.push(row.id);
+      return saved;
     } }, new Set(grants.keys()), undefined, Date.now, undefined,
     (device, repo, number, flowId) => repo === queueRepo && flowId === flow.id && grants.get(device)?.has(number) === true);
     const prepares: number[] = [];
@@ -114,7 +131,9 @@ export async function queueFixture(numbers: number[], baseRevision = base) {
     const cleanupFailures: { subject: string | undefined; artifact: string | undefined }[] = [];
     const dispatch = createIssueDispatch(tracker, { load: memory(claims).load, save(key, row, event) {
       if ((event?.details as { action?: string } | undefined)?.action === "waiting-device") waiting.push(row.number);
-      return memory(claims).save(key, row);
+      const saved = memory(claims).save(key, row);
+      if (saved && row.pull) events.emit(`published:${row.number}`);
+      return saved;
     } }, async () => assert.fail("已认领工单走交付流程"), event => {
       const details = event.details as { action?: string; artifact?: string } | undefined;
       if (details?.action === "device-wait-cleanup-failed") {
@@ -122,7 +141,7 @@ export async function queueFixture(numbers: number[], baseRevision = base) {
         return !options.rejectCleanupAudit;
       }
       return true;
-    }, 1, new Map(), {
+    }, options.maxActive ?? 1, new Map(), {
       specs: new Map(), executionMode: "device", pollMs: 60_000, conversation: true, requireQuality: true,
       hasWorkerAttempt: workers.hasAttempt, hasAnyWorkerAttempt: workers.hasAnyAttempt,
       async prepare(request, connected, signal) {
@@ -135,6 +154,7 @@ export async function queueFixture(numbers: number[], baseRevision = base) {
         const result = await workers.execute(codeWork, signal, workerTimeout, thread => {
           connected(thread);
           starts.push(thread);
+          events.emit(`started:${thread}`);
         }, async currentSignal => {
           await revalidateWorker(currentSignal);
           await options.beforeOffer?.(number);
@@ -145,10 +165,20 @@ export async function queueFixture(numbers: number[], baseRevision = base) {
           throw error;
         });
         assert.equal(result.phase, "tested");
-        return { workspace: "fixture", branch, base: "main", head: revision, executionRevision };
+        return { workspace: "fixture", branch, base: "main", head: options.headFor?.(number) ?? revision, executionRevision };
       }, ...options.delivery,
     }, false, options.query === false ? undefined : workers.hasAvailableDevice);
-    return { workers, dispatch, prepares, starts, cleanupFailures, async close() { workers.close(); await dispatch.close(); } };
+    return { workers, dispatch, prepares, starts, cleanupFailures,
+      async waitForStart(thread: string, signal: AbortSignal) {
+        if (!starts.includes(thread)) await once(events, `started:${thread}`, { signal });
+      },
+      async waitForDelivery(number: number, signal: AbortSignal) {
+        if (!claims.get(String(number))?.pull) await once(events, `published:${number}`, { signal });
+        // 发布回执写入后让出事件循环，让交付任务完成收尾并归还执行位。
+        await setImmediate(undefined, { signal });
+      },
+      async close() { workers.close(); await dispatch.close(); },
+    };
   }
-  return { flow, claim, claims, issues, attempts, accepted, waiting, writes, grants, work, open };
+  return { flow, claim, claims, issues, attempts, accepted, tested, waiting, writes, grants, work, open };
 }
