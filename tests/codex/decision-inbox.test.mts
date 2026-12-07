@@ -28,7 +28,7 @@ function close(server: Server) {
 }
 
 test("real App Server question replies reach their originating sessions through HTTP", {
-  skip: process.env.SOULFLOW_TEST_NATIVE_CODEX !== "1",
+  skip: process.env.SOULFLOW_TEST_NATIVE_CODEX !== "1" && "需设置 SOULFLOW_TEST_NATIVE_CODEX=1",
   timeout: 30_000,
 }, async t => {
   const root = await mkdtemp(join(tmpdir(), "souflow-native-question-"));

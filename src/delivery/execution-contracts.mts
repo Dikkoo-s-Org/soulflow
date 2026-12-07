@@ -2,6 +2,7 @@ import type { IssueCreation, IssueDetail, IssuePublisher } from "../connections/
 import type { CandidateFile, CandidateSnapshot, FailedReviewDraft, FailedReviewDraftEvidence, LocalCandidate, PatchDiagnostic, PatchIssue } from "./candidate-evidence.mts";
 import type { SourceHandoff, SourceProducer } from "./source-handoff.mts";
 import type { DeliverySpec } from "./plan.mts";
+import type { DeliveryValidation } from "./validation.mts";
 
 export type AccountAssignment = { label: string; plan?: string; remaining?: number; active: number; capacity: number; reason: string };
 export type WorkerFailureStage = "checkout" | "codex" | "patch" | "dependencies" | "tests";
@@ -38,7 +39,7 @@ export type PlannedIssueBatch = {
 };
 
 export type DeliveryTarget = { branch: string; head: string; base?: string };
-export type CheckedIssue = { head: string; passingTests: string[] };
+export type CheckedIssue = { head: string; passingTests: string[]; validation?: DeliveryValidation };
 export type PreparedDelivery = DeliveryTarget & { workspace: string; base: string; executionRevision?: string; checked?: CheckedIssue };
 export const deliveryFailureStages = ["preflight", "checkout", "codex", "dependencies", "patch", "tests", "commit", "publish", "legacy", "device"] as const;
 export const deliveryFailureReasons = ["unavailable", "format", "scope", "redacted", "match", "size", "empty", "apply", "check-failed",

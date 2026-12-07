@@ -12,7 +12,7 @@ import { restoreFailedReviewDraft } from "../candidate/failed-draft.mts";
 import { type CodexAccountDispatch, withCodexAccount } from "../codex/accounts/dispatch.mts";
 import { qualitySources } from "../../connections/git/sources.mts";
 import { checkoutApprovedRefresh, checkoutReviewedIssueBase, IssueDeliverySourcesChanged, proveRefreshedSources, type SourceHandoff } from "./source-handoff.mts";
-import { isolatedIssueCheck, isolatedTestAssertionDiagnostics } from "./isolation.mts";
+import { isolatedDeliveryCheck, isolatedIssueCheck, isolatedTestAssertionDiagnostics } from "./isolation.mts";
 import { verifyCandidatePatch } from "../candidate/patch.mts";
 import { readCandidateSnapshot } from "../candidate/snapshot.mts";
 import type { DispatchMonitor } from "../dispatch-monitor.mts";
@@ -82,6 +82,7 @@ export function createIssueDeveloper(monitor: DispatchMonitor, options: {
       const git = async (args: string[]) => (await exec("git", ["-C", workspace, "-c", "core.hooksPath=/dev/null", ...args],
         { timeout: timeoutMs, signal, env: { ...process.env, GIT_NO_REPLACE_OBJECTS: "1" } })).stdout.trim();
       let handoff: SourceHandoff | undefined;
+      let comparisonBase: string | undefined;
       if (reviewTarget) {
         if (reviewTarget.integrationTree !== undefined && (!reviewTarget.integrationRevision
           || !/^[a-f0-9]{40}$/.test(reviewTarget.integrationTree))) throw new IssueDeliverySourcesChanged();
@@ -89,12 +90,14 @@ export function createIssueDeveloper(monitor: DispatchMonitor, options: {
         const checkedBase = await git(["rev-parse", "HEAD"]);
         await publisher.checkoutPublished(workspace, reviewTarget, signal);
         await git(["merge-base", "--is-ancestor", spec.baseRevision, "HEAD"]);
+        comparisonBase = await git(["merge-base", checkedBase, "HEAD"]);
         if (reviewTarget.integrationRevision) {
           if (!/^[a-f0-9]{40}$/.test(reviewTarget.integrationRevision) || base !== reviewTarget.base
             || checkedBase !== reviewTarget.integrationRevision) throw new IssueDeliverySourcesChanged();
           // 只在隔离工作区整合固定目标分支；冲突时不由模型解决。
           await git(["-c", `user.name=${author}`, "-c", `user.email=${email}`, "-c", "commit.gpgsign=false",
             "merge", "--no-ff", "--no-edit", checkedBase]);
+          comparisonBase = checkedBase;
           if (reviewTarget.integrationTree && await git(["rev-parse", "HEAD^{tree}"]) !== reviewTarget.integrationTree) {
             throw new IssueDeliverySourcesChanged();
           }
@@ -108,14 +111,20 @@ export function createIssueDeveloper(monitor: DispatchMonitor, options: {
           sourceHandoff && (() => sourceHandoff.current(base, signal)));
       }
       const revision = await git(["rev-parse", "HEAD"]);
-      async function commitChecked(files: readonly string[], passingTests: string[]) {
+      const validate = async (legacyHardcoding = false) => {
+        // 续修同一个 PR 时，上一轮已提交的验收测试仍属于本工单改动。
+        const files = await git(["--literal-pathspecs", "diff", "--name-only", "--diff-filter=AM", "-z",
+          comparisonBase ?? revision, "--", ...spec.files]);
+        return isolatedDeliveryCheck(workspace, image, timeoutMs, signal, revision, files.split("\0").filter(Boolean), legacyHardcoding);
+      };
+      async function commitChecked(files: readonly string[], validation: Awaited<ReturnType<typeof validate>>) {
         stage = "commit";
         await git(["add", "--", ...files]);
         await git(["-c", `user.name=${author}`, "-c", `user.email=${email}`, "-c", "commit.gpgsign=false",
           "commit", "-m", reviewTarget ? `fix(issue): address review feedback for #${number}` : `feat(issue): deliver GitHub issue #${number}`]);
         const head = await git(["rev-parse", "HEAD"]);
         session?.finish("completed");
-        return { workspace, base: reviewTarget?.base ?? base, executionRevision: revision, branch, head, checked: { head, passingTests } };
+        return { workspace, base: reviewTarget?.base ?? base, executionRevision: revision, branch, head, checked: { head, ...validation } };
       }
       if (localCandidate) {
         stage = "patch";
@@ -123,7 +132,7 @@ export function createIssueDeveloper(monitor: DispatchMonitor, options: {
         stage = "dependencies";
         await isolatedIssueCheck(workspace, image, timeoutMs, signal, true);
         stage = "tests";
-        return await commitChecked(files, await isolatedIssueCheck(workspace, image, timeoutMs, signal, false, true));
+        return await commitChecked(files, await validate(true));
       }
       if (failedReviewDraft && (!reviewTarget || !failedReviewDraft.testFiles.length
         || failedReviewDraft.testFiles.some(file => !spec.files.includes(file)))) throw new IssueDeliverySourcesChanged();
@@ -139,10 +148,10 @@ export function createIssueDeveloper(monitor: DispatchMonitor, options: {
         stage = "dependencies";
         await isolatedIssueCheck(workspace, image, timeoutMs, signal, true);
         stage = "tests";
-        const passingTests = await isolatedIssueCheck(workspace, image, timeoutMs, signal, false);
+        const validation = await validate();
         await revalidateWorker(signal);
         return { workspace, base, executionRevision: revision, branch, head: recoverCheckedHead,
-          checked: { head: recoverCheckedHead, passingTests } };
+          checked: { head: recoverCheckedHead, ...validation } };
       }
       const readOnlySources = spec.sourcePaths?.length
         ? await qualitySources(workspace, revision, spec.sourcePaths, signal, undefined,
@@ -288,9 +297,10 @@ export function createIssueDeveloper(monitor: DispatchMonitor, options: {
       stage = "patch";
       const applied = await applyCheckedCodeChanges(target, workspace, editable, checked);
       const { files } = applied;
+      const changedFiles = [...new Set([...recoveredFiles, ...files])];
       stage = "tests";
-      let passingTests: string[];
-      try { passingTests = await isolatedIssueCheck(workspace, image, timeoutMs, signal, false); }
+      let validation: Awaited<ReturnType<typeof validate>>;
+      try { validation = await validate(); }
       catch (error) {
         if (reviewTarget && error instanceof IssueDeliveryFailed && error.failure.isolation) {
           const candidatePatch = await readFile(applied.patchPath, "utf8");
@@ -312,7 +322,7 @@ export function createIssueDeveloper(monitor: DispatchMonitor, options: {
         }
         throw error;
       }
-      return await commitChecked([...new Set([...recoveredFiles, ...files])], passingTests);
+      return await commitChecked(changedFiles, validation);
     } catch (error) {
       session?.finish(signal.aborted || error instanceof IssueVerificationUncertain ? "interrupted" : "failed");
       if (signal.aborted || error instanceof IssueVerificationUncertain || error instanceof IssueDeliverySourcesChanged

@@ -5,8 +5,10 @@ import { promisify } from "node:util";
 import { scrubAuditText } from "../../audit/redaction.mts";
 import { runtimeTimeout } from "../../config/runtime.mts";
 import { IssueDeliveryFailed } from "../../delivery/execution-contracts.mts";
+import { deliveryTestPath, type DeliveryValidation } from "../../delivery/validation.mts";
 import { diagnoseIsolationFailure, readAssertionDiagnostics } from "../isolation-evidence.mts";
 import { readEditableFile } from "../local-code-changes.mts";
+import { readFocusedTests, readSkippedTests } from "./validation-output.mts";
 
 const exec = promisify(execFile);
 const runnerPath = "/souflow-issue-check.sh";
@@ -48,14 +50,14 @@ async function runIssueContainer(workspace: string, image: string, signal: Abort
   } finally { await exec("docker", ["rm", "-f", name], { timeout: cleanupTimeout }).catch(() => undefined); }
 }
 
-export async function isolatedIssueCheck(workspace: string, image: string, timeoutMs: number, signal: AbortSignal, install: boolean, hardcoding = false) {
+async function isolatedCheckOutput(workspace: string, image: string, timeoutMs: number, signal: AbortSignal, install: boolean, hardcoding: boolean) {
   const deadline = AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]);
   const runner = fileURLToPath(new URL("../isolated-issue-check.sh", import.meta.url));
   try {
     const { stdout } = await runIssueContainer(workspace, image, deadline, install,
       install ? ["npm", "ci", "--ignore-scripts"] : ["sh", runnerPath, ...(hardcoding ? ["--hardcoding"] : [])],
       ["--mount", `type=bind,source=${runner},target=${runnerPath},readonly`]);
-    return install ? [] : passingAcceptanceTests(stdout);
+    return stdout;
   } catch (error) {
     const isolation = diagnoseIsolationFailure(error, install, deadline);
     throw new IssueDeliveryFailed({ stage: install ? "dependencies" : "tests",
@@ -63,14 +65,16 @@ export async function isolatedIssueCheck(workspace: string, image: string, timeo
   }
 }
 
-export async function isolatedTestAssertionDiagnostics(workspace: string, image: string, timeoutMs: number,
-  signal: AbortSignal, revision: string, approvedFiles: readonly string[]) {
+export async function isolatedIssueCheck(workspace: string, image: string, timeoutMs: number, signal: AbortSignal, install: boolean, hardcoding = false) {
+  const output = await isolatedCheckOutput(workspace, image, timeoutMs, signal, install, hardcoding);
+  return install ? [] : passingAcceptanceTests(output);
+}
+
+async function standardIssueTest(workspace: string, revision: string, signal: AbortSignal) {
   if (!/^[a-f0-9]{40}$/.test(revision)) return;
-  const deadline = AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]);
-  let argumentsForNode: string[];
   try {
     const { stdout } = await exec("git", ["-C", workspace, "show", `${revision}:package.json`],
-      { maxBuffer: 64 * 1024, signal: deadline, env: { ...process.env, GIT_NO_REPLACE_OBJECTS: "1" } });
+      { maxBuffer: 64 * 1024, signal, env: { ...process.env, GIT_NO_REPLACE_OBJECTS: "1" } });
     if ((await readEditableFile(workspace, "package.json")).content !== stdout) return;
     const { scripts } = JSON.parse(stdout) as { scripts?: Record<string, unknown> };
     if (scripts?.check !== "npm run typecheck && npm run lint && npm test" || typeof scripts.test !== "string"
@@ -78,9 +82,47 @@ export async function isolatedTestAssertionDiagnostics(workspace: string, image:
     // 只识别仓库使用的标准 Node 测试命令，将已识别参数直接传给 Node。
     const command = /^node (?:(--experimental-strip-types) )?--test (["'])(tests\/\*\*\/\*\.test\.mts)\2$/.exec(scripts.test);
     if (!command?.[3] || command[0] !== scripts.test) return;
-    argumentsForNode = ["node", ...(command[1] ? ["--experimental-strip-types"] : []), "--test",
-      `--test-reporter=${diagnosticsPath}`, "--test-reporter-destination=stdout", command[3]];
+    return { node: ["node", ...(command[1] ? ["--experimental-strip-types"] : []), "--test"], glob: command[3],
+      hardcoding: scripts["check:hardcoding"] === "node scripts/check-hardcoding.mjs" };
   } catch { return; }
+}
+
+export async function isolatedDeliveryCheck(workspace: string, image: string, timeoutMs: number, signal: AbortSignal,
+  revision: string, changedFiles: readonly string[], legacyHardcoding = false): Promise<{ passingTests: string[]; validation?: DeliveryValidation }> {
+  const deadline = AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]);
+  const standard = await standardIssueTest(workspace, revision, deadline);
+  deadline.throwIfAborted();
+  const commands: DeliveryValidation["commands"] = [{ step: "install", exitCode: 0 }];
+  const testFiles = standard ? changedFiles.filter(path => deliveryTestPath.test(path)) : [];
+  let focused: ReturnType<typeof readFocusedTests> = { passed: [] };
+  if (standard && testFiles.length) {
+    const reporter = fileURLToPath(new URL("./acceptance-reporter.mjs", import.meta.url));
+    const reporterPath = "/souflow-acceptance-reporter.mjs";
+    try {
+      const { stdout } = await runIssueContainer(workspace, image, deadline, false,
+        [...standard.node, `--test-reporter=${reporterPath}`, "--", ...testFiles],
+        ["--mount", `type=bind,source=${reporter},target=${reporterPath},readonly`]);
+      focused = readFocusedTests(stdout, testFiles);
+      commands.push({ step: "focused", exitCode: 0 });
+    } catch (error) {
+      const isolation = diagnoseIsolationFailure(error, false, deadline);
+      throw new IssueDeliveryFailed({ stage: "tests", reason: isolation.outcome === "exit" ? "check-failed" : "unavailable", isolation });
+    }
+  }
+  const hardcoding = !!standard?.hardcoding || legacyHardcoding;
+  const output = await isolatedCheckOutput(workspace, image, timeoutMs, deadline, false, hardcoding);
+  if (hardcoding) commands.push({ step: "hardcoding", exitCode: 0 });
+  commands.push({ step: "check", exitCode: 0 });
+  return { passingTests: [], validation: { commands, testFiles, ...focused, ...readSkippedTests(output),
+    ...(testFiles.length && standard?.node.includes("--experimental-strip-types") ? { stripTypes: true } : {}) } };
+}
+
+export async function isolatedTestAssertionDiagnostics(workspace: string, image: string, timeoutMs: number,
+  signal: AbortSignal, revision: string, approvedFiles: readonly string[]) {
+  const deadline = AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]);
+  const standard = await standardIssueTest(workspace, revision, deadline);
+  if (!standard) return;
+  const argumentsForNode = [...standard.node, `--test-reporter=${diagnosticsPath}`, "--test-reporter-destination=stdout", standard.glob];
   try { await runIssueContainer(workspace, image, deadline, false, argumentsForNode); }
   catch (error) {
     const failed = error as { code?: unknown; killed?: unknown; stdout?: unknown } | null;

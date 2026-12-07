@@ -7,6 +7,7 @@ import { type DeliveryEvidence, type DeliveryReviewer, type DeliveryReviewScope,
   reviewDelivery } from "../../planning/delivery-review.mts";
 import type { Claim } from "../../delivery/issue/state.mts";
 import type { TrustedVerification } from "../trusted-verification.mts";
+import { deliveryValidationEvidence } from "./validation-evidence.mts";
 
 export function createGitHubDeliveryReviewer(workspace: string, getScope: (claim: Claim) => DeliveryReviewScope | undefined,
   reviewer: DeliveryReviewer, trusted?: { repo: string; bundle: TrustedVerification }): ReviewIssueDelivery {
@@ -25,13 +26,7 @@ export function createGitHubDeliveryReviewer(workspace: string, getScope: (claim
     const evidence: DeliveryEvidence[] = files.map(({ path, diff }) => ({ id: `change:${path}`, kind: "change", text: scrubAuditText(diff) }));
     for (const [path, text] of Object.entries(rules)) evidence.push({ id: `rule:${path}`, kind: "rule", text });
     if (external?.evidence) evidence.push(...external.evidence);
-    if (claim.checked?.head === pull.head) {
-      for (const [index, text] of claim.checked.passingTests.entries()) {
-        const matches = new Set(text.match(/\bAC-\d+\b/g));
-        const criteria = scope.criteria.map(item => item.criterion).filter(id => matches.has(id));
-        if (criteria.length) evidence.push({ id: `verification:${index + 1}`, kind: "verification", criteria, text });
-      }
-    }
+    evidence.push(...deliveryValidationEvidence(claim.checked, pull.head, scope, new Set(files.map(file => file.path))));
     const receipt = await reviewDelivery({
       key: { repo: connection.repo, issue: claim.number, issueRevision: approval.issueRevision, pull: pull.number,
         head: pull.head, mergeBase, plan: { id: approval.planId, version: approval.version, quality: approval.quality },
