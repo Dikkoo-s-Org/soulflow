@@ -4,7 +4,7 @@ import { issuePublisher, issueRevision, type IssueDetail, type IssueTracker } fr
 import { observeRemoteIssue, type Claim } from "../../delivery/issue/state.mts";
 import type { DeliverySpec } from "../../delivery/plan.mts";
 import { IssueVerificationUncertain, type VerifyIssue } from "../../execution/issue/verify.mts";
-import { qualityBindingCurrent } from "../../planning/tickets/quality.mts";
+import { qualityBindingCurrent } from "../../planning/tickets/quality/policy.mts";
 import { IssueActionError, type IssueClaimCapabilities, type SaveIssueClaim } from "./contracts.mts";
 
 export function stillAssignee(c: Claim, issue: IssueDetail) {

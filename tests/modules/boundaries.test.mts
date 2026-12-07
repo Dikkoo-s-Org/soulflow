@@ -59,6 +59,8 @@ test("生产源码的运行时与类型依赖均无循环", async () => {
 
 test("规划、恢复和执行辅助模块可以脱离 SQLite、Codex 与交付执行器加载", async t => {
   const src = new URL("../../src/", import.meta.url).href;
+  const tickets = new URL("../../src/planning/tickets/", import.meta.url).href;
+  const qualityPolicy = new URL("quality/policy.mts", tickets).href;
   let loadingRecovery = true;
   const adapters = new Set([
     "node:sqlite",
@@ -72,6 +74,7 @@ test("规划、恢复和执行辅助模块可以脱离 SQLite、Codex 与交付�
       const result = next(specifier, context);
       assert.ok(!adapters.has(result.url), `${context.parentURL} 引入了 ${result.url}`);
       if (loadingRecovery && result.url.startsWith(src)) {
+        if (result.url.startsWith(tickets)) assert.equal(result.url, qualityPolicy, `${context.parentURL} 引入了 ${result.url}`);
         assert.doesNotMatch(result.url.slice(src.length), /^(?:connections\/.*github|execution\/.*codex|(?:github|codex)\/)/i,
           `${context.parentURL} 引入了 ${result.url}`);
       }
@@ -80,6 +83,7 @@ test("规划、恢复和执行辅助模块可以脱离 SQLite、Codex 与交付�
   });
   t.after(() => hooks.deregister());
   await import("../../src/delivery/issue/recovery.mts");
+  await import("../../src/delivery/device-wait.mts");
   loadingRecovery = false;
   await import("../../src/planning/github-selection.mts");
   await import("../../src/planning/delivery-review.mts");

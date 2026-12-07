@@ -2,7 +2,7 @@ import { isAbsolute } from "node:path";
 import type { Claim } from "../../../delivery/issue/state.mts";
 import { workerCommit, workerDigest, workerId } from "../../../execution/code-worker/protocol.mts";
 import type { LocalCandidate } from "../../../execution/candidate/local-recovery.mts";
-import { qualityBindingCurrent } from "../../../planning/tickets/quality.mts";
+import { qualityBindingCurrent } from "../../../planning/tickets/quality/policy.mts";
 
 export type ApprovedLocalCandidate = LocalCandidate & {
   repo: string; issue: number; requestId: string; flowId: string; planId: string; version: number;

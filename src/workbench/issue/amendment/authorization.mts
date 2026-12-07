@@ -1,7 +1,7 @@
 import { isDeepStrictEqual } from "node:util";
 import type { DeliveryTracker, IssueDetail, IssueTracker } from "../../../connections/issue-tracker.mts";
 import { issueRevision } from "../../../connections/issue-tracker.mts";
-import { qualityBindingCurrent } from "../../../planning/tickets/quality.mts";
+import { qualityBindingCurrent } from "../../../planning/tickets/quality/policy.mts";
 import type { Claim } from "../../../delivery/issue/state.mts";
 import type { IssueDeliveryOptions } from "../contracts.mts";
 import { amendmentBound, type PrePrAmendment } from "./record.mts";
