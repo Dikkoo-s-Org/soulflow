@@ -57,8 +57,8 @@ test("生产源码的运行时与类型依赖均无循环", async () => {
   for (const file of imports.keys()) visit(file);
 });
 
-test("规划选单、交付规则、恢复决策和 Git 取证可以脱离 SQLite 与交付执行器加载", async t => {
-  const src = new URL("../src/", import.meta.url).href;
+test("规划、恢复和执行辅助模块可以脱离 SQLite、Codex 与交付执行器加载", async t => {
+  const src = new URL("../../src/", import.meta.url).href;
   let loadingRecovery = true;
   const adapters = new Set([
     "node:sqlite",
@@ -87,4 +87,7 @@ test("规划选单、交付规则、恢复决策和 Git 取证可以脱离 SQLit
   await import("../../src/delivery/plan.mts");
   await import("../../src/delivery/execution-contracts.mts");
   await import("../../src/delivery/recovery-history.mts");
+  await import("../../src/execution/issue/source-handoff.mts");
+  await import("../../src/execution/issue/isolation.mts");
+  await import("../../src/execution/candidate/repair-inspection.mts");
 });

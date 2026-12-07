@@ -1,8 +1,6 @@
 import { execFile } from "node:child_process";
-import { randomUUID } from "node:crypto";
 import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
 import { basename, join } from "node:path";
-import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { setTimeout as sleep } from "node:timers/promises";
 import { scrubAuditText } from "../../audit/redaction.mts";
@@ -13,48 +11,29 @@ import { applyLocalCandidate } from "../candidate/local-recovery.mts";
 import { restoreFailedReviewDraft } from "../candidate/failed-draft.mts";
 import { type CodexAccountDispatch, withCodexAccount } from "../codex/accounts/dispatch.mts";
 import { qualitySources } from "../../connections/git/sources.mts";
-import { checkoutApprovedRefresh, IssueDeliverySourcesChanged, proveRefreshedSources, proveSourceHandoff, type SourceHandoff, type SourceProducer } from "./source-handoff.mts";
-import { diagnoseIsolationFailure, readAssertionDiagnostics } from "../isolation-evidence.mts";
+import { checkoutApprovedRefresh, checkoutReviewedIssueBase, IssueDeliverySourcesChanged, proveRefreshedSources, type SourceHandoff } from "./source-handoff.mts";
+import { isolatedIssueCheck, isolatedTestAssertionDiagnostics } from "./isolation.mts";
 import { verifyCandidatePatch } from "../candidate/patch.mts";
 import { readCandidateSnapshot } from "../candidate/snapshot.mts";
 import type { DispatchMonitor } from "../dispatch-monitor.mts";
 import { IssueVerificationUncertain } from "./verify.mts";
 import type { CodeWorkerPool } from "../code-worker/pool.mts";
-import { qualitySourceInputBytes, runtimeTimeout } from "../../config/runtime.mts";
+import { qualitySourceInputBytes } from "../../config/runtime.mts";
 import { contentDigest } from "../code-worker/protocol.mts";
 import { applyCheckedCodeChanges, codeResultSchema, maxCodeProposalBytes, maxEdits,
-  PatchRejection, prepareCodeProposal, readEditableFile, readEditableFiles } from "../local-code-changes.mts";
+  PatchRejection, prepareCodeProposal, readEditableFiles } from "../local-code-changes.mts";
 import type { PatchDiagnostic } from "../patch-diagnostics.mts";
 
-import type { DeliverySpec } from "../../delivery/plan.mts";
 import { IssueDeliveryFailed, IssueDeviceUnavailable, type DeliveryFailure, type PrepareIssue } from "../../delivery/execution-contracts.mts";
 
 export { parseDeliveryPlan, type DeliverySpec } from "../../delivery/plan.mts";
 export { IssueDeliveryFailed, type CheckedIssue, type DeliveryFailure, type DeliveryTarget, type PrepareIssue,
   type PreparedDelivery } from "../../delivery/execution-contracts.mts";
+export { checkoutReviewedIssueBase, IssueDeliverySourcesChanged } from "./source-handoff.mts";
+export { isolatedIssueCheck, isolatedTestAssertionDiagnostics, passingAcceptanceTests } from "./isolation.mts";
 
 const exec = promisify(execFile);
 const acceptanceTestInstruction = "在获授权的测试文件里验证实际行为。测试名标注其真正验证的 AC 编号，沿用工单里的编号格式。不要给无关测试加编号。";
-
-export function passingAcceptanceTests(output: string) {
-  const lines = output.split(/\r?\n/);
-  const names = lines.flatMap((line, index) => {
-    const result = /^( *)ok \d+ - (.{1,240})$/.exec(line);
-    if (!result) return [];
-    const [, indent, name] = result;
-    if (!name || !/\bAC-\d+\b/.test(name) || /\s+#\s*(?:SKIP|TODO)\b/i.test(name)
-      || /\.(?:[cm]?[jt]s|[jt]sx)$/i.test(name)) return [];
-    // 套件和父测试的汇总行也可能显示 ok，即使子用例都跳过。只接受 Node TAP 的实际叶子用例回执。
-    const childIndent = `${indent}    `;
-    const previous = lines[index - 1];
-    if (previous?.startsWith(childIndent) && /^1\.\.\d+$/.test(previous.slice(childIndent.length))) return [];
-    const detail = `${indent}  `;
-    if (lines[index + 1] !== `${detail}---` || !lines[index + 2]?.startsWith(`${detail}duration_ms: `)
-      || lines[index + 3] !== `${detail}type: 'test'` || lines[index + 4] !== `${detail}...`) return [];
-    return [scrubAuditText(name)];
-  });
-  return [...new Set(names)].slice(0, 48);
-}
 
 const retryInstruction = {
   format: "返回结构化 edits，每项只包含 path、before、after。",
@@ -69,96 +48,6 @@ const retryInstruction = {
   redacted: "",
   apply: "",
 } satisfies Record<DeliveryFailure["reason"], string>;
-
-export { IssueDeliverySourcesChanged };
-
-export async function checkoutReviewedIssueBase(git: (args: string[]) => Promise<string>, spec: DeliverySpec, upstream: readonly string[],
-  resolveProducers?: () => Promise<readonly SourceProducer[]>) {
-  const commits = [...(spec.baseRevision ? [spec.baseRevision] : []), ...upstream];
-  for (const sha of commits) {
-    if (!/^[a-f0-9]{40}$/.test(sha)) throw Error("上游合并提交无效。");
-    await git(["merge-base", "--is-ancestor", sha, "HEAD"]);
-  }
-  if (!spec.baseRevision) return;
-  // 独立工单使用已审查的提交；依赖工单只推进到已声明并验证的上游合并。
-  const base = upstream.length ? await git(["rev-list", "--topo-order", "--max-count=1", ...upstream]) : spec.baseRevision;
-  for (const sha of commits) await git(["merge-base", "--is-ancestor", sha, base]);
-  const paths = [...spec.files, ...(spec.sourcePaths ?? []), ...(spec.basePlanPath ? [spec.basePlanPath] : [])];
-  let handoff: SourceHandoff | undefined;
-  if (base !== spec.baseRevision) {
-    try { await git(["--literal-pathspecs", "diff", "--quiet", "--no-ext-diff", "--no-textconv", spec.baseRevision, base, "--", ...paths]); }
-    catch {
-      if (!resolveProducers || !spec.sourceFrom?.length) throw new IssueDeliverySourcesChanged();
-      try {
-        handoff = await proveSourceHandoff(git, spec.baseRevision, base,
-          [...spec.files, ...(spec.basePlanPath ? [spec.basePlanPath] : [])], spec.sourcePaths ?? [], await resolveProducers());
-        if (!handoff) throw new IssueDeliverySourcesChanged();
-      } catch { throw new IssueDeliverySourcesChanged(); }
-    }
-  }
-  await git(["switch", "--detach", base]);
-  return handoff;
-}
-
-const runnerPath = "/souflow-issue-check.sh";
-const diagnosticsPath = "/quality-diagnostics.mjs";
-
-async function runIssueContainer(workspace: string, image: string, signal: AbortSignal, install: boolean,
-  command: readonly string[], mounts: readonly string[] = []) {
-  const name = `souflow-${randomUUID()}`;
-  const cleanupTimeout = runtimeTimeout("SOULFLOW_DOCKER_CLEANUP_TIMEOUT_MS");
-  const diagnostics = fileURLToPath(new URL("../quality-diagnostics.mjs", import.meta.url));
-  // 安装只针对合并后的锁文件，补丁应用后的检查使用无网络、只读工作区。
-  try {
-    return await exec("docker", ["run", "--rm", "--name", name, "--pull=never", "--cap-drop=ALL",
-      "--security-opt=no-new-privileges", "--pids-limit=256", "--tmpfs", "/tmp:exec",
-      "--mount", `type=bind,source=${workspace},target=/workspace${install ? "" : ",readonly"}`,
-      "--workdir", "/workspace", "-e", "npm_config_cache=/tmp/npm-cache",
-      ...(!install ? ["--network=none", "--mount", `type=bind,source=${diagnostics},target=${diagnosticsPath},readonly`, ...mounts] : []),
-      image, ...command], { maxBuffer: 2 * 1024 * 1024, signal });
-  } finally { await exec("docker", ["rm", "-f", name], { timeout: cleanupTimeout }).catch(() => undefined); }
-}
-
-export async function isolatedIssueCheck(workspace: string, image: string, timeoutMs: number, signal: AbortSignal, install: boolean, hardcoding = false) {
-  const deadline = AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]);
-  const runner = fileURLToPath(new URL("../isolated-issue-check.sh", import.meta.url));
-  try {
-    const { stdout } = await runIssueContainer(workspace, image, deadline, install,
-      install ? ["npm", "ci", "--ignore-scripts"] : ["sh", runnerPath, ...(hardcoding ? ["--hardcoding"] : [])],
-      ["--mount", `type=bind,source=${runner},target=${runnerPath},readonly`]);
-    return install ? [] : passingAcceptanceTests(stdout);
-  } catch (error) {
-    const isolation = diagnoseIsolationFailure(error, install, deadline);
-    throw new IssueDeliveryFailed({ stage: install ? "dependencies" : "tests",
-      reason: !install && isolation.outcome === "exit" ? "check-failed" : "unavailable", isolation });
-  }
-}
-
-export async function isolatedTestAssertionDiagnostics(workspace: string, image: string, timeoutMs: number,
-  signal: AbortSignal, revision: string, approvedFiles: readonly string[]) {
-  if (!/^[a-f0-9]{40}$/.test(revision)) return;
-  const deadline = AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]);
-  let argumentsForNode: string[];
-  try {
-    const { stdout } = await exec("git", ["-C", workspace, "show", `${revision}:package.json`],
-      { maxBuffer: 64 * 1024, signal: deadline, env: { ...process.env, GIT_NO_REPLACE_OBJECTS: "1" } });
-    if ((await readEditableFile(workspace, "package.json")).content !== stdout) return;
-    const { scripts } = JSON.parse(stdout) as { scripts?: Record<string, unknown> };
-    if (scripts?.check !== "npm run typecheck && npm run lint && npm test" || typeof scripts.test !== "string"
-      || ["precheck", "postcheck", "pretest", "posttest"].some(name => Object.hasOwn(scripts, name))) return;
-    // 只识别仓库使用的标准 Node 测试命令，将已识别参数直接传给 Node。
-    const command = /^node (?:(--experimental-strip-types) )?--test (["'])(tests\/\*\*\/\*\.test\.mts)\2$/.exec(scripts.test);
-    if (!command?.[3] || command[0] !== scripts.test) return;
-    argumentsForNode = ["node", ...(command[1] ? ["--experimental-strip-types"] : []), "--test",
-      `--test-reporter=${diagnosticsPath}`, "--test-reporter-destination=stdout", command[3]];
-  } catch { return; }
-  try { await runIssueContainer(workspace, image, deadline, false, argumentsForNode); }
-  catch (error) {
-    const failed = error as { code?: unknown; killed?: unknown; stdout?: unknown } | null;
-    if (deadline.aborted || failed?.code !== 1 || failed.killed || typeof failed.stdout !== "string") return;
-    return readAssertionDiagnostics(failed.stdout, approvedFiles);
-  }
-}
 
 export function createIssueDeveloper(monitor: DispatchMonitor, options: {
   root: string; image: string; model?: string; timeoutMs: number; codexAccounts?: CodexAccountDispatch; workers?: CodeWorkerPool;
