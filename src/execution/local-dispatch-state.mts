@@ -31,3 +31,8 @@ export type Run = {
   planningModel?: string;
   quality?: QualityReceipt;
 };
+
+export const isLocalRunActive = (run: Run) => run.status === "running" || run.status === "waiting";
+export const canResumeLocalRun = (run: Run) => run.jobs.some(job => job.status === "queued")
+  && run.jobs.every(job => job.status === "ready" || job.status === "queued");
+export const localRunStopped = "执行已中断。请核对已完成工单和产物，再准备新的批次。";

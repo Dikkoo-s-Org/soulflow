@@ -1,13 +1,10 @@
-import { issuePublisher, issueRevision, type IssueDetail, type IssuePull, type IssueTracker } from "../connections/issue-tracker.mts";
+import { issuePublisher, issueRevision, type IssuePull, type IssueTracker } from "../connections/issue-tracker.mts";
 import type { DeliveryTarget } from "../delivery/execution-contracts.mts";
-import type { Claim, RemoteIssueState } from "../delivery/issue-state.mts";
+import { observeRemoteIssue, type Claim } from "../delivery/issue-state.mts";
 import type { IssueDeliveryOptions } from "./issue-dispatch-contracts.mts";
 import { closeAcceptedRepairIssues } from "./repair-issue-lifecycle.mts";
 
-export function remoteIssue(item: Omit<IssueDetail, "body">): RemoteIssueState {
-  const { number, title, url, state, assignees, pulls } = item;
-  return { number, title, url, state, assignees, pulls, syncedAt: Date.now() };
-}
+export { observeRemoteIssue as remoteIssue } from "../delivery/issue-state.mts";
 
 type Options = {
   claims: ReadonlyMap<number, Claim>;
@@ -55,7 +52,7 @@ export function createIssueDeliveryPoll({ claims, delivery, signal, connectionFo
       const observedReviewLink = issue && checkIssue ? issue.pulls.some(other => other.number === pull.number) : c.observedReviewLink;
       if (changed || c.phase !== "submitted" || (issue && issue.state !== c.state) || observedIssueRevision !== c.observedIssueRevision
         || observedReviewLink !== c.observedReviewLink) {
-        save({ ...c, ...(issue ? remoteIssue(issue) : {}), pull, phase: "submitted", syncedAt: Date.now(),
+        save({ ...c, ...(issue ? observeRemoteIssue(issue) : {}), pull, phase: "submitted", syncedAt: Date.now(),
           ...(observedIssueRevision ? { observedIssueRevision } : {}), ...(observedReviewLink === undefined ? {} : { observedReviewLink }) },
           changed ? "pull-sync" : undefined);
       }

@@ -10,6 +10,12 @@ export type { HandoffRelease } from "./issue-handoff-state.mts";
 export type { RepairAcceptance, RepairAcceptanceTarget, RepairContinuation, RepairRound } from "./issue-repair-state.mts";
 
 export type RemoteIssueState = IssueSummary & Pick<IssueDetail, "pulls"> & { syncedAt: number };
+
+export function observeRemoteIssue(item: Omit<IssueDetail, "body">): RemoteIssueState {
+  const { number, title, url, state, assignees, pulls } = item;
+  return { number, title, url, state, assignees, pulls, syncedAt: Date.now() };
+}
+
 // 按职责组合类型，持久化仍使用扁平 v1 记录；可选字段缺失时不补默认值。
 export type Claim = RemoteIssueState & IssueAuthorizationState & IssueDevelopmentState & IssueRepairState & IssueHandoffState & {
   phase: keyof typeof issuePhases;

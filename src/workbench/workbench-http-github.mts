@@ -1,4 +1,4 @@
-import { IssueActionError } from "./issue-dispatch.mts";
+import { IssueActionError } from "./issue-dispatch-contracts.mts";
 import type { WorkbenchHttpOptions } from "./workbench-http-options.mts";
 import { readJson, type WorkbenchRequest } from "./workbench-http-request.mts";
 

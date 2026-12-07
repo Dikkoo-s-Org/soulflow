@@ -1,0 +1,154 @@
+import type { GitHubIssueEvent } from "../delivery/github-issue-events.mts";
+import { issuePublisher, issueRevision, type IssueTracker } from "../connections/issue-tracker.mts";
+import type { Claim } from "../delivery/issue-state.mts";
+import { readRepairDecision, repairDecisionCard, repairFromReceipt } from "./delivery-review-repair.mts";
+import type { IssueDeliveryOptions, SaveIssueClaim } from "./issue-dispatch-contracts.mts";
+import { acceptRepairDelivery, canManageRepairIssues, managedRepairRound,
+  repairAcceptanceTarget, reusableRepair, sameAcceptedPull, type RepairRound } from "./repair-issue-lifecycle.mts";
+
+export function createIssueDeliveryReviews({ claims, delivery, repo, signal, maxActive, connectionFor, save, log, permits, syncDelivery }: {
+  claims: ReadonlyMap<number, Claim>;
+  delivery: Pick<IssueDeliveryOptions, "publishRepair" | "review" | "reviewScopeCurrent"> | undefined;
+  repo: string;
+  signal: AbortSignal;
+  maxActive: number;
+  connectionFor: (actor: string) => IssueTracker;
+  save: SaveIssueClaim;
+  log: (event: GitHubIssueEvent) => boolean;
+  permits: (actor: string) => boolean;
+  syncDelivery: () => Promise<void>;
+}) {
+  const reviewJobs = new Map<number, Promise<void>>();
+  const reviewUnavailable = new Map<number, string>();
+  const subject = (number: number) => `${repo}#${number}`;
+
+  const reviewVersion = (c: Claim) => {
+    const verification = delivery?.review?.version?.(c);
+    return JSON.stringify([c.pull?.number, c.pull?.head, c.pull?.baseName, c.approval, c.observedIssueRevision,
+      c.observedReviewLink, c.checked?.head === c.pull?.head ? c.checked : undefined, ...(verification ? [verification] : [])]);
+  };
+  const lastReview = (c: Claim, observed: string) => [...(c.deliveryReviews ?? [])].reverse().find(row => row.observed === observed);
+  const activeReviewScope = (c: Claim) => c.observedIssueRevision === c.approval?.issueRevision && c.observedReviewLink === true
+    && (delivery?.reviewScopeCurrent?.(c) ?? true);
+  const repairTarget = (c: Claim) => activeReviewScope(c) && canManageRepairIssues(c, connectionFor(c.claimedBy))
+    ? repairAcceptanceTarget(c, lastReview(c, reviewVersion(c))?.receipt) : undefined;
+  function repairProposal(c: Claim) {
+    if (!delivery?.publishRepair || !activeReviewScope(c) || !permits(c.claimedBy)) return;
+    const connection = connectionFor(c.claimedBy);
+    const remote = issuePublisher(connection);
+    if (!connection.creation || !remote?.checkoutPublished || !remote.updatePublished) return;
+    const observed = reviewVersion(c);
+    const receipt = lastReview(c, observed)?.receipt;
+    return receipt && repairFromReceipt(connection.repo, c, receipt);
+  }
+  function currentRepair(c: Claim) {
+    const proposal = repairProposal(c);
+    return proposal && "fix" in proposal ? proposal : undefined;
+  }
+
+  function repairDecisions(actor: string) {
+    return [...claims.values()].flatMap(c => {
+      if (c.claimedBy !== actor || c.reviewFix?.from === c.pull?.head) return [];
+      const repair = currentRepair(c);
+      if (!repair || c.reviewRepairs?.some(entry => entry.head === repair.fix.head)) return [];
+      const managed = canManageRepairIssues(c, connectionFor(c.claimedBy));
+      return [{ repair, claim: c, managed, existing: managed ? reusableRepair(c, repair) : undefined }];
+    });
+  }
+  function markRepairClosed(claim: Claim, number: number) {
+    const latest = claims.get(claim.number);
+    const acceptance = latest?.repairAcceptance;
+    if (!latest?.pull || !acceptance || acceptance.packetId !== claim.repairAcceptance?.packetId
+      || !sameAcceptedPull(acceptance, latest.pull) || acceptance.closedIssues.includes(number)) return;
+    const next = { ...acceptance, closedIssues: [...acceptance.closedIssues, number] };
+    save({ ...latest, repairAcceptance: next }, "repair-acceptance-closed-issue");
+  }
+  function queueReview(c: Claim, connection: IssueTracker, remote: NonNullable<ReturnType<typeof issuePublisher>>, retry: boolean) {
+    const review = delivery?.review;
+    if (!review || !remote.reviewChanges || !c.approval?.quality || !c.pull?.head || reviewJobs.size >= maxActive || reviewJobs.has(c.number)) return;
+    if (!activeReviewScope(c)) return;
+    const observed = reviewVersion(c);
+    const prior = lastReview(c, observed)?.receipt;
+    if (prior && (!retry || prior.implementation && prior.requirements)) return;
+    if (reviewUnavailable.get(c.number) === observed && !retry) return;
+    reviewUnavailable.delete(c.number);
+    const unavailable = () => {
+      const latest = claims.get(c.number);
+      if (!latest || signal.aborted || reviewVersion(latest) !== observed || !activeReviewScope(latest)) return;
+      reviewUnavailable.set(c.number, observed);
+      log({ kind: "github.issue", subject: subject(c.number), flowId: c.approval?.flowId, details: {
+        action: "delivery-review-unavailable", pull: c.pull?.number, head: c.pull?.head,
+      } });
+    };
+    const job = review(c, connection, remote, signal).then(receipt => {
+      const latest = claims.get(c.number);
+      if (!latest || signal.aborted || reviewVersion(latest) !== observed || !activeReviewScope(latest)) return;
+      if (!receipt) { unavailable(); return; }
+      save({ ...latest, deliveryReviews: [...(latest.deliveryReviews ?? []), { observed, receipt, recordedAt: Date.now() }] },
+        `delivery-review-${receipt.status}`);
+    }).catch(unavailable).finally(() => { reviewJobs.delete(c.number); });
+    reviewJobs.set(c.number, job);
+  }
+
+  function repairCards(actor: string) {
+    return repairDecisions(actor).map(({ repair, claim, existing }) => repairDecisionCard(repair, claim.syncedAt, existing?.issue));
+  }
+
+  function hasRepair(id: string) {
+    return [...claims.values()].some(claim => claim.reviewRepairs?.some(item => item.id === id) || currentRepair(claim)?.id === id);
+  }
+
+  function answerRepair(id: string, actor: string, input: unknown) {
+    const selected = repairDecisions(actor).find(({ repair }) => repair.id === id);
+    if (!selected) return 409;
+    const { claim, repair, existing, managed } = selected;
+    const answer = readRepairDecision(input, existing?.issue);
+    if (!answer) return 422;
+    const decision = answer === "declined" ? "declined" : "approved";
+    const record: RepairRound = { id, head: repair.fix.head, decision, at: Date.now(),
+      ...(decision === "approved" && managed ? { publication: managedRepairRound(repair, answer === "approved" ? existing : undefined) } : {}) };
+    try {
+      save({ ...claim, reviewRepairs: [...(claim.reviewRepairs ?? []), record] }, `review-repair-${decision}`);
+    } catch { return 503; }
+    if (decision === "approved") void syncDelivery().catch(() => undefined);
+    return 200;
+  }
+
+  async function acceptRepairs(number: number, actor: string, input: unknown) {
+    const current = () => claims.get(number);
+    const status = await acceptRepairDelivery(actor, input, current, repairTarget, async (claim, target) => {
+      const connection = connectionFor(claim.claimedBy);
+      if (!claim.approval || !claim.target) return false;
+      const [issue, pull] = await Promise.all([connection.read(number),
+        issuePublisher(connection)?.find(claim.target.branch, target.head, target.pull)]);
+      return !!pull && sameAcceptedPull(target, pull) && issueRevision(issue) === claim.approval.issueRevision
+        && issue.pulls.some(item => item.number === target.pull);
+    }, save);
+    if (status === 200) void syncDelivery().catch(() => undefined);
+    return status;
+  }
+
+  function reviewStatus(flowId: string, actor: string, sharedReviewer = false) {
+    return [...claims.values()].filter(c => c.approval?.flowId === flowId && (sharedReviewer || c.claimedBy === actor) && c.pull?.head)
+      .map(c => {
+        const observed = reviewVersion(c);
+        const current = activeReviewScope(c);
+        const proposedRepair = repairProposal(c);
+        const repairs = c.reviewRepairs?.filter(item => item.decision === "approved").map(({ head, issue, id, completedHead }) =>
+          ({ head, issue, completedHead, state: c.reviewFix?.repairId === id ? c.reviewFix.state : completedHead ? "complete" : issue ? "linked" : "queued",
+            ...(issue ? { url: `https://github.com/${repo}/issues/${issue}` } : {}) }));
+        const latestReview = lastReview(c, observed);
+        const acceptance = sharedReviewer && !c.repairAcceptance ? repairTarget(c) : undefined;
+        return { number: c.number, pull: c.pull?.number, head: c.pull?.head, running: reviewJobs.has(c.number),
+          ...(acceptance ? { acceptRepairs: acceptance } : {}),
+          ...(c.repairAcceptance ? { acceptedRepairs: c.repairAcceptance.closedIssues.length } : {}),
+          ...(repairs?.length ? { repairs } : {}),
+          ...(proposedRepair && "reason" in proposedRepair ? { repairUnavailable: proposedRepair.reason } : {}),
+          unavailable: reviewUnavailable.get(c.number) === observed
+            || !!c.observedIssueRevision && !current, reviews: (c.deliveryReviews ?? [])
+            .map(row => ({ ...row.receipt, ...(row.recordedAt ? { recordedAt: row.recordedAt } : {}), current: current && row === latestReview })) };
+      });
+  }
+  return { activeReviewScope, currentRepair, markRepairClosed, queueReview, repairCards, hasRepair, answerRepair, acceptRepairs,
+    reviewStatus, pending: () => reviewJobs.values() };
+}

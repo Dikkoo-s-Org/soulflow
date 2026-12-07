@@ -16,6 +16,11 @@ import type { ApprovedReviewFix, ReviewIntegrationRetry } from "./approved-revie
 import type { ApprovedLocalCandidate } from "./approved-local-candidate.mts";
 import type { createPlannedIssuePublication } from "./planned-issue-publication.mts";
 
+export class IssueActionError extends Error {
+  status: number;
+  constructor(status: number, message: string) { super(message); this.status = status; }
+}
+
 export type ApprovedSourceRefresh = { issue: number; requestId: string; version: number; issueRevision: string; revision: string; attemptId?: string;
   requireAmendment?: true };
 
