@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { sha256Hex as contentDigest } from "../integrity/sha256.mts";
 import { codeEditFileHardLimit, type CodeWorkerConfig, readCodeWorkerConfig } from "../config/runtime.mts";
 import { deliveryPath } from "../delivery/plan.mts";
 import { maxCodeProposalBytes } from "./local-code-changes.mts";
@@ -9,7 +9,7 @@ export const workerProtocolVersion = 1;
 export const workerId = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 export const workerCommit = /^[a-f0-9]{40}$/;
 export const workerDigest = /^[a-f0-9]{64}$/;
-export const contentDigest = (value: string) => createHash("sha256").update(value).digest("hex");
+export { contentDigest };
 
 export type CodeWork = {
   repo: string;

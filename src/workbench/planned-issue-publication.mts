@@ -1,6 +1,7 @@
-import { createHash } from "node:crypto";
+import { sha256Hex } from "../integrity/sha256.mts";
 import { scrubAuditText } from "../audit/redaction.mts";
 import type { Checkpoint } from "../audit/contracts.mts";
+import type { GitHubIssueEvent } from "../delivery/github-issue-events.mts";
 import { maxIssueBodyCharacters, type IssueDetail, type IssueTracker } from "../connections/issue-tracker.mts";
 import type { PlannedIssueBatch, PlannedIssueDraft } from "../delivery/execution-contracts.mts";
 
@@ -10,7 +11,6 @@ export type IssuePublication = {
   digest: string; number?: number;
 };
 
-const digest = (value: string) => createHash("sha256").update(value).digest("hex");
 const clockSkewAllowance = 86_400_000;
 const maxIssueNumberCharacters = String(Number.MAX_SAFE_INTEGER).length;
 
@@ -42,7 +42,7 @@ export function preparePlannedIssues(batch: PlannedIssueBatch, repo: string) {
     }
   }
   return sorted.map(draft => {
-    const key = digest(JSON.stringify([repo.toLowerCase(), batch.id, draft.id]));
+    const key = sha256Hex(JSON.stringify([repo.toLowerCase(), batch.id, draft.id]));
     const marker = `<!-- souflow-issue:${key} -->`;
     // 审核时还没有 GitHub 编号，按最多可能的位数验证完整发布正文。
     const maximum = render(batch, draft, marker, draft.dependsOn.map(() => "9".repeat(maxIssueNumberCharacters)));
@@ -69,7 +69,7 @@ export async function readPublishedRepair(batch: PlannedIssueBatch, tracker: Iss
   return issue;
 }
 
-export function createPlannedIssuePublication(store: Checkpoint<IssuePublication>) {
+export function createPlannedIssuePublication(store: Checkpoint<IssuePublication, GitHubIssueEvent>) {
   const receipts = new Map(store.load().map(record => [record.key, record]));
   const active = new Set<string>();
 
@@ -100,7 +100,7 @@ export function createPlannedIssuePublication(store: Checkpoint<IssuePublication
           return String(upstream.number);
         });
         const { title, body } = render(batch, draft, marker, dependencies);
-        const inputDigest = digest(JSON.stringify([title, body]));
+        const inputDigest = sha256Hex(JSON.stringify([title, body]));
         const prior = receipts.get(key);
         if (prior && (prior.digest !== inputDigest || prior.account.toLowerCase() !== account.toLowerCase())) {
           throw Error("已保留的建单请求与授权内容不一致。");

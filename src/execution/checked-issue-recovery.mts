@@ -1,3 +1,4 @@
+import { gitFileMode } from "../connections/git-file-mode.mts";
 import { execFile } from "node:child_process";
 import { readdir } from "node:fs/promises";
 import { join } from "node:path";
@@ -36,7 +37,7 @@ export async function recoverCheckedWorkspace(root: string, workspace: string, i
     const changes = await Promise.all(files.sort().map(async path => {
       const entry = await git(workspace, "ls-tree", head, "--", path);
       const original = originals.get(path);
-      const mode = original && (original.mode & 0o100 ? 0o100755 : 0o100644);
+      const mode = original && gitFileMode(original.mode);
       if (!original || !mode || !entry.startsWith(`${mode.toString(8)} blob `)) throw Error("交付提交改变了文件类型或执行权限。");
       const current = await readEditableFile(workspace, path);
       return { path, before: contentDigest(original.content), after: contentDigest(current.content), mode };

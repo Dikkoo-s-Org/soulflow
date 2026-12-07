@@ -1,6 +1,10 @@
-import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
+import type { RemoteDevice, RemoteFile, RemoteFileReceipt, RemoteJob } from "./remote-handoff-state.mts";
+export type { RemoteDevice, RemoteFile, RemoteJob } from "./remote-handoff-state.mts";
+import { sha256Hex } from "../integrity/sha256.mts";
+import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
-import type { BusinessEvent, Checkpoint, EventDetails } from "../audit/contracts.mts";
+import type { Checkpoint } from "../audit/contracts.mts";
+import type { RemoteHandoffEvent, RemoteWorkerDetails } from "./remote-worker-events.mts";
 
 const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 const sha256 = /^[0-9a-f]{64}$/;
@@ -8,27 +12,17 @@ const keyFormat = /^[a-f0-9]{64}$/;
 export const remotePath = /^docs\/(?:[a-zA-Z0-9_-]+\/)*[a-zA-Z0-9_-]+\.md$/;
 export const remoteMaxFiles = 4;
 export const remoteMaxFileBytes = 65_536;
-export type RemoteFile = { path: string; sha256: string; bytes: number; text: string };
-type Receipt = { sha256: string; bytes: number; headings: number };
-export type RemoteDevice = { id: string; name: string; keyHash: string; instance?: string; lastSeen?: number; revoked?: true; owner?: string };
-export type RemoteJob = {
-  id: string; deviceId: string; revision: string;
-  files: Array<Omit<RemoteFile, "text"> & { text?: string }>;
-  receipts: Receipt[]; status: "queued" | "running" | "ready" | "failed";
-  queuedAt?: number; finishedAt?: number;
-};
-type Store<T extends object> = Checkpoint<T>;
+type Store<T extends object> = Checkpoint<T, RemoteHandoffEvent>;
 const historyLimit = 24;
 const unfinished = (status: string) => status === "queued" || status === "running";
-const digest = (text: string) => createHash("sha256").update(text).digest("hex");
 
 function object(value: unknown) {
   return typeof value === "object" && value !== null && !Array.isArray(value) ? value as Record<string, unknown> : {};
 }
 
-function readReceipts(value: unknown): Receipt[] | undefined {
+function readReceipts(value: unknown): RemoteFileReceipt[] | undefined {
   if (!Array.isArray(value) || value.length > remoteMaxFiles) return;
-  const records: Receipt[] = [];
+  const records: RemoteFileReceipt[] = [];
   for (const raw of value) {
     const { sha256: hash, bytes, headings } = object(raw);
     if (typeof hash !== "string" || !sha256.test(hash) || typeof bytes !== "number" || !Number.isSafeInteger(bytes)
@@ -40,7 +34,7 @@ function readReceipts(value: unknown): Receipt[] | undefined {
 }
 
 export function createRemoteHandoff(deviceStore: Store<RemoteDevice>, jobStore: Store<RemoteJob>,
-  offlineMs: number, now = Date.now, record?: (event: BusinessEvent) => boolean) {
+  offlineMs: number, now = Date.now, record?: (event: RemoteHandoffEvent) => boolean) {
   const pairings = new Map<string, { id: string; name: string; hash: string; expiresAt: number }>();
   const validName = (name: unknown): name is string =>
     typeof name === "string" && /^[\p{L}\p{N}][\p{L}\p{N} ._-]{0,39}$/u.test(name);
@@ -54,12 +48,12 @@ export function createRemoteHandoff(deviceStore: Store<RemoteDevice>, jobStore: 
     const device = devices.get(id);
     const key = authorization?.startsWith("Bearer ") ? authorization.slice(7) : "";
     if (!device || device.revoked || !keyFormat.test(key)
-      || !timingSafeEqual(Buffer.from(device.keyHash, "hex"), Buffer.from(digest(key), "hex"))) return;
+      || !timingSafeEqual(Buffer.from(device.keyHash, "hex"), Buffer.from(sha256Hex(key), "hex"))) return;
     return device;
   }
-  function recordJob(job: RemoteJob, action: EventDetails["remote.job"]["action"], actor?: string,
+  function recordJob(job: RemoteJob, action: RemoteWorkerDetails["remote.job"]["action"], actor?: string,
     communication?: { direction: "to-device" | "from-device"; at: number }) {
-    const event: BusinessEvent = { kind: "remote.job", subject: job.id,
+    const event: RemoteHandoffEvent = { kind: "remote.job", subject: job.id,
       details: { action, deviceId: job.deviceId, revision: job.revision, status: job.status,
         received: job.receipts.length, actor, ...communication } };
     if (!jobStore.save(job.id, job, event)) return false;
@@ -70,7 +64,7 @@ export function createRemoteHandoff(deviceStore: Store<RemoteDevice>, jobStore: 
     const registered = [...devices.values()].filter(item => !item.revoked);
     if (registered.length >= 12 || registered.some(item => item.name === name)) return { status: 409 } as const;
     const key = randomBytes(32).toString("hex");
-    const device: RemoteDevice = { id, name, keyHash: digest(key), ...(owner ? { owner } : {}) };
+    const device: RemoteDevice = { id, name, keyHash: sha256Hex(key), ...(owner ? { owner } : {}) };
     if (!deviceStore.save(id, device, { kind: "remote.device", subject: id,
       details: { action: owner ? "paired" : "created", name, actor } })) return { status: 503 } as const;
     devices.set(id, device);
@@ -88,13 +82,13 @@ export function createRemoteHandoff(deviceStore: Store<RemoteDevice>, jobStore: 
       const expiresAt = now() + 5 * 60_000;
       if (record && !record({ kind: "remote.device", subject: id,
         details: { action: "pairing-started", name, actor, expiresAt } })) return { status: 503 } as const;
-      pairings.set(actor, { id, name, hash: digest(code), expiresAt });
+      pairings.set(actor, { id, name, hash: sha256Hex(code), expiresAt });
       return { status: 201, code, expiresAt } as const;
     },
     confirmPairing(code: unknown, actor: string) {
       const pending = pairings.get(actor);
       if (!pending || pending.expiresAt <= now() || typeof code !== "string" || !keyFormat.test(code)
-        || !timingSafeEqual(Buffer.from(pending.hash, "hex"), Buffer.from(digest(code), "hex"))) {
+        || !timingSafeEqual(Buffer.from(pending.hash, "hex"), Buffer.from(sha256Hex(code), "hex"))) {
         return { status: 409 } as const;
       }
       // 工作台独占数据库。同步保存所有权后才消费配对码，写入失败时可重试。
@@ -180,7 +174,7 @@ export function createRemoteHandoff(deviceStore: Store<RemoteDevice>, jobStore: 
         && at - (heartbeatAuditedAt.get(id) ?? -Infinity) >= offlineMs;
       const action = connectionAction ?? (auditHeartbeat ? "heartbeat" : undefined);
       const seen = { ...device, instance, lastSeen: at };
-      const event: BusinessEvent | undefined = action ? { kind: "remote.device", subject: id,
+      const event: RemoteHandoffEvent | undefined = action ? { kind: "remote.device", subject: id,
         details: { action, direction: "from-device", at, ...(connectionAction ? { name: device.name } : {}) } } : undefined;
       if (!deviceStore.save(id, seen, event)) return { status: 503 } as const;
       devices.set(id, seen);

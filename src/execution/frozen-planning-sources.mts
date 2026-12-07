@@ -1,5 +1,5 @@
+import { sha256Hex } from "../integrity/sha256.mts";
 import { execFile } from "node:child_process";
-import { createHash } from "node:crypto";
 import { basename } from "node:path";
 import { promisify } from "node:util";
 import { localGitTimeoutMs, planningSnapshotTimeoutMs, qualitySourceInputBytes, runtimeInteger } from "../config/runtime.mts";
@@ -8,7 +8,6 @@ import { qualitySourcePath, qualitySources } from "../connections/git-sources.mt
 
 const git = promisify(execFile);
 const sourceName = /(?<![\w./\\])(?:[a-z\d_.-]+\/)*(?:AGENTS\.md|[a-z\d_-][a-z\d_.-]*\.(?:mts|mjs|md|html|css|ts|js|json))(?![\w./\\])/gi;
-const digest = (text: string) => createHash("sha256").update(text).digest("hex");
 
 export async function freezePlanningSources(workspace: string, revision: string, material: readonly string[],
   limit = runtimeInteger("SOULFLOW_PLANNING_SOURCE_MAX_FILES", 1, 12)) {
@@ -34,7 +33,7 @@ export async function freezePlanningSources(workspace: string, revision: string,
   const contents = await qualitySources(workspace, revision, requested, AbortSignal.timeout(planningSnapshotTimeoutMs()));
   return { files: requested.map((path): PlanningSourceFile => {
     const text = contents[path];
-    return typeof text === "string" ? { path, status: "read", bytes: Buffer.byteLength(text), sha256: digest(text) }
+    return typeof text === "string" ? { path, status: "read", bytes: Buffer.byteLength(text), sha256: sha256Hex(text) }
       : { path, status: "unavailable" };
   }), omitted: paths.length - requested.length };
 }
@@ -45,7 +44,7 @@ export async function frozenPlanningInput(workspace: string, evidence: ProjectEv
   if (!revision || !manifest?.length) return;
   const contents = await qualitySources(workspace, revision, manifest.map(entry => entry.path), AbortSignal.timeout(planningSnapshotTimeoutMs()),
     Math.min(qualitySourceInputBytes(), manifest.reduce((sum, entry) => sum + entry.bytes, 0)));
-  if (!manifest.every(entry => typeof contents[entry.path] === "string" && digest(contents[entry.path] ?? "") === entry.sha256)) {
+  if (!manifest.every(entry => typeof contents[entry.path] === "string" && sha256Hex(contents[entry.path] ?? "") === entry.sha256)) {
     throw Error("固定规划源码资料已不可读，请重新绑定项目资料。");
   }
   return JSON.stringify({ kind: "frozen-planning-sources", revision, files: contents });

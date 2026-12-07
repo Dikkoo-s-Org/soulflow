@@ -1,15 +1,14 @@
+import type { FailedReviewDraft, FailedReviewDraftEvidence, CandidateSnapshot } from "../delivery/candidate-evidence.mts";
+export type { FailedReviewDraft, FailedReviewDraftEvidence } from "../delivery/candidate-evidence.mts";
 import { execFile } from "node:child_process";
+import { gitFileMode } from "../connections/git-file-mode.mts";
 import { realpath, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { promisify } from "node:util";
-import { contentDigest, workerCommit, workerDigest, type CandidateFile } from "./code-worker-protocol.mts";
+import { contentDigest, workerCommit, workerDigest } from "./code-worker-protocol.mts";
 import { deliveryPath } from "../delivery/plan.mts";
 import { maxCodeProposalBytes, readEditableFile } from "./local-code-changes.mts";
 import { verifyCandidatePatch } from "./candidate-patch-evidence.mts";
-import type { CandidateSnapshot } from "./candidate-snapshot.mts";
-
-export type FailedReviewDraft = { artifact: string; sha256: string };
-export type FailedReviewDraftEvidence = { files: CandidateFile[]; patch: string; sha256: string; digest: string };
 const exec = promisify(execFile);
 
 export async function restoreFailedReviewDraft(root: string, target: string, workspace: string, issue: number, head: string,
@@ -40,11 +39,11 @@ export async function restoreFailedReviewDraft(root: string, target: string, wor
       throw Error("上一份续修产物超出原修改范围。");
     }
     const [before, after] = await Promise.all([readEditableFile(workspace, path), readEditableFile(source, path)]);
-    if ((before.mode & 0o100) !== (after.mode & 0o100)) throw Error("上一份续修产物改变了文件权限。");
+    if (gitFileMode(before.mode) !== gitFileMode(after.mode)) throw Error("上一份续修产物改变了文件权限。");
     if (evidence) {
       const expected = evidence.files.find(file => file.path === path);
       if (!expected || contentDigest(before.content) !== expected.before || contentDigest(after.content) !== expected.after
-        || expected.mode !== (before.mode & 0o100 ? 0o100755 : 0o100644)) throw Error("续修产物与最新失败候选文件不一致。");
+        || expected.mode !== gitFileMode(before.mode)) throw Error("续修产物与最新失败候选文件不一致。");
       originals.set(path, before);
     }
     files.push(path);
@@ -64,7 +63,7 @@ export async function restoreFailedReviewDraft(root: string, target: string, wor
   if (scope !== applied) throw Error("恢复后的补丁文件范围不一致。");
   if (evidence) for (const file of evidence.files) {
     const restored = await readEditableFile(workspace, file.path);
-    if (contentDigest(restored.content) !== file.after || (restored.mode & 0o100 ? 0o100755 : 0o100644) !== file.mode) {
+    if (contentDigest(restored.content) !== file.after || gitFileMode(restored.mode) !== file.mode) {
       throw Error("恢复后的文件与失败候选不一致。");
     }
   }

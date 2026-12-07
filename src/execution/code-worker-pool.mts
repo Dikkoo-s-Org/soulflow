@@ -1,27 +1,15 @@
+import type { WorkerAttempt, WorkerAttemptState, WorkerFailureScope } from "./code-worker-attempt.mts";
+export type { WorkerAttempt, WorkerFailureScope } from "./code-worker-attempt.mts";
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
-import type { Checkpoint, RecordBusiness } from "../audit/contracts.mts";
+import type { Checkpoint, RecordEvents } from "../audit/contracts.mts";
+import type { RemoteCodeEvent } from "./remote-worker-events.mts";
 import { legacyCodeEditFileBytes, readCodeWorkerConfig } from "../config/runtime.mts";
 import { IssueDeviceUnavailable } from "../delivery/execution-contracts.mts";
-import { contentDigest, type CandidateFile, type CodeOffer, type CodeReceipt, type CodeWork, type CodexInterval, type CodexTiming,
-  readCodexInterval, readCodexTiming, type WorkerFailureStage, validCodeWork, workerProtocolVersion } from "./code-worker-protocol.mts";
-import type { IsolationEvidence } from "./isolation-evidence.mts";
+import { contentDigest, type CodeOffer, type CodeReceipt, type CodeWork, type CodexInterval, type CodexTiming,
+  readCodexInterval, readCodexTiming, validCodeWork, workerProtocolVersion } from "./code-worker-protocol.mts";
 import { IssueVerificationUncertain } from "./issue-verification.mts";
-import { describePatchDiagnostics, type PatchDiagnostic } from "./patch-diagnostics.mts";
-
-type State = "offered" | CodeReceipt["phase"] | "cancelled";
-export type WorkerFailureScope = Pick<CodeWork, "repo" | "issue" | "issueRevision" | "plan">;
-export type WorkerAttempt = {
-  id: string; device: string; name: string; instance: string; repo: string; issue: number; revision: string;
-  flowId: string; digest: string; issueRevision: string; state: State; assignedAt: number; updatedAt: number;
-  plan: CodeWork["plan"]; weight: number; slots: number; assignedLoad: number; files: CodeWork["files"];
-  receipt?: { digest: string; at: number; thread?: string; patch?: string; failureStage?: WorkerFailureStage;
-    failureReason?: Extract<CodeReceipt, { phase: "failed" }>["failureReason"];
-    patchDiagnostics?: PatchDiagnostic[];
-    codexTiming?: CodexTiming;
-    codexInterval?: CodexInterval;
-    isolation?: IsolationEvidence; candidateDigest?: string; candidateFiles?: CandidateFile[]; candidatePatch?: string; candidatePatchDigest?: string };
-};
+import { describePatchDiagnostics, } from "./patch-diagnostics.mts";
 
 type CodexSession = { device: string; thread: string; interval: CodexInterval };
 type CodexComparison = { overlapMs: number } | { reason: "different-devices" | "different-processes" | "same-session" };
@@ -60,12 +48,12 @@ type WorkTarget = Pick<CodeWork, "repo" | "issue"> & { plan: Pick<CodeWork["plan
 type Running = { offer: CodeOffer; settled: (receipt: CodeReceipt) => void; started: (thread: string) => void; startedReceipt?: string; interrupt: () => void;
   revalidate: () => Promise<void>;
   verifyCandidate?: (receipt: Extract<CodeReceipt, { phase: "failed" }>) => boolean };
-const unfinished = (state: State) => state === "offered" || state === "accepted" || state === "started";
+const unfinished = (state: WorkerAttemptState) => state === "offered" || state === "accepted" || state === "started";
 const largestFileBytes = (work: CodeWork) => Math.max(0, ...work.files.map(file => file.bytes ?? 0));
 const supportsFileBytes = (device: Device, bytes: number) => bytes <= (device.editFileBytes ?? legacyCodeEditFileBytes);
 
-export function createCodeWorkerPool(store: Checkpoint<WorkerAttempt>, allowed: ReadonlySet<string>,
-  config = readCodeWorkerConfig(), now = Date.now, record?: RecordBusiness,
+export function createCodeWorkerPool(store: Checkpoint<WorkerAttempt, RemoteCodeEvent>, allowed: ReadonlySet<string>,
+  config = readCodeWorkerConfig(), now = Date.now, record?: RecordEvents<RemoteCodeEvent>,
   authorize?: (device: string, repo: string, issue: number, flowId: string) => boolean) {
   const permitsWork = (device: string, { repo, issue, plan }: WorkTarget) =>
     authorize?.(device, repo, issue, plan.flowId) ?? true;

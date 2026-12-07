@@ -1,70 +1,18 @@
-import type { IssueDetail, IssuePull, IssueSummary } from "../connections/issue-tracker.mts";
-import type { AccountAssignment } from "../execution/codex-account-dispatch.mts";
-import type { SourceHandoff } from "../execution/dependency-source-handoff.mts";
-import type { FailedReviewDraft } from "../execution/failed-review-draft.mts";
-import type { DeliveryReviewReceipt } from "../planning/delivery-review.mts";
-import type { QualityBinding, QualityTicket, TicketSourceFinding } from "../planning/dispatch-quality.mts";
-import type { CheckedIssue, DeliveryFailure, DeliveryTarget, PlannedIssueBatch, PreparedDelivery } from "./execution-contracts.mts";
-import type { DeliverySpec } from "./plan.mts";
+import type { IssueDetail, IssueSummary } from "../connections/issue-tracker.mts";
+import type { IssueAuthorizationState } from "./issue-authorization-state.mts";
+import type { IssueDevelopmentState } from "./issue-development-state.mts";
+import type { IssueHandoffState } from "./issue-handoff-state.mts";
+import type { IssueRepairState } from "./issue-repair-state.mts";
 
-export type DeviceWait = { version: 1; binding: string; offered?: string };
-export type PrePrAmendment = {
-  id: string; flowId: string; actor: string; requestId: string; issue: number; version: number;
-  issueRevision: string; attemptId: string; blockedRevision: string; revision: string;
-  testFiles: string[]; validation: QualityTicket["validation"];
-};
-export type ApprovedPrePrAmendment = PrePrAmendment & { approvedAt: number };
-export type RepairContinuation = { repairId: string; head: string; rounds: { failure: string; diagnostics: string[]; candidate: string }[];
-  stopped?: string; integrationRevision?: string; integrationPreflightRetried?: true;
-  integrationAssertionRetry?: { failure: string; candidate: string; tree: string } };
-export type RepairRound = {
-  id: string; head: string; decision: "approved" | "declined"; at: number;
-  issue?: number; completedHead?: string;
-  publication?: { batch: PlannedIssueBatch; root: string; pull: number; files: string[]; commentPrepared?: true };
-};
-export type RepairAcceptanceTarget = { pull: number; head: string; mergeCommit: string; packetId: string };
-export type RepairAcceptance = RepairAcceptanceTarget & { actor: string; at: number; closedIssues: number[] };
-
-export type HandoffRelease = {
-  id: string;
-  releasedAt: number;
-  planVersion: number;
-  upstream: { issue: number; pull: number; mergeCommit: string }[];
-  executionRevision: string;
-};
+export type { ApprovedPrePrAmendment, PrePrAmendment } from "./issue-authorization-state.mts";
+export type { DeviceWait } from "./issue-development-state.mts";
+export type { HandoffRelease } from "./issue-handoff-state.mts";
+export type { RepairAcceptance, RepairAcceptanceTarget, RepairContinuation, RepairRound } from "./issue-repair-state.mts";
 
 export type RemoteIssueState = IssueSummary & Pick<IssueDetail, "pulls"> & { syncedAt: number };
-export type Claim = RemoteIssueState & {
-  requestId: string; claimedBy: string; account: string; phase: keyof typeof issuePhases;
-  sessionId?: string; report?: string;
-  accountAssignment?: AccountAssignment;
-  delivery?: DeliverySpec; approval?: { flowId: string; planId: string; version: number; issueRevision: string; quality?: QualityBinding };
-  target?: DeliveryTarget; pull?: IssuePull; prepared?: PreparedDelivery; attemptedCheckedRecovery?: boolean;
-  localCandidateRecovery?: { revision: string; sha256: string };
-  checked?: CheckedIssue;
-  observedIssueRevision?: string;
-  observedReviewLink?: boolean;
-  deliveryReviews?: { observed: string; receipt: DeliveryReviewReceipt; recordedAt?: number }[];
-  claimUncertain?: boolean;
-  failure?: DeliveryFailure; retryCount?: number; retriedWorkerAttempt?: string; pendingWorkerAttempt?: string;
-  recoveryDispatchAttempt?: string; interruptedDevelopment?: boolean;
-  recoveredWorkerAttempts?: string[];
-  repairContinuation?: RepairContinuation;
-  deviceWait?: DeviceWait;
-  reviewFix?: { from: string; state: "running" | "publishing" | "complete" | "failed"; pendingHead?: string; base?: string; repairId?: string;
-    testFiles?: string[]; retriedTests?: boolean; testFailureNote?: string; testCheckFailed?: boolean; replayedDraft?: FailedReviewDraft;
-    replayedCandidate?: { sha256: string; digest: string; files: import("../execution/code-worker-protocol.mts").CandidateFile[] } };
-  reviewTestFiles?: string[];
-  reviewRepairs?: RepairRound[];
-  repairAcceptance?: RepairAcceptance;
-  sourceHandoff?: {
-    proof: SourceHandoff; finding: TicketSourceFinding;
-    upstreamIssueRevisions?: { issue: number; issueRevision: string }[];
-  };
-  handoffRelease?: HandoffRelease;
-  handoffReleaseNotRequired?: true;
-  sourceRefresh?: { revision: string; state: "reviewing" | "blocked" | "passed"; woken?: true; amendmentId?: string };
-  prePrAmendments?: ApprovedPrePrAmendment[];
+// 按职责组合类型，持久化仍使用扁平 v1 记录；可选字段缺失时不补默认值。
+export type Claim = RemoteIssueState & IssueAuthorizationState & IssueDevelopmentState & IssueRepairState & IssueHandoffState & {
+  phase: keyof typeof issuePhases;
 };
 export const issuePhases = { claiming: "正在认领", waiting: "等待上游 PR 合并", checkingSources: "正在核对上游源码",
   waitingDevice: "等待可用的授权设备", deviceOffered: "工单已派发，等待设备开工",

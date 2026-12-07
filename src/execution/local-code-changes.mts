@@ -1,5 +1,6 @@
+import { gitFileMode } from "../connections/git-file-mode.mts";
+import { sha256Hex } from "../integrity/sha256.mts";
 import { execFile } from "node:child_process";
-import { createHash } from "node:crypto";
 import { constants } from "node:fs";
 import { lstat, mkdir, mkdtemp, open, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { dirname, join, relative } from "node:path";
@@ -14,9 +15,7 @@ const maxPatchBytes = 160_000;
 // JSON 同时携带替换前后文本和转义，按独立的传输体积限制接收。
 export const maxCodeProposalBytes = 320_000;
 
-const digest = (bytes: string | Buffer) => createHash("sha256").update(bytes).digest("hex");
 // Git 对普通文件只追踪可执行位，回放重建文件时其他权限位可随 umask 变化。
-const gitFileMode = (mode: number) => (mode & 0o100) ? 0o100755 : 0o100644;
 type PatchFile = { path: string; before: string; after: string; mode: number };
 export type LocalCodePatch = { patchSha256: string; changes: PatchFile[] };
 type PatchRejectionReason = "format" | "scope" | "redacted" | "match" | "size" | "empty" | "apply";
@@ -183,7 +182,7 @@ async function buildCodePatch(target: string, sources: EditableSources, proposed
       const original = sources.get(path);
       const revised = proposed.get(path);
       if (!original || revised === undefined) throw Error("未找到待归档的改动。");
-      changes.push({ path, before: digest(original.content), after: digest(revised), mode: gitFileMode(original.mode) });
+      changes.push({ path, before: sha256Hex(original.content), after: sha256Hex(revised), mode: gitFileMode(original.mode) });
       for (const [side, content] of [["before", original.content], ["after", revised]] as const) {
         const file = join(directory, side, path);
         await mkdir(dirname(file), { recursive: true, mode: 0o700 });
@@ -215,7 +214,7 @@ export async function applyCheckedCodeChanges(target: string, workspace: string,
   for (const path of files) await writeFile(join(workspace, path), proposed.get(path) ?? "");
   const patchPath = join(target, "changes.patch");
   await writeFile(patchPath, patch, { flag: "wx", mode: 0o600 });
-  return { files, patchPath, patchSha256: digest(patch), changes };
+  return { files, patchPath, patchSha256: sha256Hex(patch), changes };
 }
 
 export async function readLocalCodePatch(patchPath: string, sha256: string) {
@@ -230,7 +229,7 @@ export async function readLocalCodePatch(patchPath: string, sha256: string) {
       await handle.close();
     }
   })();
-  if (patch.length > maxPatchBytes || digest(patch) !== sha256) throw Error("补丁版本已变化。");
+  if (patch.length > maxPatchBytes || sha256Hex(patch) !== sha256) throw Error("补丁版本已变化。");
   return patch;
 }
 
@@ -239,7 +238,7 @@ export async function replayLocalCodePatch(workspace: string, patchPath: string,
   async function verify(side: "before" | "after") {
     for (const change of approved.changes) {
       const actual = await readEditableFile(workspace, change.path);
-      if (change.mode !== gitFileMode(actual.mode) || change[side] !== digest(actual.content)) throw Error("补丁文件版本不匹配。");
+      if (change.mode !== gitFileMode(actual.mode) || change[side] !== sha256Hex(actual.content)) throw Error("补丁文件版本不匹配。");
     }
   }
   await verify("before");

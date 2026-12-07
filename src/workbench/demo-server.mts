@@ -1,3 +1,4 @@
+import type { LiveOptions, WorkbenchOptions } from "./workbench-server-options.mts";
 import { createGitHubSelector } from "../planning/github-selection.mts";
 import { createConversationDelivery, type IssueProposal } from "./conversation-delivery.mts";
 import { createPlannedIssuePublication, type IssuePublication } from "./planned-issue-publication.mts";
@@ -9,12 +10,10 @@ import { createCodexDeliveryReviewer } from "../execution/codex-delivery-review.
 import { createCodexQualityReviewer, createCodexTicketSourceReviewer } from "../execution/codex-quality-review.mts";
 import { qualitySources } from "../connections/git-sources.mts";
 import type { DeliveryReviewScope } from "../planning/delivery-review.mts";
-import type { QualityReviewer, TicketSourceReviewer } from "../planning/dispatch-quality.mts";
-import type { IssueTracker } from "../connections/issue-tracker.mts";
-import { createIssueVerifier, type VerifyIssue } from "../execution/issue-verification.mts";
+import { createIssueVerifier, } from "../execution/issue-verification.mts";
 import { createIssueDispatch, type Claim, type IssueDeliveryOptions } from "./issue-dispatch.mts";
 import { createGitHubDeliveryReviewer } from "./github-delivery-review.mts";
-import { loadTrustedVerification, type TrustedVerificationConfig } from "./trusted-verification.mts";
+import { loadTrustedVerification, } from "./trusted-verification.mts";
 import { createPrePrAmendments, type PrePrAmendmentEvent } from "./pre-pr-amendment.mts";
 import { createServer, type Server } from "node:http";
 import { hostname } from "node:os";
@@ -32,51 +31,24 @@ import { dispatchConcurrency as readDispatchConcurrency,
 import { createLocalCodexRuntime } from "./local-codex-runtime.mts";
 import { codexDeadline } from "../execution/codex-admission.mts";
 import { startCodexQuestionAttempt } from "../execution/codex-command-attempt.mts";
-import { createRemoteWorkerIngress, type RemoteLanConfig } from "./remote-worker-ingress.mts";
-import type { CodexAccountDispatch } from "../execution/codex-account-dispatch.mts";
+import { createRemoteWorkerIngress, } from "./remote-worker-ingress.mts";
 import { createConversationFlows, currentDevelopmentPlan, maxArtifactTextLength, phases, type Flow, type StoredFlow } from "../planning/conversation-flow.mts";
-import { createProjectContextReader, readRelatedIssues, snapshotIssueCandidates, type ProjectSettings } from "../planning/project-context.mts";
+import { createProjectContextReader, readRelatedIssues, snapshotIssueCandidates, } from "../planning/project-context.mts";
 import { createCodexInbox } from "./codex-inbox.mts";
 import { freezePlanningSources } from "../execution/frozen-planning-sources.mts";
 import { createDecisionDemo, type DecisionCard } from "./demo-state.mts";
 import { createAcceptance, maxAcceptanceNote, type StoredAcceptance } from "./acceptance.mts";
-import { createMembers, type Member, type MemberKeys } from "./members.mts";
+import { createMembers, type Member, } from "./members.mts";
 import { bindWorkbench, lockWorkbench } from "./recovery.mts";
 import { createWorkbenchRequestHandler } from "./workbench-http.mts";
 import { createPlanRevision } from "./plan-revision.mts";
-import { type CandidatePlanningScope, planDiscoveredIssues } from "./discovered-issue-planning.mts";
+import { planDiscoveredIssues } from "./discovered-issue-planning.mts";
+import type { BusinessEvent } from "./business-events.mts";
 
 const address = "127.0.0.1";
 const recentMonitorRuns = 4;
 const defaultLimits = workbenchLimits({});
 const defaultInputLimits = readInputLimits({});
-
-type LiveOptions = [workspace: string, startAttempt?: Parameters<typeof createCodexInbox>[1]["startAttempt"]];
-type WorkbenchOptions = {
-  limits?: typeof defaultLimits;
-  inputLimits?: typeof defaultInputLimits;
-  auditThresholds?: typeof defaultAuditThresholds;
-  dispatchConcurrency?: number;
-  githubExecutionMode?: ReturnType<typeof readGitHubExecutionMode>;
-  dispatchAdapters?: Omit<NonNullable<Parameters<typeof createLocalDispatch>[2]>, "record" | "store" | "artifactRoot">;
-  project?: ProjectSettings;
-  members?: MemberKeys;
-  issueTracker?: IssueTracker;
-  verifyIssue?: VerifyIssue;
-  issueDelivery?: Omit<IssueDeliveryOptions, "prepare"> & { image: string; model?: string; planningModel?: string; timeoutMs: number;
-    verificationBundle?: TrustedVerificationConfig };
-  memberTrackers?: ReadonlyMap<string, IssueTracker>;
-  candidateDiscovery?: boolean;
-  autoPlanIssues?: CandidatePlanningScope;
-  hostName?: string;
-  codexAccounts?: CodexAccountDispatch;
-  remoteLan?: RemoteLanConfig;
-  codeDevices?: ReadonlySet<string>;
-  createWorkers?: typeof createCodeWorkerPool;
-  qualityReviewer?: QualityReviewer;
-  ticketSourceReviewer?: TicketSourceReviewer;
-  qualityModel?: string;
-};
 
 export function createWorkbenchServer(receiptDelay?: number, live?: LiveOptions, auditPath?: string, {
   limits = defaultLimits, inputLimits = defaultInputLimits, auditThresholds = defaultAuditThresholds,
@@ -101,7 +73,7 @@ export function createWorkbenchServer(receiptDelay?: number, live?: LiveOptions,
   const release = database ? lockWorkbench(database) : undefined;
   const audit = (() => {
     try {
-      return openActivityStore(database, Date.now, auditThresholds);
+      return openActivityStore<BusinessEvent>(database, Date.now, auditThresholds);
     } catch (error) {
       release?.();
       throw error;

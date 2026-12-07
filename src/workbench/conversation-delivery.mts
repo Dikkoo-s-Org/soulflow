@@ -1,83 +1,24 @@
 import { randomUUID } from "node:crypto";
-import { isListOf, isPositiveInteger, isRecord, isText } from "../audit/checkpoint-validation.mts";
-import type { Checkpoint, CheckpointRow } from "../audit/contracts.mts";
+import type { Checkpoint } from "../audit/contracts.mts";
+import type { ConversationDeliveryEvent } from "./conversation-delivery-events.mts";
 import { issueRevision } from "../connections/issue-tracker.mts";
 import { IssueDeliverySourcesChanged, type SourceHandoff } from "../execution/dependency-source-handoff.mts";
 import type { DeliverySpec } from "../delivery/plan.mts";
 import { currentDevelopmentPlan, type Flow } from "../planning/conversation-flow.mts";
 import type { DeliveryReviewScope } from "../planning/delivery-review.mts";
 import { acceptanceCriteria, planningDigest, qualityBlock, qualityCurrent, qualityPacket, reviewQuality, reviewTicketSources, withTicketSourceEvidence,
-  type BatchAcceptance, type DraftCorrection, type PlannedTicketBatch, type QualityReceipt, type QualityReviewer, type QualityTicket,
+  type BatchAcceptance, type DraftCorrection, type PlannedTicketBatch, type QualityReviewer, type QualityTicket,
   type TicketSourceFinding, type TicketSourceReviewer } from "../planning/dispatch-quality.mts";
-import { IssueCoverageGap, type Selection, type SelectGitHubIssues } from "../planning/github-selection.mts";
+import { IssueCoverageGap, type SelectGitHubIssues } from "../planning/github-selection.mts";
 import { ticketDeliveryLines } from "../planning/ticket-delivery.mts";
 import type { DecisionCard } from "./demo-state.mts";
 import type { Claim, createIssueDispatch } from "./issue-dispatch.mts";
 import { type createPlannedIssuePublication, type PlannedIssueBatch, preparePlannedIssues } from "./planned-issue-publication.mts";
 import { activePrePrAmendment, amendedScope, amendmentRecoveryBound } from "./pre-pr-amendment.mts";
 
-export type IssueProposal = {
-  id: string; flowId: string; actor: string; planId: string; version: number; base: string;
-  items: Selection[]; status: "selecting" | "reviewing" | "blocked" | "pending" | "authorizing" | "submitted" | "declined" | "empty" | "uncertain";
-  createdAt: number; approvedAt?: number;
-  drafts?: QualityTicket[];
-  batchAcceptance?: BatchAcceptance[];
-  sourceReviewRequired?: boolean;
-  sourceHandoff?: boolean;
-  sourceFindings?: TicketSourceFinding[];
-  sourceError?: string;
-  corrected?: boolean;
-  published?: number[];
-  quality?: QualityReceipt; error?: string;
-};
+import { type IssueProposal, storedProposalField } from "./conversation-issue-proposal.mts";
 
-const proposalStatuses = new Set<IssueProposal["status"]>([
-  "selecting", "reviewing", "blocked", "pending", "authorizing", "submitted", "declined", "empty", "uncertain",
-]);
-
-function isStoredVerification(value: unknown) {
-  return isRecord(value) && isText(value.criterion) && isText(value.procedure) && isText(value.expected);
-}
-
-function isStoredSelection(item: unknown) {
-  return isRecord(item) && isPositiveInteger(item.number) && isText(item.revision) && isText(item.reason)
-    && isText(item.title) && isText(item.instructions) && isText(item.issueText)
-    && isListOf(item.criteria, isText) && isListOf(item.validation, isStoredVerification)
-    && isListOf(item.files, isText) && isListOf(item.dependsOn, isPositiveInteger)
-    && (item.sourcePaths === undefined || isListOf(item.sourcePaths, isText));
-}
-
-function isStoredDraft(ticket: unknown) {
-  return isRecord(ticket) && isText(ticket.id) && isText(ticket.title) && isText(ticket.instructions)
-    && isListOf(ticket.paths, isText) && isListOf(ticket.dependsOn, isText)
-    && isListOf(ticket.criteria, isText) && isListOf(ticket.validation, isStoredVerification)
-    && (ticket.sources === undefined || isListOf(ticket.sources, isText))
-    && (ticket.delivery === undefined || (isRecord(ticket.delivery) && isListOf(ticket.delivery.prerequisites, isRecord)));
-}
-
-function storedProposalField(value: unknown, { id }: CheckpointRow): string | undefined {
-  if (!isRecord(value) || !id || value.id !== id) return "id";
-  for (const field of ["flowId", "actor", "planId", "base"] as const) {
-    if (!isText(value[field]) || !value[field]) return field;
-  }
-  if (!isPositiveInteger(value.version)) return "version";
-  if (!isText(value.status) || !proposalStatuses.has(value.status as IssueProposal["status"])) return "status";
-  if (typeof value.createdAt !== "number" || !Number.isFinite(value.createdAt)) return "createdAt";
-  if (value.approvedAt !== undefined && (typeof value.approvedAt !== "number" || !Number.isFinite(value.approvedAt))) return "approvedAt";
-  if (value.error !== undefined && !isText(value.error)) return "error";
-  if (!isListOf(value.items, isStoredSelection)) return "items";
-  if (value.drafts !== undefined && !isListOf(value.drafts, isStoredDraft)) return "drafts";
-  if (value.published !== undefined && !isListOf(value.published, isPositiveInteger)) return "published";
-  for (const field of ["batchAcceptance", "sourceFindings"] as const) {
-    if (value[field] !== undefined && !isListOf(value[field], isRecord)) return field;
-  }
-  const quality = value.quality;
-  if (quality !== undefined && (!isRecord(quality) || !isPositiveInteger(quality.policy)
-    || !isText(quality.flowDigest) || !isText(quality.batchDigest)
-    || (quality.breakdown !== undefined && !isListOf(quality.breakdown, isRecord))
-    || (quality.sourceChecks !== undefined && !isListOf(quality.sourceChecks, isRecord)))) return "quality";
-  return undefined;
-}
+export type { IssueProposal } from "./conversation-issue-proposal.mts";
 
 const approve = "授权执行并开草稿 PR";
 const approveCreation = "授权创建 Issue、执行并开草稿 PR";
@@ -110,7 +51,7 @@ const missingBatchSources = "工单校验未通过：部分源码无法装入复
 const reviewError = (error: unknown, fallback: string) => error instanceof Error && /^(工单校验|质量复核|独立质量复核)/.test(error.message)
   ? error.message : fallback;
 
-export function createConversationDelivery(github: Pick<ReturnType<typeof createIssueDispatch>, "permits" | "suggest" | "claimApproved">, store: Checkpoint<IssueProposal>,
+export function createConversationDelivery(github: Pick<ReturnType<typeof createIssueDispatch>, "permits" | "suggest" | "claimApproved">, store: Checkpoint<IssueProposal, ConversationDeliveryEvent>,
   select: SelectGitHubIssues, review: QualityReviewer,
   readSources: (revision: string, paths: string[], signal: AbortSignal) => Promise<Record<string, string>>,
   planned?: {

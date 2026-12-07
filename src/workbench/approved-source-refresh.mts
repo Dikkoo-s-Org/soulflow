@@ -1,9 +1,8 @@
+import type { ApprovedSourceRefresh } from "./issue-dispatch-contracts.mts";
+export type { ApprovedSourceRefresh } from "./issue-dispatch-contracts.mts";
 import { workerCommit, workerDigest, workerId } from "../execution/code-worker-protocol.mts";
-import type { Claim } from "./issue-dispatch.mts";
+import type { Claim } from "../delivery/issue-state.mts";
 import { activePrePrAmendment, amendmentRecoveryBound } from "./pre-pr-amendment.mts";
-
-export type ApprovedSourceRefresh = { issue: number; requestId: string; version: number; issueRevision: string; revision: string; attemptId?: string;
-  requireAmendment?: true };
 
 export function readApprovedSourceRefresh(raw: string): ApprovedSourceRefresh {
   const value = JSON.parse(raw);

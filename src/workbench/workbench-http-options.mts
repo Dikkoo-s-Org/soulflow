@@ -1,0 +1,47 @@
+import type { Server } from "node:http";
+import type { openActivityStore } from "../audit/activity-store.mts";
+import type { inputLimits as readInputLimits } from "../config/workbench.mts";
+import type { createCodeWorkerPool } from "../execution/code-worker-pool.mts";
+import type { createLocalDispatch } from "../execution/local-dispatch.mts";
+import type { createRemoteHandoff } from "../execution/remote-handoff.mts";
+import type { createConversationFlows, Flow } from "../planning/conversation-flow.mts";
+import type { createAcceptance } from "./acceptance.mts";
+import type { BusinessEvent } from "./business-events.mts";
+import type { createCodexInbox } from "./codex-inbox.mts";
+import type { createConversationDelivery } from "./conversation-delivery.mts";
+import type { createDecisionDemo } from "./demo-state.mts";
+import type { createIssueDispatch } from "./issue-dispatch.mts";
+import type { createMembers, Member } from "./members.mts";
+import type { createPlanRevision } from "./plan-revision.mts";
+import type { createPrePrAmendments } from "./pre-pr-amendment.mts";
+import type { createRemoteWorkerIngress } from "./remote-worker-ingress.mts";
+
+export type WorkbenchHttpOptions = {
+  address: string;
+  getAddress: () => ReturnType<Server["address"]>;
+  memberFor: ReturnType<typeof createMembers> | undefined;
+  workspace: string | undefined;
+  audit: ReturnType<typeof openActivityStore<BusinessEvent>>;
+  codexLimit: number;
+  inputLimits: ReturnType<typeof readInputLimits>;
+  demo: ReturnType<typeof createDecisionDemo>;
+  codex: ReturnType<typeof createCodexInbox> | undefined;
+  inbox: ReturnType<typeof createDecisionDemo> | ReturnType<typeof createCodexInbox>;
+  flows: ReturnType<typeof createConversationFlows>;
+  dispatch: ReturnType<typeof createLocalDispatch> | undefined;
+  acceptance: ReturnType<typeof createAcceptance> | undefined;
+  github: ReturnType<typeof createIssueDispatch> | undefined;
+  issuePlanning: ReturnType<typeof createConversationDelivery> | undefined;
+  issueAmendments: ReturnType<typeof createPrePrAmendments> | undefined;
+  remoteLink: {
+    code: ReturnType<typeof createCodeWorkerPool> | undefined;
+    handoff: ReturnType<typeof createRemoteHandoff>;
+    ingress: Pick<ReturnType<typeof createRemoteWorkerIngress>, "endpoint">;
+    cert: string;
+    timing: { pollMs: number; requestTimeoutMs: number };
+  } | undefined;
+  snapshot: (member?: Member) => object;
+  dispatchStatus: (member?: Member) => object | undefined;
+  replanFeedback: (flow: Flow, actor: string, member?: Member) => Parameters<ReturnType<typeof createConversationFlows>["replan"]>[1] | undefined;
+  planRevision: ReturnType<typeof createPlanRevision>;
+};

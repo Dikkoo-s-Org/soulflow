@@ -1,3 +1,6 @@
+import type { CandidateSnapshot } from "../delivery/candidate-evidence.mts";
+export type { CandidateSnapshot } from "../delivery/candidate-evidence.mts";
+import { gitFileMode } from "../connections/git-file-mode.mts";
 import { execFile } from "node:child_process";
 import { readdir, realpath } from "node:fs/promises";
 import { basename, join } from "node:path";
@@ -7,13 +10,11 @@ import { contentDigest, type CandidateFile, workerCommit, workerDigest } from ".
 import { deliveryPath } from "../delivery/plan.mts";
 import { maxCodeProposalBytes, readEditableFile } from "./local-code-changes.mts";
 import { verifyCandidatePatch } from "./candidate-patch-evidence.mts";
-import type { FailedReviewDraft } from "./failed-review-draft.mts";
+import type { FailedReviewDraft } from "../delivery/candidate-evidence.mts";
 import type { DeliveryFailure } from "../delivery/execution-contracts.mts";
 
-export type CandidateSnapshot = { version: 1; artifact: string; head: string; sha256: string; files: CandidateFile[]; digest: string };
 export type CandidateParent = { draft: FailedReviewDraft; files: CandidateFile[]; digest: string };
 const exec = promisify(execFile);
-const mode = (value: number) => value & 0o100 ? 0o100755 as const : 0o100644 as const;
 const git = async (workspace: string, signal: AbortSignal, ...args: string[]) => (await exec("git",
   ["-C", workspace, "-c", "core.hooksPath=/dev/null", ...args],
   { signal, timeout: evidenceGitTimeoutMs(), maxBuffer: args[0] === "show" ? codeEditFileBytes() : maxCodeProposalBytes,
@@ -37,9 +38,9 @@ export async function readCandidateSnapshot(workspace: string, head: string, all
     const tree = (await git(workspace, signal, "--literal-pathspecs", "ls-tree", "HEAD", "--", path)).trim();
     const match = /^(100644|100755) blob [a-f0-9]{40}\t/.exec(tree);
     const after = await readEditableFile(workspace, path);
-    if (!match || Number.parseInt(match[1] as string, 8) !== mode(after.mode)) throw Error("候选文件模式已变化。");
+    if (!match || Number.parseInt(match[1] as string, 8) !== gitFileMode(after.mode)) throw Error("候选文件模式已变化。");
     const before = await git(workspace, signal, "show", `HEAD:${path}`);
-    files.push({ path, before: contentDigest(before), after: contentDigest(after.content), mode: mode(after.mode) });
+    files.push({ path, before: contentDigest(before), after: contentDigest(after.content), mode: gitFileMode(after.mode) });
   }
   if (!validCandidateFiles(files, allowed)) throw Error("候选文件清单无效。");
   const patch = await git(workspace, signal, "diff", "--binary", "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames", "HEAD", "--");

@@ -1,19 +1,10 @@
+import type { SourceHandoff, SourceProducer } from "../delivery/source-handoff.mts";
+export type { SourceHandoff, SourceProducer } from "../delivery/source-handoff.mts";
 import { IssueDeliverySourcesChanged } from "../delivery/execution-contracts.mts";
 
 export { IssueDeliverySourcesChanged } from "../delivery/execution-contracts.mts";
 
 type Git = (args: string[]) => Promise<string>;
-
-export type SourceProducer = {
-  issue: number; pull: number; head: string; merge: string; baseName: string;
-  files: readonly string[]; sources: readonly string[];
-};
-export type SourceHandoff = {
-  original: string; execution: string; producers: readonly SourceProducer[];
-  changedPaths: string[];
-  blobs: { path: string; mode: string; sha: string }[];
-  refreshed?: true;
-};
 
 const commit = /^[a-f0-9]{40}$/;
 const splitPaths = (value: string) => value.split("\0").filter(Boolean);

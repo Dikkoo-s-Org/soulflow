@@ -1,0 +1,49 @@
+import type { definitions, phases } from "./conversation-phases.mts";
+import type { ProjectEvidence } from "./project-context.mts";
+
+type DraftKind = keyof typeof definitions;
+export type ArtifactKind = "request" | DraftKind;
+export type ArtifactVersion = Readonly<{ id: string; version: number }>;
+type ArtifactTrace<K extends ArtifactKind = ArtifactKind> = ArtifactVersion & Readonly<{
+  kind: K;
+  upstream: readonly ArtifactVersion[];
+}>;
+export type PhaseTarget = ArtifactTrace<DraftKind> & { replaces?: ArtifactVersion };
+type Section = { title: string; text: string };
+type ClarificationLink = { cardId: string; questionId: string };
+export type ClarificationOrigin = {
+  request: ArtifactVersion;
+  requirements?: ArtifactVersion;
+  phase: string;
+  revision?: string;
+};
+export type Artifact = PhaseTarget & { sections: readonly Section[]; clarificationInputs?: readonly ClarificationLink[];
+  repositorySource?: { repo: string; revision: string } };
+export type ReplanFeedback = { batchId: string; findings: string; sourcePaths?: readonly string[] };
+export type DiscoveredIssue = Readonly<{ repo: string; number: number }>;
+
+export type Phase = (typeof phases)[number];
+export type Flow = {
+  id: string;
+  prompt: string;
+  title: string;
+  requestedBy?: string;
+  source: ArtifactTrace<"request">;
+  status: "queued" | "running" | "ready" | "failed" | "interrupted";
+  outputs: { title: string; artifacts: readonly Artifact[] }[];
+  planHistory?: readonly Artifact[];
+  project?: ProjectEvidence;
+  replan?: ReplanFeedback & { previousRevision?: string };
+  discoveredIssue?: DiscoveredIssue;
+  clarifications?: readonly (ClarificationLink & { question: string; answer: string; origin?: ClarificationOrigin })[];
+};
+
+type AdmissionAttempt = {
+  id: string;
+  phaseOrdinal: number;
+  requestVersion: number;
+  targetVersion: number;
+  started: boolean;
+};
+export type WorkflowAdmission = { memberId: string; requestId: string; promptSha256: string; attempt?: AdmissionAttempt };
+export type StoredFlow = { flow: Flow; planText?: string; admission?: WorkflowAdmission };

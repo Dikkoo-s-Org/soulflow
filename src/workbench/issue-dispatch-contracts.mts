@@ -1,3 +1,5 @@
+import type { IssuePublisher, IssueTracker } from "../connections/issue-tracker.mts";
+import type { DeliveryReviewReceipt } from "../planning/delivery-review.mts";
 import type { DeviceWaitPolicy } from "../delivery/device-wait.mts";
 import type { DeliveryFailure, PrepareIssue } from "../delivery/execution-contracts.mts";
 import type { Claim } from "../delivery/issue-state.mts";
@@ -12,9 +14,13 @@ import type { InspectRepairCandidate } from "../execution/repair-candidate-inspe
 import type { TicketSourceFinding } from "../planning/dispatch-quality.mts";
 import type { ApprovedReviewFix, ReviewIntegrationRetry } from "./approved-review-fix.mts";
 import type { ApprovedLocalCandidate } from "./approved-local-candidate.mts";
-import type { ApprovedSourceRefresh } from "./approved-source-refresh.mts";
-import type { ReviewIssueDelivery } from "./github-delivery-review.mts";
 import type { createPlannedIssuePublication } from "./planned-issue-publication.mts";
+
+export type ApprovedSourceRefresh = { issue: number; requestId: string; version: number; issueRevision: string; revision: string; attemptId?: string;
+  requireAmendment?: true };
+
+export type ReviewIssueDelivery = ((claim: Claim, connection: IssueTracker, remote: IssuePublisher,
+  signal: AbortSignal) => Promise<DeliveryReviewReceipt | undefined>) & { version?: (claim: Claim) => string | undefined };
 
 export type SaveIssueClaim = (claim: Claim, event?: string, patchCheck?: PatchIssue) => void;
 

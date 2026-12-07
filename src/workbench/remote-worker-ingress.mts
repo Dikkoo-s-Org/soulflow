@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { createHash } from "node:crypto";
+import { sha256Hex } from "../integrity/sha256.mts";
 import { createServer } from "node:https";
 import { isIPv4 } from "node:net";
 import { promisify } from "node:util";
@@ -86,7 +86,7 @@ export async function readRemoteFiles(workspace: string, paths: unknown) {
     const text = scrubAuditText((await git(["cat-file", "blob", match[1]])).stdout);
     const bytes = Buffer.byteLength(text);
     if (bytes > remoteMaxFileBytes) throw Error("远端核验文件过大。");
-    return { path, text, bytes, sha256: createHash("sha256").update(text).digest("hex") };
+    return { path, text, bytes, sha256: sha256Hex(text) };
   }));
   return { revision, files };
 }

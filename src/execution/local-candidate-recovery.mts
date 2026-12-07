@@ -1,3 +1,5 @@
+import type { LocalCandidate } from "../delivery/candidate-evidence.mts";
+export type { LocalCandidate } from "../delivery/candidate-evidence.mts";
 import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { IssueDeliveryFailed } from "../delivery/execution-contracts.mts";
@@ -5,7 +7,7 @@ import { deliveryPath } from "../delivery/plan.mts";
 import { readCandidateSnapshot } from "./candidate-snapshot.mts";
 import { readLocalCodePatch } from "./local-code-changes.mts";
 
-export type LocalCandidate = { revision: string; sha256: string; patchFile: string };
+
 
 export async function applyLocalCandidate(target: string, workspace: string, revision: string, candidate: LocalCandidate,
   allowed: readonly string[], git: (args: string[]) => Promise<string>, signal: AbortSignal) {

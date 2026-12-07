@@ -1,6 +1,61 @@
 import assert from "node:assert/strict";
+import { readdir, readFile } from "node:fs/promises";
 import { registerHooks } from "node:module";
 import test from "node:test";
+import ts from "typescript";
+
+test("审计模块不导入上层业务实现或类型", async () => {
+  const audit = new URL("../src/audit/", import.meta.url);
+  const config = new URL("../src/config/workbench.mts", import.meta.url).href;
+  for (const name of await readdir(audit, { recursive: true })) {
+    if (!name.endsWith(".mts")) continue;
+    const file = new URL(name, audit);
+    const source = await readFile(file, "utf8");
+    // 类型导入在运行前消失，必须检查源码中的依赖。
+    for (const { fileName } of ts.preProcessFile(source, true).importedFiles) {
+      const target = new URL(fileName, file).href;
+      assert.ok(fileName.startsWith("node:") || (fileName.startsWith(".") && (target.startsWith(audit.href) || target === config)),
+        `${name} 引入了 ${fileName}`);
+    }
+  }
+});
+
+test("生产源码的运行时与类型依赖均无循环", async () => {
+  const root = new URL("../src/", import.meta.url);
+  const files = (await readdir(root, { recursive: true })).filter(name => /\.[cm]?[jt]sx?$/.test(name));
+  const sources = new Map(files.map(name => [new URL(name, root).href, name]));
+  const imports = new Map(await Promise.all(files.map(async name => {
+    const file = new URL(name, root);
+    const source = ts.createSourceFile(name, await readFile(file, "utf8"), ts.ScriptTarget.Latest, true);
+    const targets = new Set<string>();
+    function inspect(node: ts.Node) {
+      let specifier: ts.Node | undefined;
+      if (ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) specifier = node.moduleSpecifier;
+      if (ts.isImportTypeNode(node) && ts.isLiteralTypeNode(node.argument)) specifier = node.argument.literal;
+      if (ts.isCallExpression(node) && node.expression.kind === ts.SyntaxKind.ImportKeyword) specifier = node.arguments[0];
+      if (specifier && ts.isStringLiteralLike(specifier) && specifier.text.startsWith(".")) {
+        const href = new URL(specifier.text, file).href;
+        if (sources.has(href)) targets.add(href);
+      }
+      ts.forEachChild(node, inspect);
+    }
+    inspect(source);
+    return [file.href, targets] as const;
+  })));
+
+  const stack: string[] = [];
+  const complete = new Set<string>();
+  function visit(file: string) {
+    if (complete.has(file)) return;
+    const cycleStart = stack.indexOf(file);
+    if (cycleStart >= 0) assert.fail([...stack.slice(cycleStart), file].map(href => sources.get(href)).join(" → "));
+    stack.push(file);
+    for (const target of imports.get(file) ?? []) visit(target);
+    stack.pop();
+    complete.add(file);
+  }
+  for (const file of imports.keys()) visit(file);
+});
 
 test("规划选单、交付规则、恢复决策和 Git 取证可以脱离 SQLite 与交付执行器加载", async t => {
   const adapters = new Set([
