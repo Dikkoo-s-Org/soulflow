@@ -15,3 +15,7 @@ export type WorkerAttempt = {
     codexInterval?: CodexInterval;
     isolation?: IsolationEvidence; candidateDigest?: string; candidateFiles?: CandidateFile[]; candidatePatch?: string; candidatePatchDigest?: string };
 };
+
+export function isUnfinishedWorkerAttempt(state: WorkerAttemptState) {
+  return state === "offered" || state === "accepted" || state === "started";
+}

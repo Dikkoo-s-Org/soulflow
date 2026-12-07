@@ -185,3 +185,5 @@ export function readCodexInterval(input: unknown): CodexInterval | undefined {
     || !Number.isSafeInteger(startedMs) || !Number.isSafeInteger(finishedMs) || startedMs < 0 || finishedMs < startedMs) return;
   return { processId, startedMs, finishedMs };
 }
+
+export type CodeWorkerDevice = { id: string; name: string; instance: string; repo: string; slots: number; ready: boolean; local?: boolean; editFileBytes?: number };
