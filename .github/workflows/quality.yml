@@ -10,10 +10,17 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          # PR 检出合并结果，比较它与第一个父提交即可排除目标分支自己的改动。
+          fetch-depth: 2
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 22.17.1
           cache: npm
+      - name: Review capability directory placement
+        if: github.event_name == 'pull_request'
+        continue-on-error: true
+        run: node scripts/check-module-layout.mjs 'HEAD^1'
       - run: npm ci --ignore-scripts
       - name: Check for hardcoded configuration and credentials
         run: npm run check:hardcoding
