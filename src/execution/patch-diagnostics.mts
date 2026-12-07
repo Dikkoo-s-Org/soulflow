@@ -1,7 +1,8 @@
+import type { PatchDiagnostic, PatchIssue } from "../delivery/candidate-evidence.mts";
 import { codeEditFileHardLimit } from "../config/runtime.mts";
-import { maxCodeProposalBytes, type PatchIssue, PatchRejection } from "./local-code-changes.mts";
+import { maxCodeProposalBytes, PatchRejection } from "./local-code-changes.mts";
 
-export type PatchDiagnostic = PatchIssue & { attempt: 1 | 2 };
+export type { PatchDiagnostic } from "../delivery/candidate-evidence.mts";
 const codes: Record<PatchIssue["code"], string> = {
   "output-missing": "没有结构化回复", "output-too-large": "回复超过容量", json: "JSON 格式无效",
   envelope: "回复字段无效", "edit-count": "替换数量无效", "edit-fields": "替换字段无效",

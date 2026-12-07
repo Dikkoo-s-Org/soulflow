@@ -1,23 +1,24 @@
-import { sha256Hex as contentDigest } from "../../integrity/sha256.mts";
+import { sha256Hex as contentDigest, sha256HexPattern as workerDigest } from "../../integrity/sha256.mts";
 import { codeEditFileHardLimit, type CodeWorkerConfig, readCodeWorkerConfig } from "../../config/runtime.mts";
 import { deliveryPath } from "../../delivery/plan.mts";
 import { maxCodeProposalBytes } from "../local-code-changes.mts";
 import { readIsolationEvidence, type IsolationEvidence } from "../isolation-evidence.mts";
 import { readPatchDiagnostics, type PatchDiagnostic } from "../patch-diagnostics.mts";
 
+import type { CandidateFile } from "../../delivery/candidate-evidence.mts";
+import type { WorkerFailureStage, WorkerProof } from "../../delivery/execution-contracts.mts";
+
 export const workerProtocolVersion = 1;
 export const workerId = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 export const workerCommit = /^[a-f0-9]{40}$/;
-export const workerDigest = /^[a-f0-9]{64}$/;
-export { contentDigest };
+export { contentDigest, workerDigest };
+export type { CandidateFile } from "../../delivery/candidate-evidence.mts";
+export type { WorkerFailureStage } from "../../delivery/execution-contracts.mts";
 
-export type CodeWork = {
-  repo: string;
+export type CodeWork = WorkerProof & {
   issue: number;
-  issueRevision: string;
   revision: string;
   upstream: string[];
-  plan: { flowId: string; version: number; flowDigest: string; batchDigest: string };
   files: { path: string; sha256: string; bytes?: number }[];
   instructions: string;
   context: string;
@@ -25,8 +26,6 @@ export type CodeWork = {
 };
 
 export type CodeOffer = { version: number; id: string; digest: string; work: CodeWork };
-export type WorkerFailureStage = "checkout" | "codex" | "patch" | "dependencies" | "tests";
-export type CandidateFile = { path: string; before: string; after: string; mode: 0o100644 | 0o100755 };
 export type CodexTiming = { attemptId: string; thread: string; startedAt: number; finishedAt: number };
 export type CodexInterval = { processId: string; startedMs: number; finishedMs: number };
 export type CodeReceipt = { id: string; digest: string } & (
