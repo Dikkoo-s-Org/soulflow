@@ -347,6 +347,8 @@ test("AC-4 实际 Codex 适配器并行启动独立首轮，纠正沿用固定�
     const repair = attempts[2]?.options;
     assert.ok(first && repair);
     assert.equal(first.untrustedContext, JSON.stringify(packet));
+    assert.match(first.prompt, /quote 从 criteria 中同一编号的 text 字段逐字复制/);
+    assert.match(first.prompt, /procedure 和 expected 用于判断，不能作为 criterion 引文/);
     assert.equal(repair.untrustedContext, first.untrustedContext);
     assert.deepEqual(inputs[2]?.[1], packet);
     assert.notEqual(inputs[2]?.[1], inputs[1]?.[1]);
