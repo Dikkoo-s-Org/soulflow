@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createRequire } from "node:module";
 import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -137,6 +138,30 @@ test("共享代码回复结构声明编辑数量边界和单项字段", () => {
       path: { type: "string" }, before: { type: "string" }, after: { type: "string" },
     },
   });
+});
+
+test("AC-2 Ajv 在实际提案上分别验证两条替换数量约束", () => {
+  const require = createRequire(import.meta.url);
+  const Ajv = require("ajv") as typeof import("ajv").default;
+  const ajv = new Ajv();
+  const counts = [0, 1, 16, 17];
+  const proposal = (size: number) => ({ report: "边界验证", edits: Array.from({ length: size }, (_, index) =>
+    ({ path, before: `const row${index} = 0;`, after: `const row${index} = 1;` })) });
+  const withoutBounds = (bounds: ("minItems" | "maxItems")[]) => {
+    const schema = structuredClone(codeResultSchema);
+    for (const bound of bounds) Reflect.deleteProperty(schema.properties.edits, bound);
+    return ajv.compile(schema);
+  };
+  const legacy = withoutBounds(["minItems", "maxItems"]);
+  assert.ok(counts.every(count => legacy(proposal(count))));
+  const validate = ajv.compile(codeResultSchema);
+  for (const [count, bound] of [[0, "minItems"], [17, "maxItems"]] as const) {
+    assert.equal(validate(proposal(count)), false);
+    assert.deepEqual(validate.errors?.map(error => [error.instancePath, error.keyword]), [["/edits", bound]]);
+    assert.equal(withoutBounds([bound])(proposal(count)), true);
+  }
+  assert.ok(validate(proposal(1)));
+  assert.ok(validate(proposal(16)));
 });
 
 async function editCountWorkspace(t: TestContext) {
