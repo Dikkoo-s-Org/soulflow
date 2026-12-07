@@ -139,6 +139,7 @@ export function createLocalDispatchExecution({ workspace, concurrency, execute, 
       }, code ? {
         signal: signal,
         changed: reviewChanged,
+        ...(run.intakeOwner ? { canStart: (job: Run["jobs"][number]) => job.intake?.approved === true } : {}),
         waiting: waiting => { run.status = waiting ? "waiting" : "running"; },
       } : undefined, persistent ? () => save(run) : undefined);
       const status = persistent && signal.aborted && code && canResumeLocalRun(run) ? "paused"

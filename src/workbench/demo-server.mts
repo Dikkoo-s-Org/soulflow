@@ -25,7 +25,7 @@ import { createLocalDispatch, type Run } from "../execution/local-dispatch/batch
 import { createDispatchMonitor } from "../execution/dispatch-monitor.mts";
 import { createRemoteHandoff, type RemoteDevice, type RemoteJob } from "../execution/remote/handoff.mts";
 import { createCodeWorkerPool, type WorkerAttempt } from "../execution/code-worker/pool.mts";
-import { readCodeWorkerConfig, runtimeInteger } from "../config/runtime.mts";
+import { readCodeWorkerConfig, runtimeInteger, runtimeTimeout } from "../config/runtime.mts";
 import { dispatchConcurrency as readDispatchConcurrency,
   githubExecutionMode as readGitHubExecutionMode, inputLimits as readInputLimits, workbenchLimits } from "../config/workbench.mts";
 import { createLocalCodexRuntime } from "./local-codex-runtime.mts";
@@ -166,6 +166,8 @@ export function createWorkbenchServer(receiptDelay?: number, live?: LiveOptions,
         qualityModel ?? issueDelivery?.planningModel, undefined, readOnly) : undefined;
       const dispatch = live ? createLocalDispatch(live[0], dispatchConcurrency, { ...dispatchAdapters, record: audit.record,
         split: localCodex.questions(dispatchAdapters?.split), execute: localCodex.readOnly(dispatchAdapters?.execute),
+        ...(ticketDrafts ? { intakeReviewer: ticketSourceReviewer ?? createCodexTicketSourceReviewer(live[0],
+          qualityModel ?? issueDelivery?.planningModel, runtimeTimeout("SOULFLOW_QUALITY_REVIEW_TIMEOUT_MS"), readOnly) } : {}),
         ...(reviewQuality ? { qualityReviewer: reviewQuality } : {}),
         ...(monitor ? { monitor } : {}),
         ...(codexAccounts ? { codexAccounts } : {}),

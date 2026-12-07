@@ -9,6 +9,7 @@ import type { WorkbenchHttpOptions } from "./options.mts";
 import { routeRemoteGet, routeRemotePost } from "./remote.mts";
 import { jsonMetadataBudget } from "./request.mts";
 import { routeTicketDraftGet, routeWorkflowPost } from "./workflow.mts";
+import { routeTicketIntake } from "./ticket-intake.mts";
 
 const files = [
   ["/", "index.html", "text/html"],
@@ -16,6 +17,8 @@ const files = [
   ["/github-issues.mjs", "github-issues.mjs", "text/javascript"],
   ["/app.mjs", "app.mjs", "text/javascript"],
   ["/session.mjs", "session.mjs", "text/javascript"],
+  ["/ticket-drafts/view.mjs", "ticket-drafts/view.mjs", "text/javascript"],
+  ["/ticket-drafts/release.mjs", "ticket-drafts/release.mjs", "text/javascript"],
   ["/monitor/comparison.mjs", "monitor/comparison.mjs", "text/javascript", "/code-session-comparison.mjs"],
   ["/conversation/composer.mjs", "conversation/composer.mjs", "text/javascript", "/workflow-composer.mjs"],
   ["/decision-view.mjs", "decision-view.mjs", "text/javascript"],
@@ -87,6 +90,7 @@ export function createWorkbenchRequestHandler(options: WorkbenchHttpOptions) {
     }
     const context = { request, path, member, githubActor, state, allowed, send };
     if (request.method === "GET") {
+      if (await routeTicketIntake(context, options)) return;
       if (routeTicketDraftGet(context, options.ticketDrafts)) return;
       if (routeRemoteGet(context, options.remoteLink)) return;
       if (path === "/api/github/issues" && github) return send(200, github.snapshot(canClaim, githubActor));
@@ -119,6 +123,7 @@ export function createWorkbenchRequestHandler(options: WorkbenchHttpOptions) {
       if (await routeRemotePost(context, options)) return;
       if (await routeGitHubPost(context, github, canClaim)) return;
       if (await routeActivityPost(context, audit)) return;
+      if (await routeTicketIntake(context, options)) return;
       if (await routeWorkflowPost(context, workflowRoutes)) return;
       if (await routeDeliveryPost(context, options)) return;
       if (await routeDecisionPost(context, decisionRoutes)) return;

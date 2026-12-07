@@ -7,10 +7,15 @@ export type LocalJobState = {
 };
 type ScheduledJob = TicketDraft & LocalJobState & { artifact?: { review?: "accepted" | "rejected" | "invalid" } };
 
-type ReviewGate = { signal: AbortSignal; changed: () => Promise<void>; waiting: (waiting: boolean) => void };
+type ReviewGate<Job> = {
+  signal: AbortSignal;
+  changed: () => Promise<void>;
+  waiting: (waiting: boolean) => void;
+  canStart?: (job: Job) => boolean;
+};
 const reviewFailed = (job: ScheduledJob) => job.artifact?.review === "rejected" || job.artifact?.review === "invalid";
 
-export async function runLocalJobs<Job extends ScheduledJob>(jobs: Job[], concurrency: number, execute: (job: Job, inputs: readonly Job[]) => Promise<void>, gate?: ReviewGate, checkpoint?: () => boolean) {
+export async function runLocalJobs<Job extends ScheduledJob>(jobs: Job[], concurrency: number, execute: (job: Job, inputs: readonly Job[]) => Promise<void>, gate?: ReviewGate<Job>, checkpoint?: () => boolean) {
   if (!Number.isInteger(concurrency) || concurrency < 1) throw Error("必须设置有效的派发并发上限。");
   const running = new Set<Promise<void>>();
   const byId = new Map(jobs.map(job => [job.id, job]));
@@ -44,6 +49,7 @@ export async function runLocalJobs<Job extends ScheduledJob>(jobs: Job[], concur
         continue;
       }
       if (running.size >= concurrency || !job.dependsOn.every(id => byId.has(id))
+        || gate?.canStart?.(job) === false
         || !inputs.every(input => input.status === "ready" && (!gate || input.artifact?.review === "accepted"))) continue;
       gate?.waiting(false);
       const operation = runJob(job, inputs).then(() => {

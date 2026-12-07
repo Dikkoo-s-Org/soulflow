@@ -90,8 +90,10 @@ function draftReceipt(batch: StoredDraftBatch) {
 export function createTicketDrafts(workspace: string, store: Checkpoint<StoredDraftBatch, BusinessEvent>) {
   const repository = resolve(workspace);
   const index = new Map<string, StoredDraftBatch>();
+  const byId = new Map<string, StoredDraftBatch>();
   const key = (owner: string, revision: string, id: string) => JSON.stringify([repository, owner, revision, id]);
   const remember = (batch: StoredDraftBatch) => {
+    byId.set(batch.id, batch);
     for (const ticket of batch.input.tickets) index.set(key(batch.owner, batch.input.revision, ticket.id), batch);
   };
   const batches = store.load((value, location) => {
@@ -115,6 +117,10 @@ export function createTicketDrafts(workspace: string, store: Checkpoint<StoredDr
   const error = (status: number, message: string) => ({ status, body: { error: message } });
 
   return {
+    batch(owner: string, id: string) {
+      const batch = byId.get(id);
+      return batch?.owner === owner ? draftReceipt(batch) : undefined;
+    },
     get(owner: string, revision: string, id: string) {
       const batch = index.get(key(owner, revision, id));
       if (!batch) return;
