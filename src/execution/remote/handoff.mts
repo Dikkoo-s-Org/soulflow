@@ -75,6 +75,10 @@ export function createRemoteHandoff(deviceStore: Store<RemoteDevice>, jobStore: 
       const device = devices.get(id);
       return !!device && !device.revoked && device.owner === actor;
     },
+    isUnownedDevice(id: string) {
+      const device = devices.get(id);
+      return !!device && !device.revoked && device.owner === undefined;
+    },
     startPairing(name: unknown, actor: string) {
       if (!validName(name)) return { status: 422 } as const;
       const id = randomUUID();
