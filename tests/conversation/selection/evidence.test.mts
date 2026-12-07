@@ -66,22 +66,34 @@ test("有验收编号但验证不对应时，不生成 GitHub 授权卡，也不
   } finally { await service.close(); }
 });
 
-test("源码引用超出复核预算时保留重试入口，不生成授权卡", async () => {
-  const flow = await readyQualityFlow();
-  flow.project = { repository: { revision: "a".repeat(40), commits: [] }, plan: { status: "read" }, github: { status: "read" } };
-  const issue = makeIssue(1);
-  const service = createConversationDelivery({
-    permits: () => true, suggest: async () => [issue], claimApproved: async () => assert.fail("不能认领"),
-  }, { load: () => [], save: () => true },
-  async () => readGitHubSelection(JSON.stringify({ issues: [up] }), [issue], available, ["AC-1"], readable),
-  async () => assert.fail("必须加载全部源码才进入复核"), async () => ({ "src/main.mts": "编辑源码" }));
-  try {
-    assert.equal(service.begin(flow, "首版"), true);
-    await setImmediate();
-    assert.match(service.statuses([flow], "member")[0]?.error ?? "", /源码无法装入复核资料/);
-    assert.deepEqual(service.cards([flow], "member"), []);
-    assert.equal(service.begin(flow, "首版", true), true);
-  } finally { await service.close(); }
+const legacyMissingBatchSources = "工单校验未通过：部分源码无法装入复核资料，请缩小范围后重新选单。";
+
+test("源码未完整读入时保存失败原因并保留重试入口", async t => {
+  for (const [label, failureReason, readSources] of [
+    ["批次缺少源码", "missing-batch-sources", async () => ({ "src/main.mts": "编辑源码" })],
+    ["读取异常恰好使用旧文案", "other", async () => { throw Error(legacyMissingBatchSources); }],
+  ] as const) await t.test(label, async () => {
+    const flow = await readyQualityFlow();
+    flow.project = { repository: { revision: "a".repeat(40), commits: [] }, plan: { status: "read" }, github: { status: "read" } };
+    const issue = makeIssue(1);
+    const saved = new Map<string, IssueProposal>();
+    const service = createConversationDelivery({
+      permits: () => true, suggest: async () => [issue], claimApproved: async () => assert.fail("不能认领"),
+    }, { load: () => [], save(id, proposal) { saved.set(id, structuredClone(proposal)); return true; } },
+    async () => readGitHubSelection(JSON.stringify({ issues: [up] }), [issue], available, ["AC-1"], readable),
+    async () => assert.fail("必须加载全部源码才进入复核"), readSources);
+    try {
+      assert.equal(service.begin(flow, "首版"), true);
+      await setImmediate();
+      assert.equal(saved.size, 1);
+      const proposal = [...saved.values()][0];
+      assert.equal(proposal?.status, "uncertain");
+      assert.equal(proposal?.failureReason, failureReason);
+      assert.ok(proposal.error);
+      assert.deepEqual(service.cards([flow], "member"), []);
+      assert.equal(service.begin(flow, "首版", true), true);
+    } finally { await service.close(); }
+  });
 });
 
 test("逐单复核中断时仅为本版部分拦截意见开放原对话重规划", async () => {
@@ -138,16 +150,21 @@ test("保留原未授权草稿，十张工单分别核对固定源码，缺一�
     delivery: { outcome: index === 6 ? "提供已验证的回执查询接口" : `完成第 ${index + 1} 项验收`, priorityReason: "按确认的计划顺序安排",
       prerequisites: index === 7 ? [{ ticket: "T7", reason: "读取上游新增的回执查询接口。" }] : [] },
   }));
-  for (const [label, missing, legacyPending] of [
-    ["十张均取得源码回执", undefined, false], ["某工单少读源码", drafts[6]?.sources?.[1], false],
-    ["旧待授权卡必须补复核", undefined, true],
+  const legacyFailure = { status: "uncertain", error: legacyMissingBatchSources } as const;
+  for (const [label, missing, state] of [
+    ["展示文案变化后按稳定原因续办", undefined,
+      { status: "uncertain", failureReason: "missing-batch-sources", error: "原批次缺少可供复核的源码。" }],
+    ["旧失败记录重启后续办", undefined, legacyFailure],
+    ["某工单少读源码", drafts[6]?.sources?.[1], legacyFailure],
+    ["旧待授权卡必须补复核", undefined, { status: "pending" }],
+    ["其他失败使用相同文案时重新选单", undefined, { ...legacyFailure, failureReason: "other" }],
   ] as const) await t.test(label, async () => {
     const previousId = "previous-draft";
-    const legacyQuality = legacyPending ? await reviewQuality(qualityPacket(flow, base, previousId, drafts),
+    const legacyQuality = state.status === "pending" ? await reviewQuality(qualityPacket(flow, base, previousId, drafts),
       { id: previousId, base, items: drafts }, passingQualityReview, new AbortController().signal) : undefined;
-    const previous: IssueProposal = { id: "previous-draft", flowId: flow.id, actor: "member", planId: plan.id, version: plan.version,
-      base, items: [], drafts, createdAt: 1, ...(legacyQuality ? { status: "pending", quality: legacyQuality }
-        : { status: "uncertain", error: "工单校验未通过：部分源码无法装入复核资料，请缩小范围后重新选单。" }) };
+    const previous: IssueProposal = { id: previousId, flowId: flow.id, actor: "member", planId: plan.id, version: plan.version,
+      base, items: [], drafts, createdAt: 1, ...state, ...(legacyQuality ? { quality: legacyQuality } : {}) };
+    const reuseDrafts = previous.failureReason !== "other";
     const checkpoint = new Map([[previous.id, previous]]);
     const reads: string[][] = [];
     const seen: string[] = [];
@@ -157,10 +174,13 @@ test("保留原未授权草稿，十张工单分别核对固定源码，缺一�
       read: async () => assert.fail(), assign: async () => assert.fail(),
       creation: { create: async () => assert.fail("未授权不得建单"), findCreated: async () => [] },
       delivery: { checkout: async () => assert.fail(), publish: async () => assert.fail(), find: async () => undefined } };
-    const service = createConversationDelivery({ permits: () => true, suggest: async () => assert.fail("已冻结草稿无需重新选单"),
-      claimApproved: async () => assert.fail("未授权不得认领"), }, {
+    const service = createConversationDelivery({
+      permits: () => true,
+      suggest: async () => reuseDrafts ? assert.fail("已冻结草稿无需重新选单") : [],
+      claimApproved: async () => assert.fail("未授权不得认领"),
+    }, {
       load: () => [...checkpoint.values()], save(id, item) { checkpoint.set(id, structuredClone(item)); return true; },
-    }, async () => assert.fail("不生成别的草稿"), async (packet, signal) => {
+    }, async () => reuseDrafts ? assert.fail("不生成别的草稿") : [], async (packet, signal) => {
       assert.equal(packet.sourceChecks?.length, missing ? 7 : 10);
       assert.match(packet.references["source-check:T1"] ?? "", /固定源码 src\/feature-0\.mts/);
       assert.equal(packet.tickets.length, 10);
@@ -189,8 +209,16 @@ test("保留原未授权草稿，十张工单分别核对固定源码，缺一�
       assert.deepEqual(service.cards([flow], "member"), []);
       assert.equal(await service.answer(previous.id, "member", { authorization: "授权创建 Issue、执行并开草稿 PR" }, [flow]), 409);
       assert.equal(service.begin(flow, "首版", true), true);
-      while (["selecting", "reviewing"].includes(checkpoint.get(previous.id)?.status ?? "")) await setImmediate();
+      while (["selecting", "reviewing"].includes(service.statuses([flow], "member")[0]?.status ?? "")) await setImmediate();
       const recovered = checkpoint.get(previous.id);
+      if (!reuseDrafts) {
+        assert.equal(checkpoint.size, 2);
+        assert.deepEqual(recovered, previous);
+        assert.equal(service.statuses([flow], "member")[0]?.status, "empty");
+        assert.deepEqual(reads, []);
+        assert.deepEqual(service.cards([flow], "member"), []);
+        return;
+      }
       assert.deepEqual(recovered?.drafts, drafts);
       assert.equal(checkpoint.size, 1);
       assert.equal(maximum, 2);

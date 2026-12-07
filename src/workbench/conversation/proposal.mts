@@ -16,6 +16,7 @@ export type IssueProposal = {
   corrected?: boolean;
   published?: number[];
   quality?: QualityReceipt; error?: string;
+  failureReason?: "missing-batch-sources" | "other";
 };
 
 const proposalStatuses = new Set<IssueProposal["status"]>([
@@ -52,6 +53,9 @@ export function storedProposalField(value: unknown, { id }: CheckpointRow): stri
   if (typeof value.createdAt !== "number" || !Number.isFinite(value.createdAt)) return "createdAt";
   if (value.approvedAt !== undefined && (typeof value.approvedAt !== "number" || !Number.isFinite(value.approvedAt))) return "approvedAt";
   if (value.error !== undefined && !isText(value.error)) return "error";
+  if (value.failureReason !== undefined && value.failureReason !== "missing-batch-sources" && value.failureReason !== "other") {
+    return "failureReason";
+  }
   if (!isListOf(value.items, isStoredSelection)) return "items";
   if (value.drafts !== undefined && !isListOf(value.drafts, isStoredDraft)) return "drafts";
   if (value.published !== undefined && !isListOf(value.published, isPositiveInteger)) return "published";

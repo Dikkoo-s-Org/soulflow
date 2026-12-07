@@ -69,6 +69,15 @@ export async function readPublishedRepair(batch: PlannedIssueBatch, tracker: Iss
   return issue;
 }
 
+async function readReservedIssueNumber(prior: IssuePublication,
+  creation: Pick<NonNullable<IssueTracker["creation"]>, "findCreated">, marker: string, account: string) {
+  if (prior.number !== undefined) return prior.number;
+  const since = new Date(prior.preparedAt - clockSkewAllowance).toISOString();
+  const found = await creation.findCreated(marker, account, since);
+  if (found.length !== 1) throw Error("GitHub 建单结果待核对，尚未找到唯一回执。");
+  return found[0];
+}
+
 export function createPlannedIssuePublication(store: Checkpoint<IssuePublication, GitHubIssueEvent>) {
   const receipts = new Map(store.load().map(record => [record.key, record]));
   const active = new Set<string>();
@@ -106,17 +115,13 @@ export function createPlannedIssuePublication(store: Checkpoint<IssuePublication
           throw Error("已保留的建单请求与授权内容不一致。");
         }
         const intent = prior ?? { key, batch: batch.id, ticket: draft.id, account, digest: inputDigest, preparedAt: Date.now() };
-        let number = prior?.number;
-        if (number === undefined) {
-          if (!prior) {
-            // GitHub 建单没有幂等键。先保留写入意图，重启后只能回读，避免不确定时再次 POST。
-            save(batch, intent);
-            number = await creator.create({ title, body }, account);
-          } else {
-            const found = await creator.findCreated(marker, account, new Date(intent.preparedAt - clockSkewAllowance).toISOString());
-            if (found.length !== 1) throw Error("GitHub 建单结果待核对，尚未找到唯一回执。");
-            number = found[0];
-          }
+        let number: number | undefined;
+        if (prior) {
+          number = await readReservedIssueNumber(prior, creator, marker, account);
+        } else {
+          // GitHub 建单没有幂等键，必须在首次写入前保留意图。
+          save(batch, intent);
+          number = await creator.create({ title, body }, account);
         }
         if (number === undefined || !Number.isSafeInteger(number) || number < 1) throw Error("GitHub 建单回执无效。");
         signal.throwIfAborted();
