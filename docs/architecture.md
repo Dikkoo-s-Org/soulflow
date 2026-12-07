@@ -65,6 +65,8 @@
 
 首版选择本地 Codex App Server 承接运行中的人工审批。当前 TypeScript 验证适配器通过 `stdio` 启动子进程，每次尝试使用独立连接和调用方分配的工作区。适配器等 `turn/start` 回执确认轮次，再将匹配线程、轮次和工作区的普通命令审批交给调用方。每个审批使用独立的本地编号，按原连接和请求编号投递一次答复。调用方负责成员授权、工作区分配和审计持久化。 [Codex App Server 协议](https://learn.chatgpt.com/docs/app-server)
 
+[尝试入口](../src/execution/codex/attempt.mts)管理线程、轮次、关闭和终态。[进程通信](../src/execution/codex/app-server/transport.mts)负责 stdio 逐行收发，[人工决策](../src/execution/codex/app-server/decisions.mts)维护本次尝试内的审批、提问和答复回执。
+
 审批展示 App Server 对该请求提供的一次性选项。`accept` 是同意本次命令，`decline` 是拒绝当前命令，`cancel` 是取消本轮。工作台应把取消本轮作为明确的操作。旧响应省略选项时，适配器保留同意和拒绝两项。
 
 账号状态和设备登录探测共用只读握手。其请求参数类型取自 Codex CLI `0.171.0-alpha.13.2` 的官方生成结果。升级时执行 `codex app-server generate-ts --experimental --out <临时目录>`，将 `ClientInfo.ts` 和 `v2/` 中的 `GetAccountParams.ts`、`GetAccountRateLimitsParams.ts` 原样更新到[生成类型目录](../src/execution/codex/app-server/types)，再运行账号和设备探测用例。
