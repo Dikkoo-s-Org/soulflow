@@ -2,9 +2,9 @@ import type { Flow } from "../../planning/conversation/state.mts";
 import { planFor } from "../../planning/tickets/draft.mts";
 import { readLocalCodePatch } from "../local-code-changes.mts";
 import type { LocalDispatchEvent } from "./events.mts";
-import { isLocalRunActive, type CodeArtifact, type Run } from "./state.mts";
+import { codeReviewOptions, isLocalRunActive, type CodeArtifact, type Run } from "./state.mts";
 
-export const codeReviewOptions = ["通过此版本", "不通过"] as const;
+export { codeReviewOptions } from "./state.mts";
 
 export function createLocalDispatchReview({ runs, signal, save, wakeDispatch }: {
   runs: ReadonlyMap<string, Run>;

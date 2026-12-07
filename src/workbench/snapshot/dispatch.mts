@@ -1,0 +1,56 @@
+import { scrubAuditText } from "../../audit/redaction.mts";
+import { dispatchOverview, type DispatchMonitor } from "../../execution/dispatch-monitor.mts";
+import type { WorkbenchHttpOptions } from "../http/options.mts";
+import type { createLocalCodexRuntime } from "../local-codex-runtime.mts";
+import type { Member } from "../members.mts";
+
+type Api = WorkbenchHttpOptions;
+type Remote = NonNullable<Api["remoteLink"]>;
+type DispatchSources = {
+  flows: Pick<Api["flows"], "list">;
+  dispatch?: Pick<NonNullable<Api["dispatch"]>, "reviews" | "list"> | undefined;
+  monitor?: Pick<DispatchMonitor, "snapshot"> | undefined;
+  localCodex: Pick<ReturnType<typeof createLocalCodexRuntime>, "snapshot">;
+  remoteLink?: {
+    handoff: Pick<Remote["handoff"], "snapshot">;
+    code: Pick<NonNullable<Remote["code"]>, "permits" | "snapshot"> | undefined;
+    ingress: Remote["ingress"];
+  } | undefined;
+};
+const recentMonitorRuns = 4;
+
+export function createDispatchStatus({ flows, dispatch, monitor, localCodex, remoteLink }: DispatchSources) {
+  return function dispatchStatus(member?: Member) {
+    if (!monitor || !dispatch) return;
+    const names = new Map(flows.list().map(flow => [flow.id, scrubAuditText(flow.title)]));
+    const reviewing = new Set(dispatch.reviews().map(item => item.artifact.id));
+    const runs = dispatch.list().filter(run => run.status !== "ready" && run.status !== "preparing");
+    const jobs = runs.filter((run, index) => index >= runs.length - recentMonitorRuns || run.status === "running" || run.status === "waiting")
+      .flatMap(run => {
+        const byId = new Map(run.jobs.map(job => [job.id, job]));
+        return run.jobs.map(job => {
+          // 旧批次拦截时可能保留草稿状态。批次已失败，这些草稿只作为历史展示。
+          const blockedByBatch = run.status === "failed" && job.status === "queued";
+          const status = blockedByBatch ? "blocked" as const : job.status;
+          return {
+            flowId: run.flowId, batchId: run.id, planVersion: run.plan.version, ticketId: job.id, task: scrubAuditText(job.title),
+            title: names.get(run.flowId), dependsOn: job.dependsOn, status, ...(blockedByBatch ? { blockedByBatch } : {}),
+            waitingOn: status === "queued" ? job.dependsOn.filter(id => {
+              const input = byId.get(id);
+              return input?.status !== "ready" || (run.kind === "code" && input.artifact?.review !== "accepted");
+            }) : [],
+            startedAt: job.startedAt, finishedAt: job.finishedAt, accountRef: job.accountRef, accountAssignment: job.accountAssignment,
+            reviewing: job.artifact ? reviewing.has(job.artifact.id) : false, review: job.artifact?.review,
+          };
+        });
+      });
+    const remote = remoteLink?.handoff.snapshot();
+    const code = remoteLink?.code;
+    return { ...monitor.snapshot(), localCodex: localCodex.snapshot(), jobs, overview: dispatchOverview(jobs, remote?.jobs ?? []),
+      waiting: jobs.filter(job => job.status === "queued"), ...(remoteLink ? {
+      remote: { ...remote, devices: remote?.devices.map(device => ({ ...device, code: code?.permits(device.id) ?? false })),
+        endpoint: remoteLink.ingress.endpoint(), canManage: !member || member.id === "implementer" },
+      ...(code ? { codeWorkers: code.snapshot() } : {}),
+    } : {}) };
+  };
+}

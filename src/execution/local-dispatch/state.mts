@@ -6,6 +6,7 @@ import type { LocalJobState } from "./schedule.mts";
 
 export type PatchRef = { ticketId: string; artifactId: string; patchSha256: string };
 export type CodeArtifact = LocalCodePatch & { id: string; upstream: PatchRef[]; review?: "accepted" | "rejected" | "invalid" };
+export const codeReviewOptions = ["通过此版本", "不通过"] as const;
 type Job = Ticket & LocalJobState & {
   model?: string;
   accountRef?: string;
