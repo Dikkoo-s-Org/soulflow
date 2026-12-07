@@ -8,6 +8,7 @@ import { createDispatchPanel } from "./dispatch.mjs";
 import { createMonitorView } from "./monitor/view.mjs";
 import { createGithubPanel } from "./github-issues.mjs";
 import { renderDeliveryReviews, renderQualityDetails } from "./quality-details.mjs";
+import { createWorkbenchSession } from "./session.mjs";
 
 const queue = document.querySelector("#decision-queue");
 const detail = document.querySelector("#detail");
@@ -47,10 +48,14 @@ const boardViews = {
   optimize: { tab: document.querySelector("#tab-optimize"), panel: document.querySelector("#board-optimize") },
 };
 const workspace = document.querySelector("#workspace");
+const { state, post, refresh, rejectAuthentication, nextRequest } = createWorkbenchSession({
+  clearMemberState, showSnapshot, showUnauthorized, render: () => render(), setError, hasActionError: () => actionError,
+  beginPost, finishPost,
+});
 const audit = createAuditView(node);
 const archive = createArchive(node, reportView, post, entry => archiveReferences.register(entry));
 const archiveReferences = createArchiveReferences(node, actionButton, archive,
-  () => ({ memberReadState, flows, requests, selectedFlow }));
+  () => ({ memberReadState: state.memberReadState, flows: state.flows, requests: state.requests, selectedFlow }));
 const dispatch = createDispatchPanel(node, post, openDecisions);
 const monitor = createMonitorView(node, selectFlow, reportView);
 const github = createGithubPanel(node, reportView);
@@ -62,31 +67,12 @@ const decisionView = createDecisionView(node, actionButton, post, { detail, feed
 const conversationView = createConversationView(node, actionButton, post, github, promptBox, resumeWorkflow, openArchive,
   renderQualityDetails, renderDeliveryReviews);
 const workflowComposer = createWorkflowComposer(node, actionButton, start, promptBox, {
-  post, refresh, rejectAuthentication, nextRequest: () => ++requestNumber,
-  currentMember: () => member, canSubmit: () => memberReadState === "ready",
-  visibleFlow: () => member ? selectedFlow : undefined,
+  post, refresh, rejectAuthentication, nextRequest,
+  currentMember: () => state.member, canSubmit: () => state.memberReadState === "ready",
+  visibleFlow: () => state.member ? selectedFlow : undefined,
 });
-let requests = [];
-let flows = [];
-let dispatches = [];
-let issuePlans = [];
-let deliveryReviews = [];
-let answerMaxLength;
-let planMaxLength;
 let selectedFlow;
 let selected;
-let busy = false;
-let cycle = 0;
-let poll;
-let refreshing = 0;
-let requestNumber = 0;
-let latestResponse = 0;
-let rejectedPoll;
-let live = false;
-let member;
-let memberReadState = "loading";
-let acceptanceNoteMaxLength;
-let active = 0;
 let auditOpen = false;
 let selectedBoardTab;
 let visibleBoardTab;
@@ -142,6 +128,7 @@ function showAudit(visible, tab) {
 }
 
 function renderBoard() {
+  const { memberReadState, live } = state;
   const known = memberReadState === "ready";
   const activeTab = !auditOpen || !known ? undefined : live ? (selectedBoardTab ?? "dispatch") : "optimize";
   boardStatus.hidden = !auditOpen || known;
@@ -161,6 +148,7 @@ function renderBoard() {
 }
 
 function renderPage() {
+  const { member, memberReadState } = state;
   const personalOpen = location.hash === personalHash;
   workspace.hidden = auditOpen || personalOpen;
   auditPanel.hidden = !auditOpen;
@@ -193,6 +181,7 @@ function renderPage() {
 }
 
 function openDecisions(kind) {
+  const { requests, member } = state;
   const pending = pendingDecisions(requests, member, selectedFlow);
   selected = (pending.find(item => item.kind === kind && item.flowId === selectedFlow) ?? pending[0])?.id;
   feedback.textContent = "";
@@ -230,6 +219,7 @@ function selectFlow(id) {
 }
 
 function renderRecent() {
+  const { flows } = state;
   const ids = flows.map(flow => flow.id).join(",");
   if (recent.dataset.ids !== ids) {
     recent.dataset.ids = ids;
@@ -255,6 +245,7 @@ function renderRecent() {
 }
 
 function render() {
+  const { requests, member, flows, issuePlans, deliveryReviews, dispatches, live, planMaxLength, acceptanceNoteMaxLength, answerMaxLength } = state;
   const reference = archiveReferences.current();
   if (reference) selectedFlow = reference.source.flow.id;
   renderPage();
@@ -277,23 +268,6 @@ function render() {
   decisionView.renderDetail(current, live, answerMaxLength);
 }
 
-function later() {
-  clearTimeout(poll);
-  if (active > 0 || flows.some(flow => flow.status === "running") || requests.some(request => request.status === "submitted")
-    || issuePlans.some(item => ["selecting", "reviewing", "authorizing"].includes(item.status))
-    || dispatches.some(run => ["preparing", "running", "waiting"].includes(run.status))) {
-    poll = setTimeout(() => void refresh(), 400);
-  } else {
-    poll = setTimeout(() => void refresh(), 1500);
-  }
-}
-
-function acceptResponse(requestId) {
-  if (requestId <= latestResponse) return false;
-  latestResponse = requestId;
-  return true;
-}
-
 function clearMemberState() {
   archiveReferences.clearMemberState();
   audit.invalidate?.();
@@ -309,129 +283,34 @@ function clearMemberState() {
   feedback.textContent = "";
 }
 
-function rejectAuthentication(requestId, fromPoll = false) {
-  if (!acceptResponse(requestId)) return;
-  // 只丢弃身份失效前已发出的同一成员快照，其他成员可用自己的快照进入。
-  if (fromPoll) rejectedPoll = { through: requestNumber, member: member?.login ?? member?.id ?? rejectedPoll?.member };
-  else cycle += 1;
-  clearMemberState();
-  memberReadState = "unauthorized";
-  member = undefined;
-  requests = [];
-  flows = [];
-  dispatches = [];
-  issuePlans = [];
-  deliveryReviews = [];
-  active = 0;
+function showUnauthorized() {
   reset.hidden = true;
   setError();
   render();
 }
 
-function applySnapshot(snapshot) {
-  if (snapshot.requests) {
-    const nextMember = snapshot.member;
-    if (memberReadState === "ready" && (member?.login !== nextMember?.login || member?.id !== nextMember?.id)) {
-      rejectedPoll = { through: requestNumber, member: member?.login ?? member?.id };
-      clearMemberState();
-    } else {
-      // 已应用的新快照提高了响应序号，先前的同成员快照仍会被序号拦下。
-      rejectedPoll = undefined;
-    }
-    member = nextMember;
-    memberReadState = "ready";
-    promptBox.maxLength = snapshot.inputLimits.promptMaxLength;
-    answerMaxLength = snapshot.inputLimits.answerMaxLength;
-    planMaxLength = snapshot.planMaxLength;
-    requests = snapshot.requests;
-    flows = snapshot.flows ?? [];
-    dispatches = snapshot.dispatches ?? [];
-    issuePlans = snapshot.issuePlans ?? [];
-    deliveryReviews = snapshot.deliveryReviews ?? [];
-    if (snapshot.flowId) selectedFlow = snapshot.flowId;
-    if (selectedFlow && !flows.some(flow => flow.id === selectedFlow)) selectedFlow = undefined;
-    live = snapshot.mode === "codex";
-    acceptanceNoteMaxLength = snapshot.acceptanceNoteMaxLength;
-    github.setAvailable(snapshot.githubEnabled === true);
-    active = snapshot.active ?? 0;
-    modeLabel.textContent = live ? "Codex · 规划" : "本地演示";
-    reset.hidden = live;
-    const pending = new Set(requests.filter(request => request.status === "pending").map(request => request.id));
-    decisionView.retain(pending);
-  }
+function showSnapshot(snapshot) {
+  promptBox.maxLength = snapshot.inputLimits.promptMaxLength;
+  if (snapshot.flowId) selectedFlow = snapshot.flowId;
+  if (selectedFlow && !state.flows.some(flow => flow.id === selectedFlow)) selectedFlow = undefined;
+  github.setAvailable(snapshot.githubEnabled === true);
+  modeLabel.textContent = state.live ? "Codex · 规划" : "本地演示";
+  reset.hidden = state.live;
+  const pending = new Set(state.requests.filter(request => request.status === "pending").map(request => request.id));
+  decisionView.retain(pending);
 }
 
-async function refresh() {
-  if (busy) return;
-  // 即使上一条快照滞留，下一轮也能读取最新的认证状态。
-  later();
-  if (refreshing >= 2) return;
-  const revision = cycle;
-  const requestId = ++requestNumber;
-  refreshing += 1;
-  try {
-    const response = await fetch("/api/decisions", { signal: AbortSignal.timeout(10_000) });
-    if (revision !== cycle) return;
-    if (response.status === 401) {
-      rejectAuthentication(requestId, true);
-      return;
-    }
-    if (!response.ok) throw Error();
-    const snapshot = await response.json();
-    if (revision !== cycle) return;
-    if (rejectedPoll && requestId <= rejectedPoll.through
-      && (snapshot.member?.login ?? snapshot.member?.id) === rejectedPoll.member) return;
-    if (!acceptResponse(requestId)) return;
-    applySnapshot(snapshot);
-    if (!actionError) setError();
-    render();
-  } catch {
-    if (revision !== cycle || requestId <= latestResponse) return;
-    if (memberReadState === "loading" || memberReadState === "retrying") {
-      // 首次读取失败后，较早发出的轮询不能恢复身份。
-      acceptResponse(requestId);
-      memberReadState = "retrying";
-    }
-    if (!actionError) setError("无法读取会话提问，请重新加载页面。");
-    if (!requests.length) render();
-  } finally {
-    refreshing -= 1;
-  }
-}
-
-async function post(path, answers) {
-  if (busy) return;
-  busy = true;
-  cycle += 1;
-  const requestId = ++requestNumber;
+function beginPost() {
   reset.disabled = true;
   start.querySelector("button").disabled = true;
   detail.inert = true;
-  try {
-    const options = answers ? {
-      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(answers),
-    } : { method: "POST" };
-    const response = await fetch(path, options);
-    if (response.status === 401) {
-      rejectAuthentication(requestId);
-      return false;
-    }
-    const snapshot = await response.json();
-    if (!acceptResponse(requestId)) return false;
-    applySnapshot(snapshot);
-    setError(response.ok ? "" : snapshot.error, !response.ok);
-    return response.ok;
-  } catch {
-    if (requestId > latestResponse) setError("发送失败，请刷新页面核对答复状态。", true);
-    return false;
-  } finally {
-    busy = false;
-    reset.disabled = false;
-    start.querySelector("button").disabled = false;
-    render();
-    detail.inert = false;
-    later();
-  }
+}
+
+function finishPost() {
+  reset.disabled = false;
+  start.querySelector("button").disabled = false;
+  render();
+  detail.inert = false;
 }
 
 reset.addEventListener("click", async () => {
@@ -476,7 +355,7 @@ auditButton.addEventListener("click", () => {
   else openBoard();
 });
 document.querySelector("#open-monitor").addEventListener("click", () => openBoard("dispatch"));
-monitor.bindTabs?.(boardViews, tab => showAudit(true, tab), () => live);
+monitor.bindTabs?.(boardViews, tab => showAudit(true, tab), () => state.live);
 document.querySelector("#open-decisions").addEventListener("click", () => {
   if (compactLayout.matches) showSidebar(false);
   openDecisions();
@@ -487,11 +366,12 @@ dialog.addEventListener("close", () => {
   if (visibleBoardTab === "optimize") void audit.refresh();
 });
 resumeWorkflow.addEventListener("click", () => {
+  const { flows, issuePlans } = state;
   const flow = flows.find(item => item.id === selectedFlow);
   const proposal = issuePlans.find(item => item.flowId === selectedFlow);
   const action = workflowAction(flow, proposal);
   if (flow && action) void post(`/api/workflows/${flow.id}/${action.path}`);
 });
-openArchive.addEventListener("click", () => archive.show(flows.find(entry => entry.id === selectedFlow)));
+openArchive.addEventListener("click", () => archive.show(state.flows.find(entry => entry.id === selectedFlow)));
 renderPage();
 void refresh();

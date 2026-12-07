@@ -15,6 +15,7 @@ const files = [
   ["/style.css", "style.css", "text/css"],
   ["/github-issues.mjs", "github-issues.mjs", "text/javascript"],
   ["/app.mjs", "app.mjs", "text/javascript"],
+  ["/session.mjs", "session.mjs", "text/javascript"],
   ["/monitor/comparison.mjs", "monitor/comparison.mjs", "text/javascript", "/code-session-comparison.mjs"],
   ["/conversation/composer.mjs", "conversation/composer.mjs", "text/javascript", "/workflow-composer.mjs"],
   ["/decision-view.mjs", "decision-view.mjs", "text/javascript"],
