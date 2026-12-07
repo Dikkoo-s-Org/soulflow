@@ -1,9 +1,41 @@
 import { createHash } from "node:crypto";
-import type { IssueTracker } from "../../connections/issue-tracker.mts";
+import type { IssueSummary, IssueTracker } from "../../connections/issue-tracker.mts";
 import type { createConversationFlows } from "../../planning/conversation/flow.mts";
 
 export type CandidatePlanningScope = "all" | ReadonlySet<number>;
 export type ClaimedIssueNumbers = Pick<ReadonlyMap<number, unknown>, "has" | "keys">;
+
+type RepositoryCandidateConnection = {
+  readonly tracker: Pick<IssueTracker, "repo" | "candidates">;
+  readonly claims: ClaimedIssueNumbers;
+};
+
+type RepositoryCandidateResult =
+  | { repo: string; ok: true; candidates: IssueSummary[] }
+  | { repo: string; ok: false; error: "timeout" | "read_failed" };
+
+export function readCandidatesByRepository(connections: readonly RepositoryCandidateConnection[],
+  timeoutMs: number): Promise<RepositoryCandidateResult[]> {
+  return Promise.all(connections.map(async ({ tracker, claims }): Promise<RepositoryCandidateResult> => {
+    const repo = tracker.repo.toLowerCase();
+    const excluded = new Set(claims.keys());
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<RepositoryCandidateResult>(resolve => {
+      timer = setTimeout(() => resolve({ repo, ok: false, error: "timeout" }), timeoutMs);
+    });
+    // 通过 Promise 接住同步抛错；超时后，竞速仍会处理查询的迟到拒绝。
+    const read = Promise.resolve().then(async (): Promise<RepositoryCandidateResult> => ({
+      repo, ok: true, candidates: await tracker.candidates(excluded),
+    }));
+    try {
+      return await Promise.race([read, timeout]);
+    } catch {
+      return { repo, ok: false, error: "read_failed" };
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
+  }));
+}
 
 export function readCandidatePlanningScope(value: string | undefined): CandidatePlanningScope | undefined {
   const setting = value?.trim();
