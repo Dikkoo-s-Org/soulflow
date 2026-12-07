@@ -21,7 +21,7 @@
 | 要改的行为 | 源码入口与依赖方向 |
 | --- | --- |
 | 事件、检查点与脱敏 | [审计契约](../src/audit/contracts.mts)定义通用事件和检查点。规划、执行、交付和工作台定义各自的载荷，[工作台](../src/workbench/business-events.mts)在装配时汇总事件类型。[SQLite 存储](../src/audit/store.mts)负责事务写入，[查询](../src/audit/report.mts)读取历史和报表数据，[工作台报表](../src/workbench/audit-report-view.mts)补充派发汇总。 |
-| 对话规划 | [流程](../src/planning/conversation/flow.mts)推进规划阶段，[检查点](../src/planning/conversation/checkpoint.mts)核对历史记录，[事件](../src/planning/conversation/events.mts)定义规划审计载荷。[对话交付](../src/workbench/conversation/delivery.mts)装配选单复核和发布流程。 |
+| 对话规划 | [流程](../src/planning/conversation/flow.mts)推进规划阶段并保存状态，[队列](../src/planning/conversation/queue.mts)负责并发名额、挂起、唤醒和重试计时，[产物](../src/planning/conversation/artifacts.mts)生成阶段版本、引用与正文。[检查点](../src/planning/conversation/checkpoint.mts)核对历史记录，[事件](../src/planning/conversation/events.mts)定义规划审计载荷。[对话交付](../src/workbench/conversation/delivery.mts)装配选单复核和发布流程。 |
 | 选单与交付计划 | [GitHub 选单](../src/planning/github-selection.mts)与[交付执行器](../src/execution/issue/deliver.mts)共用[交付计划契约](../src/delivery/plan.mts)，其中定义可编辑路径、工单字段与无环依赖校验。工作台为选单注入只读模型调用，由执行层处理准入和单次调用超时。 |
 | 工单执行与隔离检查 | [交付执行器](../src/execution/issue/deliver.mts)协调工作区、模型或设备以及候选提交。[源码交接](../src/execution/issue/source-handoff.mts)只负责检出获准提交和核对上游源码证据。[隔离检查](../src/execution/issue/isolation.mts)负责依赖安装、容器验收和诊断回执，供交付执行器、设备端和修复复检共用。 |
 | 读取固定版本的源码 | [Git 源码读取器](../src/connections/git/sources.mts)从指定提交读取普通文件，执行路径、字节预算与脱敏检查。派发和复核共用它。[Codex 质量复核](../src/execution/codex/review/quality.mts)负责组装提示及解释复核结果。 |
