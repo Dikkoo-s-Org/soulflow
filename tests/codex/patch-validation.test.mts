@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { createRequire } from "node:module";
 import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -8,7 +9,7 @@ import { fileURLToPath } from "node:url";
 import { startCodexReadOnlyTask } from "../../src/execution/codex/attempt.mts";
 import { createPatchOutputGuard } from "../../src/execution/patch-diagnostics.mts";
 import { codeResultSchema, maxCodeProposalBytes, maxEdits, type PatchIssue, PatchRejection,
-  prepareCodeProposal, readEditableFiles } from "../../src/execution/local-code-changes.mts";
+  prepareCodeProposal, readEditableFiles, readLocalCodePatch } from "../../src/execution/local-code-changes.mts";
 
 const path = "src/demo.mts";
 const sources = new Map([[path, { content: "original\nrepeat\nrepeat\n", mode: 0o644 }]]);
@@ -162,6 +163,25 @@ test("AC-2 Ajv 在实际提案上分别验证两条替换数量约束", () => {
   }
   assert.ok(validate(proposal(1)));
   assert.ok(validate(proposal(16)));
+});
+
+test("AC-5 提案传输与补丁归档分别接受边界字节并拒绝多一字节", async t => {
+  const directory = await patchWorkspace(t);
+  const proposal = reply([valid]);
+  const exact = proposal.padEnd(320_000);
+  assert.equal(Buffer.byteLength(exact), 320_000);
+  const accepted = await prepareCodeProposal(directory, sources, async () => exact);
+  assert.deepEqual(accepted.files, [path]);
+  await assert.rejects(prepareCodeProposal(directory, sources, async () => `${exact} `),
+    error => error instanceof PatchRejection && error.issue.code === "output-too-large");
+  const patch = Buffer.alloc(160_000, 65);
+  const digest = (data: Buffer) => createHash("sha256").update(data).digest("hex");
+  const file = join(directory, "boundary.patch");
+  await writeFile(file, patch);
+  assert.deepEqual(await readLocalCodePatch(file, digest(patch)), patch);
+  const oversized = Buffer.concat([patch, Buffer.from("A")]);
+  await writeFile(file, oversized);
+  await assert.rejects(readLocalCodePatch(file, digest(oversized)), /补丁版本已变化/);
 });
 
 async function editCountWorkspace(t: TestContext) {
