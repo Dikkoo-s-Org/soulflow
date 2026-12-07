@@ -107,9 +107,11 @@ export function createWorkbenchServer(receiptDelay?: number, live?: LiveOptions,
         codeDevices ?? new Set<string>(), readCodeWorkerConfig(), Date.now, audit.record,
         (id, repo, issue, flowId): boolean => {
           const claim = issueTracker.repo.toLowerCase() === repo.toLowerCase() ? github?.amendmentClaim(issue) : undefined;
-          return !!claim && claim.approval?.flowId === flowId && claim.state === "OPEN"
-            && claim.assignees.length === 1 && claim.assignees[0]?.toLowerCase() === claim.account.toLowerCase()
-            && handoff.ownsDevice(id, claim.claimedBy);
+          if (!claim || claim.approval?.flowId !== flowId || claim.state !== "OPEN"
+            || claim.assignees.length !== 1 || claim.assignees[0]?.toLowerCase() !== claim.account.toLowerCase()) return false;
+          // 个人工作台的旧登记没有成员归属。设备 ID 准入和凭据核对仍由代码设备入口执行。
+          return handoff.ownsDevice(id, claim.claimedBy)
+            || (!memberFor && claim.claimedBy === "personal" && handoff.isUnownedDevice(id));
         }) : undefined;
       const timing = {
         pollMs: runtimeInteger("SOULFLOW_WORKER_POLL_MS", 250, 60_000),

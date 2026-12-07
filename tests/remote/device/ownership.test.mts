@@ -6,7 +6,7 @@ import { mkdtemp, readFile, rm, } from "node:fs/promises";
 import { request as httpsRequest } from "node:https";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import { openActivityStore } from "../../../src/audit/store.mts";
 import type { BusinessEvent } from "../../../src/workbench/business-events.mts";
 import { createRemoteHandoff, type RemoteDevice, type RemoteJob } from "../../../src/execution/remote/handoff.mts";
@@ -18,7 +18,7 @@ import { createWorkbenchServer } from "../../../src/workbench/demo-server.mts";
 import type { Claim } from "../../../src/workbench/issue/dispatch.mts";
 import { checkpoint, revision, files, receipt } from "../fixtures.mts";
 
-test("AC-3 工作台只向本人设备派单，GitHub 改派尚未同步时拒绝原 HTTPS 受理回执", { timeout: 20_000 }, async t => {
+async function verifyCodeDeviceDispatch(t: TestContext, mode: "personal" | "member") {
   const openssl = spawnSync("openssl", ["version"]);
   if ((openssl.error as NodeJS.ErrnoException | undefined)?.code === "ENOENT") {
     t.skip("生成一次性 HTTPS 测试证书需要 OpenSSL");
@@ -49,39 +49,55 @@ test("AC-3 工作台只向本人设备派单，GitHub 改派尚未同步时拒�
   const plan = { flowId: randomUUID(), version: 1, flowDigest: digest, batchDigest: digest };
   const issue = (number: number, owner: string): IssueDetail => ({ number, title: `Issue ${number}`, body: "Review fixture",
     url: `https://github.com/${repo}/issues/${number}`, state: "OPEN", assignees: [owner], pulls: [] });
-  const own = issue(10, "alice");
+  // 在成员模式也使用同名登录，确保是否可用旧设备由运行模式决定。
+  const actor = "personal";
+  const account = mode === "personal" ? "scheduler" : "alice";
+  const own = issue(10, account);
   const other = issue(11, "bob");
   const issues = new Map([[own.number, own], [other.number, other]]);
-  const tracker: IssueTracker = { repo, async account() { return "alice"; }, async candidates() { return []; },
+  const tracker: IssueTracker = { repo, async account() { return account; }, async candidates() { return []; },
     async assign() { assert.fail("本用例使用已有认领"); },
     async read(number) { const current = issues.get(number); assert.ok(current); return current; },
   };
   const work: CodeWork = { repo, issue: own.number, issueRevision: issueRevision(own), revision, upstream: [], plan,
     files: [{ path: "src/worker.mts", sha256: digest }], instructions: "执行已批准的测试工单。", context: '{"editableFiles":[]}' };
   const database = openActivityStore(path);
-  const bundle = (() => {
+  const { bundle, unowned, unlisted } = (() => {
     try {
       const handoff = createRemoteHandoff(database.checkpoint<RemoteDevice>("remote-devices"),
         database.checkpoint<RemoteJob>("remote-jobs"), 8000);
-      const pending = handoff.startPairing("Alice Mac", "alice");
-      assert.ok(pending.status === 201);
-      const enrolled = handoff.confirmPairing(pending.code, "alice");
+      const enrolled = mode === "personal" ? handoff.addDevice("本机代码设备", actor) : (() => {
+        const pending = handoff.startPairing("Alice Mac", actor);
+        assert.ok(pending.status === 201);
+        return handoff.confirmPairing(pending.code, actor);
+      })();
       assert.ok(enrolled.status === 201);
+      const unowned = handoff.addDevice("另一个无归属设备", actor);
+      assert.ok(unowned.status === 201);
+      const unlisted = handoff.addDevice("未配置的代码设备", actor);
+      assert.ok(unlisted.status === 201);
       const claims = database.checkpoint<Claim>(`github-issues:${repo}`);
       // 两条记录使用同一流程 ID，以便检查授权确实按 Issue 查找所有者。
-      for (const [source, owner] of [[own, "alice"], [other, "bob"]] as const) {
+      for (const [source, owner, assignee] of [[own, actor, account], [other, "bob", "bob"]] as const) {
         assert.ok(claims.save(String(source.number), { ...source, syncedAt: Date.now(), requestId: randomUUID(),
-          claimedBy: owner, account: owner, phase: "waiting", approval: { flowId: plan.flowId, planId: randomUUID(),
+          claimedBy: owner, account: assignee, phase: "waiting", approval: { flowId: plan.flowId, planId: randomUUID(),
             version: plan.version, issueRevision: issueRevision(source) } }));
       }
-      return enrolled.bundle;
+      return { bundle: enrolled.bundle, unowned: unowned.bundle, unlisted: unlisted.bundle };
     } finally { database.close(); }
   })();
 
   const pools: CodeWorkerPool[] = [];
   const recorded: BusinessEvent[] = [];
+  const memberKey = "a".repeat(64);
+  const members = mode === "member"
+    ? { implementer: "i".repeat(64), reviewer: "r".repeat(64), additionalImplementers: { [actor]: memberKey } }
+    : undefined;
+  const headers = members ? { authorization: `Basic ${Buffer.from(`${actor}:${memberKey}`).toString("base64")}` } : {};
+  const codeDevices = new Set([bundle.id, unowned.id]);
   server = createWorkbenchServer(undefined, [workspace], path, {
-    remoteLan: { host: "127.0.0.1", port: 0, offlineMs: 8000, cert, key: tlsKey }, codeDevices: new Set([bundle.id]),
+    ...(members ? { members, memberTrackers: new Map([[actor, tracker]]) } : {}),
+    remoteLan: { host: "127.0.0.1", port: 0, offlineMs: 8000, cert, key: tlsKey }, codeDevices,
     issueTracker: tracker, issueDelivery: { conversation: true, specs: new Map(), pollMs: 60_000, image: "node:22", timeoutMs: 5000 },
     // 直接提交工单给执行池，同时使用工作台的生产授权、HTTPS 入口和持久化审计。
     createWorkers(store, allowed, config, now, record, authorize) {
@@ -102,7 +118,7 @@ test("AC-3 工作台只向本人设备派单，GitHub 改派尚未同步时拒�
   assert.ok(address && typeof address !== "string");
   const origin = `http://127.0.0.1:${address.port}`;
   async function status() {
-    const response = await fetch(`${origin}/api/dispatch-status`, { signal: AbortSignal.timeout(3000) });
+    const response = await fetch(`${origin}/api/dispatch-status`, { headers, signal: AbortSignal.timeout(3000) });
     assert.equal(response.status, 200);
     return await response.json() as { remote: { endpoint?: string }; codeWorkers: ReturnType<CodeWorkerPool["snapshot"]> };
   }
@@ -113,12 +129,12 @@ test("AC-3 工作台只向本人设备派单，GitHub 改派尚未同步时拒�
   }
   assert.ok(endpoint);
   const instance = randomUUID();
-  const workerBase = new URL(`/v1/code-workers/${bundle.id}/`, endpoint);
-  function postWorker(route: "wait" | "receipt", value: object) {
+  function postWorker(route: "wait" | "receipt", value: object, device = bundle) {
     return new Promise<{ status: number | undefined; body: { offer?: CodeOffer | null } }>((resolve, reject) => {
       const body = JSON.stringify(value);
-      const request = httpsRequest(new URL(route, workerBase), { method: "POST", ca: cert, signal: AbortSignal.timeout(3000),
-        headers: { authorization: ["Bearer", bundle.key].join(" "), "Content-Type": "application/json", "Content-Length": Buffer.byteLength(body) },
+      const url = new URL(`/v1/code-workers/${device.id}/${route}`, endpoint);
+      const request = httpsRequest(url, { method: "POST", ca: cert, signal: AbortSignal.timeout(3000),
+        headers: { authorization: ["Bearer", device.key].join(" "), "Content-Type": "application/json", "Content-Length": Buffer.byteLength(body) },
       }, response => {
         response.setEncoding("utf8");
         let text = "";
@@ -133,13 +149,14 @@ test("AC-3 工作台只向本人设备派单，GitHub 改派尚未同步时拒�
       request.end(body);
     });
   }
-  const poll = (repository = repo) => postWorker("wait", { version: workerProtocolVersion, instance, repo: repository, slots: 1, ready: true });
+  const poll = (repository = repo, device = bundle) => postWorker("wait",
+    { version: workerProtocolVersion, instance, repo: repository, slots: 1, ready: true }, device);
   const receipt = (details: object) => postWorker("receipt", { instance, receipt: details });
   const started: string[] = [];
   const run = (task: CodeWork, signal = stop.signal) => workers.execute(task, signal, 5000, thread => started.push(thread), async () => {
     const current = await tracker.read(task.issue);
     if (current.state !== "OPEN" || issueRevision(current) !== task.issueRevision || current.pulls.length
-      || current.assignees.length !== 1 || current.assignees[0]?.toLowerCase() !== "alice") {
+      || current.assignees.length !== 1 || current.assignees[0]?.toLowerCase() !== account) {
       throw new IssueVerificationUncertain("needs-reconciliation");
     }
   });
@@ -152,10 +169,19 @@ test("AC-3 工作台只向本人设备派单，GitHub 改派尚未同步时拒�
     } finally { cancel.abort(); }
     await pending;
   }
+  if (members) {
+    const cancel = new AbortController();
+    const pending = assert.rejects(run(work, cancel.signal), { reason: "interrupted" });
+    try {
+      assert.deepEqual(await poll(repo, unowned), { status: 200, body: { offer: null } });
+    } finally { cancel.abort(); }
+    await pending;
+  }
   assert.deepEqual((await status()).codeWorkers.attempts, []);
 
   const first = run(work);
   void first.catch(() => undefined);
+  assert.deepEqual(await poll(repo, unlisted), { status: 403, body: {} });
   const firstPoll = await poll();
   assert.equal(firstPoll.status, 200);
   const offer = firstPoll.body.offer;
@@ -176,10 +202,10 @@ test("AC-3 工作台只向本人设备派单，GitHub 改派尚未同步时拒�
   const next = nextPoll.body.offer;
   assert.ok(next);
   assert.notEqual(next.id, offer.id);
-  const cached = await fetch(`${origin}/api/github/issues`, { signal: AbortSignal.timeout(3000) });
+  const cached = await fetch(`${origin}/api/github/issues`, { headers, signal: AbortSignal.timeout(3000) });
   assert.equal(cached.status, 200);
   const snapshot = await cached.json() as { items: Array<{ number: number; assignees: string[] }> };
-  assert.deepEqual(snapshot.items.find(item => item.number === own.number)?.assignees, ["alice"]);
+  assert.deepEqual(snapshot.items.find(item => item.number === own.number)?.assignees, [account]);
   await t.test("AC-3 GitHub 改派后即使缓存仍是原负责人，原设备再次轮询也收不到工单内容", async () => {
     assert.deepEqual(await poll(), nextPoll);
     issues.set(own.number, { ...own, assignees: ["bob"] });
@@ -205,7 +231,13 @@ test("AC-3 工作台只向本人设备派单，GitHub 改派尚未同步时拒�
   assert.deepEqual(details, { action: "acceptance-assignment-denied", direction: "from-device", device: bundle.id, repo, issue: own.number });
   stop.abort();
   await pending;
-});
+}
+
+test("AC-3 成员工作台只向授权成员的设备派单，GitHub 改派后拒绝原受理", { timeout: 20_000 },
+  t => verifyCodeDeviceDispatch(t, "member"));
+
+test("个人调度器向已配置的无归属设备派单，设备执行与 GitHub 认领账号独立", { timeout: 20_000 },
+  t => verifyCodeDeviceDispatch(t, "personal"));
 
 test("只允许绑定设备领取，重启及断线后继续同一工单，重复回执只写一次", () => {
   const events: BusinessEvent[] = [];
