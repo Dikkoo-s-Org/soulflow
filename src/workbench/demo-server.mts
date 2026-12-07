@@ -8,7 +8,7 @@ import { createDeliveryRecoveryHistory } from "../delivery/recovery-history.mts"
 import { createRepairCandidateInspector } from "../execution/candidate/repair-inspection.mts";
 import { createCodexDeliveryReviewer } from "../execution/codex/review/delivery.mts";
 import { createCodexQualityReviewer, createCodexTicketSourceReviewer } from "../execution/codex/review/quality.mts";
-import { qualitySources } from "../connections/git/sources.mts";
+import { createPlanningFileCatalog, qualitySources } from "../connections/git/sources.mts";
 import type { DeliveryReviewScope } from "../planning/delivery-review.mts";
 import { createIssueVerifier, } from "../execution/issue/verify.mts";
 import { createIssueDispatch, type Claim, type IssueDeliveryOptions } from "./issue/dispatch.mts";
@@ -33,7 +33,8 @@ import { codexDeadline } from "../execution/codex/admission.mts";
 import { startCodexQuestionAttempt } from "../execution/codex/attempt.mts";
 import { createRemoteWorkerIngress, } from "./device/ingress.mts";
 import { createConversationFlows, type Flow, type StoredFlow } from "../planning/conversation/flow.mts";
-import { createProjectContextReader, readRelatedIssues, snapshotIssueCandidates, } from "../planning/project-context.mts";
+import { readRelatedIssues, snapshotIssueCandidates } from "../planning/project-context.mts";
+import { createWorkbenchProjectContext } from "./project-sources.mts";
 import { createCodexInbox } from "./decisions/inbox.mts";
 import { freezePlanningSources } from "../execution/frozen-planning-sources.mts";
 import { createDecisionDemo, type DecisionCard } from "./decisions/demo.mts";
@@ -63,7 +64,7 @@ export function createWorkbenchServer(receiptDelay?: number, live?: LiveOptions,
   }
   const memberFor = members && createMembers(members);
   if (memberFor && !live) throw Error("两位成员模式需要 Codex 工作台。");
-  const loadProject = live && project ? createProjectContextReader(live[0], project) : undefined;
+  const loadProject = live && project ? createWorkbenchProjectContext(live[0], project) : undefined;
   const discoveryActor = memberFor ? "implementer" : "personal";
   if (autoPlanIssues && (!candidateDiscovery || !issueDelivery?.conversation || !issueTracker
     || !project?.planPath || project.githubRepo?.toLowerCase() !== issueTracker.repo.toLowerCase()
@@ -212,7 +213,7 @@ export function createWorkbenchServer(receiptDelay?: number, live?: LiveOptions,
       const issuePlanning = live && github && issueTracker && issueDelivery?.conversation && reviewQuality
         ? createConversationDelivery(github, audit.checkpoint<IssueProposal>(`github-proposals:${issueTracker.repo.toLowerCase()}`),
           createGitHubSelector(live[0], { timeoutMs: issueDelivery.timeoutMs, newIssues: !!(dispatch && issueTracker.creation),
-            ...(issueDelivery.planningModel ? { model: issueDelivery.planningModel } : {}) }, async (input, signal, timeoutMs) => {
+            ...(issueDelivery.planningModel ? { model: issueDelivery.planningModel } : {}) }, createPlanningFileCatalog(live[0]), async (input, signal, timeoutMs) => {
             const attempt = readOnly({ ...input, localLoginOnly: true, onEvent() {} });
             const stop = () => attempt.close();
             const cancelDeadline = codexDeadline(attempt, timeoutMs);

@@ -1,4 +1,4 @@
-import type { SourceHandoff } from "../../execution/issue/source-handoff.mts";
+import type { SourceHandoff } from "../source-handoff.mts";
 import type { TicketSourceFinding } from "../../planning/tickets/quality.mts";
 
 export type HandoffRelease = {

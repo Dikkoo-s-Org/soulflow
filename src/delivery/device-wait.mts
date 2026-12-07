@@ -1,4 +1,4 @@
-import { contentDigest, workerDigest } from "../execution/code-worker/protocol.mts";
+import { sha256Hex, sha256HexPattern } from "../integrity/sha256.mts";
 import { qualityBindingCurrent } from "../planning/tickets/quality/policy.mts";
 import type { Claim } from "./issue/state.mts";
 
@@ -15,13 +15,13 @@ export function readLegacyDeviceWait(raw: string): LegacyDeviceWait {
   const value = JSON.parse(raw);
   if (!value || Object.keys(value).sort().join() !== "claimDigest,issue,originalMode"
     || !Number.isSafeInteger(value.issue) || value.issue < 1 || value.originalMode !== "device"
-    || typeof value.claimDigest !== "string" || !workerDigest.test(value.claimDigest)) throw Error("旧设备等待恢复需要精确工单、记录摘要及原设备执行模式。");
+    || typeof value.claimDigest !== "string" || !sha256HexPattern.test(value.claimDigest)) throw Error("旧设备等待恢复需要精确工单、记录摘要及原设备执行模式。");
   return value;
 }
 
 // 管理员只能选择读取时的原记录；重启转换或审批内容变化后不能套用旧摘要。
-export const legacyDeviceWaitDigest = (claim: Claim) => contentDigest(JSON.stringify(claim));
-export const deviceWaitBinding = (repo: string, claim: Claim) => contentDigest(JSON.stringify([
+export const legacyDeviceWaitDigest = (claim: Claim) => sha256Hex(JSON.stringify(claim));
+export const deviceWaitBinding = (repo: string, claim: Claim) => sha256Hex(JSON.stringify([
   repo.toLowerCase(), claim.number, claim.requestId, claim.claimedBy, claim.account, claim.approval, claim.delivery,
 ]));
 

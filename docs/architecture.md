@@ -25,6 +25,7 @@
 | 选单与交付计划 | [GitHub 选单](../src/planning/github-selection.mts)与[交付执行器](../src/execution/issue/deliver.mts)共用[交付计划契约](../src/delivery/plan.mts)，其中定义可编辑路径、工单字段与无环依赖校验。工作台为选单注入只读模型调用，由执行层处理准入和单次调用超时。 |
 | 工单执行与隔离检查 | [交付执行器](../src/execution/issue/deliver.mts)协调工作区、模型或设备以及候选提交。[源码交接](../src/execution/issue/source-handoff.mts)只负责检出获准提交和核对上游源码证据。[隔离检查](../src/execution/issue/isolation.mts)负责依赖安装、容器验收和诊断回执，供交付执行器、设备端和修复复检共用。 |
 | 读取固定版本的源码 | [Git 源码读取器](../src/connections/git/sources.mts)从指定提交读取普通文件，执行路径、字节预算与脱敏检查。派发和复核共用它。[Codex 质量复核](../src/execution/codex/review/quality.mts)负责组装提示及解释复核结果。 |
+| 规划项目资料 | 工作台将[Git 版本、计划和历史](../src/connections/git/planning.mts)、[GitHub 历史 PR](../src/connections/github/planning.mts)和[固定提交的文件清单](../src/connections/git/sources.mts)注入规划。规划负责组装证据、选择工单及校验范围，连接层负责运行命令和解析原始结果。 |
 | 工单质量复核 | [验收映射](../src/planning/tickets/quality/acceptance.mts)核对验收编号和步骤，[证据资料](../src/planning/tickets/quality/packet.mts)固定计划、工单和证据引用。[源码复核](../src/planning/tickets/quality/source-review.mts)核对每张工单的固定源码及逐字引用，[整批复核](../src/planning/tickets/quality.mts)生成并核对批次回执。恢复、设备等待和认领只加载[回执策略](../src/planning/tickets/quality/policy.mts)核对已保存的回执。 |
 | 本机模型任务 | 工作台装配[共享准入队列](../src/execution/codex/admission.mts)。[本机批次](../src/execution/local-dispatch/batch.mts)持有检查点、关闭信号和进行中的任务。[工单规划](../src/execution/local-dispatch/plan.mts)固定资料并生成待复核工单，[本机执行](../src/execution/local-dispatch/execute.mts)建立隔离目录和产物，[补丁验收](../src/execution/local-dispatch/review.mts)核对产物及当前计划。[工单调度](../src/execution/local-dispatch/schedule.mts)按依赖和验收状态推进。 |
 | 交付状态与恢复 | [工单记录](../src/delivery/issue/state.mts)组合[授权](../src/delivery/issue/authorization.mts)、[开发与设备恢复](../src/delivery/issue/development.mts)、[PR 评审与续修](../src/delivery/issue/repair.mts)及[源码交接](../src/delivery/issue/handoff.mts)的状态类型。[检查点校验](../src/workbench/issue/checkpoint.mts)读取扁平 v1 记录，[重启恢复策略](../src/delivery/issue/recovery.mts)处理可恢复状态，[审计恢复规则](../src/delivery/recovery-history.mts)解释历史证据。 |
@@ -40,6 +41,8 @@
 [工作台快照契约](../src/workbench/http/options.mts)声明成员身份、输入限制、对话及工单列表的字段。重规划资格由规划修订服务提供给快照和 HTTP 路由。[对话发布服务](../src/workbench/conversation/publication.mts)处理批准、建单、认领及续办，建单回执仍由[发布记录](../src/workbench/issue/publication.mts)管理。
 
 [模块依赖回归](../tests/modules/boundaries.test.mts)检查审计层的依赖方向，并扫描生产源码内可静态解析的运行时和类型依赖。发现循环会输出依赖链。回归还加载规划、交付规则和恢复策略，核对它们与 SQLite、交付执行器和 Codex 质量复核适配器的边界。
+
+[交付执行契约](../src/delivery/execution-contracts.mts)与[候选证据](../src/delivery/candidate-evidence.mts)定义交付需要保存和判断的执行事实。执行适配器使用这些契约上报结果。交付策略的运行时和类型依赖都留在执行实现之外，设备调度池可独立加载。
 
 ### 复用现有实现
 

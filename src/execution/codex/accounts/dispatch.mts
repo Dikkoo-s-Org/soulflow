@@ -1,10 +1,11 @@
 import { realpathSync, statSync } from "node:fs";
 import { isAbsolute } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
+import type { AccountAssignment } from "../../../delivery/execution-contracts.mts";
 import { type CodexAccountStatus, probeCodexAccount } from "./status.mts";
 
 export type CodexProfile = { label: string; directory: string; concurrency: number };
-export type AccountAssignment = { label: string; plan?: string; remaining?: number; active: number; capacity: number; reason: string };
+export type { AccountAssignment } from "../../../delivery/execution-contracts.mts";
 export type AccountOptions = { account?: { directory: string; expectedRef: string; onLimited: () => void } };
 
 // 套餐只在负载和可用额度打平时参与排序，避免仅凭订阅推测实际额度。

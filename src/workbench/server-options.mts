@@ -4,7 +4,7 @@ import type { githubExecutionMode as readGitHubExecutionMode, inputLimits as rea
 import type { IssueTracker } from "../connections/issue-tracker.mts";
 import type { CodexAccountDispatch } from "../execution/codex/accounts/dispatch.mts";
 import type { createCodeWorkerPool } from "../execution/code-worker/pool.mts";
-import type { VerifyIssue } from "../execution/issue/verify.mts";
+import type { VerifyIssue } from "../delivery/execution-contracts.mts";
 import type { createLocalDispatch } from "../execution/local-dispatch/batch.mts";
 import type { QualityReviewer, TicketSourceReviewer } from "../planning/tickets/quality.mts";
 import type { ProjectSettings } from "../planning/project-context.mts";
