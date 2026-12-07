@@ -207,7 +207,7 @@ test("restores interrupted planning and receipt state without redelivering a sta
       runInContext("render = () => archiveReferences.render(archiveReferences.current());", browser);
       const poll = (): Promise<void> => runInContext("refresh()", browser);
       const contents = (): string => runInContext("document.body.children[0].children[1].children.map(node => node.textContent).join('\\n')", browser);
-      const renderedMember = (): string | undefined => runInContext("member?.id", browser);
+      const renderedMember = (): string | undefined => runInContext("state.member?.id", browser);
       const reroute = (hash: string) => { location.hash = hash; runInContext("render()", browser); };
       function holdPoll() {
         let release!: (response: Response) => void;
