@@ -13,7 +13,7 @@ import { readApprovedSourceRefresh } from "./issue/recovery/source-refresh.mts";
 import { readApprovedLocalCandidates } from "./issue/recovery/local-candidate.mts";
 import type { StartWorkbench } from "./server-options.mts";
 import { remoteWorkerNetwork } from "./device/ingress.mts";
-import { readTrustedVerificationConfig } from "./trusted-verification.mts";
+import { readTrustedVerificationConfigs } from "./trusted-verification.mts";
 import { readCandidatePlanningScope } from "./issue/discovery.mts";
 
 function stringMapSetting(name: string): Record<string, string> {
@@ -129,7 +129,7 @@ export async function runWorkbenchCli(start: StartWorkbench, address: string) {
     ...(reviewIntegration === undefined ? {} : { reviewIntegrationRetry: readReviewIntegrationRetry(reviewIntegration) }),
     ...(sourceRefresh === undefined ? {} : { sourceRefresh: readApprovedSourceRefresh(sourceRefresh) }),
     ...(deviceWaitRecovery === undefined ? {} : { recoverDeviceWait: readLegacyDeviceWait(deviceWaitRecovery) }),
-    ...(verificationBundle === undefined ? {} : { verificationBundle: readTrustedVerificationConfig(verificationBundle) }),
+    ...(verificationBundle === undefined ? {} : { verificationBundle: readTrustedVerificationConfigs(verificationBundle) }),
     pollMs: runtimeInteger("SOULFLOW_GITHUB_POLL_MS", 5000, 3_600_000),
     timeoutMs: runtimeInteger("SOULFLOW_GITHUB_DELIVERY_TIMEOUT_MS", 1000, 3_600_000),
   } : undefined;

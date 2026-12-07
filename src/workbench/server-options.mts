@@ -13,7 +13,7 @@ import type { CandidatePlanningScope } from "./issue/discovery.mts";
 import type { IssueDeliveryOptions } from "./issue/contracts.mts";
 import type { MemberKeys } from "./members.mts";
 import type { RemoteLanConfig } from "./device/ingress.mts";
-import type { TrustedVerificationConfig } from "./trusted-verification.mts";
+import type { TrustedVerificationConfigs } from "./trusted-verification.mts";
 
 export type LiveOptions = [workspace: string, startAttempt?: Parameters<typeof createCodexInbox>[1]["startAttempt"]];
 export type WorkbenchOptions = {
@@ -28,7 +28,7 @@ export type WorkbenchOptions = {
   issueTracker?: IssueTracker;
   verifyIssue?: VerifyIssue;
   issueDelivery?: Omit<IssueDeliveryOptions, "prepare"> & { image: string; model?: string; planningModel?: string; timeoutMs: number;
-    verificationBundle?: TrustedVerificationConfig };
+    verificationBundle?: TrustedVerificationConfigs };
   memberTrackers?: ReadonlyMap<string, IssueTracker>;
   candidateDiscovery?: boolean;
   autoPlanIssues?: CandidatePlanningScope;
