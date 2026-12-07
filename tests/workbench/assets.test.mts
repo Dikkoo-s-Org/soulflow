@@ -20,7 +20,7 @@ test("按模块提供嵌套浏览器资源，旧地址仍能加载相同文件",
   const current = original.headers.get("location");
   await original.text();
   assert.equal(current, "/monitor/view.mjs");
-  for (const path of [current, "/monitor/detail.mjs", "/archive/view.mjs", "/conversation/composer.mjs"]) {
+  for (const path of [current, "/monitor/detail.mjs", "/archive/view.mjs", "/conversation/composer.mjs", "/session.mjs"]) {
     const response = await fetch(new URL(path, base));
     assert.equal(response.status, 200, path);
     assert.match(response.headers.get("content-type") ?? "", /^text\/javascript/);
