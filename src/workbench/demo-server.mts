@@ -42,6 +42,7 @@ import { createAcceptance, maxAcceptanceNote, type StoredAcceptance } from "./ac
 import { createMembers } from "./members.mts";
 import { bindWorkbench, lockWorkbench } from "./recovery.mts";
 import { createWorkbenchRequestHandler } from "./http/router.mts";
+import { createTicketDrafts } from "./http/workflow.mts";
 import { createWorkbenchSnapshot } from "./snapshot/page.mts";
 import { createDispatchStatus } from "./snapshot/dispatch.mts";
 import { createPlanRevision } from "./plan-revision.mts";
@@ -124,11 +125,13 @@ export function createWorkbenchServer(receiptDelay?: number, live?: LiveOptions,
     }
   })();
   let queueFlows: ReturnType<typeof createConversationFlows> | undefined;
+  let ticketDrafts: ReturnType<typeof createTicketDrafts> | undefined;
   const { codex, inbox, flows, dispatch, acceptance, github, issuePlanning, issueAmendments } = (() => {
     try {
       const readOnly = localCodex.readOnly();
       const deliveryWorkers = githubExecutionMode === "auto" && codeDevices?.size ? remoteLink?.code : undefined;
       if (database) bindWorkbench(audit, live ? resolve(live[0]) : "", !!memberFor);
+      if (recovery && live && memberFor) ticketDrafts = createTicketDrafts(live[0], audit.checkpoint("ticket-drafts"));
       const startQuestion = live?.[1] ?? startCodexQuestionAttempt;
       const codex = live ? createCodexInbox(live[0], {
         limit: limits.codex, answerMaxLength,
@@ -304,7 +307,7 @@ export function createWorkbenchServer(receiptDelay?: number, live?: LiveOptions,
   const server: Server = createServer(createWorkbenchRequestHandler({
     address, getAddress: () => server.address(), memberFor, workspace: live?.[0], audit, codexLimit: limits.codex,
     inputLimits, demo, codex, inbox, flows, dispatch, acceptance, github,
-    issuePlanning, issueAmendments, remoteLink, snapshot, dispatchStatus, replanFeedback: planRevision.replanFeedback, planRevision,
+    issuePlanning, issueAmendments, remoteLink, snapshot, dispatchStatus, replanFeedback: planRevision.replanFeedback, planRevision, ticketDrafts,
   }));
   if (remoteLink) server.once("listening", remoteLink.ingress.start);
   server.on("close", () => {

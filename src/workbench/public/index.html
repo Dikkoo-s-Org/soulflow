@@ -77,6 +77,41 @@
         </div>
       </form>
       <p id="error" class="error" role="alert" hidden></p>
+      <details id="ticket-drafts" class="history project-context" hidden>
+        <summary>工单草稿</summary>
+        <details class="history">
+          <summary>查看 JSON 示例</summary>
+          <p>将提交和文件路径换成绑定仓库中的实际值。</p>
+          <textarea rows="10" aria-label="工单草稿 JSON 示例" readonly>{
+  "revision": "0000000000000000000000000000000000000000",
+  "tickets": [
+    {
+      "id": "T-1",
+      "files": ["src/workbench/public/index.html"],
+      "criteria": ["页面显示工单草稿入口"],
+      "dependsOn": []
+    },
+    {
+      "id": "T-2",
+      "files": ["src/workbench/public/app.mjs"],
+      "criteria": ["查询成功后显示草稿内容"],
+      "dependsOn": ["T-1"]
+    }
+  ]
+}</textarea>
+        </details>
+        <form id="save-ticket-drafts" class="question-form">
+          <label>批次 JSON <textarea name="batch" rows="8" required></textarea></label>
+          <div class="actions"><button type="submit" class="button button-primary">保存草稿批次</button></div>
+        </form>
+        <form id="query-ticket-draft" class="question-form">
+          <label>源码提交 <input name="revision" maxlength="40" spellcheck="false" required></label>
+          <label>工单 ID <input name="ticketId" maxlength="64" spellcheck="false" required></label>
+          <div class="actions"><button type="submit" class="button">查询我的草稿</button></div>
+        </form>
+        <p id="ticket-draft-feedback" role="status"></p>
+        <div id="ticket-draft-result"></div>
+      </details>
       <details id="conversation-activity" class="history project-context" hidden>
         <summary>需求活动与等待时间</summary>
         <div></div>

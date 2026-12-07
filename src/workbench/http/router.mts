@@ -8,7 +8,7 @@ import { routeGitHubPost } from "./github.mts";
 import type { WorkbenchHttpOptions } from "./options.mts";
 import { routeRemoteGet, routeRemotePost } from "./remote.mts";
 import { jsonMetadataBudget } from "./request.mts";
-import { routeWorkflowPost } from "./workflow.mts";
+import { routeTicketDraftGet, routeWorkflowPost } from "./workflow.mts";
 
 const files = [
   ["/", "index.html", "text/html"],
@@ -73,7 +73,10 @@ export function createWorkbenchRequestHandler(options: WorkbenchHttpOptions) {
       if (path === "/" && request.method === "GET") response.setHeader("WWW-Authenticate", 'Basic realm="souflow", charset="UTF-8"');
       return send(401, { error: "请以 souflow 成员身份登录。" });
     }
-    const state = () => snapshot(member);
+    const state = () => ({
+      ...snapshot(member),
+      ...(options.ticketDrafts && member?.id === "implementer" ? { ticketDraftsEnabled: true } : {}),
+    });
     const githubActor = member?.login ?? member?.id ?? "personal";
     const canClaim = member?.id !== "reviewer" && !!github?.permits(githubActor);
     function allowed(role: "implementer" | "reviewer", action: string, subject?: string) {
@@ -84,6 +87,7 @@ export function createWorkbenchRequestHandler(options: WorkbenchHttpOptions) {
     }
     const context = { request, path, member, githubActor, state, allowed, send };
     if (request.method === "GET") {
+      if (routeTicketDraftGet(context, options.ticketDrafts)) return;
       if (routeRemoteGet(context, options.remoteLink)) return;
       if (path === "/api/github/issues" && github) return send(200, github.snapshot(canClaim, githubActor));
       if (path === "/api/decisions") return send(200, state());
