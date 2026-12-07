@@ -364,13 +364,17 @@ test("源码交接放行回执", async t => {
       const address = "127.0.0.1";
       const demo = createDecisionDemo();
       const flows = createConversationFlows(async () => undefined, 1);
-      const planRevision = createPlanRevision({ flows, dispatch: undefined, acceptance: undefined, issuePlanning: undefined, record: audit.record });
+      const planRevision = createPlanRevision({ flows, dispatch: undefined, acceptance: undefined,
+        issuePlanning: undefined, replanEnabled: false, record: audit.record });
+      const inputLimits = { promptMaxLength: 2_000, answerMaxLength: 2_000 };
       const options = {
         address, getAddress: () => server.address(), github, audit, memberFor, demo, flows, planRevision,
-        inbox: demo, inputLimits: { promptMaxLength: 2_000, answerMaxLength: 2_000 }, codexLimit: 1,
+        inbox: demo, inputLimits, codexLimit: 1,
         workspace: undefined, codex: undefined, dispatch: undefined, acceptance: undefined,
         issuePlanning: undefined, issueAmendments: undefined, remoteLink: undefined,
-        snapshot: () => ({}), dispatchStatus: () => undefined, replanFeedback: () => undefined,
+        snapshot: () => ({ ...demo.snapshot(), inputLimits, flows: [], dispatches: [], phases: [],
+          githubEnabled: true, acceptanceNoteMaxLength: 2_000, planMaxLength: 2_000 }),
+        dispatchStatus: () => undefined, replanFeedback: () => undefined,
       } satisfies Parameters<typeof createWorkbenchRequestHandler>[0];
       server.on("request", createWorkbenchRequestHandler(options));
       server.listen(0, address);

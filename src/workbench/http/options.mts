@@ -9,12 +9,35 @@ import type { createAcceptance } from "../acceptance.mts";
 import type { BusinessEvent } from "../business-events.mts";
 import type { createCodexInbox } from "../decisions/inbox.mts";
 import type { createConversationDelivery } from "../conversation/delivery.mts";
-import type { createDecisionDemo } from "../decisions/demo.mts";
+import type { createDecisionDemo, DecisionCard } from "../decisions/demo.mts";
 import type { createIssueDispatch } from "../issue/dispatch.mts";
 import type { createMembers, Member } from "../members.mts";
 import type { createPlanRevision } from "../plan-revision.mts";
 import type { createPrePrAmendments } from "../issue/amendment/record.mts";
 import type { createRemoteWorkerIngress } from "../device/ingress.mts";
+
+type SnapshotFlow = ReturnType<ReturnType<typeof createConversationFlows>["list"]>[number];
+type SnapshotRun = ReturnType<ReturnType<typeof createLocalDispatch>["list"]>[number];
+
+export type WorkbenchSnapshot = {
+  mode?: string;
+  active?: number;
+  flowId?: string;
+  inputLimits: ReturnType<typeof readInputLimits>;
+  member?: Pick<Member, "id" | "label" | "login">;
+  requests: DecisionCard[];
+  flows: (SnapshotFlow & { canReplan?: boolean })[];
+  dispatches: (SnapshotRun & { acceptance?: ReturnType<ReturnType<typeof createAcceptance>["history"]> })[];
+  issuePlans?: ReturnType<ReturnType<typeof createConversationDelivery>["statuses"]>;
+  deliveryReviews?: {
+    flowId: string;
+    reviews: ReturnType<ReturnType<typeof createIssueDispatch>["reviewStatus"]>;
+  }[];
+  phases: string[];
+  githubEnabled: boolean;
+  acceptanceNoteMaxLength: number;
+  planMaxLength: number;
+};
 
 export type WorkbenchHttpOptions = {
   address: string;
@@ -40,7 +63,7 @@ export type WorkbenchHttpOptions = {
     cert: string;
     timing: { pollMs: number; requestTimeoutMs: number };
   } | undefined;
-  snapshot: (member?: Member) => object;
+  snapshot: (member?: Member) => WorkbenchSnapshot;
   dispatchStatus: (member?: Member) => object | undefined;
   replanFeedback: (flow: Flow, actor: string, member?: Member) => Parameters<ReturnType<typeof createConversationFlows>["replan"]>[1] | undefined;
   planRevision: ReturnType<typeof createPlanRevision>;
