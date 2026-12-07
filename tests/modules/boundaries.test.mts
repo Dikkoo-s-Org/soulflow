@@ -58,6 +58,8 @@ test("生产源码的运行时与类型依赖均无循环", async () => {
 });
 
 test("规划选单、交付规则、恢复决策和 Git 取证可以脱离 SQLite 与交付执行器加载", async t => {
+  const src = new URL("../src/", import.meta.url).href;
+  let loadingRecovery = true;
   const adapters = new Set([
     "node:sqlite",
     new URL("../../src/execution/issue/deliver.mts", import.meta.url).href,
@@ -69,15 +71,20 @@ test("规划选单、交付规则、恢复决策和 Git 取证可以脱离 SQLit
     resolve(specifier, context, next) {
       const result = next(specifier, context);
       assert.ok(!adapters.has(result.url), `${context.parentURL} 引入了 ${result.url}`);
+      if (loadingRecovery && result.url.startsWith(src)) {
+        assert.doesNotMatch(result.url.slice(src.length), /^(?:connections\/.*github|execution\/.*codex|(?:github|codex)\/)/i,
+          `${context.parentURL} 引入了 ${result.url}`);
+      }
       return result;
     },
   });
   t.after(() => hooks.deregister());
+  await import("../../src/delivery/issue/recovery.mts");
+  loadingRecovery = false;
   await import("../../src/planning/github-selection.mts");
   await import("../../src/planning/delivery-review.mts");
   await import("../../src/connections/git/sources.mts");
   await import("../../src/delivery/plan.mts");
   await import("../../src/delivery/execution-contracts.mts");
   await import("../../src/delivery/recovery-history.mts");
-  await import("../../src/delivery/issue/recovery.mts");
 });

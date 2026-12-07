@@ -32,7 +32,7 @@ import { createLocalCodexRuntime } from "./local-codex-runtime.mts";
 import { codexDeadline } from "../execution/codex/admission.mts";
 import { startCodexQuestionAttempt } from "../execution/codex/attempt.mts";
 import { createRemoteWorkerIngress, } from "./device/ingress.mts";
-import { createConversationFlows, currentDevelopmentPlan, maxArtifactTextLength, phases, type Flow, type StoredFlow } from "../planning/conversation/flow.mts";
+import { createConversationFlows, maxArtifactTextLength, phases, type Flow, type StoredFlow } from "../planning/conversation/flow.mts";
 import { createProjectContextReader, readRelatedIssues, snapshotIssueCandidates, } from "../planning/project-context.mts";
 import { createCodexInbox } from "./decisions/inbox.mts";
 import { freezePlanningSources } from "../execution/frozen-planning-sources.mts";
@@ -41,6 +41,7 @@ import { createAcceptance, maxAcceptanceNote, type StoredAcceptance } from "./ac
 import { createMembers, type Member, } from "./members.mts";
 import { bindWorkbench, lockWorkbench } from "./recovery.mts";
 import { createWorkbenchRequestHandler } from "./http/router.mts";
+import type { WorkbenchSnapshot } from "./http/options.mts";
 import { createPlanRevision } from "./plan-revision.mts";
 import { planDiscoveredIssues } from "./issue/discovery.mts";
 import type { BusinessEvent } from "./business-events.mts";
@@ -292,25 +293,9 @@ export function createWorkbenchServer(receiptDelay?: number, live?: LiveOptions,
       throw error;
     }
   })();
-  function replanFeedback(flow: ReturnType<typeof flows.list>[number], actor: string, member?: Member) {
-    if (!loadProject || !codex || flow.status !== "ready" || member?.id === "reviewer"
-      || (flow.requestedBy && flow.requestedBy !== actor) || (!flow.requestedBy && member)
-      || issuePlanning?.locks(flow.id) || dispatch?.isRunning(flow.id)) return;
-    const plan = currentDevelopmentPlan(flow);
-    if (!plan) return;
-    const runs = dispatch?.list() ?? [];
-    const decision = acceptance?.decision(flow, runs);
-    if (decision === "submitted" || decision === "accepted") return;
-    const remote = issuePlanning?.replanFeedback(flow, actor);
-    if (remote) return remote;
-    const run = runs.reverse().find(item => item.flowId === flow.id && item.kind === "code"
-      && item.plan.id === plan.id && item.plan.version === plan.version);
-    if (run?.status === "failed" && run.error && run.quality
-      && Object.values(run.quality.checks).some(check => check.status === "block")) {
-      return { batchId: run.id, findings: run.error };
-    }
-  }
-  const snapshot = (member?: Member) => {
+  const planRevision = createPlanRevision({ flows, dispatch, acceptance, issuePlanning,
+    replanEnabled: !!(loadProject && codex), record: audit.record });
+  const snapshot = (member?: Member): WorkbenchSnapshot => {
     const conversations = flows.list();
     const reviewCards = dispatch?.reviews().map(({ run, job, artifact, patchPath, successors }): DecisionCard => ({
       id: artifact.id,
@@ -340,9 +325,12 @@ export function createWorkbenchServer(receiptDelay?: number, live?: LiveOptions,
       ...state, requests: [...state.requests, ...reviewCards, ...issueCards, ...repairCards, ...(issueAmendments?.cards(actor) ?? [])],
       ...(issuePlanning ? { issuePlans: issuePlanning.statuses(conversations, actor) } : {}),
       ...(deliveryReviews.length ? { deliveryReviews } : {}),
-      flows: conversations.map(flow => ({ ...flow, ...(replanFeedback(flow, actor, member) ? { canReplan: true } : {}) })),
+      flows: conversations.map(flow => ({ ...flow, ...(planRevision.replanFeedback(flow, actor, member) ? { canReplan: true } : {}) })),
       phases: phases.map(phase => phase.title), inputLimits,
-      member, githubEnabled: !!github,
+      ...(member ? { member: {
+        id: member.id, label: member.label, ...(member.login !== undefined ? { login: member.login } : {}),
+      } } : {}),
+      githubEnabled: !!github,
       acceptanceNoteMaxLength: maxAcceptanceNote,
       planMaxLength: maxArtifactTextLength, dispatches: dispatch?.list().map(run =>
         acceptance ? { ...run, acceptance: acceptance.history(run.id) } : run) ?? [],
@@ -381,11 +369,10 @@ export function createWorkbenchServer(receiptDelay?: number, live?: LiveOptions,
       ...(code ? { codeWorkers: code.snapshot() } : {}),
     } : {}) };
   }
-  const planRevision = createPlanRevision({ flows, dispatch, acceptance, issuePlanning, record: audit.record });
   const server: Server = createServer(createWorkbenchRequestHandler({
     address, getAddress: () => server.address(), memberFor, workspace: live?.[0], audit, codexLimit: limits.codex,
     inputLimits, demo, codex, inbox, flows, dispatch, acceptance, github,
-    issuePlanning, issueAmendments, remoteLink, snapshot, dispatchStatus, replanFeedback, planRevision,
+    issuePlanning, issueAmendments, remoteLink, snapshot, dispatchStatus, replanFeedback: planRevision.replanFeedback, planRevision,
   }));
   if (remoteLink) server.once("listening", remoteLink.ingress.start);
   server.on("close", () => {

@@ -106,6 +106,7 @@ test("旧认领和选单沿用原授权，损坏的版本引用拦截本区恢�
   const approval = { flowId: "flow", planId: "flow/development-plan", version: 3, issueRevision: "revision" };
   const claim: Claim = { number: 1, title: "原 Issue", url: "https://github.com/a/b/issues/1", state: "OPEN", assignees: ["owner"],
     pulls: [], syncedAt: 0, requestId: "approved", phase: "claiming", claimedBy: "owner", account: "owner", approval };
+  const target = { branch: "codex/issue-2", head: "a".repeat(40) };
   const approved: IssueProposal = { id: "approved", flowId: approval.flowId, actor: "owner", planId: approval.planId,
     version: approval.version, base: "base", status: "authorizing", createdAt: 0, approvedAt: 1, items: [1, 3].map(number => ({
       number, reason: "原范围", title: `Issue ${number}`, revision: approval.issueRevision, files: ["src/example.mts"],
@@ -137,6 +138,25 @@ test("旧认领和选单沿用原授权，损坏的版本引用拦截本区恢�
         && !error.message.includes(privatePayload.private));
       assert.deepEqual(claims().load()[0], claim);
       remove.run("github-issues:a/b", "2");
+
+      const readPayload = writer.prepare("SELECT payload FROM workbench_checkpoints WHERE area = ? AND id = ?");
+      const damagedTargets = [
+        { target: null, field: "target" },
+        { target: { ...target, branch: 42 }, field: "target.branch" },
+        { target: { branch: target.branch }, field: "target.head" },
+        { target: { ...target, head: 42 }, field: "target.head" },
+        { target: { ...target, base: null }, field: "target.base" },
+      ];
+      for (const { target: damagedTarget, field } of damagedTargets) {
+        const payload = JSON.stringify({ ...claim, number: 2, phase: "submitted", target: damagedTarget, ...privatePayload });
+        insert.run("github-issues:a/b", "2", 1, payload);
+        assert.throws(restoreClaims, (error: Error) => error.message.endsWith(`area="github-issues:a/b" id="2" version=1 field=${field}`)
+          && !error.message.includes(privatePayload.private));
+        assert.deepEqual(claims().load()[0], claim);
+        assert.equal(readPayload.get("github-issues:a/b", "2")?.payload, payload);
+        assert.deepEqual(audit.report(1).recent, []);
+        remove.run("github-issues:a/b", "2");
+      }
 
       const release = { id: "receipt", releasedAt: 0, planVersion: 3, executionRevision: "a".repeat(40) };
       for (const handoffRelease of [{}, { ...release, upstream: [null] }]) {
@@ -175,11 +195,22 @@ test("旧认领和选单沿用原授权，损坏的版本引用拦截本区恢�
       writer.close();
     }
 
+    const publishedClaims: Claim[] = [
+      { ...claim, number: 2, phase: "submitted", target: { ...target, base: "main" } },
+      { ...claim, number: 3, phase: "submitted", target: { ...target, branch: "codex/issue-3" } },
+    ];
+    for (const published of publishedClaims) assert.ok(claims().save(String(published.number), published));
+    audit.close();
+    audit = openActivityStore(database);
+
     const dispatch = restoreClaims();
     const selection = restoreSelection();
     assert.deepEqual(dispatch.amendmentClaim(1), { ...claim, phase: "uncertain", claimUncertain: true });
+    for (const published of publishedClaims) assert.deepEqual(dispatch.amendmentClaim(published.number), published);
+    const storedClaim = claims().load().find(stored => stored.number === claim.number);
+    assert.ok(storedClaim);
     for (const field of ["deviceWait", "sourceHandoff", "reviewFix", "repairContinuation", "handoffRelease"] as const) {
-      assert.equal(Object.hasOwn(claims().load()[0] ?? {}, field), false);
+      assert.equal(Object.hasOwn(storedClaim, field), false);
     }
     assert.equal(selection.publicationNeedsCheck(approved.id, approved.actor), true);
     assert.equal(selection.publicationNeedsCheck(unapproved.id, unapproved.actor), false);
@@ -234,6 +265,7 @@ test("扁平 v1 认领恢复保留交接证据与续修可选字段的缺失语�
       const restored = dispatch.amendmentClaim(1);
       assert.deepEqual(restored, { ...claim, reviewFix: { from: "head", state: "failed" } });
       assert.deepEqual(checkpoint.load(), [restored]);
+      assert.equal(Object.hasOwn(restored ?? {}, "target"), false);
       assert.equal(Object.hasOwn(restored ?? {}, "deviceWait"), false);
       assert.equal(Object.hasOwn(restored?.sourceHandoff ?? {}, "upstreamIssueRevisions"), false);
       assert.equal(Object.hasOwn(restored?.reviewFix ?? {}, "replayedCandidate"), false);

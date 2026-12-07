@@ -51,3 +51,12 @@ export type IssueDeliveryOptions = DeviceWaitPolicy & { specs: ReadonlyMap<numbe
   integrationStoppedBeforeSession?: (subject: string, head: string, repairId: string, revision: string | null) => boolean;
   integrationCheckoutFailureSource?: (subject: string, head: string, repairId: string, revision: string) => DeliveryFailure | undefined;
   reviewSourceHandoff?: (claim: Claim, proof: SourceHandoff, sources: Record<string, string>, signal: AbortSignal) => Promise<TicketSourceFinding> };
+
+export type IssueClaimCapabilities = Pick<IssueDeliveryOptions, "conversation" | "requireQuality" | "specs">;
+
+export type WorkerRecoveryCapabilities = Pick<IssueDeliveryOptions,
+  "conversation" | "executionMode" | "sourceRefresh" | "reviewScopeCurrent" | "failedWorkerAttempt" | "recoverDeviceTestAttempts">;
+
+export type IssueReadyQueueCapabilities = IssueClaimCapabilities & DeviceWaitPolicy
+  & Pick<IssueDeliveryOptions, "sourceRefresh" | "reviewScopeCurrent" | "reviewSourceHandoff" | "hasWorkerAttempt"
+    | "failedWorkerAttempt" | "recoverCheckedHeads" | "localCandidates">;

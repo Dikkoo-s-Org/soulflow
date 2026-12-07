@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import test from "node:test";
 import { currentDevelopmentPlan, } from "../../src/planning/conversation/flow.mts";
+import { createPlanRevision } from "../../src/workbench/plan-revision.mts";
 import { qualityReviewOutput, validation } from "../fixtures/planning-quality.mts";
 import { type Snapshot, start, withAuditWriteBlocked } from "../fixtures/workbench/demo.mts";
 
@@ -73,7 +74,37 @@ test("复核拦截后只有原发起者能在同一对话重规划，旧批次�
   assert.equal((await read()).flows[0]?.canReplan, true);
   assert.equal((await read("second")).flows[0]?.canReplan, undefined);
   assert.equal((await post("second", `${entry}/replan`)).status, 409);
+  assert.equal((await read("reviewer")).flows[0]?.canReplan, undefined);
   assert.equal((await post("reviewer", `${entry}/replan`)).status, 403);
+
+  await t.test("批次锁定、已提交或已验收时跳过候选复核", () => {
+    for (const [githubLocked, localRunning, decision, expectedReads] of [
+      [false, false, "returned", 1],
+      [true, false, undefined, 0],
+      [false, true, undefined, 0],
+      [false, false, "submitted", 0],
+      [false, false, "accepted", 0],
+    ] as const) {
+      let reads = 0;
+      const planRevision = createPlanRevision({
+        flows: { list: () => [flow], reviseDocument: () => assert.fail("资格判断不应保存修订") },
+        dispatch: { list: () => [], isRunning: () => localRunning },
+        acceptance: { decision: () => decision },
+        issuePlanning: {
+          locks: () => githubLocked,
+          replanFeedback: () => {
+            reads++;
+            return undefined;
+          },
+        },
+        replanEnabled: true,
+        record: () => true,
+      });
+      assert.equal(planRevision.replanFeedback(flow, "implementer"), undefined);
+      assert.equal(reads, expectedReads);
+    }
+  });
+
   const newBase = await revision("已有登录证据");
   assert.equal((await post("implementer", `${entry}/replan`)).status, 200);
   const updated = await waitFor(state => state.flows.find(item => item.status === "ready" && currentDevelopmentPlan(item)?.version === 2));
@@ -81,6 +112,7 @@ test("复核拦截后只有原发起者能在同一对话重规划，旧批次�
   assert.equal(updated.project?.repository?.revision, newBase);
   assert.equal(updated.replan?.batchId, run.id);
   assert.equal(updated.canReplan, undefined);
+  assert.equal((await post("implementer", `${entry}/replan`)).status, 409);
   await checkMonitorHistory();
   assert.equal((await post("implementer", `${entry}/local-dispatch/start`, { id: run.id })).status, 409);
 });

@@ -3,30 +3,23 @@ import type { Checkpoint } from "../../audit/contracts.mts";
 import type { ConversationDeliveryEvent } from "./events.mts";
 import { issueRevision } from "../../connections/issue-tracker.mts";
 import { IssueDeliverySourcesChanged, type SourceHandoff } from "../../execution/issue/source-handoff.mts";
-import type { DeliverySpec } from "../../delivery/plan.mts";
 import { currentDevelopmentPlan, type Flow } from "../../planning/conversation/flow.mts";
 import type { DeliveryReviewScope } from "../../planning/delivery-review.mts";
 import { acceptanceCriteria, planningDigest, qualityBlock, qualityCurrent, qualityPacket, reviewQuality, reviewTicketSources, withTicketSourceEvidence,
   type BatchAcceptance, type DraftCorrection, type PlannedTicketBatch, type QualityReviewer, type QualityTicket,
   type TicketSourceFinding, type TicketSourceReviewer } from "../../planning/tickets/quality.mts";
 import { IssueCoverageGap, type SelectGitHubIssues } from "../../planning/github-selection.mts";
-import { ticketDeliveryLines } from "../../planning/tickets/delivery.mts";
+import { approve, approveCreation, createConversationPublication, decline, draftText, publicationBatch, publicationCheckMessage,
+  sourceProducers, type PlannedPublication } from "./publication.mts";
 import type { DecisionCard } from "../decisions/demo.mts";
 import type { Claim, createIssueDispatch } from "../issue/dispatch.mts";
-import { type createPlannedIssuePublication, type PlannedIssueBatch, preparePlannedIssues } from "../issue/publication.mts";
+import { preparePlannedIssues } from "../issue/publication.mts";
 import { activePrePrAmendment, amendedScope, amendmentRecoveryBound } from "../issue/amendment/record.mts";
 
 import { type IssueProposal, storedProposalField } from "./proposal.mts";
 
 export type { IssueProposal } from "./proposal.mts";
 
-const approve = "授权执行并开草稿 PR";
-const approveCreation = "授权创建 Issue、执行并开草稿 PR";
-const decline = "暂不执行";
-const approvedAndUncertain = (p: IssueProposal) => p.approvedAt !== undefined && p.status === "uncertain";
-const publicationCheckMessage = (p: IssueProposal) => p.drafts
-  ? "建单或派发结果待核对。续办会核对已创建的 Issue 和认领状态。"
-  : "认领结果待核对。续办会核对原批次中各张 Issue 的负责人。";
 const valid = (p: IssueProposal, flow: Flow | undefined) => {
   const plan = flow && currentDevelopmentPlan(flow);
   return plan?.id === p.planId && plan.version === p.version;
@@ -35,10 +28,6 @@ const reviewedSelection = (p: IssueProposal) => ({ id: p.id, base: p.base, items
   ...(p.sourceHandoff ? { sourceHandoff: true } : {}),
   ...(p.batchAcceptance?.length ? { batchAcceptance: p.batchAcceptance } : {}) });
 const ticketPaths = (ticket: QualityTicket) => [...new Set([...ticket.paths, ...(ticket.sources ?? [])])];
-const sourceProducers = (p: IssueProposal, ticket: QualityTicket) => p.sourceHandoff
-  ? (p.drafts ?? []).filter(parent => ticket.dependsOn.includes(parent.id)).flatMap(parent =>
-    (ticket.sources ?? []).filter(path => parent.paths.includes(path)).map(path => ({ path, parent: parent.id })))
-  : [];
 const validated = (p: IssueProposal, flow: Flow | undefined) => valid(p, flow)
   && qualityCurrent(p.quality, flow, reviewedSelection(p))
   && (!p.drafts?.some(ticket => ticket.delivery)
@@ -47,17 +36,19 @@ const validated = (p: IssueProposal, flow: Flow | undefined) => valid(p, flow)
     finding.ticket === ticket.id && finding.status === "pass" && finding.revision === p.base
     && JSON.stringify(finding.paths) === JSON.stringify(ticketPaths(ticket)))));
 
-const missingBatchSources = "工单校验未通过：部分源码无法装入复核资料，请缩小范围后重新选单。";
+class MissingBatchSources extends Error {
+  constructor() {
+    super("工单校验未通过：部分源码无法装入复核资料，请缩小范围后重新选单。");
+  }
+}
 const reviewError = (error: unknown, fallback: string) => error instanceof Error && /^(工单校验|质量复核|独立质量复核)/.test(error.message)
   ? error.message : fallback;
 
 export function createConversationDelivery(github: Pick<ReturnType<typeof createIssueDispatch>, "permits" | "suggest" | "claimApproved">, store: Checkpoint<IssueProposal, ConversationDeliveryEvent>,
   select: SelectGitHubIssues, review: QualityReviewer,
   readSources: (revision: string, paths: string[], signal: AbortSignal) => Promise<Record<string, string>>,
-  planned?: {
+  planned?: PlannedPublication & {
     draft: (flow: Flow, id: string, correction?: DraftCorrection) => Promise<PlannedTicketBatch>;
-    publish: ReturnType<typeof createPlannedIssuePublication>;
-    connection: (actor: string) => Parameters<ReturnType<typeof createPlannedIssuePublication>>[1] | undefined;
     sourceReview?: { concurrency: number; reviewer: TicketSourceReviewer };
   }) {
   const proposals = new Map<string, IssueProposal>();
@@ -77,6 +68,11 @@ export function createConversationDelivery(github: Pick<ReturnType<typeof create
     } })) return false;
     proposals.set(p.id, p);
     return true;
+  }
+  function holdPublication(p: IssueProposal, actor: string) {
+    const held: IssueProposal = { ...p, status: "uncertain", error: publicationCheckMessage(p) };
+    // 原批准已落库。补偿写入失败时保留本机的续办入口，续办仍需先保存 authorizing。
+    if (!save(held, actor)) proposals.set(p.id, held);
   }
   function boundProposal(claim: Pick<Claim, "requestId" | "claimedBy" | "approval">, flow: Flow | undefined) {
     const p = proposals.get(claim.requestId);
@@ -110,6 +106,10 @@ export function createConversationDelivery(github: Pick<ReturnType<typeof create
         : incompleteDrafts ? "旧工单缺少逐单拆分依据，请重新核对后授权。" : "请选择重新核对本轮 GitHub 工单。" })) {
         throw Error("无法恢复 GitHub 选单。");
       }
+    } else if (p.failureReason === undefined && p.status === "uncertain" && p.approvedAt === undefined && p.drafts?.length
+      && p.error === "工单校验未通过：部分源码无法装入复核资料，请缩小范围后重新选单。") {
+      // v1 只保存了展示文案，兼容读取时使用当时的原文。
+      proposals.set(p.id, { ...p, failureReason: "missing-batch-sources" });
     } else proposals.set(p.id, p);
   }
   async function reviewProposal(draft: IssueProposal, flow: Flow, planText: string,
@@ -119,7 +119,7 @@ export function createConversationDelivery(github: Pick<ReturnType<typeof create
     const sourcePaths = sourceReview ? [] : drafts ? drafts.flatMap(ticketPaths)
       : items.flatMap(item => [...item.files, ...(item.sourcePaths ?? [])]);
     const evidence = sourcePaths.length ? await readSources(base, sourcePaths, abort.signal) : {};
-    if (sourcePaths.some(path => !Object.hasOwn(evidence, path))) throw Error(missingBatchSources);
+    if (sourcePaths.some(path => !Object.hasOwn(evidence, path))) throw new MissingBatchSources();
     const publishedPath = flow.project?.plan.path;
     if (publishedPath && flow.project?.plan.status === "read") evidence[publishedPath] = planText;
     const packet = qualityPacket(flow, base, draft.id, drafts ?? items.map(item => ({
@@ -157,7 +157,7 @@ export function createConversationDelivery(github: Pick<ReturnType<typeof create
     if (retry ? !prior || !["uncertain", "blocked"].includes(prior.status) || prior.approvedAt !== undefined : !!prior) return false;
     const snapshot = structuredClone(flow);
     const reuse = retry && planned?.sourceReview && prior?.actor === actor && prior.base === base
-      && prior.status === "uncertain" && (prior.error === missingBatchSources || prior.sourceReviewRequired)
+      && prior.status === "uncertain" && (prior.failureReason === "missing-batch-sources" || prior.sourceReviewRequired)
       && prior.drafts?.length ? prior : undefined;
     const p: IssueProposal = { id: reuse?.id ?? randomUUID(), flowId: flow.id, planId: plan.id, version: plan.version,
       actor, base, status: "selecting", createdAt: reuse?.createdAt ?? Date.now(), items: [],
@@ -240,80 +240,16 @@ export function createConversationDelivery(github: Pick<ReturnType<typeof create
           return;
         }
         const message = reviewError(error, "无法完成 GitHub 选单或质量复核，可以重试。");
-        save({ ...draft, status: "uncertain", error: message });
+        const failureReason = error instanceof MissingBatchSources ? "missing-batch-sources" : "other";
+        save({ ...draft, status: "uncertain", error: message, failureReason });
       }
     })();
     active.add(task);
     void task.finally(() => active.delete(task));
     return true;
   }
-  const verificationText = (validation: QualityTicket["validation"]) =>
-    validation.map(({ criterion, procedure, expected }) => `${criterion}：${procedure} → ${expected}`);
   const acceptanceText = (item: BatchAcceptance) =>
     `${item.criterion} · ${item.owner === "batch" ? "整批验收" : `关联 Issue #${item.issue}`} · ${item.procedure} → ${item.expected}`;
-  const draftInstructions = (draft: QualityTicket) => [
-    ...(draft.delivery ? ticketDeliveryLines(draft.delivery) : []), draft.instructions,
-  ].join("\n");
-  const draftText = (p: IssueProposal, draft: QualityTicket) => [draftInstructions(draft), "", `允许修改：${draft.paths.join("、")}`,
-    ...sourceProducers(p, draft).map(({ path, parent }) => `只读交接：${parent} 合并后重新核对 ${path}`),
-    ...verificationText(draft.validation)].join("\n");
-  const publicationBatch = (proposal: IssueProposal, drafts: readonly QualityTicket[]): PlannedIssueBatch => ({
-    ...proposal, drafts: drafts.map(draft => ({ id: draft.id, title: draft.title, body: draftText(proposal, draft), dependsOn: draft.dependsOn })),
-  });
-
-  async function deliver(p: IssueProposal, flow: Flow | undefined, actor: string, resumeClaims: boolean) {
-    const quality = p.quality;
-    if (!quality || !validated(p, flow)) return 409;
-    const basePlanPath = flow?.project?.plan.status === "read" ? flow.project.plan.path : undefined;
-    let publication = p;
-    try {
-      let items = p.items;
-      const handoffs = new Map<number, NonNullable<DeliverySpec["sourceFrom"]>>();
-      if (p.drafts) {
-        const connection = planned?.connection(actor);
-        if (!connection || !planned) throw Error("当前成员未连接可用于建单的 GitHub 账号。");
-        const issued = await planned.publish(publicationBatch(p, p.drafts), connection, abort.signal);
-        const numberFor = (id: string) => {
-          const issue = issued.get(id);
-          if (!issue) throw Error("已审核的工单缺少创建回执。");
-          return issue.number;
-        };
-        items = p.drafts.map(draft => {
-          const issue = issued.get(draft.id);
-          if (!issue) throw Error("已审核的工单缺少创建回执。");
-          const sourceFrom = sourceProducers(p, draft).map(({ path, parent }) => ({ path, issue: numberFor(parent) }));
-          if (sourceFrom.length) handoffs.set(issue.number, sourceFrom);
-          return { number: issue.number, title: issue.title, reason: "", revision: issueRevision(issue),
-            files: [...draft.paths], instructions: draftInstructions(draft), dependsOn: draft.dependsOn.map(numberFor),
-            criteria: [...draft.criteria], validation: [...draft.validation], issueText: issue.body,
-            ...(draft.sources ? { sourcePaths: [...draft.sources] } : {}) };
-        });
-        publication = { ...p, published: items.map(item => item.number) };
-        if (!save(publication, actor)) throw Error("无法保存本轮创建的 Issue。");
-      }
-      const specs = new Map(items.map(({ number, instructions, files, dependsOn, revision, validation, sourcePaths }): [number, DeliverySpec & { issueRevision: string }] => {
-        const sourceFrom = handoffs.get(number);
-        return [number, { instructions: [instructions, ...verificationText(validation)].join("\n"),
-          files, dependsOn, baseRevision: p.base, ...(basePlanPath ? { basePlanPath } : {}),
-          ...(sourceFrom ? { sourceFrom } : {}),
-          ...(sourcePaths?.length ? { sourcePaths } : {}), issueRevision: revision }];
-      }));
-      abort.signal.throwIfAborted();
-      await github.claimApproved(p.id, actor, specs, { flowId: p.flowId, planId: p.planId, version: p.version,
-        quality: { policy: quality.policy, flowDigest: quality.flowDigest, batchDigest: quality.batchDigest } }, resumeClaims);
-      return save({ ...publication, status: "submitted", error: "" }, actor) ? 200 : 503;
-    } catch {
-      save({ ...publication, status: "uncertain", error: publicationCheckMessage(publication) }, actor);
-      return 409;
-    }
-  }
-
-  async function finishPublication(p: IssueProposal, flow: Flow | undefined, actor: string, resumeClaims: boolean) {
-    const task = deliver(p, flow, actor, resumeClaims);
-    active.add(task);
-    try { return await task; }
-    finally { active.delete(task); }
-  }
 
   return {
     begin,
@@ -395,10 +331,6 @@ export function createConversationDelivery(github: Pick<ReturnType<typeof create
         { original: p.base, changedPaths: proof.changedPaths, verifiedUpstream,
           ...(amendment ? { authorizedTestPaths: amendment.testFiles } : {}) }, flow.id);
     },
-    publicationNeedsCheck(id: string, actor: string) {
-      const p = proposals.get(id);
-      return p?.actor === actor && approvedAndUncertain(p);
-    },
     replanFeedback(flow: Flow, actor: string) {
       const p = [...proposals.values()].reverse().find(item => item.flowId === flow.id && item.actor === actor && valid(item, flow));
       if (!p || p.approvedAt !== undefined || !p.error) return;
@@ -416,28 +348,7 @@ export function createConversationDelivery(github: Pick<ReturnType<typeof create
     },
     locks(flowId: string) { return [...proposals.values()].some(p => p.flowId === flowId
       && p.approvedAt !== undefined); },
-    async resumePublication(flow: Flow, actor: string) {
-      if (flow.requestedBy !== actor || !github.permits(actor)) return 409;
-      const p = [...proposals.values()].reverse().find(item => item.flowId === flow.id && item.actor === actor && valid(item, flow));
-      if (!p || !approvedAndUncertain(p) || !validated(p, flow)) return 409;
-      const resumed = { ...p, status: "authorizing" as const, error: "" };
-      if (!save(resumed, actor)) return 503;
-      return finishPublication(resumed, flow, actor, true);
-    },
-    async answer(id: string, actor: string, input: unknown, flows: Flow[]) {
-      const p = proposals.get(id);
-      if (!p || p.actor !== actor) return 404;
-      const quality = p.quality;
-      const flow = flows.find(flow => flow.id === p.flowId);
-      if (!quality || p.status !== "pending" || !validated(p, flow)) return 409;
-      const value = (input as { authorization?: unknown } | null)?.authorization;
-      if (!input || typeof input !== "object" || Object.keys(input).length !== 1
-        || (value !== (p.drafts ? approveCreation : approve) && value !== decline)) return 422;
-      if (value === decline) return save({ ...p, status: "declined" }, actor) ? 200 : 503;
-      const authorized = { ...p, status: "authorizing" as const, approvedAt: Date.now() };
-      if (!save(authorized, actor)) return 503;
-      return finishPublication(authorized, flow, actor, !!p.drafts);
-    },
+    ...createConversationPublication({ proposals, github, planned, valid, validated, save, holdPublication, signal: abort.signal, active }),
     async close() { abort.abort(); await Promise.allSettled(active); },
   };
 }

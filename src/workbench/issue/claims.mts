@@ -5,7 +5,7 @@ import { observeRemoteIssue, type Claim } from "../../delivery/issue/state.mts";
 import type { DeliverySpec } from "../../delivery/plan.mts";
 import { IssueVerificationUncertain, type VerifyIssue } from "../../execution/issue/verify.mts";
 import { qualityBindingCurrent } from "../../planning/tickets/quality.mts";
-import { IssueActionError, type IssueDeliveryOptions, type SaveIssueClaim } from "./contracts.mts";
+import { IssueActionError, type IssueClaimCapabilities, type SaveIssueClaim } from "./contracts.mts";
 
 export function stillAssignee(c: Claim, issue: IssueDetail) {
   return issue.state === "OPEN" && (!c.approval || c.approval.issueRevision === issueRevision(issue)) && issue.assignees.length === 1
@@ -13,16 +13,17 @@ export function stillAssignee(c: Claim, issue: IssueDetail) {
 }
 
 export function createIssueClaims({ claims, jobs, maxActive, delivery, allowedIssues, signal, connectionFor,
-  permits, save, log, verify, dispatchReady }: {
-  claims: Map<number, Claim>;
+  permits, save, saveStopped, log, verify, dispatchReady }: {
+  claims: ReadonlyMap<number, Claim>;
   jobs: Set<Promise<void>>;
   maxActive: number;
-  delivery: Pick<IssueDeliveryOptions, "conversation" | "requireQuality" | "specs"> | undefined;
+  delivery: IssueClaimCapabilities | undefined;
   allowedIssues: ReadonlySet<number> | undefined;
   signal: AbortSignal;
   connectionFor: (actor: string) => IssueTracker;
   permits: (actor: string) => boolean;
   save: SaveIssueClaim;
+  saveStopped: (owner: Claim, stopped: Claim, event: string) => boolean;
   log: (event: GitHubIssueEvent) => boolean;
   verify: VerifyIssue;
   dispatchReady: () => void;
@@ -40,8 +41,7 @@ export function createIssueClaims({ claims, jobs, maxActive, delivery, allowedIs
     } catch (error) {
       const uncertain = signal.aborted || error instanceof IssueVerificationUncertain || report !== undefined;
       const stopped: Claim = { ...current(), ...(report === undefined ? {} : { report }), phase: uncertain ? "uncertain" : "failed" };
-      try { save(stopped, uncertain ? "reconcile" : "failed"); }
-      catch { claims.set(c.number, { ...stopped, phase: "uncertain" }); }
+      saveStopped(c, stopped, uncertain ? "reconcile" : "failed");
     }
   }
   async function acquire(id: string, actor: string, connection: IssueTracker, account: string,
@@ -73,7 +73,9 @@ export function createIssueClaims({ claims, jobs, maxActive, delivery, allowedIs
       void job.finally(() => jobs.delete(job));
     } catch (error) {
       if (claims.get(c.number)?.phase === "conflict") throw error;
-      save({ ...c, phase: "uncertain", claimUncertain: true }, "reconcile");
+      if (!saveStopped(c, { ...c, phase: "uncertain", claimUncertain: true }, "reconcile")) {
+        throw new IssueActionError(503, "无法保存 GitHub 工单状态。");
+      }
       throw new IssueActionError(503, "认领结果待核对，请刷新 GitHub 状态。");
     }
   }

@@ -9,6 +9,21 @@ import test from "node:test";
 import type { createWorkbenchServer } from "../../src/workbench/demo-server.mts";
 import { start } from "../fixtures/workbench/demo.mts";
 
+test("AC-2 演示决策快照返回配置的输入限制和空列表，省略成员身份", async t => {
+  const inputLimits = { promptMaxLength: 512, answerMaxLength: 256 };
+  const server = await start(t, undefined, { inputLimits }, ":memory:");
+  const response = await fetch(new URL("/api/decisions", server.url));
+  assert.equal(response.status, 200);
+  const snapshot = await response.json();
+  assert.deepEqual(snapshot.inputLimits, inputLimits);
+  assert.equal(Object.hasOwn(snapshot, "member"), false);
+  assert.ok(Array.isArray(snapshot.requests));
+  assert.deepEqual(snapshot.flows, []);
+  assert.deepEqual(snapshot.dispatches, []);
+  assert.equal(Object.hasOwn(snapshot, "issuePlans"), false);
+  assert.equal(Object.hasOwn(snapshot, "deliveryReviews"), false);
+});
+
 test("AC-1/4/6 三槽满载仍可受理，重启只推进未领取需求", { timeout: 15_000 }, async t => {
   const workspace = await mkdtemp(join(tmpdir(), "souflow-queue-"));
   t.after(() => rm(workspace, { recursive: true, force: true }));
@@ -68,7 +83,14 @@ test("AC-1/4/6 三槽满载仍可受理，重启只推进未领取需求", { tim
   } finally {
     busy.close();
   }
-  assert.equal((await server.read(owner)).flows.length, 2);
+  const decisions = await fetch(new URL("/api/decisions", server.url), {
+    headers: { Authorization: credential("second") },
+  });
+  assert.equal(decisions.status, 200);
+  const snapshot = await decisions.json();
+  assert.deepEqual(snapshot.member, { id: "implementer", label: "second", login: "second" });
+  assert.deepEqual(snapshot.flows.map((flow: { id: string }) => flow.id).sort(), [a.flowId, b.flowId].sort());
+  assert.deepEqual(snapshot.dispatches, []);
   assert.equal(attempts.length, 3);
 
   attempts[0]?.stop();
