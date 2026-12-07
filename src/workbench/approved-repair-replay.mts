@@ -4,7 +4,7 @@ import { readIsolationEvidence } from "../execution/isolation-evidence.mts";
 import { deliveryPath } from "../delivery/plan.mts";
 import type { ApprovedReviewFix } from "./approved-review-fix.mts";
 import type { ReviewRepair } from "./delivery-review-repair.mts";
-import type { Claim } from "./issue-dispatch.mts";
+import type { Claim } from "../delivery/issue-state.mts";
 
 export function selectApprovedRepairReplay(claim: Claim, fix: ApprovedReviewFix, repair: ReviewRepair | undefined) {
   const state = claim.reviewFix;

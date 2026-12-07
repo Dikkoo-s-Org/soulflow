@@ -1,6 +1,7 @@
 import { isDeepStrictEqual } from "node:util";
 import { scrubAuditText } from "../audit/redaction.mts";
 import type { Checkpoint } from "../audit/contracts.mts";
+import type { ConversationDeliveryEvent } from "./conversation-delivery-events.mts";
 import { workerId } from "../execution/code-worker-protocol.mts";
 import type { DeliverySpec } from "../delivery/plan.mts";
 import type { DeliveryReviewScope } from "../planning/delivery-review.mts";
@@ -68,7 +69,7 @@ function readAmendment(input: unknown, flowId: string, actor: string): PrePrAmen
 
 const approve = "授权补充测试、重新复核并续派原工单";
 const decline = "暂不修订";
-export function createPrePrAmendments(store: Checkpoint<PrePrAmendmentEvent>, gateway: {
+export function createPrePrAmendments(store: Checkpoint<PrePrAmendmentEvent, ConversationDeliveryEvent>, gateway: {
   candidate: (issue: number, actor: string) => Claim | undefined;
   claim: (issue: number) => Claim | undefined;
   scope: (claim: Claim) => DeliveryReviewScope | undefined;

@@ -1,89 +1,12 @@
 import { closeSync, constants, fchmodSync, fstatSync, mkdirSync, openSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { auditThresholds } from "../config/workbench.mts";
-import type { BusinessEvent, Checkpoint, FlowHistoryRow, ReadBusinessDetails, ReadFlowHistory } from "./contracts.mts";
+import { defaultAuditThresholds, prepareActivityReport } from "./activity-report.mts";
+import type { Activity } from "./browser-activity.mts";
+import type { AuditEvent, Checkpoint } from "./contracts.mts";
 import { credentialField, scrubAuditText } from "./redaction.mts";
 
-export type { BusinessEvent, Checkpoint, RecordBusiness } from "./contracts.mts";
-export { auditDecisionAnswers, scrubAuditText } from "./redaction.mts";
-
-const views = ["home", "conversation", "decisions", "audit", "archive", "dispatch-monitor", "github-issues"] as const;
-const controls = [
-  "open-home", "open-audit", "select-flow", "open-decisions", "open-card", "more-decisions", "close-decisions",
-  "select-decision", "send-request", "send-answer", "select-option", "simulation-disconnect", "reset-demo",
-  "open-artifact", "open-history", "change-audit-range", "change-log-type", "refresh-audit", "toggle-audit-log",
-  "toggle-conversations", "new-conversation", "open-archive", "close-archive",
-  "open-local-dispatch", "prepare-local-dispatch", "start-local-dispatch", "edit-plan", "edit-prd", "open-monitor", "resume-workflow",
-  "open-github", "close-github", "claim-github", "refresh-github",
-] as const;
-
-export const defaultAuditThresholds = auditThresholds({});
-
-type Activity = {
-  id: string;
-  session: string;
-  elapsed: number;
-  view: (typeof views)[number];
-} & ({ kind: "ui.click"; control: (typeof controls)[number]; subject?: string }
-  | { kind: "ui.navigate"; destination: (typeof views)[number] });
-
-function oneOf<const T extends string>(value: unknown, allowed: readonly T[]): value is T {
-  return typeof value === "string" && allowed.some(item => item === value);
-}
-
-const uuid = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
-const isId = (value: unknown): value is string => typeof value === "string" && uuid.test(value);
-const artifactKinds = ["request", "research", "requirements", "technology", "prd", "development-plan", "ticket-drafts"];
-export function readActivity(input: unknown): Activity | undefined {
-  if (!input || typeof input !== "object" || Array.isArray(input)) return;
-  const event = input as Record<string, unknown>;
-  if (!isId(event.id) || !isId(event.session) || !oneOf(event.view, views)) return;
-  const { id, session, view, elapsed } = event;
-  if (typeof elapsed !== "number" || !Number.isSafeInteger(elapsed) || elapsed < 0) return;
-  if (event.kind === "ui.click" && oneOf(event.control, controls)) {
-    const subject = event.subject;
-    if (subject !== undefined && typeof subject !== "string") return;
-    if (subject !== undefined && !uuid.test(subject)) {
-      const parts = subject.split("/");
-      if (parts.length !== 2 || !isId(parts[0]) || !oneOf(parts[1], artifactKinds)) return;
-    }
-    return { id, session, view, elapsed, kind: event.kind, control: event.control, ...(subject ? { subject } : {}) };
-  }
-  if (event.kind === "ui.navigate" && oneOf(event.destination, views) && view !== event.destination) {
-    return { id, session, view, elapsed, kind: event.kind, destination: event.destination };
-  }
-}
-
-function decodeDetails(value: unknown): unknown {
-  if (typeof value !== "string") return null;
-  try { return JSON.parse(value) as unknown; }
-  catch { return null; }
-}
-
-function decodeBusinessRow(row: Record<string, unknown>): FlowHistoryRow {
-  return {
-    id: row.id as number,
-    version: row.version as number,
-    at: row.at as number,
-    kind: row.kind as BusinessEvent["kind"],
-    flowId: row.flowId as string | null,
-    attemptId: row.attemptId as string | null,
-    subject: row.subject as string | null,
-    details: decodeDetails(row.details),
-  };
-}
-
-function countDispatchJobs(details: unknown) {
-  if (!details || typeof details !== "object" || !("jobs" in details) || !Array.isArray(details.jobs)) return;
-  const counts = { ready: 0, failed: 0, blocked: 0 };
-  for (const job of details.jobs as unknown[]) {
-    if (!job || typeof job !== "object" || !("status" in job)) continue;
-    const { status } = job;
-    if (status === "ready" || status === "failed" || status === "blocked") counts[status] += 1;
-  }
-  return counts;
-}
+export { defaultAuditThresholds } from "./activity-report.mts";
 
 export function secureDatabaseFile(path: string) {
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
@@ -97,7 +20,7 @@ export function secureDatabaseFile(path: string) {
   }
 }
 
-export function openActivityStore(path = ":memory:", now = Date.now, thresholds = defaultAuditThresholds) {
+export function openActivityStore<Event extends AuditEvent = AuditEvent>(path = ":memory:", now = Date.now, thresholds = defaultAuditThresholds) {
   if (path !== ":memory:") secureDatabaseFile(path);
   const db = new DatabaseSync(path);
   db.exec(`
@@ -133,56 +56,19 @@ export function openActivityStore(path = ":memory:", now = Date.now, thresholds 
     INSERT INTO activity_events(recorded_at, kind, event_id, browser_session, elapsed, view, destination, control, subject)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(event_id) DO NOTHING
   `);
-  const totals = db.prepare(`SELECT kind, count(*) AS total FROM activity_events WHERE recorded_at >= ? GROUP BY kind`);
-  const clicks = db.prepare(`
-    WITH actions AS (
-      SELECT kind, view, control, subject, elapsed - lag(elapsed) OVER per_tab AS gap,
-        lag(kind) OVER per_tab AS prev_kind, lag(view) OVER per_tab AS prev_view,
-        lag(control) OVER per_tab AS prev_control, lag(subject) OVER per_tab AS prev_subject
-      FROM activity_events WHERE browser_session IS NOT NULL AND recorded_at >= ?
-      WINDOW per_tab AS (PARTITION BY browser_session ORDER BY seq)
-    )
-    SELECT control, count(*) AS count, sum(CASE WHEN gap BETWEEN 0 AND ? AND prev_kind = 'ui.click'
-      AND prev_view = view AND prev_control = control AND prev_subject IS subject THEN 1 ELSE 0 END) AS repeated
-    FROM actions WHERE kind = 'ui.click' GROUP BY control ORDER BY count DESC, control LIMIT 12
-  `);
-  const transitions = db.prepare(`
-    WITH moves AS (
-      SELECT view, destination, elapsed - lag(elapsed) OVER per_tab AS gap,
-        lag(view) OVER per_tab AS prev_view, lag(destination) OVER per_tab AS prev_destination
-      FROM activity_events WHERE kind = 'ui.navigate' AND recorded_at >= ?
-      WINDOW per_tab AS (PARTITION BY browser_session ORDER BY seq)
-    )
-    SELECT min(view, destination) AS first, max(view, destination) AS second, count(*) AS count,
-      sum(CASE WHEN gap BETWEEN 0 AND ? AND prev_view = destination AND prev_destination = view THEN 1 ELSE 0 END) AS reversals
-    FROM moves GROUP BY first, second ORDER BY reversals DESC, count DESC, first, second LIMIT 12
-  `);
-  const recent = db.prepare(`
-    SELECT seq AS id, schema_version AS version, recorded_at AS at, kind, flow_id AS flowId, attempt_id AS attemptId, subject, details
-    FROM activity_events WHERE recorded_at >= ? AND browser_session IS NULL ORDER BY seq DESC LIMIT 60
-  `);
-  const flowHistory = db.prepare(`
-    SELECT seq AS id, schema_version AS version, recorded_at AS at, kind, flow_id AS flowId, attempt_id AS attemptId, subject, details
-    FROM activity_events WHERE flow_id = ? AND browser_session IS NULL ORDER BY seq ASC
-  `);
-  const recentInteractions = db.prepare(`
-    SELECT seq AS id, recorded_at AS at, kind, view, destination, control, subject
-    FROM activity_events WHERE recorded_at >= ? AND browser_session IS NOT NULL ORDER BY seq DESC LIMIT 60
-  `);
+  const queries = prepareActivityReport(db, now, thresholds);
   let missed = 0;
   let closed = false;
 
   const load = db.prepare("SELECT id, version, payload FROM workbench_checkpoints WHERE area = ? ORDER BY rowid");
   // 保留 SQLite INTEGER 的完整范围，使不支持的版本也能定位到原行。
   load.setReadBigInts(true);
-  const exactDetails = db.prepare("SELECT details FROM activity_events WHERE kind = ? AND subject = ? ORDER BY seq DESC");
-  const foldedDetails = db.prepare("SELECT details FROM activity_events WHERE kind = ? AND lower(subject) = lower(?) ORDER BY seq DESC");
   const save = db.prepare(`
     INSERT INTO workbench_checkpoints(area, id, version, payload) VALUES (?, ?, 1, ?)
     ON CONFLICT(area, id) DO UPDATE SET version = excluded.version, payload = excluded.payload
   `);
 
-  function insert(event: BusinessEvent) {
+  function insert(event: Event) {
     const details = event.details ? JSON.stringify(event.details, (key, value: unknown) => {
       if (typeof value !== "string") return value;
       return credentialField(key) ? "[已隐藏凭据]" : scrubAuditText(value);
@@ -190,13 +76,8 @@ export function openActivityStore(path = ":memory:", now = Date.now, thresholds 
     insertBusiness.run(now(), event.kind, event.flowId ?? null, event.attemptId ?? null, event.subject ?? null, details);
   }
 
-  const readFlowHistory: ReadFlowHistory = flowId => flowHistory.all(flowId).map(decodeBusinessRow);
-  const readBusinessDetails: ReadBusinessDetails = function* (kind, subject, ignoreSubjectCase) {
-    const query = ignoreSubjectCase ? foldedDetails : exactDetails;
-    for (const row of query.iterate(kind, subject)) yield decodeDetails(row.details);
-  };
   return {
-    checkpoint<T extends object>(area: string): Checkpoint<T> {
+    checkpoint<T extends object>(area: string): Checkpoint<T, Event> {
       return {
         load(validate) {
           return load.all(area).map(({ id, version, payload }) => {
@@ -236,9 +117,9 @@ export function openActivityStore(path = ":memory:", now = Date.now, thresholds 
         },
       };
     },
-    readBusinessDetails,
-    readFlowHistory,
-    record(event: BusinessEvent) {
+    readBusinessDetails: queries.readBusinessDetails,
+    readFlowHistory: queries.readFlowHistory,
+    record(event: Event) {
       if (closed) return false;
       try {
         insert(event);
@@ -259,21 +140,7 @@ export function openActivityStore(path = ":memory:", now = Date.now, thresholds 
         return false;
       }
     },
-    report(days: number) {
-      const generatedAt = now();
-      const since = generatedAt - days * 86_400_000;
-      return {
-        days, generatedAt, missed, thresholds,
-        totals: Object.fromEntries(totals.all(since).map(row => [row.kind, row.total])),
-        clicks: clicks.all(since, thresholds.repeatClickMs), transitions: transitions.all(since, thresholds.quickReturnMs),
-        interactions: recentInteractions.all(since),
-        recent: recent.all(since).map(row => {
-          const event = decodeBusinessRow(row);
-          const jobCounts = event.kind === "dispatch.finished" ? countDispatchJobs(event.details) : undefined;
-          return { ...event, ...(jobCounts ? { jobCounts } : {}) };
-        }),
-      };
-    },
+    report: (days: number) => queries.report(days, missed),
     close() { closed = true; db.close(); },
   };
 }

@@ -2,7 +2,8 @@ import { isDeepStrictEqual } from "node:util";
 import type { DeliveryTracker, IssueDetail, IssueTracker } from "../connections/issue-tracker.mts";
 import { issueRevision } from "../connections/issue-tracker.mts";
 import { qualityBindingCurrent } from "../planning/dispatch-quality.mts";
-import type { Claim, IssueDeliveryOptions } from "./issue-dispatch.mts";
+import type { Claim } from "../delivery/issue-state.mts";
+import type { IssueDeliveryOptions } from "./issue-dispatch-contracts.mts";
 import { amendmentBound, type PrePrAmendment } from "./pre-pr-amendment.mts";
 
 export function createPrePrAmendmentAuthorization(input: {

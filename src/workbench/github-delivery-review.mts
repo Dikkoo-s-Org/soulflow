@@ -1,13 +1,12 @@
+import type { ReviewIssueDelivery } from "./issue-dispatch-contracts.mts";
+export type { ReviewIssueDelivery } from "./issue-dispatch-contracts.mts";
 import { scrubAuditText } from "../audit/redaction.mts";
-import { issueRevision, type IssuePublisher, type IssueTracker } from "../connections/issue-tracker.mts";
+import { issueRevision, } from "../connections/issue-tracker.mts";
 import { qualitySources } from "../connections/git-sources.mts";
-import { type DeliveryEvidence, type DeliveryReviewer, type DeliveryReviewReceipt, type DeliveryReviewScope,
+import { type DeliveryEvidence, type DeliveryReviewer, type DeliveryReviewScope,
   reviewDelivery } from "../planning/delivery-review.mts";
-import type { Claim } from "./issue-dispatch.mts";
+import type { Claim } from "../delivery/issue-state.mts";
 import type { TrustedVerification } from "./trusted-verification.mts";
-
-export type ReviewIssueDelivery = ((claim: Claim, connection: IssueTracker, remote: IssuePublisher,
-  signal: AbortSignal) => Promise<DeliveryReviewReceipt | undefined>) & { version?: (claim: Claim) => string | undefined };
 
 export function createGitHubDeliveryReviewer(workspace: string, getScope: (claim: Claim) => DeliveryReviewScope | undefined,
   reviewer: DeliveryReviewer, trusted?: { repo: string; bundle: TrustedVerification }): ReviewIssueDelivery {

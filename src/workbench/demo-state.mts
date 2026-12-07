@@ -1,25 +1,11 @@
+import type { DecisionCard, } from "../decisions/decision-card.mts";
+export type { DecisionCard, Status } from "../decisions/decision-card.mts";
 import { randomUUID } from "node:crypto";
 import { auditDecisionAnswers } from "../audit/redaction.mts";
-import type { RecordBusiness } from "../audit/contracts.mts";
-import { type DecisionQuestion, readDecisionAnswers } from "../decisions/questions.mts";
-import type { ClarificationOrigin, Flow, Phase } from "../planning/conversation-flow.mts";
-
-export type Status = "pending" | "submitted" | "acknowledged" | "closed" | "expired" | "uncertain";
-export type DecisionCard = {
-  id: string;
-  kind?: "code-review" | "github-authorization";
-  session: string;
-  title: string;
-  flowId?: string;
-  attemptId?: string;
-  clarificationOrigin?: ClarificationOrigin;
-  prompt: string;
-  questions: readonly DecisionQuestion[];
-  status: Status;
-  terminalSavePending?: true;
-  answers?: Record<string, string>;
-  timeline: { label: string; at: string }[];
-};
+import type { RecordEvents } from "../audit/contracts.mts";
+import type { DecisionEvent } from "./workbench-events.mts";
+import { readDecisionAnswers } from "../decisions/questions.mts";
+import type { Flow, Phase } from "../planning/conversation-flow.mts";
 
 const examples = [
   {
@@ -63,7 +49,7 @@ const examples = [
 
 const event = (label: string) => ({ label, at: new Date().toISOString() });
 
-export function createDecisionDemo(receiptDelay = 650, record?: RecordBusiness, answerMaxLength?: number) {
+export function createDecisionDemo(receiptDelay = 650, record?: RecordEvents<DecisionEvent>, answerMaxLength?: number) {
   let requests = seed();
   const waiting = new Map<string, (answer: string | undefined) => void>();
   let closed = false;

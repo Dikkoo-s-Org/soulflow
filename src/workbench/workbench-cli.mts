@@ -11,7 +11,7 @@ import { workerCommit, workerId } from "../execution/code-worker-protocol.mts";
 import { readApprovedReviewFixes, readReviewIntegrationRetry } from "./approved-review-fix.mts";
 import { readApprovedSourceRefresh } from "./approved-source-refresh.mts";
 import { readApprovedLocalCandidates } from "./approved-local-candidate.mts";
-import type { createWorkbenchServer } from "./demo-server.mts";
+import type { StartWorkbench } from "./workbench-server-options.mts";
 import { remoteWorkerNetwork } from "./remote-worker-ingress.mts";
 import { readTrustedVerificationConfig } from "./trusted-verification.mts";
 import { readCandidatePlanningScope } from "./discovered-issue-planning.mts";
@@ -28,7 +28,7 @@ function stringMapSetting(name: string): Record<string, string> {
   throw Error(`${name} 必须是登录名到字符串的 JSON 对象。`);
 }
 
-export async function runWorkbenchCli(start: typeof createWorkbenchServer, address: string) {
+export async function runWorkbenchCli(start: StartWorkbench, address: string) {
   loadLocalEnv();
   const port = runtimeInteger("SOULFLOW_DEMO_PORT", 0, 65_535);
   const live = process.argv.includes("--codex");

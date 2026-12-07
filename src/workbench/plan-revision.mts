@@ -1,4 +1,5 @@
-import type { RecordBusiness } from "../audit/contracts.mts";
+import type { RecordEvents } from "../audit/contracts.mts";
+import type { MemberEvent } from "./workbench-events.mts";
 import type { createLocalDispatch } from "../execution/local-dispatch.mts";
 import type { createConversationFlows, readPlanRevision } from "../planning/conversation-flow.mts";
 import type { createAcceptance } from "./acceptance.mts";
@@ -10,7 +11,7 @@ type Options = {
   dispatch: Pick<ReturnType<typeof createLocalDispatch>, "list" | "isRunning"> | undefined;
   acceptance: Pick<ReturnType<typeof createAcceptance>, "decision"> | undefined;
   issuePlanning: Pick<ReturnType<typeof createConversationDelivery>, "locks"> | undefined;
-  record: RecordBusiness;
+  record: RecordEvents<MemberEvent>;
 };
 
 export function createPlanRevision({ flows, dispatch, acceptance, issuePlanning, record }: Options) {

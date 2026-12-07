@@ -5,7 +5,7 @@ import { readDecisionAnswers } from "../decisions/questions.mts";
 import type { DeliveryReviewReceipt } from "../planning/delivery-review.mts";
 import { approvedReviewFixInstructionLimit, type ApprovedReviewFix } from "./approved-review-fix.mts";
 import type { DecisionCard } from "./demo-state.mts";
-import type { Claim } from "./issue-dispatch.mts";
+import type { Claim } from "../delivery/issue-state.mts";
 import { preparePlannedIssues, type PlannedIssueBatch } from "./planned-issue-publication.mts";
 import { activePrePrAmendment } from "./pre-pr-amendment.mts";
 

@@ -41,3 +41,17 @@ export function validateTicketPlan(required: readonly string[], tickets: readonl
   }
   return [];
 }
+
+export function ancestorsOf<T extends TicketDraft>(ticket: T, byId: ReadonlyMap<string, T>) {
+  const seen = new Set<string>();
+  const ancestors: T[] = [];
+  function visit(id: string) {
+    const prerequisite = byId.get(id);
+    if (!prerequisite || seen.has(id)) return;
+    seen.add(id);
+    for (const parent of prerequisite.dependsOn) visit(parent);
+    ancestors.push(prerequisite);
+  }
+  for (const id of ticket.dependsOn) visit(id);
+  return ancestors;
+}

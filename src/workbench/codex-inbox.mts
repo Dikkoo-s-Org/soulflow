@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { auditDecisionAnswers, scrubAuditText } from "../audit/redaction.mts";
-import type { BusinessEvent, Checkpoint, RecordBusiness } from "../audit/contracts.mts";
+import type { Checkpoint, RecordEvents } from "../audit/contracts.mts";
+import type { CodexInboxEvent } from "./workbench-events.mts";
 import { readDecisionAnswers } from "../decisions/questions.mts";
 import { startCodexQuestionAttempt, type CodexAttemptEvent } from "../execution/codex-command-attempt.mts";
 import type { DispatchMonitor } from "../execution/dispatch-monitor.mts";
@@ -24,15 +25,15 @@ export function createCodexInbox(workspace: string, options: {
   limit: number;
   answerMaxLength: number;
   startAttempt?: Start | undefined;
-  record?: RecordBusiness;
+  record?: RecordEvents<CodexInboxEvent>;
   monitor?: DispatchMonitor;
-  store?: Checkpoint<DecisionCard>;
+  store?: Checkpoint<DecisionCard, CodexInboxEvent>;
   onParkingChange?: (flowId: string | undefined, parked: boolean) => void;
 }) {
   const { limit, answerMaxLength, startAttempt = startCodexQuestionAttempt, record, monitor, store, onParkingChange } = options;
   const requests = store?.load() ?? [];
   const routes = new Map<string, (answers: Answers) => boolean>();
-  const unsavedTerminals = new Map<DecisionCard, { card: DecisionCard; event: BusinessEvent }>();
+  const unsavedTerminals = new Map<DecisionCard, { card: DecisionCard; event: CodexInboxEvent }>();
   const active = new Set<Attempt>();
   const parkedAttempts = new Set<Attempt>();
   let sequence = 0;
@@ -41,7 +42,7 @@ export function createCodexInbox(workspace: string, options: {
   // 待答原连接保留资源，新增工作按运行数准入，同时限制存活连接总数。
   const canBegin = () => !closed && active.size - parkedAttempts.size < limit && active.size < limit * 2;
 
-  function save(request: DecisionCard, event: BusinessEvent) {
+  function save(request: DecisionCard, event: CodexInboxEvent) {
     if (store) return store.save(request.id, {
         ...request, title: scrubAuditText(request.title), prompt: scrubAuditText(request.prompt),
         questions: request.questions.map(question => ({ ...question, title: scrubAuditText(question.title),
@@ -57,7 +58,7 @@ export function createCodexInbox(workspace: string, options: {
     // 原连接已结束，关闭路由与数据库是否可写无关。
     routes.delete(request.id);
     const card = { ...request, status, timeline: [...request.timeline, at(label)] };
-    const event: BusinessEvent = { kind: "decision.updated", flowId: request.flowId, attemptId: request.attemptId,
+    const event: CodexInboxEvent = { kind: "decision.updated", flowId: request.flowId, attemptId: request.attemptId,
       subject: request.id, details: { status } };
     if (!save(card, event)) {
       unsavedTerminals.set(request, { card, event });

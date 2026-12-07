@@ -1,73 +1,38 @@
+import type { CodeArtifact, PatchRef, Run } from "./local-dispatch-state.mts";
+export type { Run } from "./local-dispatch-state.mts";
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { mkdir, mkdtemp, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
-import type { BusinessEvent, Checkpoint } from "../audit/contracts.mts";
+import type { Checkpoint } from "../audit/contracts.mts";
+import type { LocalDispatchEvent } from "./local-dispatch-events.mts";
 import { scrubAuditText } from "../audit/redaction.mts";
-import { codeEditFileBytes, codexTaskTimeoutMs, dispatchTicketOutputBytes, qualitySourceFileBytes, qualitySourceInputBytes } from "../config/runtime.mts";
+import { codexTaskTimeoutMs, dispatchTicketOutputBytes, qualitySourceInputBytes } from "../config/runtime.mts";
 import { currentDevelopmentPlan, type Flow } from "../planning/conversation-flow.mts";
-import { acceptanceCriteria, batchAcceptanceSchema, planningDigest, prepareVerifiedDraft, qualityBlock, qualityCurrent, qualityPacket,
-  readBatchAcceptance, readVerification, reviewQuality, verificationSchema, type DraftCorrection, type PlannedTicketBatch, type QualityReceipt, type QualityReviewer,
-  type QualityTicket, type Verification } from "../planning/dispatch-quality.mts";
-import { readTicketDelivery, ticketDeliverySchema, type TicketDelivery, validateDeliveryOrder } from "../planning/ticket-delivery.mts";
-import { type TicketDraft, validateTicketPlan } from "../planning/validate-ticket-plan.mts";
+import { acceptanceCriteria, planningDigest, prepareVerifiedDraft, qualityBlock, qualityCurrent, qualityPacket,
+  readBatchAcceptance, reviewQuality, type DraftCorrection, type PlannedTicketBatch, type QualityReviewer } from "../planning/dispatch-quality.mts";
+import { assertTicketOutputSize, maxEditPaths, minEditPaths, planFor, qualityTickets, readDispatchTickets, RetryableTicketDraftError, ticketSchema,
+  type DispatchKind, type ModelRouting, } from "../planning/dispatch-tickets.mts";
+import { readTicketDelivery } from "../planning/ticket-delivery.mts";
 import { startCodexQuestionAttempt, startCodexReadOnlyTask } from "./codex-command-attempt.mts";
 import { codexDeadline } from "./codex-admission.mts";
-import { type AccountAssignment, type CodexAccountDispatch, withCodexAccount } from "./codex-account-dispatch.mts";
+import { type CodexAccountDispatch, withCodexAccount } from "./codex-account-dispatch.mts";
 import type { DispatchMonitor } from "./dispatch-monitor.mts";
-import { qualitySourcePath, qualitySources } from "../connections/git-sources.mts";
-import { applyLocalCodeChanges, codeResultSchema, type LocalCodePatch, readEditableFile, readEditableFiles,
+import { qualitySources } from "../connections/git-sources.mts";
+import { evidenceCatalog } from "./local-dispatch-sources.mts";
+import { runLocalJobs } from "./local-job-scheduler.mts";
+import { applyLocalCodeChanges, codeResultSchema, readEditableFile, readEditableFiles,
   readLocalCodePatch, replayLocalCodePatch } from "./local-code-changes.mts";
-import { deliveryPath, deliveryPlanMaxFiles } from "../delivery/plan.mts";
+export { readDispatchTickets } from "../planning/dispatch-tickets.mts";
+export { runLocalJobs } from "./local-job-scheduler.mts";
 
 const exec = promisify(execFile);
 const maxReportLength = 8000;
-const minEditPaths = 1;
-const localCodeMaxEditPaths = 4;
-const maxEditPaths = (github: boolean) => github ? deliveryPlanMaxFiles : localCodeMaxEditPaths;
 const string = { type: "string" };
-const strings = { type: "array", items: string };
 const reportSchema = {
   type: "object", additionalProperties: false, required: ["report"], properties: { report: string },
-};
-
-type DispatchKind = "report" | "code";
-type Difficulty = "routine" | "advanced";
-type ModelRoute = { difficulty: Difficulty; reason: string; requestedModel: string };
-type ModelRouting = Record<Difficulty, string>;
-type Ticket = TicketDraft & { title: string; instructions: string; sources: readonly string[]; editPaths?: readonly string[];
-  validation?: readonly Verification[]; modelRoute?: ModelRoute; delivery?: TicketDelivery };
-type PatchRef = { ticketId: string; artifactId: string; patchSha256: string };
-type CodeArtifact = LocalCodePatch & { id: string; upstream: PatchRef[]; review?: "accepted" | "rejected" | "invalid" };
-type Job = Ticket & {
-  status: "queued" | "running" | "ready" | "failed" | "blocked";
-  startedAt?: number;
-  finishedAt?: number;
-  model?: string;
-  accountRef?: string;
-  accountAssignment?: AccountAssignment;
-  threadId?: string;
-  report?: string;
-  reportPath?: string;
-  changedFiles?: string[];
-  patchPath?: string;
-  artifact?: CodeArtifact;
-  error?: string;
-};
-export type Run = {
-  id: string;
-  flowId: string;
-  plan: { id: string; version: number };
-  kind: DispatchKind;
-  status: "preparing" | "ready" | "running" | "waiting" | "paused" | "finished" | "failed";
-  jobs: Job[];
-  error?: string;
-  revision?: string;
-  directory?: string;
-  planningModel?: string;
-  quality?: QualityReceipt;
 };
 
 function object(value: unknown): Record<string, unknown> | undefined {
@@ -82,202 +47,11 @@ function boundedText(value: unknown, limit: number): value is string {
   return typeof value === "string" && value.length <= limit && !!value.trim();
 }
 
-function identifiers(value: unknown): value is string[] {
-  return Array.isArray(value) && value.length <= 24 && value.every(id => typeof id === "string" && /^[A-Z][A-Z0-9-]{0,23}$/.test(id));
-}
-
-function ancestorsOf<T extends TicketDraft>(ticket: T, byId: ReadonlyMap<string, T>) {
-  const seen = new Set<string>();
-  const ancestors: T[] = [];
-  function visit(id: string) {
-    const prerequisite = byId.get(id);
-    if (!prerequisite || seen.has(id)) return;
-    seen.add(id);
-    for (const parent of prerequisite.dependsOn) visit(parent);
-    ancestors.push(prerequisite);
-  }
-  for (const id of ticket.dependsOn) visit(id);
-  return ancestors;
-}
-
-function ticketSchema(kind: DispatchKind, routeModels: boolean, review: boolean, github: boolean) {
-  const properties = {
-    id: string, title: string, instructions: string, criteria: strings, dependsOn: strings, sources: strings,
-    ...(kind === "code" ? { editPaths: { ...strings, minItems: minEditPaths, maxItems: maxEditPaths(github) } } : {}),
-    ...(review ? { validation: verificationSchema } : {}),
-    ...(github ? { delivery: ticketDeliverySchema } : {}),
-    ...(routeModels ? { difficulty: { type: "string", enum: ["routine", "advanced"] }, routingReason: string } : {}),
-  };
-  return {
-    type: "object", additionalProperties: false, required: github ? ["tickets", "batchAcceptance"] : ["tickets"],
-    properties: { tickets: { type: "array", items: {
-      type: "object", additionalProperties: false, required: Object.keys(properties), properties,
-    } }, ...(github ? { batchAcceptance: batchAcceptanceSchema } : {}) },
-  };
-}
-
-class RetryableTicketDraftError extends Error {}
-
-function assertTicketOutputSize(bytes: number, maxBytes: number) {
-  if (bytes > maxBytes) throw Error(`工单校验未通过：返回的工单方案超过传输字节上限（${bytes} / ${maxBytes} 字节）。`);
-}
-
-export function readDispatchTickets(text: string | undefined, criteria: readonly string[], evidence: ReadonlySet<string>,
-  kind: DispatchKind = "report", routing?: ModelRouting, review = false, ticketOutputMaxBytes = dispatchTicketOutputBytes(),
-  github = false, editable = evidence, outsideTickets = new Set<string>()): Ticket[] {
-  if (text) assertTicketOutputSize(Buffer.byteLength(text), ticketOutputMaxBytes);
-  const candidates = parse(text)?.tickets;
-  if (!Array.isArray(candidates)) throw Error("返回的工单结构无效。");
-  const tickets = candidates.map(candidate => {
-    const item = object(candidate);
-    if (!item || typeof item.id !== "string" || !identifiers([item.id])) throw Error("返回的工单 ID 无效。");
-    if (!boundedText(item.title, 100) || !boundedText(item.instructions, 2000)) throw Error("返回的工单标题或说明无效。");
-    if (!identifiers(item.criteria) || !identifiers(item.dependsOn)) throw Error("返回的工单验收引用或依赖 ID 无效。");
-    const sources = item.sources;
-    if (!Array.isArray(sources) || sources.length > 4 || new Set(sources).size !== sources.length
-      || (kind === "report" && !sources.length && !item.dependsOn.length)
-      || !sources.every(path => typeof path === "string" && evidence.has(path))) {
-      if (github) {
-        throw new RetryableTicketDraftError(`工单校验未通过：${item.id} 的 sources 只能从冻结版本的 availableSources 逐字选取最多 4 个不同路径，无资料时填空数组。`);
-      }
-      throw Error("工单校验未通过（资料必须引用冻结版本中的普通文件或前置报告）。");
-    }
-    const ticket: Ticket = { id: item.id, title: item.title, instructions: item.instructions, criteria: item.criteria, dependsOn: item.dependsOn, sources };
-    if (review) ticket.validation = readVerification(item.validation, ticket.criteria, ticket.id, criteria);
-    if (github) ticket.delivery = readTicketDelivery(item.delivery, ticket.id, ticket.dependsOn);
-    if (routing) {
-      const { difficulty, routingReason } = item;
-      if ((difficulty !== "routine" && difficulty !== "advanced") || !boundedText(routingReason, 240)) {
-        throw Error("返回的工单缺少有效的任务难度或理由。");
-      }
-      ticket.modelRoute = { difficulty, reason: scrubAuditText(routingReason), requestedModel: routing[difficulty] };
-    }
-    if (kind === "report") return ticket;
-    const paths = item.editPaths;
-    const limit = maxEditPaths(github);
-    if (!Array.isArray(paths) || paths.length < minEditPaths || paths.length > limit) {
-      throw Error(`工单校验未通过（代码工单必须列出 ${minEditPaths} 到 ${limit} 个编辑文件）。`);
-    }
-    const approvedPaths = new Set<string>();
-    for (const path of paths) {
-      if (typeof path !== "string" || !editable.has(path) || path.split("/").some(part => part.startsWith(".")) || approvedPaths.has(path.toLowerCase())) {
-        throw Error("工单校验未通过（编辑文件必须来自冻结的仓库，且不能被重复分配）。");
-      }
-      approvedPaths.add(path.toLowerCase());
-    }
-    return { ...ticket, editPaths: paths };
-  });
-  const errors = validateTicketPlan(criteria.filter(criterion => !outsideTickets.has(criterion)), tickets);
-  if (errors.length) {
-    const message = `工单校验未通过（${errors.join("，")}）。`;
-    if (github && errors.every(error => /^(missing-criteria|uncovered|unknown-criterion):/.test(error))) {
-      throw new RetryableTicketDraftError(`${message} 每张新工单须填写它能独立验证的验收编号及步骤。一个编号可以由多张新工单各验证一部分，但不能同时归到新工单和另行验收。支持性改动可以并入交付该用户结果的工单，原计划验收条件必须完整保留。`);
-    }
-    throw Error(message);
-  }
-  if (github) {
-    validateDeliveryOrder(tickets);
-    const owners = new Map<string, string>();
-    for (const ticket of tickets) {
-      for (const path of ticket.editPaths ?? []) {
-        const key = path.toLowerCase();
-        const owner = owners.get(key);
-        if (owner) {
-          throw new RetryableTicketDraftError(
-            `工单校验未通过：编辑文件重复分配。${path} 同时分给了 ${owner} 和 ${ticket.id}。整批 GitHub 工单（含串行工单）的编辑路径必须互斥。把该文件分给一个工单，让其他工单复用它交付的接口，并保留各自的验收与真实依赖。不得移除原计划验收项或添加冻结清单外的文件。`,
-          );
-        }
-        owners.set(key, ticket.id);
-      }
-    }
-  } else if (kind === "code") {
-    const byId = new Map(tickets.map(ticket => [ticket.id, ticket]));
-    const ancestry = new Map(tickets.map(ticket => [ticket.id, ancestorsOf(ticket, byId)]));
-    for (const [index, ticket] of tickets.entries()) {
-      const paths = new Set(ticket.editPaths?.map(path => path.toLowerCase()));
-      for (const earlier of tickets.slice(0, index)) {
-        if (earlier.editPaths?.some(path => paths.has(path.toLowerCase()))
-          && !ancestry.get(earlier.id)?.includes(ticket) && !ancestry.get(ticket.id)?.includes(earlier)) {
-          throw Error("工单校验未通过（可并行执行的工单不能重复分配编辑文件）。");
-        }
-      }
-    }
-  }
-  return tickets;
-}
-
-type ReviewGate = { signal: AbortSignal; changed: () => Promise<void>; waiting: (waiting: boolean) => void };
-const reviewFailed = (job: Job) => job.artifact?.review === "rejected" || job.artifact?.review === "invalid";
 const active = (run: Run) => run.status === "running" || run.status === "waiting";
 const resumable = (run: Run) => run.jobs.some(job => job.status === "queued")
   && run.jobs.every(job => job.status === "ready" || job.status === "queued");
 const stopped = "执行已中断。请核对已完成工单和产物，再准备新的批次。";
 export const codeReviewOptions = ["通过此版本", "不通过"] as const;
-
-export async function runLocalJobs(jobs: Job[], concurrency: number, execute: (job: Job, inputs: readonly Job[]) => Promise<void>, gate?: ReviewGate, checkpoint?: () => boolean) {
-  if (!Number.isInteger(concurrency) || concurrency < 1) throw Error("必须设置有效的派发并发上限。");
-  const running = new Set<Promise<void>>();
-  const byId = new Map(jobs.map(job => [job.id, job]));
-  let writeFailed = false;
-  const inputsFor = (job: Job) => gate ? ancestorsOf(job, byId) : jobs.filter(input => job.dependsOn.includes(input.id));
-
-  async function runJob(job: Job, inputs: readonly Job[]) {
-    job.status = "running";
-    job.startedAt = Date.now();
-    try {
-      if (checkpoint?.() === false) {
-        writeFailed = true;
-        throw Error("无法保存工单启动状态。");
-      }
-      await execute(job, inputs);
-      job.status = "ready";
-    } catch {
-      job.status = "failed";
-    } finally {
-      job.finishedAt = Date.now();
-      if (checkpoint?.() === false) writeFailed = true;
-    }
-  }
-
-  while (!gate?.signal.aborted && !writeFailed) {
-    for (const job of jobs.filter(entry => entry.status === "queued")) {
-      if (writeFailed) break;
-      const inputs = inputsFor(job);
-      if (gate && inputs.some(input => reviewFailed(input) || input.status === "failed" || input.status === "blocked")) {
-        job.status = "blocked";
-        continue;
-      }
-      if (running.size >= concurrency || !job.dependsOn.every(id => byId.has(id))
-        || !inputs.every(input => input.status === "ready" && (!gate || input.artifact?.review === "accepted"))) continue;
-      gate?.waiting(false);
-      const operation = runJob(job, inputs).then(() => {
-        running.delete(operation);
-      });
-      running.add(operation);
-    }
-    const changes = [...running];
-    if (!writeFailed && gate && jobs.some(job => job.status === "queued")) {
-      gate.waiting(!running.size);
-      changes.push(gate.changed());
-    }
-    if (!changes.length) break;
-    // 工单完成或人工验收都可能释放后续工作，等待验收时不占执行名额。
-    await Promise.race(changes);
-  }
-  await Promise.all(running);
-  if (writeFailed) throw Error("无法保存工单执行进度。");
-  if (!checkpoint || !gate?.signal.aborted) {
-    for (const job of jobs) if (job.status === "queued") job.status = "blocked";
-  }
-}
-
-function planFor(flow: Flow) {
-  if (flow.status !== "ready") return;
-  const artifacts = flow.outputs.flatMap(output => output.artifacts);
-  const plan = currentDevelopmentPlan(flow);
-  const criteria = artifacts.find(artifact => artifact.kind === "requirements")?.sections.find(section => section.title === "验收条件")?.text;
-  if (plan && criteria) return { plan, criteria };
-}
 
 function reviewedBatch(run: Run) {
   return { id: run.id, plan: run.plan, revision: run.revision,
@@ -286,32 +60,12 @@ function reviewedBatch(run: Run) {
 }
 
 type Start = typeof startCodexReadOnlyTask;
-async function evidenceCatalog(workspace: string, revision: string, github = false) {
-  const fileLimit = github ? qualitySourceFileBytes() : undefined;
-  const entries = (await exec("git", ["-C", workspace, "ls-tree", "-r", "-z", "-l", revision, "--", "docs", "src", "tests"],
-    { env: { ...process.env, GIT_NO_REPLACE_OBJECTS: "1" } })).stdout;
-  const catalog = new Map<string, { blob: string; bytes: number; editable: boolean }>();
-  const editLimit = codeEditFileBytes();
-  for (const entry of entries.split("\0")) {
-    const match = /^100(?:644|755) blob ([a-f0-9]{40,64}) +([0-9]+)\t(.+)$/.exec(entry);
-    if (!match?.[1] || !match[3]) continue;
-    const [, blob, size, path] = match;
-    const bytes = Number(size);
-    const localPath = /^(?:src|docs|tests)\/[a-zA-Z0-9._/-]+\.(?:md|mts|mjs|html|css)$/.test(path);
-    if (fileLimit === undefined ? localPath : qualitySourcePath(path) && bytes <= fileLimit) {
-      // 复核可以读项目文档和较大的源码，编辑仍限于原有 GitHub 可交付文件。
-      catalog.set(path, { blob, bytes, editable: localPath && (!github || (deliveryPath.test(path) && bytes <= editLimit)) });
-    }
-  }
-  return catalog;
-}
-
 export function createLocalDispatch(workspace: string, concurrency: number, {
   split = startCodexQuestionAttempt, execute = startCodexReadOnlyTask, record, routing, monitor, store, artifactRoot, codexAccounts, qualityReviewer,
   ticketOutputMaxBytes = dispatchTicketOutputBytes(), sourceInputMaxBytes = qualitySourceInputBytes(),
 }: {
-  split?: typeof startCodexQuestionAttempt; execute?: Start; record?: (event: BusinessEvent) => boolean;
-  routing?: ModelRouting; monitor?: DispatchMonitor; store?: Checkpoint<Run>; artifactRoot?: string; codexAccounts?: CodexAccountDispatch;
+  split?: typeof startCodexQuestionAttempt; execute?: Start; record?: (event: LocalDispatchEvent) => boolean;
+  routing?: ModelRouting; monitor?: DispatchMonitor; store?: Checkpoint<Run, LocalDispatchEvent>; artifactRoot?: string; codexAccounts?: CodexAccountDispatch;
   qualityReviewer?: QualityReviewer; ticketOutputMaxBytes?: number; sourceInputMaxBytes?: number;
 } = {}) {
   const runs = new Map<string, Run>();
@@ -327,7 +81,7 @@ export function createLocalDispatch(workspace: string, concurrency: number, {
     reviewChanged = nextReview();
   }
 
-  function save(run: Run, event?: BusinessEvent) {
+  function save(run: Run, event?: LocalDispatchEvent) {
     if (store) return store.save(run.id, run, event);
     return !event || record?.(event) !== false;
   }
@@ -475,12 +229,6 @@ export function createLocalDispatch(workspace: string, concurrency: number, {
       }, parseDraft, error => error instanceof RetryableTicketDraftError ? error.message : undefined);
       run.jobs = tickets.map(ticket => ({ ...ticket, status: "queued" }));
       return { revision, reviewer, batchAcceptance };
-  }
-
-  function qualityTickets(jobs: readonly Job[]): QualityTicket[] {
-    return jobs.map(job => ({ id: job.id, title: scrubAuditText(job.title), instructions: scrubAuditText(job.instructions),
-      criteria: job.criteria, dependsOn: job.dependsOn, sources: job.sources, validation: job.validation ?? [], paths: job.editPaths ?? [],
-      ...(job.delivery ? { delivery: job.delivery } : {}) }));
   }
 
   async function prepare(current: Flow, run: Run) {

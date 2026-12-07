@@ -1,5 +1,5 @@
+import { sha256Hex } from "../integrity/sha256.mts";
 import { execFileSync } from "node:child_process";
-import { createHash } from "node:crypto";
 import { lstatSync, readFileSync, realpathSync } from "node:fs";
 import { dirname, isAbsolute, join, relative } from "node:path";
 import { isDeepStrictEqual } from "node:util";
@@ -8,7 +8,7 @@ import { scrubAuditText } from "../audit/redaction.mts";
 import { contentDigest, workerCommit, workerDigest } from "../execution/code-worker-protocol.mts";
 import { qualityBindingCurrent } from "../planning/dispatch-quality.mts";
 import type { DeliveryCriterion, DeliveryEvidence, DeliveryReviewKey, DeliveryReviewScope } from "../planning/delivery-review.mts";
-import type { Claim } from "./issue-dispatch.mts";
+import type { Claim } from "../delivery/issue-state.mts";
 
 export type TrustedVerificationConfig = { path: string; sha256: string };
 export type VerificationBundle = {
@@ -18,7 +18,6 @@ export type VerificationBundle = {
   files: { path: string; sha256: string }[];
   results: { criterion: string; criterionDigest: string; outcome: "pass" | "partial" | "fail"; facts: string; files: string[] }[];
 };
-const digest = (bytes: Buffer) => createHash("sha256").update(bytes).digest("hex");
 const exactKeys = (value: object, keys: string[]) => Object.keys(value).sort().join() === [...keys].sort().join();
 const text = (value: unknown, max: number): value is string => typeof value === "string" && !!value.trim() && value.length <= max;
 const positive = (value: unknown) => Number.isSafeInteger(value) && Number(value) > 0;
@@ -77,7 +76,7 @@ export function loadTrustedVerification(config: TrustedVerificationConfig, works
   let root: string;
   try {
     const bytes = readOrdinaryFile(checkedConfig.path, 128 * 1024);
-    if (digest(bytes) !== checkedConfig.sha256) throw invalid();
+    if (sha256Hex(bytes) !== checkedConfig.sha256) throw invalid();
     bundle = parseBundle(bytes);
     root = realpathSync(dirname(checkedConfig.path));
     const git = (...args: string[]) => execFileSync("git", ["-C", workspace, "-c", "core.hooksPath=/dev/null", ...args], {
@@ -98,12 +97,12 @@ export function loadTrustedVerification(config: TrustedVerificationConfig, works
       const signature = materialSignature();
       if (!force && signature === materialCache?.signature) return materialCache.valid;
       let total = 0;
-      const valid = digest(readOrdinaryFile(checkedConfig.path, 128 * 1024)) === checkedConfig.sha256 && bundle.files.every(file => {
+      const valid = sha256Hex(readOrdinaryFile(checkedConfig.path, 128 * 1024)) === checkedConfig.sha256 && bundle.files.every(file => {
         const path = join(root, file.path);
         if (relative(root, path) !== file.path) return false;
         const bytes = readOrdinaryFile(path, 8 * 1024 * 1024);
         total += bytes.length;
-        return total <= 32 * 1024 * 1024 && digest(bytes) === file.sha256;
+        return total <= 32 * 1024 * 1024 && sha256Hex(bytes) === file.sha256;
       }) && materialSignature() === signature;
       materialCache = { signature, valid };
       return valid;
