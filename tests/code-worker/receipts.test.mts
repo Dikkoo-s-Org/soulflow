@@ -41,7 +41,13 @@ test("AC-1、AC-2、AC-3 最终 tested 回执同实例原样重放返回 200，�
   assert.equal(terminal.state, "tested");
   assert.deepEqual(readCodeReceipt(tested, pool.config), tested);
   assert.equal(terminal.receipt?.codexTiming, undefined);
-  assert.equal(pool.snapshot().attempts[0]?.receipt?.codexTiming, undefined);
+  const snapshot = pool.snapshot();
+  const monitored = snapshot.attempts[0];
+  assert.ok(monitored && snapshot.devices[0]);
+  assert.equal(monitored.receipt?.codexTiming, undefined);
+  assert.equal(Object.hasOwn(monitored, "instance"), false);
+  assert.equal(Object.hasOwn(snapshot.devices[0], "instance"), false);
+  assert.deepEqual(snapshot.codexComparisons, { unavailable: { [id]: "legacy-receipt" }, pairs: {} });
   const baseline = structuredClone(terminal);
   const assertTerminalUnchanged = () => {
     assert.deepEqual(checkpoint.load().find(attempt => attempt.id === id), baseline);

@@ -1,4 +1,4 @@
-import type { WorkerAttempt, WorkerAttemptState, WorkerFailureScope } from "./attempt.mts";
+import { isUnfinishedWorkerAttempt, type WorkerAttempt, type WorkerFailureScope } from "./attempt.mts";
 export type { WorkerAttempt, WorkerFailureScope } from "./attempt.mts";
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
@@ -6,51 +6,19 @@ import type { Checkpoint, RecordEvents } from "../../audit/contracts.mts";
 import type { RemoteCodeEvent } from "../remote/events.mts";
 import { legacyCodeEditFileBytes, readCodeWorkerConfig } from "../../config/runtime.mts";
 import { IssueDeviceUnavailable } from "../../delivery/execution-contracts.mts";
-import { contentDigest, type CodeOffer, type CodeReceipt, type CodeWork, type CodexInterval, type CodexTiming,
+import { contentDigest, type CodeOffer, type CodeReceipt, type CodeWork, type CodeWorkerDevice, type CodexInterval, type CodexTiming,
   readCodexInterval, readCodexTiming, validCodeWork, workerProtocolVersion } from "./protocol.mts";
 import { IssueVerificationUncertain } from "../issue/verify.mts";
-import { describePatchDiagnostics, } from "../patch-diagnostics.mts";
+import { describePatchDiagnostics } from "../patch-diagnostics.mts";
+import { projectCodeWorkerSnapshot } from "./snapshot.mts";
 
-type CodexSession = { device: string; thread: string; interval: CodexInterval };
-type CodexComparison = { overlapMs: number } | { reason: "different-devices" | "different-processes" | "same-session" };
-type CodexUnavailableReason = "not-started" | "missing-endpoint" | "legacy-receipt";
-
-function compareCodexSessions(first: CodexSession, second: CodexSession): CodexComparison {
-  if (first.device !== second.device) return { reason: "different-devices" };
-  if (first.thread === second.thread) return { reason: "same-session" };
-  if (first.interval.processId !== second.interval.processId) return { reason: "different-processes" };
-  const start = Math.max(first.interval.startedMs, second.interval.startedMs);
-  const finish = Math.min(first.interval.finishedMs, second.interval.finishedMs);
-  return { overlapMs: Math.max(0, finish - start) };
-}
-
-function projectCodexComparisons(attempts: readonly WorkerAttempt[]) {
-  const unavailable: Record<string, CodexUnavailableReason> = {};
-  const sessions = new Map<string, CodexSession>();
-  for (const { id, device, state, receipt } of attempts) {
-    if (!receipt?.thread) unavailable[id] = "not-started";
-    else if (state !== "tested") unavailable[id] = "missing-endpoint";
-    else if (!receipt.codexInterval) unavailable[id] = "legacy-receipt";
-    else sessions.set(id, { device, thread: receipt.thread, interval: receipt.codexInterval });
-  }
-  const pairs: Record<string, CodexComparison> = {};
-  const entries = [...sessions];
-  for (const [index, [firstId, first]] of entries.entries()) {
-    for (const [secondId, second] of entries.slice(index)) {
-      pairs[`${firstId}/${secondId}`] = compareCodexSessions(first, second);
-    }
-  }
-  return { unavailable, pairs };
-}
-type Device = { id: string; name: string; instance: string; repo: string; slots: number; ready: boolean; local?: boolean; editFileBytes?: number };
-type Ready = { device: Device; send: (offer?: CodeOffer) => void };
+type Ready = { device: CodeWorkerDevice; send: (offer?: CodeOffer) => void };
 type WorkTarget = Pick<CodeWork, "repo" | "issue"> & { plan: Pick<CodeWork["plan"], "flowId"> };
 type Running = { offer: CodeOffer; settled: (receipt: CodeReceipt) => void; started: (thread: string) => void; startedReceipt?: string; interrupt: () => void;
   revalidate: () => Promise<void>;
   verifyCandidate?: (receipt: Extract<CodeReceipt, { phase: "failed" }>) => boolean };
-const unfinished = (state: WorkerAttemptState) => state === "offered" || state === "accepted" || state === "started";
 const largestFileBytes = (work: CodeWork) => Math.max(0, ...work.files.map(file => file.bytes ?? 0));
-const supportsFileBytes = (device: Device, bytes: number) => bytes <= (device.editFileBytes ?? legacyCodeEditFileBytes);
+const supportsFileBytes = (device: CodeWorkerDevice, bytes: number) => bytes <= (device.editFileBytes ?? legacyCodeEditFileBytes);
 
 export function createCodeWorkerPool(store: Checkpoint<WorkerAttempt, RemoteCodeEvent>, allowed: ReadonlySet<string>,
   config = readCodeWorkerConfig(), now = Date.now, record?: RecordEvents<RemoteCodeEvent>,
@@ -60,7 +28,7 @@ export function createCodeWorkerPool(store: Checkpoint<WorkerAttempt, RemoteCode
   const attempts = new Map(store.load().map(attempt => [attempt.id, attempt]));
   const waiters = new Map<string, Ready>();
   const revalidatingDevices = new Set<string>();
-  const online = new Map<string, { device: Device; at: number }>();
+  const online = new Map<string, { device: CodeWorkerDevice; at: number }>();
   const running = new Map<string, Running>();
   const wakeups = new Set<() => void>();
   let closed = false;
@@ -82,13 +50,13 @@ export function createCodeWorkerPool(store: Checkpoint<WorkerAttempt, RemoteCode
   }
 
   for (const entry of attempts.values()) {
-    if (unfinished(entry.state) && !save({ ...entry, state: "interrupted", updatedAt: now() })) {
+    if (isUnfinishedWorkerAttempt(entry.state) && !save({ ...entry, state: "interrupted", updatedAt: now() })) {
       throw Error("无法恢复双机代码派发记录。");
     }
   }
 
-  function capacity(device: Pick<Device, "id">) {
-    const assigned = [...attempts.values()].filter(row => row.device === device.id && unfinished(row.state));
+  function capacity(device: Pick<CodeWorkerDevice, "id">) {
+    const assigned = [...attempts.values()].filter(row => row.device === device.id && isUnfinishedWorkerAttempt(row.state));
     return { load: assigned.reduce((sum, row) => sum + row.weight, 0), count: assigned.length };
   }
 
@@ -150,7 +118,7 @@ export function createCodeWorkerPool(store: Checkpoint<WorkerAttempt, RemoteCode
         return { id: latest.id, patch: latest.receipt.patch, revision: latest.revision };
       }
     },
-    async poll(device: Device, signal: AbortSignal) {
+    async poll(device: CodeWorkerDevice, signal: AbortSignal) {
       if (!allowed.has(device.id) || closed || signal.aborted) return { status: 403 } as const;
       if (waiters.has(device.id) || revalidatingDevices.has(device.id)) return { status: 409 } as const;
       const at = now();
@@ -198,8 +166,8 @@ export function createCodeWorkerPool(store: Checkpoint<WorkerAttempt, RemoteCode
       const attempt = attempts.get(receipt.id);
       if (!allowed.has(device.id) || !attempt || attempt.device !== device.id ||
           attempt.instance !== device.instance || attempt.digest !== receipt.digest) return 409;
-      if (attempt.state === "interrupted" || (!unfinished(attempt.state) && receipt.phase === "interrupted")
-          || (unfinished(attempt.state) && !running.has(attempt.id))) return 410;
+      if (attempt.state === "interrupted" || (!isUnfinishedWorkerAttempt(attempt.state) && receipt.phase === "interrupted")
+          || (isUnfinishedWorkerAttempt(attempt.state) && !running.has(attempt.id))) return 410;
       if (receipt.phase === "accepted" && !permitsWork(device.id, attempt)) {
         record?.({ kind: "remote.code", subject: attempt.id, flowId: attempt.flowId, attemptId: attempt.id,
           details: { action: "acceptance-denied", direction: "from-device", device: device.id,
@@ -267,7 +235,7 @@ export function createCodeWorkerPool(store: Checkpoint<WorkerAttempt, RemoteCode
       const current = online.get(device.id);
       if (current) current.at = now();
       notifyStarted();
-      if (!unfinished(receipt.phase)) active?.settled(receipt);
+      if (!isUnfinishedWorkerAttempt(receipt.phase)) active?.settled(receipt);
       changed();
       return 200;
     },
@@ -313,7 +281,7 @@ export function createCodeWorkerPool(store: Checkpoint<WorkerAttempt, RemoteCode
         catch (error) {
           // 记录派发的业务状态失败时，撤销尚未发出的 offer，避免设备执行位永久占用。
           const pending = attempts.get(id);
-          if (pending && unfinished(pending.state)) {
+          if (pending && isUnfinishedWorkerAttempt(pending.state)) {
             const cancelled: WorkerAttempt = { ...pending, state: "cancelled", updatedAt: now() };
             // SQLite 短时不可写时仍先释放本进程容量；若进程同时退出，持久化的 offered 会恢复为 uncertain。
             if (!save(cancelled)) attempts.set(id, cancelled);
@@ -328,7 +296,7 @@ export function createCodeWorkerPool(store: Checkpoint<WorkerAttempt, RemoteCode
           };
           const interrupted = () => {
             const current = attempts.get(id);
-            if (current && unfinished(current.state)) save({ ...current, state: "interrupted", updatedAt: now() });
+            if (current && isUnfinishedWorkerAttempt(current.state)) save({ ...current, state: "interrupted", updatedAt: now() });
             settle();
           };
           running.set(id, { offer, settled: settle, started, interrupt: interrupted,
@@ -363,24 +331,8 @@ export function createCodeWorkerPool(store: Checkpoint<WorkerAttempt, RemoteCode
     },
     snapshot() {
       const at = now();
-      const rows = [...attempts.values()];
-      const visible = rows.filter((attempt, index) => unfinished(attempt.state) || index >= rows.length - config.recentAttempts);
-      return {
-        activityMs: config.activityMs,
-        devices: [...online.values()].map(({ device: { instance: _instance, ...device }, at: seen }) => ({
-          ...device, ...capacity(device), lastSeen: seen, online: at - seen <= config.offlineMs,
-        })),
-        codexComparisons: projectCodexComparisons(visible),
-        attempts: visible.map(({ instance: _instance, ...attempt }) => {
-            if (!attempt.receipt) return { ...attempt, patchDiagnosticSummary: undefined };
-            const { candidatePatch: _candidatePatch, codexTiming: storedTiming, codexInterval: _codexInterval, ...receipt } = attempt.receipt;
-            const timing = attempt.state === "tested" ? readCodexTiming(storedTiming, attempt.id, receipt.at) : undefined;
-            return { ...attempt, receipt: {
-              ...receipt, ...(timing && timing.thread === receipt.thread ? { codexTiming: timing } : {}),
-            },
-              ...(receipt.patchDiagnostics ? { patchDiagnosticSummary: describePatchDiagnostics(receipt.patchDiagnostics) } : {}) };
-          }),
-      };
+      const devices = [...online.values()].map(({ device, at: lastSeen }) => ({ ...device, ...capacity(device), lastSeen }));
+      return projectCodeWorkerSnapshot([...attempts.values()], devices, at, config);
     },
     disconnect(id: string) {
       waiters.get(id)?.send();
