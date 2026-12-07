@@ -2,13 +2,14 @@ import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter, join } from "node:path";
 import test from "node:test";
 import { promisify } from "node:util";
 import type { PlanningReference } from "../src/connections/issue-tracker.mts";
 import { freezePlanningSources, frozenPlanningInput } from "../src/execution/frozen-planning-sources.mts";
 import { createConversationFlows, makePhasePrompt, phases } from "../src/planning/conversation/flow.mts";
-import { createProjectContextReader, readRelatedIssues, snapshotIssueCandidates } from "../src/planning/project-context.mts";
+import { readRelatedIssues, snapshotIssueCandidates } from "../src/planning/project-context.mts";
+import { createWorkbenchProjectContext } from "../src/workbench/project-sources.mts";
 import { createCodexInbox } from "../src/workbench/decisions/inbox.mts";
 
 test("先读明确前置和已关闭的关联工单，保持候选边界与来源版本", async () => {
@@ -171,7 +172,7 @@ test("continuing a project binds every stage to the same committed plan, with un
   await git("remote", "add", "origin", "https://github.com/example/other.git");
   const revision = await git("rev-parse", "HEAD");
   await writeFile(join(repo, "docs/plan.md"), "本机未提交的改动");
-  const reader = createProjectContextReader(repo, { planPath: "docs/plan.md", githubRepo: "example/project" });
+  const reader = createWorkbenchProjectContext(repo, { planPath: "docs/plan.md", githubRepo: "example/project" });
   let captures = 0;
   const prompts: string[] = [];
   const flows = createConversationFlows(async (flow, phase, targets, planText) => {
@@ -197,6 +198,37 @@ test("continuing a project binds every stage to the same committed plan, with un
     assert.doesNotMatch(prompt, /本机未提交的改动/);
   }
   assert.doesNotMatch(JSON.stringify(flow), /已跟踪的首版计划/);
-  assert.equal((await createProjectContextReader(repo, { planPath: "docs/link.md" })()).evidence.plan.status, "unavailable");
-  assert.throws(() => createProjectContextReader(repo, { planPath: "docs/../README.md" }), /相对 Markdown 路径/);
+  assert.equal((await createWorkbenchProjectContext(repo, { planPath: "docs/link.md" })()).evidence.plan.status, "unavailable");
+  assert.throws(() => createWorkbenchProjectContext(repo, { planPath: "docs/../README.md" }), /相对 Markdown 路径/);
+
+  await t.test("只读取匹配 origin 的 PR，异常响应保留已冻结的本地计划", async () => {
+    await git("remote", "set-url", "origin", "https://github.com/example/project.git");
+    const bin = join(repo, "fixture-bin");
+    await mkdir(bin);
+    await writeFile(join(bin, "gh"), `#!/usr/bin/env node
+const assert = require("node:assert/strict");
+const { readFileSync } = require("node:fs");
+assert.deepEqual(process.argv.slice(2), ["pr", "list", "--repo", "github.com/example/project", "--state", "all", "--limit", "8", "--json", "number,state,title"]);
+assert.equal(process.env.GH_PROMPT_DISABLED, "1");
+process.stdout.write(readFileSync("fixture-pulls.json"));
+`, { mode: 0o700 });
+    const originalPath = process.env.PATH;
+    process.env.PATH = [bin, originalPath].filter(Boolean).join(delimiter);
+    const pulls = join(repo, "fixture-pulls.json");
+    try {
+      await writeFile(pulls, JSON.stringify([{ number: 31, state: "MERGED", title: "已合并\n的改动" }]));
+      assert.deepEqual((await reader()).evidence.github, {
+        status: "read", repo: "example/project",
+        pullRequests: [{ number: 31, state: "MERGED", title: "已合并 的改动", url: "https://github.com/example/project/pull/31" }],
+      });
+      await writeFile(pulls, JSON.stringify([{ number: 31, state: "UNKNOWN", title: "无法识别" }]));
+      const fallback = await reader();
+      assert.equal(fallback.evidence.github.status, "unavailable");
+      assert.equal(fallback.evidence.repository?.revision, revision);
+      assert.equal(fallback.planText, "已跟踪的首版计划");
+    } finally {
+      if (originalPath === undefined) delete process.env.PATH;
+      else process.env.PATH = originalPath;
+    }
+  });
 });

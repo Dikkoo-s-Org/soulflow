@@ -9,6 +9,7 @@ import { setImmediate } from "node:timers/promises";
 import { issueRevision, } from "../../src/connections/issue-tracker.mts";
 import { createCodexTicketSourceReviewer } from "../../src/execution/codex/review/quality.mts";
 import { currentDevelopmentPlan, } from "../../src/planning/conversation/flow.mts";
+import { createPlanningFileCatalog } from "../../src/connections/git/sources.mts";
 import { createGitHubSelector, readGitHubSelection } from "../../src/planning/github-selection.mts";
 import { qualityPacket, reviewQuality } from "../../src/planning/tickets/quality.mts";
 import { createConversationDelivery, type IssueProposal } from "../../src/workbench/conversation/delivery.mts";
@@ -151,7 +152,7 @@ test("GitHub 选单验收映射错误时，在同一冻结资料内只修正一�
   const issue = makeIssue(1);
   async function select(second: typeof up, first: typeof up = { ...up, validation: [] }) {
     const calls: { prompt: string; context?: string }[] = [];
-    const selector = createGitHubSelector(repo, { timeoutMs: 2000, newIssues: true }, async (options, suppliedSignal, timeoutMs) => {
+    const selector = createGitHubSelector(repo, { timeoutMs: 2000, newIssues: true }, createPlanningFileCatalog(repo), async (options, suppliedSignal, timeoutMs) => {
       assert.equal(suppliedSignal, signal);
       assert.equal(timeoutMs, 2000);
       calls.push({ prompt: options.prompt, ...(options.untrustedContext ? { context: options.untrustedContext } : {}) });
@@ -198,8 +199,8 @@ test("GitHub 选单验收映射错误时，在同一冻结资料内只修正一�
       [incomplete, "blocked"],
       [{ intent: "none", issues: [] }, "blocked"],
     ] as const) {
-      const calls: Parameters<NonNullable<Parameters<typeof createGitHubSelector>[2]>>[0][] = [];
-      const selector = createGitHubSelector(repo, { timeoutMs: 2000, newIssues: true }, async options => {
+      const calls: Parameters<NonNullable<Parameters<typeof createGitHubSelector>[3]>>[0][] = [];
+      const selector = createGitHubSelector(repo, { timeoutMs: 2000, newIssues: true }, createPlanningFileCatalog(repo), async options => {
         calls.push(options);
         const reply = calls.length === 1 ? incomplete : second;
         return JSON.stringify(reply);

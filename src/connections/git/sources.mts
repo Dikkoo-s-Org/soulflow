@@ -11,6 +11,20 @@ export function qualitySourcePath(path: string) {
   return (regularPath.test(path) || deliveryPath.test(path)) && !path.split("/").some(part => part.startsWith("."));
 }
 
+export function createPlanningFileCatalog(workspace: string) {
+  return async (revision: string, signal: AbortSignal) => {
+    if (!/^[a-f0-9]{40}$/.test(revision)) throw Error("缺少冻结的仓库和计划版本。");
+    const { stdout } = await exec("git", ["-C", workspace, "ls-tree", "-r", "-z", "-l", revision, "--", "src", "tests"],
+      { maxBuffer: 512 * 1024, timeout: qualitySourceGitTimeoutMs(), signal });
+    const fileLimit = qualitySourceFileBytes();
+    return stdout.split("\0").flatMap(entry => {
+      const match = /^100(?:644|755) blob [a-f0-9]+ +([0-9]+)\t(.+)$/.exec(entry);
+      const path = match?.[2];
+      return path && Number(match?.[1]) <= fileLimit && deliveryPath.test(path) ? [{ path, size: Number(match?.[1]) }] : [];
+    }).slice(0, 240);
+  };
+}
+
 export async function qualitySources(workspace: string, revision: string, paths: readonly string[], signal: AbortSignal,
   inputMaxBytes = qualitySourceInputBytes(), fileMaxBytes = qualitySourceFileBytes()) {
   if (!/^[a-f0-9]{40,64}$/.test(revision)) throw Error("工单校验未通过：缺少固定仓库提交。");

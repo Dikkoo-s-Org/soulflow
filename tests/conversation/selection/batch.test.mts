@@ -7,6 +7,7 @@ import test, { type TestContext } from "node:test";
 import { setImmediate } from "node:timers/promises";
 import { issueRevision, type DeliveryTracker, type IssueDetail } from "../../../src/connections/issue-tracker.mts";
 import { currentDevelopmentPlan, } from "../../../src/planning/conversation/flow.mts";
+import { createPlanningFileCatalog } from "../../../src/connections/git/sources.mts";
 import { createGitHubSelector, readGitHubSelection } from "../../../src/planning/github-selection.mts";
 import { snapshotIssueCandidates } from "../../../src/planning/project-context.mts";
 import { createConversationDelivery, type IssueProposal } from "../../../src/workbench/conversation/delivery.mts";
@@ -92,7 +93,7 @@ function assertVisibleIssues(request: { prompt: string; untrustedContext: string
 test("AC-1 四张与五张既有 Issue 分别共用一张待授权卡，授权前零认领和开工", { timeout: 10_000 }, async t => {
   for (const count of [4, 5]) await t.test(`AC-1 ${count} 张既有 Issue`, async subtest => {
     const { repo, flow, issues, rows } = await existingIssueBatch(subtest, count);
-    const selector = createGitHubSelector(repo, { timeoutMs: 2000 }, async () => JSON.stringify({ issues: rows }));
+    const selector = createGitHubSelector(repo, { timeoutMs: 2000 }, createPlanningFileCatalog(repo), async () => JSON.stringify({ issues: rows }));
     const run = existingBatchDelivery(selector, issues);
     try {
       assert.equal(run.service.begin(flow, "首版"), true);
@@ -117,7 +118,7 @@ test("AC-2 普通选单的提示、资料和校验支持六张全集、完整子
   for (const count of [6, 4]) {
     const { repo, flow, issues, rows } = await existingIssueBatch(t, 6, count);
     const expected = rows.slice(0, count);
-    const select = createGitHubSelector(repo, { timeoutMs: 2000 }, async request => {
+    const select = createGitHubSelector(repo, { timeoutMs: 2000 }, createPlanningFileCatalog(repo), async request => {
       assertVisibleIssues(request, issues.map(issue => issue.number));
       return JSON.stringify({ issues: expected });
     });
@@ -127,7 +128,7 @@ test("AC-2 普通选单的提示、资料和校验支持六张全集、完整子
       expected.map(({ number, criteria }) => ({ number, criteria })));
   }
   const { repo, flow, rows } = await existingIssueBatch(t, 1);
-  const select = (value: typeof rows) => createGitHubSelector(repo, { timeoutMs: 2000 }, async request => {
+  const select = (value: typeof rows) => createGitHubSelector(repo, { timeoutMs: 2000 }, createPlanningFileCatalog(repo), async request => {
     assertVisibleIssues(request, []);
     return JSON.stringify({ issues: value });
   })(flow, "首版", [], signal);
@@ -158,7 +159,7 @@ test("AC-3 四张既有 Issue 的单项违规均在质量复核和授权前拦�
   ];
   for (const { name, value, gap } of cases) await t.test(`AC-3 ${name}`, async () => {
     const prompts: string[] = [];
-    const selector = createGitHubSelector(repo, { timeoutMs: 2000, newIssues: true }, async request => {
+    const selector = createGitHubSelector(repo, { timeoutMs: 2000, newIssues: true }, createPlanningFileCatalog(repo), async request => {
       prompts.push(request.prompt);
       return JSON.stringify({ intent: "existing", issues: value });
     });
@@ -187,7 +188,7 @@ test("AC-4 自动发现只允许绑定工单单独待授权，缺少绑定时可
   flow.discoveredIssue = { repo: "a/b", number: bound.number };
   flow.project.issueCandidates = snapshotIssueCandidates([bound]);
   const alternate = { ...first, number: distractor.number, files: second.files };
-  const selectorFor = (value: typeof rows, visible: number[]) => createGitHubSelector(repo, { timeoutMs: 2000, newIssues: true }, async request => {
+  const selectorFor = (value: typeof rows, visible: number[]) => createGitHubSelector(repo, { timeoutMs: 2000, newIssues: true }, createPlanningFileCatalog(repo), async request => {
     assertVisibleIssues(request, visible);
     assert.deepEqual(request.outputSchema.required, ["issues"]);
     return JSON.stringify({ issues: value });
