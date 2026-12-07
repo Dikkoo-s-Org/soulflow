@@ -1,13 +1,16 @@
-import type { Artifact, ArtifactVersion, ClarificationOrigin, Flow, Phase, PhaseTarget, StoredFlow, ArtifactKind, ReplanFeedback, WorkflowAdmission, DiscoveredIssue } from "./state.mts";
+import type { Artifact, Flow, Phase, PhaseTarget, StoredFlow, ReplanFeedback, WorkflowAdmission, DiscoveredIssue } from "./state.mts";
 export type { Artifact, ArtifactVersion, ClarificationOrigin, DiscoveredIssue, Flow, Phase, PhaseTarget, StoredFlow } from "./state.mts";
 import { createHash, randomUUID } from "node:crypto";
 import type { Checkpoint, RecordEvents } from "../../audit/contracts.mts";
 import type { ConversationEvent } from "./events.mts";
 import { scrubAuditText } from "../../audit/redaction.mts";
 import type { ProjectContext } from "../project-context.mts";
-import { isRepositorySource, storedFlowField } from "./checkpoint.mts";
+import { storedFlowField } from "./checkpoint.mts";
+import { buildPhaseOutput, nextTargets } from "./artifacts.mts";
 import { definitions, maxArtifactTextLength, phases } from "./phases.mts";
+import { createConversationQueue } from "./queue.mts";
 
+export { clarificationOrigin } from "./artifacts.mts";
 export { isWorkflowRequestId } from "./checkpoint.mts";
 export { maxArtifactTextLength, phases } from "./phases.mts";
 export { makePhasePrompt, readPhaseOutput } from "./phase-io.mts";
@@ -28,15 +31,6 @@ export function currentDevelopmentPlan(flow: Flow) {
   if (plan && (!prd || usesPrd(plan, prd))) return plan;
 }
 
-export function clarificationOrigin(flow: Flow, phase: Phase, targets: readonly PhaseTarget[]): ClarificationOrigin {
-  const requirement = targets.find(target => target.kind === "requirements")
-    ?? flow.outputs.flatMap(output => output.artifacts).find(artifact => artifact.kind === "requirements");
-  const revision = flow.project?.repository?.revision;
-  return { phase: phase.title, request: { id: flow.source.id, version: flow.source.version },
-    ...(requirement ? { requirements: { id: requirement.id, version: requirement.version } } : {}),
-    ...(revision ? { revision } : {}) };
-}
-
 export function readPlanRevision(input: unknown) {
   if (!input || typeof input !== "object" || !("version" in input) || !("text" in input)) return;
   const { version, text } = input;
@@ -47,34 +41,12 @@ export function readPlanRevision(input: unknown) {
   return { version, text: text.trim(), prdVersion };
 }
 
-function nextTargets(flow: Flow, phase: Phase): PhaseTarget[] {
-  const versions = new Map<ArtifactKind, ArtifactVersion>([[flow.source.kind, flow.source]]);
-  for (const { artifacts } of flow.outputs) {
-    for (const artifact of artifacts) versions.set(artifact.kind, artifact);
-  }
-  return phase.artifacts.map(kind => {
-    // 同阶段的开发计划引用本阶段待生成的 PRD。阶段成功后一次性记录两份产物。
-    const upstream = definitions[kind].upstream.map(source => {
-      const artifact = versions.get(source);
-      if (!artifact) throw new Error(`Missing upstream artifact: ${source}`);
-      return { id: artifact.id, version: artifact.version };
-    });
-    const previous = [...(flow.planHistory ?? [])].reverse().find(item => item.kind === kind);
-    const replaces = previous && { id: previous.id, version: previous.version };
-    const target = { kind, id: previous?.id ?? `${flow.id}/${kind}`, version: (previous?.version ?? 0) + 1, upstream,
-      ...(replaces ? { replaces } : {}) };
-    versions.set(kind, target);
-    return target;
-  });
-}
-
 export function createConversationFlows(runPhase: RunPhase, limit: number, record?: RecordEvents<ConversationEvent>,
   loadProject?: (flow: Flow) => Promise<ProjectContext>, store?: Checkpoint<StoredFlow, ConversationEvent>,
   onReady?: (flow: Flow, planText?: string, retry?: boolean) => boolean,
   readClarifications?: (flowId: string) => NonNullable<Flow["clarifications"]>) {
   const flows: Flow[] = [];
   const planTexts = new Map<string, string>();
-  const running = new Set<Promise<void>>();
   const admissions = new Map<string, { flow: Flow; admission: WorkflowAdmission }>();
 
   function save(flow: Flow, event: ConversationEvent, admission = admissions.get(flow.id)?.admission) {
@@ -168,17 +140,7 @@ export function createConversationFlows(runPhase: RunPhase, limit: number, recor
         // 产物记录发给这一阶段的旧答案，以及本阶段在原会话内确认的新答复。
         const confirmed = readClarifications?.(flow.id) ?? flow.clarifications ?? [];
         if (confirmed.length) flow.clarifications = confirmed;
-        const clarificationInputs = confirmed.map(({ cardId, questionId }) => ({ cardId, questionId }));
-        // 项目快照会在重规划时替换，产物需要保留生成时核对过的原仓库与提交。
-        const repositorySource = flow.project?.github.status === "read"
-          ? { repo: flow.project.github.repo, revision: flow.project.repository?.revision }
-          : undefined;
-        const content = new Map(phase.fields.map((title, index) => [title, store ? scrubAuditText(result[index] ?? "") : result[index] ?? ""]));
-        const output = { title: phase.title, artifacts: targets.map(target => ({
-          ...target, ...(clarificationInputs.length ? { clarificationInputs } : {}),
-          ...(isRepositorySource(repositorySource) ? { repositorySource } : {}),
-          sections: definitions[target.kind].fields.map(title => ({ title, text: content.get(title) ?? "" })),
-        })) };
+        const { output, clarificationInputs } = buildPhaseOutput(flow, phase, targets, result, confirmed, !!store);
         const next = { ...flow, outputs: [...flow.outputs, output] };
         const admission = entry?.admission;
         if (admission) next.status = "queued";
@@ -208,66 +170,16 @@ export function createConversationFlows(runPhase: RunPhase, limit: number, recor
     }
   }
 
-  const launching = new Set<string>();
-  const parked = new Set<string>();
-  const managedLaunches = new Set<string>();
-  const retryCounts = new Map<string, number>();
-  const retryTimers = new Map<string, ReturnType<typeof setTimeout>>();
-  let allowQueuedLaunch: (() => boolean) | undefined;
-  let drainScheduled = false;
-
-  function wakeQueued() {
-    if (!allowQueuedLaunch || drainScheduled) return;
-    drainScheduled = true;
-    queueMicrotask(() => {
-      drainScheduled = false;
-      if (!allowQueuedLaunch) return;
-      for (const flow of flows) {
-        if (atLimit() || !allowQueuedLaunch()) break;
-        if (flow.status === "queued" && !launching.has(flow.id) && !retryTimers.has(flow.id)) launch(flow, true);
-      }
-    });
-  }
-
-  function retryBeforeClaim(flow: Flow) {
-    const count = (retryCounts.get(flow.id) ?? 0) + 1;
-    if (count < 3) {
-      retryCounts.set(flow.id, count);
-      retryTimers.set(flow.id, setTimeout(() => {
-        retryTimers.delete(flow.id);
-        wakeQueued();
-      }, count * 250));
-      return;
-    }
-    // 尚未领取，手动重试仍须经过共享执行位和持久化领取。
-    retryCounts.delete(flow.id);
+  const queue = createConversationQueue(flows, limit, run, flow => {
     const updated = { ...flow, status: "interrupted" as const };
     try {
       save(updated, { kind: "flow.finished", flowId: flow.id,
         details: { status: updated.status, reason: "before-claim-failed" } });
     } finally {
       flow.status = updated.status;
-      wakeQueued();
     }
-  }
-
-  function launch(flow: Flow, admitted = false) {
-    launching.add(flow.id);
-    if (admitted) managedLaunches.add(flow.id);
-    const operation = run(flow, admitted);
-    running.add(operation);
-    const settled = () => {
-      running.delete(operation);
-      launching.delete(flow.id);
-      parked.delete(flow.id);
-      managedLaunches.delete(flow.id);
-      if (flow.status !== "queued") {
-        retryCounts.delete(flow.id);
-        wakeQueued();
-      } else if (allowQueuedLaunch?.() && flows.includes(flow)) retryBeforeClaim(flow);
-    };
-    void operation.then(settled, settled);
-  }
+  });
+  const { atLimit, launch, wakeQueued } = queue;
 
   function newFlow(input: string, status: "queued" | "running", requestedBy?: string): Flow {
     const prompt = store ? scrubAuditText(input) : input;
@@ -279,31 +191,15 @@ export function createConversationFlows(runPhase: RunPhase, limit: number, recor
     };
   }
 
-  const atLimit = () => launching.size - parked.size >= limit || launching.size >= limit * 2;
-
   return {
     list: () => flows,
-    managesAdmission: (id: string) => managedLaunches.has(id),
+    managesAdmission: queue.managesAdmission,
     claimAdmission,
     confirmAdmissionStart,
     wakeQueued,
-    setParked(flowId: string | undefined, waiting: boolean) {
-      if (flowId && launching.has(flowId)) {
-        if (waiting) parked.add(flowId);
-        else parked.delete(flowId);
-      }
-      if (waiting) wakeQueued();
-    },
-    openQueue(canLaunch: () => boolean) {
-      allowQueuedLaunch = canLaunch;
-      wakeQueued();
-    },
-    closeQueue() {
-      allowQueuedLaunch = undefined;
-      for (const timer of retryTimers.values()) clearTimeout(timer);
-      retryTimers.clear();
-      retryCounts.clear();
-    },
+    setParked: queue.setParked,
+    openQueue: queue.openQueue,
+    closeQueue: queue.closeQueue,
     retryIssueSelection(flow: Flow) { return flow.status === "ready" && onReady?.(flow, planTexts.get(flow.id), true); },
     reopenReady() {
       for (const flow of flows) if (flow.status === "ready") onReady?.(flow, planTexts.get(flow.id));
@@ -416,6 +312,6 @@ export function createConversationFlows(runPhase: RunPhase, limit: number, recor
       admissions.clear();
       planTexts.clear();
     },
-    settled: () => Promise.allSettled(running),
+    settled: queue.settled,
   };
 }

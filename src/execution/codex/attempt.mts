@@ -1,12 +1,8 @@
-import { spawn } from "node:child_process";
-import { randomUUID } from "node:crypto";
 import { realpathSync } from "node:fs";
-import { createInterface } from "node:readline";
 import { runtimeTimeout } from "../../config/runtime.mts";
-import { isDeepStrictEqual } from "node:util";
-import { type DecisionQuestion, readDecisionAnswers } from "../../decisions/questions.mts";
-import { type CommandDecision, isCommandDecision, isRequestId, readAvailableDecisions, readQuestions, record,
-  type RequestId, untrustedEntries } from "./app-server/messages.mts";
+import { type CommandDecision, isRequestId, record, type RequestId, untrustedEntries } from "./app-server/messages.mts";
+import { createAppServerDecisions, type CodexAttemptEvent } from "./app-server/decisions.mts";
+import { connectAppServer } from "./app-server/transport.mts";
 import type { AccountOptions } from "./accounts/dispatch.mts";
 import { codexIdentity, codexLoginEnvironment } from "./accounts/status.mts";
 
@@ -16,28 +12,7 @@ export type CodexAttempt = {
   close(): void;
   started?: Promise<boolean>;
 };
-type Approval = Readonly<{
-  id: string;
-  command: string;
-  workspace: string;
-  availableDecisions: readonly CommandDecision[];
-}>;
-type PendingRequest = {
-  id: string;
-  method: string;
-  params: Record<string, unknown>;
-  submitted: boolean;
-} & ({ kind: "approval"; availableDecisions: readonly CommandDecision[] }
-  | { kind: "question"; questions: readonly DecisionQuestion[] });
-
-export type CodexAttemptEvent =
-  | { kind: "approval-requested"; approval: Approval }
-  | { kind: "approval-submitted"; approvalId: string }
-  | { kind: "approval-cleared"; approvalId: string }
-  | { kind: "approval-expired"; approvalId: string }
-  | { kind: "approval-uncertain"; approvalId: string }
-  | { kind: "question-requested"; requestId: string; questions: readonly DecisionQuestion[] }
-  | { kind: "question-submitted" | "question-cleared" | "question-expired" | "question-uncertain"; requestId: string };
+export type { CodexAttemptEvent } from "./app-server/decisions.mts";
 
 type Options = AccountOptions & {
   workspace: string;
@@ -71,8 +46,7 @@ function startAttempt(options: Options, mode: "commands" | "questions" | "local-
   const env = options.localLoginOnly || options.account ? codexLoginEnvironment(options.account?.directory) : process.env;
   const startupTimeoutMs = runtimeTimeout("SOULFLOW_CODEX_STARTUP_TIMEOUT_MS");
   options.onStarting?.();
-  const child = spawn(executable, args, { cwd: workspace, env, stdio: ["pipe", "pipe", "ignore"] });
-  const input = createInterface({ input: child.stdout });
+  const { send, close: closeTransport, subscribe } = connectAppServer(executable, args, workspace, env);
   let threadId: string | undefined;
   let turnId: string | undefined;
   let output: string | undefined;
@@ -85,13 +59,8 @@ function startAttempt(options: Options, mode: "commands" | "questions" | "local-
   const earlyMessages: { method: string; id: RequestId | undefined; params: Record<string, unknown> }[] = [];
   let complete!: (outcome: CodexOutcome) => void;
   const finished = new Promise<CodexOutcome>(resolve => { complete = resolve; });
-  const serverRequests = new Map<RequestId, PendingRequest | null>();
-  const answerable = new Map<string, RequestId>();
+  const decisions = createAppServerDecisions({ workspace, mode, answerMaxLength: options.answerMaxLength, send, publish, connectionLost });
   const startupDeadline = setTimeout(connectionLost, startupTimeoutMs);
-
-  function send(message: Record<string, unknown>) {
-    child.stdin.write(`${JSON.stringify(message)}\n`);
-  }
 
   function call(
     method: string,
@@ -108,15 +77,9 @@ function startAttempt(options: Options, mode: "commands" | "questions" | "local-
     closed = true;
     clearTimeout(startupDeadline);
     pendingCall = undefined;
-    answerable.clear();
     earlyMessages.length = 0;
-    child.stdin.destroy();
-    input.close();
-    child.kill();
-    for (const request of serverRequests.values()) {
-      if (request) publishState(request, request.submitted ? "uncertain" : "expired");
-    }
-    serverRequests.clear();
+    closeTransport();
+    decisions.finish();
     complete(outcome);
   }
 
@@ -141,60 +104,6 @@ function startAttempt(options: Options, mode: "commands" | "questions" | "local-
     }
   }
 
-  function publishState(request: PendingRequest, state: "submitted" | "cleared" | "expired" | "uncertain") {
-    if (request.kind === "question") publish({ kind: `question-${state}`, requestId: request.id });
-    else publish({ kind: `approval-${state}`, approvalId: request.id });
-  }
-
-  function handleRequest(id: RequestId, method: string, params: Record<string, unknown>) {
-    const previous = serverRequests.get(id);
-    if (previous !== undefined) {
-      if (previous && (method !== previous.method || !isDeepStrictEqual(params, previous.params))) {
-        connectionLost();
-      }
-      return;
-    }
-    if (!turnId || params.threadId !== threadId || params.turnId !== turnId || typeof params.itemId !== "string") {
-      rejectRequest(id);
-      return;
-    }
-    if (mode === "local-task") {
-      rejectRequest(id);
-      return;
-    }
-    if (mode === "questions") {
-      const questions = method === "item/tool/requestUserInput" ? readQuestions(params.questions) : undefined;
-      if (!questions) {
-        rejectRequest(id);
-        return;
-      }
-      const requestId = randomUUID();
-      serverRequests.set(id, { id: requestId, kind: "question", method, params, questions, submitted: false });
-      answerable.set(requestId, id);
-      publish({ kind: "question-requested", requestId, questions });
-      return;
-    }
-    const { command, cwd } = params;
-    const availableDecisions = readAvailableDecisions(params.availableDecisions);
-    if (method !== "item/commandExecution/requestApproval"
-      || (params.kind !== undefined && params.kind !== "command")
-      || typeof command !== "string" || !command.trim() || cwd !== workspace
-      || params.networkApprovalContext != null || params.additionalPermissions != null
-      || !availableDecisions) {
-      rejectRequest(id);
-      return;
-    }
-    const approvalId = randomUUID();
-    serverRequests.set(id, { id: approvalId, kind: "approval", method, params, availableDecisions, submitted: false });
-    answerable.set(approvalId, id);
-    publish({ kind: "approval-requested", approval: { id: approvalId, command, workspace, availableDecisions } });
-  }
-
-  function rejectRequest(id: RequestId) {
-    serverRequests.set(id, null);
-    send({ id, error: { code: -32601, message: "Unsupported decision request" } });
-  }
-
   function handleNotification(method: string, params: Record<string, unknown>) {
     if (!threadId || params.threadId !== threadId) return;
     const turn = record(params.turn);
@@ -208,14 +117,7 @@ function startAttempt(options: Options, mode: "commands" | "questions" | "local-
         options.onOutputOverflow?.(exceeds ? bytes : undefined);
       }
     }
-    if (method === "serverRequest/resolved" && isRequestId(params.requestId)) {
-      const approval = serverRequests.get(params.requestId);
-      if (!approval) return;
-      serverRequests.set(params.requestId, null);
-      answerable.delete(approval.id);
-      // 回执只证明原请求已关闭，后续执行另由实际事件证明。
-      publishState(approval, approval.submitted ? "cleared" : "expired");
-    }
+    if (method === "serverRequest/resolved" && isRequestId(params.requestId)) decisions.resolve(params.requestId);
     if (method === "turn/completed" && turnId && turn?.id === turnId) {
       const status = turn.status;
       observeLimit(turn.error);
@@ -233,7 +135,7 @@ function startAttempt(options: Options, mode: "commands" | "questions" | "local-
       return;
     }
     if (id === undefined) handleNotification(method, params);
-    else handleRequest(id, method, params);
+    else decisions.handleRequest(id, method, params, threadId, turnId);
   }
 
   function handleLine(line: string) {
@@ -274,11 +176,7 @@ function startAttempt(options: Options, mode: "commands" | "questions" | "local-
     }
   }
 
-  child.on("error", connectionLost);
-  child.stdin.on("error", connectionLost);
-  input.on("error", connectionLost);
-  input.on("close", connectionLost);
-  input.on("line", handleLine);
+  subscribe(handleLine, connectionLost);
 
   function openThread(config?: Record<string, unknown>) {
     call("thread/start", {
@@ -387,33 +285,8 @@ function startAttempt(options: Options, mode: "commands" | "questions" | "local-
     finished,
     output: () => output,
     close: connectionLost,
-    answer(approvalId: string, decision: CommandDecision): boolean {
-      if (closed || !isCommandDecision(decision)) return false;
-      const id = answerable.get(approvalId);
-      if (id === undefined) return false;
-      const approval = serverRequests.get(id);
-      // 取消会结束本轮，必须由操作者明确选择。
-      if (approval?.kind !== "approval" || !approval.availableDecisions.includes(decision)) return false;
-      answerable.delete(approvalId);
-      approval.submitted = true;
-      send({ id, result: { decision } });
-      publish({ kind: "approval-submitted", approvalId });
-      return true;
-    },
-    answerQuestions(requestId: string, input: unknown): boolean {
-      if (closed) return false;
-      const id = answerable.get(requestId);
-      if (id === undefined) return false;
-      const request = serverRequests.get(id);
-      if (request?.kind !== "question") return false;
-      const answers = readDecisionAnswers(request.questions, input, options.answerMaxLength);
-      if (!answers) return false;
-      answerable.delete(requestId);
-      request.submitted = true;
-      send({ id, result: { answers: Object.fromEntries(Object.entries(answers).map(([key, value]) => [key, { answers: [value] }])) } });
-      publishState(request, "submitted");
-      return true;
-    },
+    answer: (id: string, decision: CommandDecision) => !closed && decisions.answer(id, decision),
+    answerQuestions: (id: string, answers: unknown) => !closed && decisions.answerQuestions(id, answers),
   };
 }
 
