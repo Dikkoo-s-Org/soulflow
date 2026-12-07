@@ -7,7 +7,7 @@ import { restoreIssueClaim } from "../../delivery/issue/recovery.mts";
 import { observeRemoteIssue, type Claim, type RemoteIssueState } from "../../delivery/issue/state.mts";
 import type { VerifyIssue } from "../../execution/issue/verify.mts";
 import type { PatchIssue } from "../../execution/local-code-changes.mts";
-import { qualityBindingCurrent } from "../../planning/tickets/quality.mts";
+import { qualityBindingCurrent } from "../../planning/tickets/quality/policy.mts";
 import { activePrePrAmendment } from "./amendment/record.mts";
 import { createIssueClaims, stillAssignee } from "./claims.mts";
 import { createIssueDevelopment } from "./development.mts";

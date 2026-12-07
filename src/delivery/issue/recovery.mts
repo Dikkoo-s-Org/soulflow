@@ -1,5 +1,5 @@
 import { isDeepStrictEqual } from "node:util";
-import { qualityBindingCurrent } from "../../planning/tickets/quality.mts";
+import { qualityBindingCurrent } from "../../planning/tickets/quality/policy.mts";
 import { type DeviceWaitPolicy, restoreDeviceWait } from "../device-wait.mts";
 import type { Claim } from "./state.mts";
 

@@ -1,7 +1,8 @@
 import { runtimeTimeout } from "../../../config/runtime.mts";
-import { qualityReviewLimits, qualityReviewOutputBytes, qualityReviewSchema, ReviewFindingFormatError,
-  ticketSourceReviewReferenceLimit, ticketSourceReviewSchema,
-  type QualityReviewer, type TicketSourceReviewer } from "../../../planning/tickets/quality.mts";
+import { qualityReviewOutputBytes, qualityReviewSchema, type QualityReviewer } from "../../../planning/tickets/quality.mts";
+import { ReviewFindingFormatError } from "../../../planning/tickets/quality/finding.mts";
+import { qualityReviewLimits } from "../../../planning/tickets/quality/policy.mts";
+import { ticketSourceReviewReferenceLimit, ticketSourceReviewSchema, type TicketSourceReviewer } from "../../../planning/tickets/quality/source-review.mts";
 import { startCodexReadOnlyTask } from "../attempt.mts";
 import { codexDeadline } from "../admission.mts";
 
