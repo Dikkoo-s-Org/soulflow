@@ -237,13 +237,26 @@ test("AC-7 已授权的本地工单可以派发，草稿和伪造的授权字段
     }));
   } finally { store.close(); }
   let executions = 0;
-  const server = await start(t, [repository, () => assert.fail("核验启动不应重新规划")], { members, dispatchAdapters: {
+  let githubWrites = 0;
+  const open = () => start(t, [repository, () => assert.fail("核验启动不应重新规划")], { members, issueTracker: {
+    repo: "fixture/workbench",
+    async candidates() { return []; },
+    async account() { return "implementer"; },
+    async read() { return assert.fail("草稿不应查询远端工单"); },
+    async assign() { githubWrites += 1; },
+    creation: {
+      async create() { githubWrites += 1; return githubWrites; },
+      async findCreated() { return []; },
+    },
+  }, dispatchAdapters: {
     execute() {
       executions += 1;
       return { finished: Promise.resolve("completed" as const), close() {},
         output: () => JSON.stringify({ report: `已检查 ${draftFile}` }) };
     },
   } }, database);
+  let server = await open();
+  assert.equal((await fetch(new URL("/api/github/issues", server.url), { headers: { authorization: owner } })).status, 200);
   const post = (path: string, body: object) => server.post(path, body, server.url, owner);
   const dispatchRoute = (id: string) => `/api/workflows/${id}/local-dispatch/start`;
   assert.equal((await post(dispatchRoute(flowId), { id: batchId })).status, 200);
@@ -260,14 +273,23 @@ test("AC-7 已授权的本地工单可以派发，草稿和伪造的授权字段
   const saved = await post(draftRoute, draft);
   assert.equal(saved.status, 200);
   const { batchId: draftId } = await saved.json();
-  assert.equal((await post(dispatchRoute(draftId), { id: draftId })).status, 404);
-  assert.equal((await post(dispatchRoute(flowId), { id: draftId })).status, 409);
-  assert.equal((await post(draftRoute, { ...draft, owner: "second", approved: true })).status, 422);
-  const remaining = await queryDraft(server, revision, "DRAFT", owner);
-  assert.equal(remaining.status, 200);
-  assert.equal((await remaining.json()).ticket.status, "pending-review");
-  assert.equal(executions, 1);
-  assert.deepEqual(sideEffects(), baseline);
+  async function assertDraftCannotDispatch() {
+    assert.equal((await post(dispatchRoute(draftId), { id: draftId })).status, 404);
+    assert.equal((await post(dispatchRoute(flowId), { id: draftId })).status, 409);
+    for (const field of ["owner", "approved", "dispatch", "status"]) {
+      assert.equal((await post(draftRoute, { ...draft, [field]: "approved" })).status, 422);
+    }
+    const remaining = await queryDraft(server, revision, "DRAFT", owner);
+    assert.equal(remaining.status, 200);
+    assert.equal((await remaining.json()).ticket.status, "pending-review");
+    assert.equal(executions, 1);
+    assert.equal(githubWrites, 0);
+    assert.deepEqual(sideEffects(), baseline);
+  }
+  await assertDraftCannotDispatch();
+  await server.close();
+  server = await open();
+  await assertDraftCannotDispatch();
 });
 
 test("AC-8 保存和查询草稿前后仍可提交原对话及重送同一请求标识", async t => {
