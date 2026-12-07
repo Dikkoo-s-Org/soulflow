@@ -15,7 +15,7 @@ const model = "gpt-6.1-sol";
 const fixtureCommand = "/bin/echo souflow_fixture";
 
 test("routes native App Server cancellations in reverse order and expires a disconnected request", {
-  skip: process.env.SOULFLOW_TEST_NATIVE_CODEX !== "1",
+  skip: process.env.SOULFLOW_TEST_NATIVE_CODEX !== "1" && "需设置 SOULFLOW_TEST_NATIVE_CODEX=1",
   timeout: 30_000,
 }, async t => {
   const root = await realpath(await mkdtemp(join(tmpdir(), "souflow-native-approval-")));

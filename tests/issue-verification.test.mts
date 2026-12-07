@@ -44,7 +44,7 @@ test("核验器校验结构化报告并区分未确认结果", async () => {
 });
 
 test("原生 Codex 通过本地模型回环暴露的工具和不可信工单上下文", {
-  skip: process.env.SOULFLOW_TEST_NATIVE_CODEX !== "1", timeout: 30_000,
+  skip: process.env.SOULFLOW_TEST_NATIVE_CODEX !== "1" && "需设置 SOULFLOW_TEST_NATIVE_CODEX=1", timeout: 30_000,
 }, async t => {
   let received: Record<string, unknown> | undefined;
   const requests: string[] = [];
