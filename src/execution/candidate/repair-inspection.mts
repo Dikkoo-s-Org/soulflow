@@ -3,7 +3,8 @@ import { join } from "node:path";
 import type { IssuePublisher } from "../../connections/issue-tracker.mts";
 import { locateFailedCandidate, readCandidateSnapshot, type CandidateParent, type CandidateSnapshot } from "./snapshot.mts";
 import { restoreFailedReviewDraft } from "./failed-draft.mts";
-import { IssueDeliveryFailed, isolatedIssueCheck, isolatedTestAssertionDiagnostics, type DeliveryFailure } from "../issue/deliver.mts";
+import { IssueDeliveryFailed, type DeliveryFailure } from "../../delivery/execution-contracts.mts";
+import { isolatedIssueCheck, isolatedTestAssertionDiagnostics } from "../issue/isolation.mts";
 import { readIsolationEvidence, type IsolationEvidence } from "../isolation-evidence.mts";
 
 export class RepairInspectionBlocked extends Error {}

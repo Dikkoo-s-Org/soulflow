@@ -11,7 +11,8 @@ import { probeCodeDeviceLogin } from "../execution/code-worker/login.mts";
 import { startCodexReadOnlyTask } from "../execution/codex/attempt.mts";
 import { compactCodeFailure, contentDigest, readCodeOffer, readWorkerCapacity, workerDigest, workerId,
   workerProtocolVersion, type CodeOffer, type CodeReceipt, type CodexTiming, type WorkerFailureStage } from "../execution/code-worker/protocol.mts";
-import { isolatedIssueCheck, IssueDeliveryFailed } from "../execution/issue/deliver.mts";
+import { IssueDeliveryFailed } from "../delivery/execution-contracts.mts";
+import { isolatedIssueCheck } from "../execution/issue/isolation.mts";
 import { applyCheckedCodeChanges, codeResultSchema, maxCodeProposalBytes, maxEdits, prepareCodeProposal,
   readEditableFiles } from "../execution/local-code-changes.mts";
 import { lockWorkbench } from "./recovery.mts";

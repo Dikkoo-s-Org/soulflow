@@ -1,4 +1,5 @@
 import type { SourceHandoff, SourceProducer } from "../../delivery/source-handoff.mts";
+import type { DeliverySpec } from "../../delivery/plan.mts";
 export type { SourceHandoff, SourceProducer } from "../../delivery/source-handoff.mts";
 import { IssueDeliverySourcesChanged } from "../../delivery/execution-contracts.mts";
 
@@ -8,6 +9,34 @@ type Git = (args: string[]) => Promise<string>;
 
 const commit = /^[a-f0-9]{40}$/;
 const splitPaths = (value: string) => value.split("\0").filter(Boolean);
+
+export async function checkoutReviewedIssueBase(git: Git, spec: DeliverySpec, upstream: readonly string[],
+  resolveProducers?: () => Promise<readonly SourceProducer[]>) {
+  const commits = [...(spec.baseRevision ? [spec.baseRevision] : []), ...upstream];
+  for (const sha of commits) {
+    if (!commit.test(sha)) throw Error("上游合并提交无效。");
+    await git(["merge-base", "--is-ancestor", sha, "HEAD"]);
+  }
+  if (!spec.baseRevision) return;
+  // 独立工单使用已审查的提交。依赖工单只推进到已声明并验证的上游合并。
+  const base = upstream.length ? await git(["rev-list", "--topo-order", "--max-count=1", ...upstream]) : spec.baseRevision;
+  for (const sha of commits) await git(["merge-base", "--is-ancestor", sha, base]);
+  const paths = [...spec.files, ...(spec.sourcePaths ?? []), ...(spec.basePlanPath ? [spec.basePlanPath] : [])];
+  let handoff: SourceHandoff | undefined;
+  if (base !== spec.baseRevision) {
+    try { await git(["--literal-pathspecs", "diff", "--quiet", "--no-ext-diff", "--no-textconv", spec.baseRevision, base, "--", ...paths]); }
+    catch {
+      if (!resolveProducers || !spec.sourceFrom?.length) throw new IssueDeliverySourcesChanged();
+      try {
+        handoff = await proveSourceHandoff(git, spec.baseRevision, base,
+          [...spec.files, ...(spec.basePlanPath ? [spec.basePlanPath] : [])], spec.sourcePaths ?? [], await resolveProducers());
+        if (!handoff) throw new IssueDeliverySourcesChanged();
+      } catch { throw new IssueDeliverySourcesChanged(); }
+    }
+  }
+  await git(["switch", "--detach", base]);
+  return handoff;
+}
 
 export async function checkoutApprovedRefresh(git: Git, execution: string): Promise<void> {
   // 仅恢复已有修订时固定旧授权提交；旁支祖先不能冒充默认分支的已批准版本。
