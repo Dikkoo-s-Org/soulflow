@@ -8,10 +8,62 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
 import test from "node:test";
+import { openActivityStore } from "../../src/audit/store.mts";
 import type { CodexAttemptEvent } from "../../src/execution/codex/attempt.mts";
 import type { Flow, } from "../../src/planning/conversation/flow.mts";
+import type { StoredFlow } from "../../src/planning/conversation/state.mts";
 import { createWorkbenchServer } from "../../src/workbench/demo-server.mts";
 import type { DecisionCard } from "../../src/workbench/decisions/demo.mts";
+
+test("工作台从 SQLite 恢复固定计划摘要，兼容旧记录并拒绝不可信摘要", async t => {
+  const workspace = await mkdtemp(join(tmpdir(), "souflow-plan-digest-"));
+  t.after(() => rm(workspace, { recursive: true, force: true }));
+  const beginAttempt = () => assert.fail("恢复已完成的对话不应重新规划");
+  const valid = { status: "read", path: "docs/plan.md", sha256: "a".repeat(64) } as const;
+  const legacy = { status: "read", path: "docs/plan.md" } as const;
+  function seed(database: string, id: string, plan: NonNullable<Flow["project"]>["plan"]) {
+    const store = openActivityStore(database);
+    try {
+      assert.ok(store.checkpoint<StoredFlow>("flows").save(id, { flow: {
+        id, title: id, prompt: "核对计划版本", status: "ready", outputs: [],
+        source: { id: `${id}/request`, kind: "request", version: 1, upstream: [] },
+        project: { plan, github: { status: "unconfigured" } },
+      } }));
+    } finally {
+      store.close();
+    }
+  }
+  const database = join(workspace, "valid.sqlite");
+  seed(database, "current", valid);
+  seed(database, "legacy", legacy);
+  const server = createWorkbenchServer(undefined, [workspace, beginAttempt], database);
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  try {
+    const address = server.address();
+    assert.ok(address && typeof address === "object");
+    const response = await fetch(`http://127.0.0.1:${address.port}/api/decisions`);
+    assert.equal(response.status, 200);
+    const { flows } = await response.json() as { flows: Flow[] };
+    assert.deepEqual(flows.find(flow => flow.id === "current")?.project?.plan, valid);
+    assert.deepEqual(flows.find(flow => flow.id === "legacy")?.project?.plan, legacy);
+  } finally {
+    const closed = once(server, "workbenchClosed");
+    server.close();
+    server.closeAllConnections();
+    await closed;
+  }
+  for (const invalid of [
+    { ...valid, sha256: "A".repeat(64) },
+    { ...valid, sha256: "abc" },
+    { status: "unavailable", path: valid.path, sha256: valid.sha256 } as const,
+    { status: "read", sha256: valid.sha256 } as const,
+  ]) {
+    const corrupt = join(workspace, "invalid.sqlite");
+    seed(corrupt, "invalid", invalid);
+    assert.throws(() => createWorkbenchServer(undefined, [workspace, beginAttempt], corrupt), /field=flow\.project\.plan/);
+  }
+});
 
 test("restores interrupted planning and receipt state without redelivering a stale answer", { timeout: 12000 }, async t => {
   const workspace = await mkdtemp(join(tmpdir(), "souflow-recovery-"));

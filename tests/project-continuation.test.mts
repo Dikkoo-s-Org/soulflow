@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
@@ -165,7 +166,8 @@ test("continuing a project binds every stage to the same committed plan, with un
   const git = async (...args: string[]) => (await exec("git", ["-C", repo, ...args])).stdout.trim();
   await git("init", "-q");
   await mkdir(join(repo, "docs"));
-  await writeFile(join(repo, "docs/plan.md"), "已跟踪的首版计划");
+  const originalPlan = "已跟踪的首版计划\n";
+  await writeFile(join(repo, "docs/plan.md"), originalPlan);
   await symlink("plan.md", join(repo, "docs/link.md"));
   await git("add", "docs");
   await git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "--no-gpg-sign", "-m", "Track first-release plan");
@@ -187,7 +189,13 @@ test("continuing a project binds every stage to the same committed plan, with un
   await flows.settled();
   assert.equal(flow.status, "ready");
   assert.equal(captures, 1);
-  assert.equal(flow.project?.plan.status, "read");
+  const readPlan = async (commit: string) => (await exec("git", ["-C", repo, "show", `${commit}:docs/plan.md`])).stdout;
+  const digest = (text: string) => createHash("sha256").update(text).digest("hex");
+  assert.equal(await readPlan(revision), originalPlan);
+  assert.deepEqual(flow.project?.plan, {
+    status: "read", path: "docs/plan.md", sha256: digest(await readPlan(revision)),
+  });
+  assert.notEqual(flow.project?.plan.sha256, digest(originalPlan.trim()));
   assert.equal(flow.project?.repository?.revision, revision);
   assert.equal(flow.project?.repository?.commits[0]?.subject, "Track first-release plan");
   assert.equal(flow.project?.github.status, "unavailable");
@@ -198,7 +206,8 @@ test("continuing a project binds every stage to the same committed plan, with un
     assert.doesNotMatch(prompt, /本机未提交的改动/);
   }
   assert.doesNotMatch(JSON.stringify(flow), /已跟踪的首版计划/);
-  assert.equal((await createWorkbenchProjectContext(repo, { planPath: "docs/link.md" })()).evidence.plan.status, "unavailable");
+  assert.deepEqual((await createWorkbenchProjectContext(repo, { planPath: "docs/link.md" })()).evidence.plan,
+    { status: "unavailable", path: "docs/link.md" });
   assert.throws(() => createWorkbenchProjectContext(repo, { planPath: "docs/../README.md" }), /相对 Markdown 路径/);
 
   await t.test("只读取匹配 origin 的 PR，异常响应保留已冻结的本地计划", async () => {
@@ -225,10 +234,24 @@ process.stdout.write(readFileSync("fixture-pulls.json"));
       const fallback = await reader();
       assert.equal(fallback.evidence.github.status, "unavailable");
       assert.equal(fallback.evidence.repository?.revision, revision);
-      assert.equal(fallback.planText, "已跟踪的首版计划");
+      assert.equal(fallback.planText, originalPlan);
     } finally {
       if (originalPath === undefined) delete process.env.PATH;
       else process.env.PATH = originalPath;
     }
   });
+
+  const gitPlanReader = createWorkbenchProjectContext(repo, { planPath: "docs/plan.md" });
+  const revisedPlan = "二版阶段计划\n密码: example-password\n";
+  await writeFile(join(repo, "docs/plan.md"), revisedPlan);
+  await git("add", "docs/plan.md");
+  await git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "--no-gpg-sign", "-m", "Track revised plan");
+  const second = await gitPlanReader();
+  const revisedRevision = await git("rev-parse", "HEAD");
+  assert.equal(second.evidence.repository?.revision, revisedRevision);
+  assert.equal(second.evidence.plan.sha256, digest(await readPlan(revisedRevision)));
+  assert.notEqual(second.evidence.plan.sha256, flow.project?.plan.sha256);
+  assert.equal(flow.project?.plan.sha256, digest(originalPlan));
+  assert.doesNotMatch(second.planText ?? "", /example-password/);
+  assert.notEqual(second.evidence.plan.sha256, digest(second.planText ?? ""));
 });
