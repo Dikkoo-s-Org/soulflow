@@ -49,7 +49,8 @@ export function createLocalDispatchExecution({ workspace, concurrency, execute, 
       const directory = await mkdtemp(join(artifactRoot ?? tmpdir(), "souflow-dispatch-"));
       run.directory = directory;
       const archive = join(directory, "source.tar");
-      await exec("git", ["-C", workspace, "archive", "--format=tar", `--output=${archive}`, revision]);
+      // 固定归档权限，避免 root 解包时保留 Git 默认附加的组写位。
+      await exec("git", ["-C", workspace, "-c", "tar.umask=0022", "archive", "--format=tar", `--output=${archive}`, revision]);
       const code = run.kind === "code";
       await runLocalJobs(run.jobs, concurrency, async (job, inputs) => {
         const target = join(directory, job.id);
