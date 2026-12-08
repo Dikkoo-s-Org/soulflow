@@ -17,7 +17,6 @@ export type StageBackfillApproval = {
 export type StageBackfillConfig = {
   approval: StageBackfillApproval;
   readApproval: () => Promise<StageBackfillApproval | undefined>;
-  statePath?: string;
 };
 type PauseReason = "approval-expired" | "approval-revoked" | "repository-mismatch" | "account-mismatch"
   | "source-unavailable" | "plan-changed" | "queue-not-empty" | "publication-pending";

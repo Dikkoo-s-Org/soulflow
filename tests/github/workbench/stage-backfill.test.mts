@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { test } from "node:test";
@@ -21,19 +21,20 @@ const digest = "a".repeat(64);
 const now = 1_800_000_000_000;
 const task = { id: "api", title: "补齐 API 验收", body: "实现并验证批准的 API 验收条件。" };
 
-function fixture(tasks: StageBackfillApproval["tasks"] = [task], targetQueueDepth = 1) {
-  const approval = readStageBackfillApproval(JSON.stringify({ id: "approval-a", repo, stage: "P2", planSha256: digest,
+function fixture(tasks: StageBackfillApproval["tasks"] = [task], targetQueueDepth = 1, repository = repo) {
+  const approval = readStageBackfillApproval(JSON.stringify({ id: "approval-a", repo: repository, stage: "P2", planSha256: digest,
     approvedBy: "maintainer", expiresAt: now + 1000, tasks, targetQueueDepth }));
   const state = { approval: approval as StageBackfillApproval | undefined, creates: 0, planReads: 0, digest,
     now, account: "maintainer", failCandidates: false, failCoverage: false, failApproval: false,
-    failIssueRead: false, loseResponse: false, queued: false, changeAtWrite: false, changeWhileCheckingCandidates: false };
+    failIssueRead: false, loseResponse: false, queued: false, changeAtWrite: false, changeWhileCheckingCandidates: false,
+    hiddenReceipt: false, hiddenLookups: 0 };
   const issues = new Map<number, IssueDetail>();
   const tracker: IssueTracker = {
-    repo,
+    repo: repository,
     async candidates() {
       if (state.failCandidates) throw Error("候选读取失败");
       if (state.changeWhileCheckingCandidates) state.digest = "b".repeat(64);
-      return [...issues.values()].filter(issue => issue.state === "OPEN" && !issue.assignees.length);
+      return state.hiddenReceipt ? [] : [...issues.values()].filter(issue => issue.state === "OPEN" && !issue.assignees.length);
     },
     async read(number) {
       const issue = issues.get(number);
@@ -46,7 +47,7 @@ function fixture(tasks: StageBackfillApproval["tasks"] = [task], targetQueueDept
       async create({ title, body }, account) {
         assert.equal(account, state.account);
         const number = 100 + ++state.creates;
-        issues.set(number, { number, title, body, url: `https://github.com/${repo}/issues/${number}`,
+        issues.set(number, { number, title, body, url: `https://github.com/${repository}/issues/${number}`,
           state: "OPEN", assignees: [], pulls: [] });
         if (state.loseResponse) throw Error("建单响应丢失");
         return number;
@@ -54,13 +55,14 @@ function fixture(tasks: StageBackfillApproval["tasks"] = [task], targetQueueDept
       async findCreated(marker, account) {
         if (state.failCoverage) throw Error("覆盖读取失败");
         assert.equal(account, approval.approvedBy);
+        if (state.hiddenReceipt) { state.hiddenLookups++; return []; }
         return [...issues.values()].filter(issue => issue.body.split("\n").includes(marker)).map(issue => issue.number);
       },
     },
   };
   async function readProject(): Promise<ProjectContext> {
     state.planReads++;
-    return { evidence: { repository: { revision: "1".repeat(40), commits: [] }, github: { repo, status: "read" },
+    return { evidence: { repository: { revision: "1".repeat(40), commits: [] }, github: { repo: repository, status: "read" },
       plan: { status: "read", sha256: state.changeAtWrite && state.planReads > 1 ? "b".repeat(64) : state.digest } } };
   }
   function worker(audit: ReturnType<typeof openActivityStore<GitHubIssueEvent>>, results: StageBackfillResult[], activeApproval = approval) {
@@ -125,6 +127,12 @@ test("AC-1 队列低于授权水位时补一张，同一水位停止继续建单
 test("AC-1 工作台从 Git 固定计划与本机批准文件启动后台补单", async t => {
   const workspace = await mkdtemp(join(tmpdir(), "souflow-stage-plan-workbench-"));
   t.after(() => rm(workspace, { recursive: true, force: true }));
+  const repository = `owner/stage-backfill-${randomUUID()}`;
+  const stateKey = createHash("sha256").update(repository).digest("hex");
+  const statePath = join(homedir(), ".souflow", "stage-backfill", `${stateKey}.sqlite`);
+  t.after(async () => {
+    for (const suffix of ["", ".workbench-lock", "-shm", "-wal"]) await rm(statePath + suffix, { force: true });
+  });
   const path = join(workspace, "approved-stage.json");
   const planPath = "docs/plan.md";
   const plan = "# 阶段计划\n";
@@ -136,41 +144,60 @@ test("AC-1 工作台从 Git 固定计划与本机批准文件启动后台补单"
   const git = (...args: string[]) => execFileSync("git", ["-C", workspace, "-c", "core.hooksPath=/dev/null",
     "-c", "user.name=fixture", "-c", "user.email=fixture@localhost", "-c", "commit.gpgsign=false", ...args]);
   git("init", "-q");
-  git("remote", "add", "origin", `https://github.com/${repo}.git`);
+  git("remote", "add", "origin", `https://github.com/${repository}.git`);
   git("add", planPath);
   git("commit", "-qm", "固定计划");
   const oldPath = process.env.PATH ?? "";
   process.env.PATH = `${bin}:${oldPath}`;
-  const subject = fixture();
+  const subject = fixture([task], 1, repository);
+  subject.state.loseResponse = true;
+  subject.state.hiddenReceipt = true;
   try {
     await writeFile(path, JSON.stringify({ ...subject.approval, planSha256: createHash("sha256").update(plan).digest("hex"),
       expiresAt: Date.now() + 60_000 }), { mode: 0o600 });
     const stageBackfill = await loadStageBackfillConfig(path);
     assert.ok(stageBackfill);
     const options = {
-      project: { githubRepo: repo, planPath }, issueTracker: subject.tracker,
-      stageBackfill: { ...stageBackfill, statePath: join(workspace, "stage.sqlite") },
+      project: { githubRepo: repository, planPath }, issueTracker: subject.tracker, stageBackfill,
       issueDelivery: { specs: new Map(), conversation: true, pollMs: 20, image: "unused", timeoutMs: 1000 },
     };
-    const server = createWorkbenchServer(0, [workspace], join(workspace, "audit.sqlite"), options);
-    try {
+    const next = { ...stageBackfill.approval, stage: "p3", tasks: [{ ...task, id: "next" }] };
+    const nextOptions = { ...options, stageBackfill: { approval: next, readApproval: async () => next } };
+    async function withWorkbench(audit: string, settings: typeof options, run: () => Promise<void>) {
+      const server = createWorkbenchServer(0, [workspace], join(workspace, audit), settings);
+      try {
+        server.listen(0, "127.0.0.1");
+        await once(server, "listening");
+        await run();
+      } finally {
+        const closed = once(server, "workbenchClosed");
+        server.close();
+        server.closeAllConnections();
+        await closed;
+      }
+    }
+    await withWorkbench("audit.sqlite", options, async () => {
       assert.throws(() => createWorkbenchServer(0, [workspace], join(workspace, "duplicate.sqlite"), options), /另一个工作台打开/);
-      const next = { ...stageBackfill.approval, stage: "p3" };
-      assert.throws(() => createWorkbenchServer(0, [workspace], join(workspace, "next-stage.sqlite"), {
-        ...options, stageBackfill: { approval: next, readApproval: async () => next, statePath: join(workspace, "next.sqlite") },
-      }), /另一个工作台打开/);
-      server.listen(0, "127.0.0.1");
-      await once(server, "listening");
+      assert.throws(() => createWorkbenchServer(0, [workspace], join(workspace, "next-stage.sqlite"), nextOptions), /另一个工作台打开/);
       const deadline = Date.now() + 3000;
       while (!subject.state.creates && Date.now() < deadline) await delay(10);
       assert.equal(subject.state.creates, 1);
       assert.equal(subject.issues.get(101)?.title, task.title);
-    } finally {
-      const closed = once(server, "workbenchClosed");
-      server.close();
-      server.closeAllConnections();
-      await closed;
-    }
+    });
+    const lookupsBeforeRestart = subject.state.hiddenLookups;
+    await withWorkbench("next-stage.sqlite", nextOptions, async () => {
+      const deadline = Date.now() + 3000;
+      while (subject.state.hiddenLookups === lookupsBeforeRestart && Date.now() < deadline) await delay(10);
+      assert.ok(subject.state.hiddenLookups > lookupsBeforeRestart);
+      assert.equal(subject.state.creates, 1);
+      const pending = subject.issues.get(101);
+      assert.ok(pending);
+      pending.state = "CLOSED";
+      subject.state.hiddenReceipt = false;
+      subject.state.loseResponse = false;
+      while (subject.state.creates < 2 && Date.now() < deadline) await delay(10);
+      assert.equal(subject.state.creates, 2);
+    });
   } finally { process.env.PATH = oldPath; }
 });
 
