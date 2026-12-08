@@ -53,6 +53,8 @@ test("GitHub 通过只读查询回读当前 PR 的合并事实", async () => {
   };
 
   assert.deepEqual(await read(facts), { ...expected, ...facts });
+  const conflicting = { mergeable: "CONFLICTING", mergeStateStatus: "DIRTY", reviewDecision: "CHANGES_REQUESTED" };
+  assert.deepEqual(await read(conflicting), { ...expected, ...conflicting });
   assert.deepEqual(await read(), expected);
   assert.deepEqual(await read({ mergeable: null, mergeStateStatus: null, reviewDecision: null }), expected);
   assert.deepEqual(await read({ mergeable: "READY", mergeStateStatus: "READY", reviewDecision: "READY" }), expected);
@@ -74,7 +76,7 @@ test("GitHub 通过只读查询回读当前 PR 的合并事实", async () => {
     ...expected, state: "MERGED", mergeCommit,
   });
 
-  assert.equal(requests.length, 9);
+  assert.equal(requests.length, 10);
   for (const args of requests) {
     const queryArg = args[2] ?? "";
     assert.deepEqual(args, ["graphql", "-f", queryArg, "-f", "owner=example", "-f", "name=project", "-f", `branch=${branch}`]);
