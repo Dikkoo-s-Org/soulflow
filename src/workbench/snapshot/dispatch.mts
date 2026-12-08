@@ -36,13 +36,17 @@ export function createDispatchStatus({ flows, dispatch, monitor, localCodex, rem
           // 旧批次拦截时可能保留草稿状态。批次已失败，这些草稿只作为历史展示。
           const blockedByBatch = run.status === "failed" && job.status === "queued";
           const status = blockedByBatch ? "blocked" as const : job.status;
+          const waitingOn = status === "queued" ? job.dependsOn.filter(id => {
+            const input = byId.get(id);
+            return input?.status !== "ready" || (run.kind === "code" && input.artifact?.review !== "accepted");
+          }) : [];
+          const waitingReason = status !== "queued" ? undefined
+            : run.intakeOwner !== undefined && !job.intake?.approved ? "approval"
+              : waitingOn.length ? "dependencies" : "queue";
           return {
             flowId: run.flowId, batchId: run.id, planVersion: run.plan.version, ticketId: job.id, task: scrubAuditText(job.title),
             title: names.get(run.flowId), dependsOn: job.dependsOn, status, ...(blockedByBatch ? { blockedByBatch } : {}),
-            waitingOn: status === "queued" ? job.dependsOn.filter(id => {
-              const input = byId.get(id);
-              return input?.status !== "ready" || (run.kind === "code" && input.artifact?.review !== "accepted");
-            }) : [],
+            waitingOn, ...(waitingReason === undefined ? {} : { waitingReason }),
             startedAt: job.startedAt, finishedAt: job.finishedAt, accountRef: job.accountRef, accountAssignment: job.accountAssignment,
             ...(job.usage ? { usage: job.usage } : {}),
             reviewing: job.artifact ? reviewing.has(job.artifact.id) : false, review: job.artifact?.review,
