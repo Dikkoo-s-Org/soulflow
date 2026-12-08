@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { scrubAuditText } from "../audit/redaction.mts";
 import { runtimeInteger } from "../config/runtime.mts";
 import { issueRevision, type IssueDetail, type IssueTracker, type PlanningReference } from "../connections/issue-tracker.mts";
+import { sha256Hex } from "../integrity/sha256.mts";
 
 const historyLimit = 8;
 const issueBodyLimit = 3000;
@@ -17,7 +18,7 @@ export type PlanningSourceFile = { path: string } & (
 );
 export type ProjectEvidence = {
   repository?: { revision: string; commits: { revision: string; subject: string }[] };
-  plan: { status: "unconfigured" | "unavailable" | "read"; path?: string };
+  plan: { status: "unconfigured" | "unavailable" | "read"; path?: string; sha256?: string };
   issueCandidates?: IssueSource[];
   relatedIssues?: RelatedIssue[];
   relatedPullRequests?: RelatedPullRequest[];
@@ -130,9 +131,11 @@ export function createProjectContextReader({ planPath, githubRepo }: ProjectSett
       evidence.github.status = "read";
       evidence.github.pullRequests = github.value.map(pr => ({ ...pr, title: concise(pr.title) }));
     }
-    const planText = plan.status === "fulfilled" && plan.value ? scrubAuditText(plan.value) : undefined;
-    if (!planText) return { evidence };
+    const original = plan.status === "fulfilled" && plan.value?.trim() ? plan.value : undefined;
+    if (!original) return { evidence };
     evidence.plan.status = "read";
-    return { evidence, planText };
+    // 后续审批按计划原文核对版本，脱敏处理的变化不会改变同一计划的摘要。
+    if (planPath) evidence.plan.sha256 = sha256Hex(original);
+    return { evidence, planText: scrubAuditText(original) };
   };
 }

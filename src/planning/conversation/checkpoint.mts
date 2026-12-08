@@ -1,5 +1,6 @@
 import { isListOf, isPositiveInteger, isRecord, isText } from "../../audit/checkpoint-validation.mts";
 import type { CheckpointRow } from "../../audit/contracts.mts";
+import { sha256HexPattern } from "../../integrity/sha256.mts";
 import type { Artifact } from "./state.mts";
 import { definitions, phases } from "./phases.mts";
 
@@ -57,7 +58,8 @@ function storedProjectField(project: unknown): string | undefined {
   if (!isRecord(project)) return "flow.project";
   const { plan, github, repository, planningSources, issueCandidates, relatedIssues, relatedPullRequests, relatedIssueOmissions } = project;
   if (!isRecord(plan) || (plan.status !== "unconfigured" && plan.status !== "unavailable" && plan.status !== "read")
-    || !optionalText(plan.path)) return "flow.project.plan";
+    || !optionalText(plan.path) || (plan.sha256 !== undefined && (plan.status !== "read" || !isText(plan.path)
+      || !plan.path.trim() || !isText(plan.sha256) || !sha256HexPattern.test(plan.sha256)))) return "flow.project.plan";
   if (!isRecord(github) || (github.status !== "unconfigured" && github.status !== "unavailable" && github.status !== "read")
     || !optionalText(github.repo) || (github.pullRequests !== undefined && !isListOf(github.pullRequests, isProjectPull))) return "flow.project.github";
   if (repository !== undefined && (!isRecord(repository) || !isText(repository.revision)
