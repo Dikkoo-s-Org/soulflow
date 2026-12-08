@@ -9,18 +9,39 @@ import type { IssuePublisher, IssuePull } from "../issue-tracker.mts";
 const exec = promisify(execFile);
 const revision = /^[a-f0-9]{40}$/;
 
-export const githubPullFields = "number state isDraft headRefOid baseRefName mergeCommit{oid} commits(last:1){nodes{commit{oid statusCheckRollup{state}}}}";
+export const githubPullFields = "number state isDraft headRefOid baseRefName mergeable mergeStateStatus reviewDecision mergeCommit{oid} commits(last:1){nodes{commit{oid statusCheckRollup{state}}}}";
 type PullNode = {
   number: number; state: string; isDraft: boolean; headRefOid: string; mergeCommit: { oid: string } | null;
   baseRefName?: string;
+  mergeable?: unknown;
+  mergeStateStatus?: unknown;
+  reviewDecision?: unknown;
   commits: { nodes: { commit: { oid: string; statusCheckRollup: { state: string } | null } }[] };
 };
+
+function pullFact<T extends string>(value: unknown, allowed: readonly T[]): T | undefined {
+  return allowed.find(candidate => candidate === value);
+}
+
 export function githubPull(repo: string, pr: PullNode): IssuePull {
   const commit = pr.commits.nodes[0]?.commit;
+  const mergeable = pullFact(pr.mergeable, ["CONFLICTING", "MERGEABLE", "UNKNOWN"]);
+  const mergeStateStatus = pullFact(pr.mergeStateStatus, [
+    "BEHIND", "BLOCKED", "CLEAN", "DIRTY", "DRAFT", "HAS_HOOKS", "UNKNOWN", "UNSTABLE",
+  ]);
+  const reviewDecision = pullFact(pr.reviewDecision, ["APPROVED", "CHANGES_REQUESTED", "REVIEW_REQUIRED"]);
+  // 合并事实只随同一响应里的头提交和目标分支返回。
+  const mergeFacts = typeof pr.headRefOid === "string" && revision.test(pr.headRefOid)
+    && typeof pr.baseRefName === "string" && pr.baseRefName.trim() ? {
+      ...(mergeable ? { mergeable } : {}),
+      ...(mergeStateStatus ? { mergeStateStatus } : {}),
+      ...(reviewDecision ? { reviewDecision } : {}),
+    } : {};
   return { number: pr.number, state: pr.state, url: `https://github.com/${repo}/pull/${pr.number}`,
     draft: pr.isDraft, head: pr.headRefOid, ...(pr.baseRefName ? { baseName: pr.baseRefName } : {}),
     ...(pr.mergeCommit ? { mergeCommit: pr.mergeCommit.oid } : {}),
-    ci: commit?.oid === pr.headRefOid ? commit.statusCheckRollup?.state ?? "NONE" : "NONE" };
+    ci: commit?.oid === pr.headRefOid ? commit.statusCheckRollup?.state ?? "NONE" : "NONE",
+    ...mergeFacts };
 }
 
 export function createGitHubDelivery(repo: string, api: (args: string[]) => Promise<string>,
