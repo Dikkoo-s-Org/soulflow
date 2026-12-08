@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { sha256Hex } from "../../integrity/sha256.mts";
 import type { Checkpoint } from "../../audit/contracts.mts";
 import type { ConversationDeliveryEvent } from "./events.mts";
 import { issueRevision } from "../../connections/issue-tracker.mts";
@@ -19,6 +20,8 @@ import { activePrePrAmendment, amendedScope, amendmentRecoveryBound } from "../i
 import { type IssueProposal, storedProposalField } from "./proposal.mts";
 
 export type { IssueProposal } from "./proposal.mts";
+
+const draftUsageKey = (batchId: string, ticket: QualityTicket) => sha256Hex(JSON.stringify([batchId, ticket]));
 
 const valid = (p: IssueProposal, flow: Flow | undefined) => {
   const plan = flow && currentDevelopmentPlan(flow);
@@ -136,7 +139,8 @@ export function createConversationDelivery(github: Pick<ReturnType<typeof create
       for (let offset = 0; offset < packet.tickets.length; offset += concurrency) {
         abort.signal.throwIfAborted();
         const findings = await Promise.allSettled(packet.tickets.slice(offset, offset + concurrency).map(async ticket =>
-          reviewTicketSources(packet, ticket, await readSources(base, ticketPaths(ticket), abort.signal), reviewer, abort.signal, undefined, flow.id)));
+          reviewTicketSources(packet, ticket, await readSources(base, ticketPaths(ticket), abort.signal), reviewer, abort.signal, undefined, flow.id,
+            { draftKey: draftUsageKey(draft.id, ticket) })));
         sourceChecks.push(...findings.flatMap(finding => finding.status === "fulfilled" ? [finding.value] : []));
         sourceFailure = findings.find(result => result.status === "rejected");
         if (sourceFailure) break;
@@ -288,6 +292,15 @@ export function createConversationDelivery(github: Pick<ReturnType<typeof create
       }));
     },
     has(id: string) { return proposals.has(id); },
+    draftUsageKeys(flowId: string, requestId: string, issue: number) {
+      const proposal = proposals.get(requestId);
+      const ticket = proposal?.flowId === flowId && proposal.published ? proposal.drafts?.[proposal.published.indexOf(issue)] : undefined;
+      const published = [...proposals.values()].filter(p => p.flowId === flowId && p.published?.length);
+      return {
+        issue: ticket ? draftUsageKey(requestId, ticket) : undefined,
+        published: new Set(published.flatMap(p => p.drafts?.map(draft => draftUsageKey(p.id, draft)) ?? [])),
+      };
+    },
     reviewScope(claim: Pick<Claim, "number" | "requestId" | "claimedBy" | "approval" | "sourceRefresh" | "prePrAmendments">, flow: Flow | undefined): DeliveryReviewScope | undefined {
       const p = boundProposal(claim, flow);
       if (!p || !flow) return;
@@ -329,7 +342,7 @@ export function createConversationDelivery(github: Pick<ReturnType<typeof create
         ({ issue, pull, mergeCommit: merge, paths: sources }));
       return reviewTicketSources({ ...packet, revision: proof.execution }, draft, sources, reviewer, signal,
         { original: p.base, changedPaths: proof.changedPaths, verifiedUpstream,
-          ...(amendment ? { authorizedTestPaths: amendment.testFiles } : {}) }, flow.id);
+          ...(amendment ? { authorizedTestPaths: amendment.testFiles } : {}) }, flow.id, { issue: claim.number });
     },
     replanFeedback(flow: Flow, actor: string) {
       const p = [...proposals.values()].reverse().find(item => item.flowId === flow.id && item.actor === actor && valid(item, flow));

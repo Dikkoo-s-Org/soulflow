@@ -5,6 +5,7 @@ import {
 } from "./app-server/messages.mts";
 import { createAppServerDecisions, type CodexAttemptEvent } from "./app-server/decisions.mts";
 import { connectAppServer } from "./app-server/transport.mts";
+import type { IssueUsageTarget } from "./usage.mts";
 import type { AccountOptions } from "./accounts/dispatch.mts";
 import { codexIdentity, codexLoginEnvironment } from "./accounts/status.mts";
 
@@ -21,6 +22,7 @@ type Options = AccountOptions & {
   workspace: string;
   prompt: string;
   admissionGroup?: string | undefined;
+  issueUsage?: IssueUsageTarget;
   onStarting?: (() => void) | undefined;
   model?: string;
   onEvent: (event: CodexAttemptEvent) => void;

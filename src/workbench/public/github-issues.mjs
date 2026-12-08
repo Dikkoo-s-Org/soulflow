@@ -1,4 +1,5 @@
 import { accountLabel, assignmentDetail } from "./account-assignment.mjs";
+import { renderIssueUsage } from "./issue/usage.mjs";
 
 const issueStates = { OPEN: "开放", CLOSED: "已关闭" };
 const pullStates = { OPEN: "待合并", CLOSED: "已关闭", MERGED: "已合并" };
@@ -116,6 +117,8 @@ export function createGithubPanel(node, reportView) {
     const focused = items.contains(document.activeElement) ? document.activeElement : undefined;
     const focusedLink = focused?.href;
     const focusedDependency = focused?.closest("[data-dependency]")?.dataset.dependency;
+    const focusedUsage = focused?.closest("[data-issue-usage]")?.dataset.issueUsage;
+    const expandedUsage = new Set([...items.querySelectorAll("[data-issue-usage][open]")].map(entry => entry.dataset.issueUsage));
     const rows = visibleIssues.map(issue => {
       const row = node("li", "github-issue");
       const title = node("h3");
@@ -139,6 +142,7 @@ export function createGithubPanel(node, reportView) {
         }
         row.append(evidence);
       }
+      if (issue.tokenUsage) row.append(renderIssueUsage(node, issue, expandedUsage.has(String(issue.number))));
       if (issue.retryCount) row.append(node("p", "github-meta",
         `已安排 ${issue.retryCount} 次重试`));
       if (selection && issue.dependencyWait) row.append(dependencyList(issue.dependencyWait, snapshot.repo));
@@ -177,6 +181,8 @@ export function createGithubPanel(node, reportView) {
     items.replaceChildren(...rows);
     if (focusedLink) [...items.querySelectorAll("a")].find(anchor => anchor.href === focusedLink
       && anchor.closest("[data-dependency]")?.dataset.dependency === focusedDependency)?.focus();
+    if (focusedUsage) [...items.querySelectorAll("[data-issue-usage]")].find(entry =>
+      entry.dataset.issueUsage === focusedUsage)?.querySelector("summary")?.focus();
     if (!rows.length) items.append(node("li", "github-meta", selection ? "这批工单暂无工作台记录。" : "暂无工单。"));
     status.textContent = claimStatus;
   }

@@ -15,7 +15,7 @@ export async function routeGitHubPost({ request, path, githubActor, allowed, sen
     try {
       if (claim && typeof id === "string") await github.claim(id, githubActor);
       else await github.refresh();
-      return send(200, github.snapshot(canClaim));
+      return send(200, github.snapshot(canClaim, githubActor));
     } catch (error) {
       return error instanceof IssueActionError ? send(error.status, { error: error.message })
         : send(503, { error: "无法读取 GitHub。请核对仓库、网络与本机 gh 登录权限。" });

@@ -94,6 +94,8 @@ export function createCodeWorkerPool(store: Checkpoint<WorkerAttempt, RemoteCode
     permits: (id: string) => allowed.has(id),
     hasAvailableDevice: (repo: string, issue: number, flowId: string, requiredFileBytes = 0) =>
       !closed && availableTargets({ repo, issue, plan: { flowId } }, requiredFileBytes).length > 0,
+    attemptsForIssue: (repo: string, issue: number) => [...attempts.values()].filter(row =>
+      row.repo.toLowerCase() === repo.toLowerCase() && row.issue === issue),
     hasAnyAttempt: (repo: string, issue: number) => [...attempts.values()].some(row =>
       row.repo.toLowerCase() === repo.toLowerCase() && row.issue === issue),
     hasAttempt: (repo: string, issue: number) => [...attempts.values()].some(row => row.state !== "cancelled"
@@ -165,7 +167,21 @@ export function createCodeWorkerPool(store: Checkpoint<WorkerAttempt, RemoteCode
       const attempt = attempts.get(receipt.id);
       if (!allowed.has(device.id) || !attempt || attempt.device !== device.id ||
           attempt.instance !== device.instance || attempt.digest !== receipt.digest) return 409;
-      if (attempt.state === "interrupted" || (!isUnfinishedWorkerAttempt(attempt.state) && receipt.phase === "interrupted")
+      const { tokenTurns, ...receiptWithoutUsage } = receipt as CodeReceipt & Pick<NonNullable<WorkerAttempt["receipt"]>, "tokenTurns">;
+      if (attempt.state === "interrupted") {
+        const prior = attempt.receipt;
+        // 原设备可补齐已中断派发的用量。交付状态、补丁、时间和回执摘要继续使用原记录。
+        if (prior && tokenTurns && receipt.at >= prior.at) {
+          if (prior.tokenTurns && !isDeepStrictEqual(prior.tokenTurns, tokenTurns)) return 409;
+          if (!prior.tokenTurns) {
+            const reconciled = { ...attempt, receipt: { ...prior, tokenTurns } };
+            if (!store.save(attempt.id, reconciled)) return 503;
+            attempts.set(attempt.id, reconciled);
+          }
+        }
+        return 410;
+      }
+      if ((!isUnfinishedWorkerAttempt(attempt.state) && receipt.phase === "interrupted")
           || (isUnfinishedWorkerAttempt(attempt.state) && !running.has(attempt.id))) return 410;
       if (receipt.phase === "accepted" && !permitsWork(device.id, attempt)) {
         record?.({ kind: "remote.code", subject: attempt.id, flowId: attempt.flowId, attemptId: attempt.id,
@@ -174,12 +190,13 @@ export function createCodeWorkerPool(store: Checkpoint<WorkerAttempt, RemoteCode
         return 403;
       }
       // 旧主机会省略附加证据，重放摘要沿用原协议字段。
-      let receiptIdentity = receipt;
+      let receiptIdentity: CodeReceipt = receiptWithoutUsage;
       let codexInterval: CodexInterval | undefined;
       if (receipt.phase === "failed" && receipt.failureReason) {
         receiptIdentity = { id: receipt.id, digest: receipt.digest, at: receipt.at, phase: receipt.phase };
       } else if (receipt.phase === "tested") {
-        const { codexTiming, codexInterval: interval, ...tested } = receipt;
+        const { codexTiming, codexInterval: interval } = receipt;
+        const { codexTiming: _timing, codexInterval: _interval, tokenTurns: _usage, ...tested } = receipt;
         codexInterval = readCodexInterval(interval);
         if (interval !== undefined && (!codexInterval || !codexTiming)) return 422;
         receiptIdentity = tested;
@@ -195,6 +212,7 @@ export function createCodeWorkerPool(store: Checkpoint<WorkerAttempt, RemoteCode
       if (attempt.receipt?.digest === digest) {
         if (receipt.phase === "tested" && receipt.codexTiming && attempt.receipt.codexTiming
           && !isDeepStrictEqual(receipt.codexTiming, attempt.receipt.codexTiming)) return 409;
+        if (tokenTurns && !isDeepStrictEqual(tokenTurns, attempt.receipt.tokenTurns)) return 409;
         if (codexInterval && attempt.receipt.codexInterval
           && !isDeepStrictEqual(codexInterval, attempt.receipt.codexInterval)) return 409;
         notifyStarted();
@@ -221,6 +239,7 @@ export function createCodeWorkerPool(store: Checkpoint<WorkerAttempt, RemoteCode
         ...("thread" in receipt ? { thread: receipt.thread } : attempt.receipt?.thread
           ? { thread: attempt.receipt.thread } : {}),
         ...("patch" in receipt ? { patch: receipt.patch } : {}),
+        ...(tokenTurns ? { tokenTurns } : {}),
         ...(codexTiming ? { codexTiming } : {}),
         ...(codexInterval ? { codexInterval } : {}),
         ...("patchDiagnostics" in receipt && receipt.patchDiagnostics ? { patchDiagnostics: receipt.patchDiagnostics } : {}),

@@ -8,6 +8,7 @@ import { promisify } from "node:util";
 import { openActivityStore } from "../audit/store.mts";
 import { codeEditFileBytes, type CodeWorkerConfig, loadLocalEnv, readCodeWorkerConfig, runtimeInteger, runtimeSetting } from "../config/runtime.mts";
 import { probeCodeDeviceLogin } from "../execution/code-worker/login.mts";
+import type { WorkerTokenTurn } from "../execution/code-worker/usage.mts";
 import { startCodexReadOnlyTask } from "../execution/codex/attempt.mts";
 import { compactCodeFailure, contentDigest, readCodeOffer, readWorkerCapacity, workerDigest, workerId,
   workerProtocolVersion, type CodeOffer, type CodeReceipt, type CodexTiming, type WorkerFailureStage } from "../execution/code-worker/protocol.mts";
@@ -21,7 +22,7 @@ import { createPatchOutputGuard, patchFailureDiagnostic, type PatchDiagnostic } 
 const exec = promisify(execFile);
 const codexProcessId = randomUUID();
 type ReceiptContent = CodeReceipt extends infer Receipt ? Receipt extends CodeReceipt ? Omit<Receipt, "id" | "digest" | "at"> : never : never;
-type Pending = Pick<CodeOffer, "id" | "digest">;
+type Pending = Pick<CodeOffer, "id" | "digest"> & { tokenTurns?: WorkerTokenTurn[] };
 type Journal = { instance: string; pending: Pending[] };
 
 function connector(endpoint: URL, config: { id: string; key: string; certificate: string }, limits: CodeWorkerConfig) {
@@ -60,7 +61,8 @@ function connector(endpoint: URL, config: { id: string; key: string; certificate
 
 async function doWork(offer: CodeOffer, root: string, image: string, timeoutMs: number, signal: AbortSignal,
   publish: (receipt: ReceiptContent, at: number) => Promise<void>, enter: (stage: WorkerFailureStage) => void,
-  patchState: { diagnostics: PatchDiagnostic[]; attempt: 1 | 2; applying: boolean }) {
+  patchState: { diagnostics: PatchDiagnostic[]; attempt: 1 | 2; applying: boolean },
+  beginTokenTurn: (stage: WorkerTokenTurn["stage"]) => (usage: NonNullable<WorkerTokenTurn["usage"]>) => void) {
   const work = offer.work;
   const target = await mkdtemp(join(root, "issue-"));
   const workspace = join(target, "source");
@@ -96,6 +98,7 @@ async function doWork(offer: CodeOffer, root: string, image: string, timeoutMs: 
         workspace, ...(model ? { model } : {}), localLoginOnly: true, disableWebSearch: true,
         outputMaxBytes: maxCodeProposalBytes, outputSchema: codeResultSchema,
         onOutputOverflow: outputGuard.observe,
+        onTokenUsage: beginTokenTurn(issue ? "patch-retry" : "development"),
         untrustedContext: work.previousCandidatePatch
           ? JSON.stringify({ ...JSON.parse(work.context), previousCandidatePatch: work.previousCandidatePatch }) : work.context,
         onEvent() {},
@@ -275,13 +278,13 @@ async function main() {
       const remove = (id: string) => { state.pending = state.pending.filter(job => job.id !== id); save(); };
       // 进程重启后把遗留尝试交回主机核对。重新连接期间同一进程继续报告原任务。
       for (const job of [...state.pending]) {
-        await publish(job, { phase: "interrupted" }).catch(error => {
+        await publish(job, { phase: "interrupted", ...(job.tokenTurns ? { tokenTurns: job.tokenTurns } : {}) }).catch(error => {
           if (error.message !== "设备工单已中断。") throw error;
         });
         remove(job.id);
       }
       const active = new Map<string, Promise<void>>();
-      async function run(offer: CodeOffer) {
+      async function run(offer: CodeOffer, job: Pending) {
         let completed: ReceiptContent;
         const state: { failureStage: WorkerFailureStage } = { failureStage: "checkout" };
         const patchState = { diagnostics: [] as PatchDiagnostic[], attempt: 1 as 1 | 2, applying: false };
@@ -290,7 +293,16 @@ async function main() {
         try {
           const deadline = AbortSignal.any([stop.signal, AbortSignal.timeout(timeoutMs)]);
           completed = await doWork(offer, root, checkImage, timeoutMs, deadline,
-            async (detail, at) => { await publish(offer, detail, at); }, stage => { state.failureStage = stage; }, patchState);
+            async (detail, at) => { await publish(offer, detail, at); }, stage => { state.failureStage = stage; }, patchState, stage => {
+              const turn: WorkerTokenTurn = { stage };
+              job.tokenTurns ??= [];
+              job.tokenTurns.push(turn);
+              save();
+              return usage => {
+                turn.usage = usage;
+                save();
+              };
+            });
         } catch (error) {
           stop.signal.throwIfAborted();
           if (state.failureStage === "patch") patchState.diagnostics.push(patchFailureDiagnostic(error, patchState.attempt, patchState.applying));
@@ -302,7 +314,7 @@ async function main() {
             ...(error instanceof IssueDeliveryFailed && error.failure.candidatePatch
               ? { candidatePatch: error.failure.candidatePatch, candidatePatchDigest: error.failure.candidatePatchDigest } : {}) };
         }
-        const phase = await publish(offer, completed);
+        const phase = await publish(offer, { ...completed, ...(job.tokenTurns ? { tokenTurns: job.tokenTurns } : {}) });
         process.stdout.write(`GitHub #${offer.work.issue} ${phase === "tested" ? "本机检查已通过，结果已回传" : "未完成，已回报主机"}。\n`);
       }
       let connected = false;
@@ -331,9 +343,10 @@ async function main() {
           const offer = readCodeOffer(result.offer, limits);
           if (!offer || offer.work.repo.toLowerCase() !== capacity.repo) throw Error("设备收到无效或仓库不匹配的工单。");
           if (active.has(offer.id)) { await sleep(limits.retryMs, undefined, { signal: stop.signal }); continue; }
-          state.pending.push({ id: offer.id, digest: offer.digest });
+          const job = { id: offer.id, digest: offer.digest };
+          state.pending.push(job);
           save();
-          const task = run(offer).then(() => remove(offer.id)).catch(error => {
+          const task = run(offer, job).then(() => remove(offer.id)).catch(error => {
             if (error.message === "设备工单已中断。") remove(offer.id);
             else if (!stop.signal.aborted) { process.exitCode = 1; halt(); }
           }).finally(() => { active.delete(offer.id); });

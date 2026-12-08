@@ -194,6 +194,7 @@ export function createCodexInbox(workspace: string, options: {
     try {
       const fields = step?.phase.fields;
       attempt = startAttempt({ workspace, prompt, onEvent, answerMaxLength, admissionGroup: flowId,
+        ...(flowId ? { issueUsage: { stage: "planning", flowId } } : {}),
         ...(step?.flow.project ? { disableWebSearch: true } : {}),
         ...(step?.sourceInput ? { untrustedContext: step.sourceInput } : {}),
         ...(monitored ? { onThread: monitored.connected, onAccount: monitored.account } : {}),

@@ -25,6 +25,7 @@ export function createCodexDeliveryReviewer(workspace: string, timeoutMs: number
     const longestRef = Math.max(...packet.evidence.map(item => item.id.length), ...packet.criteria.map(item => `criterion:${item.criterion}`.length));
     const attempt = startAttempt({
       workspace, admissionGroup: flowId, ...(model ? { model } : {}), localLoginOnly: true, disableWebSearch: true,
+      issueUsage: { issue: packet.key.issue, stage: axis === "implementation" ? "implementation-review" : "requirements-review" },
       outputSchema: deliveryReviewSchema(axis), onEvent() {},
       outputMaxBytes: 1024 + count * (256 + 6 * (summary + references * (quote + longestRef + 32))),
       prompt: [
