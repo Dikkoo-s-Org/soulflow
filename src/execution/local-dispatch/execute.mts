@@ -104,6 +104,7 @@ export function createLocalDispatchExecution({ workspace, concurrency, execute, 
             },
             onThread(threadId) { job.threadId = threadId; session?.connected(threadId); },
             onAccount(ref) { job.accountRef = ref; session?.account(ref); },
+            onTokenUsage(usage) { job.usage = usage; },
             prompt: [
               code ? "执行已确认的本地代码工单。仅对 editableFiles 中的现有文件提供文本替换。每个 before 必须逐字匹配当时文件内唯一一处非空原文，after 是替换内容，顺序应用。可用短锚点插入或替换代码。"
                 : "执行已确认的 souflow 本地核验工单。仅使用随请求提供的仓库快照资料，不访问工具或修改文件。",

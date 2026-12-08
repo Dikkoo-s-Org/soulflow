@@ -1,6 +1,7 @@
 import type { QualityReceipt } from "../../planning/tickets/quality.mts";
 import type { DispatchKind, Ticket } from "../../planning/tickets/draft.mts";
 import type { AccountAssignment } from "../codex/accounts/dispatch.mts";
+import type { CodexTokenUsage } from "../codex/attempt.mts";
 import type { LocalCodePatch } from "../local-code-changes.mts";
 import type { LocalJobState } from "./schedule.mts";
 import type { TicketSourceFinding } from "../../planning/tickets/quality/packet.mts";
@@ -14,6 +15,7 @@ type Job = Ticket & LocalJobState & {
   accountRef?: string;
   accountAssignment?: AccountAssignment;
   threadId?: string;
+  usage?: CodexTokenUsage;
   report?: string;
   reportPath?: string;
   changedFiles?: string[];

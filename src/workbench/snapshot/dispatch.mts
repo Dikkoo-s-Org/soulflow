@@ -44,6 +44,7 @@ export function createDispatchStatus({ flows, dispatch, monitor, localCodex, rem
               return input?.status !== "ready" || (run.kind === "code" && input.artifact?.review !== "accepted");
             }) : [],
             startedAt: job.startedAt, finishedAt: job.finishedAt, accountRef: job.accountRef, accountAssignment: job.accountAssignment,
+            ...(job.usage ? { usage: job.usage } : {}),
             reviewing: job.artifact ? reviewing.has(job.artifact.id) : false, review: job.artifact?.review,
           };
         });
