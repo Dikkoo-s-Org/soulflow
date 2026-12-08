@@ -32,6 +32,71 @@ gh api repos/DikkooXie/souflow --jq .delete_branch_on_merge
 
 试点先把批准与点击合并分开。团队如需免逐单批准，要再确定适用范围和可由平台执行的策略。已经开放的 #26 不会被预览命令合并。
 
+## 单机多仓派发
+
+在启用 GitHub 认领的 Codex 工作台设置 `SOULFLOW_GITHUB_REPOSITORIES`。每个仓库绑定一个本机 Git 工作区、各成员的 GitHub 账号，以及对话交付所用的仓内计划路径。工作台校验工作区的拉取与推送地址。代码交付仍沿用各仓的规划、质量复核与授权。
+
+```json
+[
+  {
+    "repo": "owner/first",
+    "workspace": "/absolute/first",
+    "planPath": "docs/plan.md",
+    "members": { "implementer": "github-login" }
+  },
+  {
+    "repo": "owner/second",
+    "workspace": "/absolute/second",
+    "planPath": "docs/plan.md",
+    "members": { "implementer": "github-login" }
+  }
+]
+```
+
+`GET /api/github/repositories` 返回当前成员获准访问的仓库。工作台的 `/api/` 请求用 `?repo=owner%2Fsecond` 选择仓库。例如读取该仓工单用 `GET /api/github/issues?repo=owner%2Fsecond`，启动该仓对话用 `POST /api/workflows?repo=owner%2Fsecond`。现有页面默认进入 `SOULFLOW_PROJECT_GITHUB_REPO`，未指定时使用配置中的第一个仓库。
+
+同号工单、审批和执行记录随仓库分别存储，各仓共享本机 Codex 并发上限。从已有单仓库工作台启用多仓时，先让 `SOULFLOW_PROJECT_GITHUB_REPO` 保持为原工作台的仓库。成功启动后，工作台会保存旧数据库的仓库归属。以后更换默认仓库仍能分别读回原有记录。
+
+每仓可用 `verificationBundle` 配置该仓的可信验收凭据，格式与 `SOULFLOW_GITHUB_VERIFICATION_EVIDENCE` 相同。旧的单仓凭据及恢复设置绑定原仓库。
+
+多仓认领请求须在正文同时提供 `requestId` 和 `repo`。重试沿用原请求的仓库和标识，保证更换默认仓库后不会把旧请求写到另一个仓库。
+
+## 按批准计划自动补单
+
+`SOULFLOW_GITHUB_STAGE_BACKFILL_FILE` 指向由维护者核准的本机 JSON 文件。批准绑定仓库、阶段、Git 计划原文摘要、建单账号、有效期及任务清单。摘要可用 `git show HEAD:docs/plan.md | shasum -a 256` 计算。将下例的摘要和有效期替换成当前值。
+
+```json
+{
+  "id": "stage-2-approval",
+  "repo": "owner/first",
+  "stage": "stage-2",
+  "planSha256": "<64 位摘要>",
+  "approvedBy": "github-login",
+  "expiresAt": 1893456000000,
+  "targetQueueDepth": 1,
+  "tasks": [
+    { "id": "handoff", "title": "补齐交接验收", "body": "完成计划中的交接验收。" },
+    { "id": "audit", "title": "补齐审计回读", "body": "已登记原工单。", "issue": 12 }
+  ]
+}
+```
+
+`targetQueueDepth` 默认是 1。候选和等待工单低于该值时，每轮最多补一张。已有工单通过 `issue` 关联，曾自动创建的工单通过其稳定发布标记和本机回执回读。一个仓库只在一台主机运行一个补单控制器。该主机在用户目录的 `.souflow/stage-backfill/` 保留已提交意图，切换阶段或更换工作台审计库时仍使用原记录。批准文件删除、内容变化、到期、计划摘要不符或来源读失败时暂停后续建单。批准更新后重启工作台加载批准。建单后沿用正常工单发现和授权流程。
+
+切换阶段前先核对仓库内尚未确认的建单请求。旧批准撤销后仍可只读补录已创建的工单。旧请求未能核对时暂停新建单。
+
+## 无人合并
+
+`SOULFLOW_GITHUB_AUTO_MERGE` 默认关闭。启用后，工作台只考虑已由授权交付流程提交的非草稿 PR，并核对同一提交的两项评审、目标分支、必需 CI 和 GitHub 的合并状态。遇到无法读取的保护规则、未知检查或不匹配的评审时暂停。
+
+```json
+{"repo":"owner/first","base":"main","account":"merge-login","branchRestricted":true}
+```
+
+`branchRestricted` 表示仓库管理者已在 GitHub 强制限制该专用账号只能向配置的目标分支合并，且该账号不能绕过该分支的保护规则。GitHub 的 squash 接口只原子校验头提交 SHA。目标分支需启用严格的必需状态检查，并禁止强制推送。配置前需在隔离仓库用该账号验证目标分支允许合并、其他分支拒绝合并，并确认能读取该分支的规则和检查。工作台在发起请求前再次读取 PR 的目标分支和提交。
+
+工作台先保存意图，再标记提交请求。重启后可继续核对尚未提交的意图。已进入提交状态后通过 GitHub 回读合并结果。已合并的 PR 按 GitHub 返回的实际操作者记录。请求结果不确定且 PR 仍开放时保留记录供维护者核对。
+
 ## 合并后收尾
 
 ```sh

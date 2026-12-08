@@ -15,6 +15,9 @@ import type { StartWorkbench } from "./server-options.mts";
 import { remoteWorkerNetwork } from "./device/ingress.mts";
 import { readTrustedVerificationConfigs } from "./trusted-verification.mts";
 import { readCandidatePlanningScope } from "./issue/discovery.mts";
+import { readRepositorySettings } from "./issue/repositories.mts";
+import { loadStageBackfillConfig } from "./issue/stage-backfill.mts";
+import { readAutoMergePolicy } from "./issue/auto-merge.mts";
 
 function stringMapSetting(name: string): Record<string, string> {
   const raw = process.env[name];
@@ -74,7 +77,9 @@ export async function runWorkbenchCli(start: StartWorkbench, address: string) {
   const githubAccounts = stringMapSetting("SOULFLOW_GITHUB_ACCOUNTS");
   delete process.env.SOULFLOW_MEMBER_IMPLEMENTERS_JSON;
   const claimEnabled = live && process.env.SOULFLOW_GITHUB_CLAIMS === "1";
-  if (claimEnabled && !githubRepo) throw Error("开启认领前请配置 SOULFLOW_PROJECT_GITHUB_REPO。");
+  const repositories = readRepositorySettings(process.env.SOULFLOW_GITHUB_REPOSITORIES);
+  if (repositories && !claimEnabled) throw Error("多仓配置需要启用 Codex 工作台的 GitHub 认领。");
+  if (claimEnabled && !githubRepo && !repositories) throw Error("开启认领前请配置 SOULFLOW_PROJECT_GITHUB_REPO 或 SOULFLOW_GITHUB_REPOSITORIES。");
   const issuePlan = process.env.SOULFLOW_GITHUB_DELIVERY_PLAN?.trim();
   const image = process.env.SOULFLOW_GITHUB_CHECK_IMAGE?.trim();
   const conversationDelivery = process.env.SOULFLOW_GITHUB_CONVERSATION_DELIVERY === "1";
@@ -113,8 +118,8 @@ export async function runWorkbenchCli(start: StartWorkbench, address: string) {
     throw Error("交付恢复需要启用对话工单交付并提供有效的工单和提交。");
   }
   if (issuePlan) throw Error("静态 GitHub 计划缺少规划产物与校验记录，请改用对话工单交付。");
-  if (conversationDelivery && !planPath) throw Error("对话选单需要配置项目开发计划。");
-  if (conversationDelivery && (!claimEnabled || !image || !Object.keys(githubAccounts).length)) {
+  if (conversationDelivery && !planPath && !repositories) throw Error("对话选单需要配置项目开发计划。");
+  if (conversationDelivery && (!claimEnabled || !image || (!repositories && !Object.keys(githubAccounts).length))) {
     throw Error("工单交付需要启用认领并绑定 GitHub 账号和已安装的检查镜像。");
   }
   const issueDelivery = conversationDelivery && image ? {
@@ -135,6 +140,8 @@ export async function runWorkbenchCli(start: StartWorkbench, address: string) {
   } : undefined;
   const deviceIds = process.env.SOULFLOW_CODE_DEVICE_IDS?.trim().split(",").map(id => id.trim()).filter(Boolean) ?? [];
   const autoPlanIssues = readCandidatePlanningScope(process.env.SOULFLOW_GITHUB_AUTO_PLAN_ISSUES);
+  const stageBackfill = await loadStageBackfillConfig(process.env.SOULFLOW_GITHUB_STAGE_BACKFILL_FILE?.trim());
+  const autoMerge = readAutoMergePolicy(process.env.SOULFLOW_GITHUB_AUTO_MERGE);
   if (deviceIds.some(id => !workerId.test(id))) throw Error("代码设备配置必须使用已登记的设备 ID。");
   // 成员凭据只用于工作台登录，子进程沿用清理后的环境。
   delete process.env.SOULFLOW_MEMBER_IMPLEMENTER_KEY;
@@ -144,12 +151,15 @@ export async function runWorkbenchCli(start: StartWorkbench, address: string) {
     ...(issueDelivery ? { issueDelivery } : {}),
     candidateDiscovery: !!issueDelivery && process.env.SOULFLOW_GITHUB_CANDIDATE_DISCOVERY === "1",
     ...(autoPlanIssues ? { autoPlanIssues } : {}),
+    ...(stageBackfill ? { stageBackfill } : {}),
+    ...(autoMerge ? { autoMerge: { policy: autoMerge } } : {}),
     ...(codexAccounts ? { codexAccounts } : {}),
     ...(advanced ? { qualityModel: advanced } : {}),
     ...(remoteLan ? { remoteLan } : {}),
     ...(deviceIds.length ? { codeDevices: new Set(deviceIds) } : {}),
     ...(implementer !== undefined || reviewer !== undefined || extra ? { members: { implementer: implementer ?? "", reviewer: reviewer ?? "", additionalImplementers } } : {}),
-    ...(claimEnabled && githubRepo ? {
+    ...(repositories ? { repositories } : {}),
+    ...(claimEnabled && githubRepo && !repositories ? {
       issueTracker: createGitHubIssues(process.cwd(), githubRepo, githubAccounts.implementer ?? githubAccounts.personal),
       memberTrackers: new Map(Object.entries(githubAccounts).map(([name, login]) => [name, createGitHubIssues(process.cwd(), githubRepo, login)])),
     } : {}),

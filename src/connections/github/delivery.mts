@@ -9,10 +9,11 @@ import type { IssuePublisher, IssuePull } from "../issue-tracker.mts";
 const exec = promisify(execFile);
 const revision = /^[a-f0-9]{40}$/;
 
-export const githubPullFields = "number state isDraft headRefOid baseRefName mergeable mergeStateStatus reviewDecision mergeCommit{oid} commits(last:1){nodes{commit{oid statusCheckRollup{state}}}}";
+export const githubPullFields = "number state isDraft headRefOid baseRefName mergeable mergeStateStatus reviewDecision mergeCommit{oid} mergedBy{login} commits(last:1){nodes{commit{oid statusCheckRollup{state}}}}";
 type PullNode = {
   number: number; state: string; isDraft: boolean; headRefOid: string; mergeCommit: { oid: string } | null;
   baseRefName?: string;
+  mergedBy?: { login?: unknown } | null;
   mergeable?: unknown;
   mergeStateStatus?: unknown;
   reviewDecision?: unknown;
@@ -40,6 +41,8 @@ export function githubPull(repo: string, pr: PullNode): IssuePull {
   return { number: pr.number, state: pr.state, url: `https://github.com/${repo}/pull/${pr.number}`,
     draft: pr.isDraft, head: pr.headRefOid, ...(pr.baseRefName ? { baseName: pr.baseRefName } : {}),
     ...(pr.mergeCommit ? { mergeCommit: pr.mergeCommit.oid } : {}),
+    ...(pr.state === "MERGED" && typeof pr.mergedBy?.login === "string" && /^[\w-]+(?:\[bot\])?$/.test(pr.mergedBy.login)
+      ? { mergedBy: pr.mergedBy.login } : {}),
     ci: commit?.oid === pr.headRefOid ? commit.statusCheckRollup?.state ?? "NONE" : "NONE",
     ...mergeFacts };
 }
@@ -70,6 +73,132 @@ export function createGitHubDelivery(repo: string, api: (args: string[]) => Prom
   }
   return {
     find,
+    async mergeChecks({ number, base, head }, signal) {
+      if (!Number.isSafeInteger(number) || number < 1 || !base || !revision.test(head)) return "unknown";
+      const branchPath = `repos/${repo}/branches/${encodeURIComponent(base)}`;
+      const read = async (args: string[]) => {
+        signal.throwIfAborted();
+        const result = JSON.parse(await api(args));
+        signal.throwIfAborted();
+        return result;
+      };
+      try {
+        const branch = await read([branchPath]);
+        if (branch.name !== base || !revision.test(branch.commit?.sha ?? "")) return "unknown";
+        if (branch.protected === false) return "unprotected";
+        if (branch.protected !== true) return "unknown";
+        const [protection, rulePages] = await Promise.all([
+          read([`${branchPath}/protection`]).catch((error: unknown) => {
+            if (error && typeof error === "object" && "stdout" in error && typeof error.stdout === "string"
+              && JSON.parse(error.stdout).message === "Branch not protected") return null;
+            throw error;
+          }),
+          read([`repos/${repo}/rules/branches/${encodeURIComponent(base)}?per_page=100`, "--paginate", "--slurp"]),
+        ]);
+        if (!Array.isArray(rulePages) || !rulePages.length || !rulePages.every(Array.isArray)) return "unknown";
+        const rules = rulePages.flat();
+        const knownRules = new Set(["creation", "deletion", "non_fast_forward", "required_linear_history",
+          "required_signatures", "pull_request", "required_status_checks"]);
+        if ((protection === null ? !rules.length : typeof protection !== "object" || Array.isArray(protection)
+          || typeof protection.url !== "string") || rules.some(rule => !knownRules.has(rule?.type))) return "unknown";
+        if (protection?.allow_force_pushes?.enabled !== false && !rules.some(rule => rule.type === "non_fast_forward")) return "unknown";
+
+        const required: { context: string; app?: number }[] = [];
+        let strict = false;
+        function requireCheck(context: unknown, app: unknown) {
+          if (typeof context !== "string" || !context.trim()) throw Error("必需检查名称无效。");
+          if (app === undefined || app === null || app === -1) {
+            required.push({ context });
+          } else {
+            if (typeof app !== "number" || !Number.isSafeInteger(app) || app < 1) throw Error("必需检查应用无效。");
+            required.push({ context, app });
+          }
+        }
+        const classic = protection?.required_status_checks;
+        if (classic !== undefined && classic !== null) {
+          if (!Array.isArray(classic.contexts) || (classic.checks !== undefined && !Array.isArray(classic.checks))) return "unknown";
+          strict = classic.strict === true;
+          const checks: { context: unknown; app_id?: unknown }[] = classic.checks ?? [];
+          for (const check of checks) requireCheck(check.context, check.app_id);
+          for (const context of classic.contexts) {
+            if (!checks.some(check => check.context === context)) requireCheck(context, undefined);
+          }
+        }
+        for (const rule of rules) {
+          if (rule.type !== "required_status_checks") continue;
+          const checks = rule.parameters?.required_status_checks;
+          if (!Array.isArray(checks) || !checks.length) return "unknown";
+          strict ||= rule.parameters?.strict_required_status_checks_policy === true;
+          for (const check of checks) requireCheck(check.context, check.integration_id);
+        }
+        // 合并请求只锁定 head。由 GitHub 严格检查阻止落后于目标分支的 PR 被合并。
+        if (!strict || !required.length) return "unknown";
+
+        const commitPath = `repos/${repo}/commits/${head}`;
+        const [statusPages, runPages] = await Promise.all([
+          read([`${commitPath}/statuses?per_page=100`, "--paginate", "--slurp"]),
+          read([`${commitPath}/check-runs?filter=latest&per_page=100`, "--paginate", "--slurp"]),
+        ]);
+        if (!Array.isArray(statusPages) || !statusPages.length || !statusPages.every(Array.isArray)
+          || !Array.isArray(runPages) || !runPages.length || runPages.some(page => !Array.isArray(page?.check_runs))) return "unknown";
+        const statuses = new Map<string, string>();
+        // Commit Status API 按创建时间倒序返回，旧状态不能覆盖同名的新状态。
+        for (const row of statusPages.flat()) {
+          if (typeof row?.context !== "string" || typeof row.state !== "string") return "unknown";
+          if (!statuses.has(row.context)) statuses.set(row.context, row.state);
+        }
+        type CheckRun = { name: string; head_sha: string; app: { id: number } | null; status: string; conclusion: string | null };
+        const runs = runPages.flatMap(page => page.check_runs as CheckRun[]);
+        if (runs.some(run => typeof run?.name !== "string" || run.head_sha !== head || typeof run.status !== "string")) return "unknown";
+        for (const { context, app } of required) {
+          const matching = runs.filter(run => run.name === context && (app === undefined || run.app?.id === app));
+          const status = statuses.get(context);
+          if (status === "failure" || status === "error") return "failed";
+          if (status === "pending") return "pending";
+          if (status !== undefined && status !== "success") return "unknown";
+          if (!matching.length && (app !== undefined || status === undefined)) return "pending";
+          for (const run of matching) {
+            if (run.status !== "completed") return "pending";
+            if (!["success", "neutral", "skipped"].includes(run.conclusion ?? "")) return "failed";
+          }
+        }
+        const pull = await read([`repos/${repo}/pulls/${number}`]);
+        if (pull.number !== number || pull.state !== "open" || pull.draft !== false || pull.merged !== false
+          || pull.mergeable !== true || pull.mergeable_state !== "clean" || pull.head?.sha !== head
+          || pull.base?.ref !== base || pull.base?.sha !== branch.commit.sha
+          || [pull.head?.repo, pull.base?.repo].some(item => item?.full_name?.toLowerCase() !== repo.toLowerCase())) return "changed";
+        return { baseRevision: branch.commit.sha };
+      } catch {
+        return "unknown";
+      }
+    },
+    async squash({ number, head, base, baseRevision }, signal, beforeWrite) {
+      if (!Number.isSafeInteger(number) || number < 1 || !revision.test(head) || !base || !revision.test(baseRevision)) {
+        throw Error("自动合并目标无效。");
+      }
+      signal.throwIfAborted();
+      const pull = JSON.parse(await api([`repos/${repo}/pulls/${number}`]));
+      if (pull.number !== number || pull.state !== "open" || pull.draft !== false || pull.head?.sha !== head || pull.base?.ref !== base
+        || pull.mergeable !== true || pull.mergeable_state !== "clean" || pull.base?.sha !== baseRevision
+        || [pull.head?.repo, pull.base?.repo].some(item => item?.full_name?.toLowerCase() !== repo.toLowerCase())) {
+        throw Error("自动合并前 GitHub PR 目标已变化。");
+      }
+      signal.throwIfAborted();
+      await beforeWrite();
+      signal.throwIfAborted();
+      const raw = await api(["--method", "PUT", `repos/${repo}/pulls/${number}/merge`,
+        "-f", "merge_method=squash", "-f", `sha=${head}`]).catch((error: unknown) => {
+        // 仅把 GitHub 明确拒绝合并的响应交给下一轮重查。断线和超时仍要回读。
+        if (error && typeof error === "object" && "code" in error && error.code === 1
+          && "stderr" in error && typeof error.stderr === "string" && /^gh: [^\r\n]+ \(HTTP (?:405|409)\)$/.test(error.stderr.trimEnd())) return null;
+        throw error;
+      });
+      if (raw === null) return null;
+      const result = JSON.parse(raw);
+      if (result.merged === false) return null;
+      if (result.merged !== true || typeof result.sha !== "string" || !revision.test(result.sha)) throw Error("GitHub 未确认合并。");
+      return result.sha;
+    },
     async currentRevision() {
       const query = "query($owner:String!,$name:String!){repository(owner:$owner,name:$name){defaultBranchRef{target{oid}}}}";
       const { data } = JSON.parse(await api(["graphql", "-f", `query=${query}`, "-f", `owner=${owner}`, "-f", `name=${name}`]));
@@ -77,7 +206,7 @@ export function createGitHubDelivery(repo: string, api: (args: string[]) => Prom
       if (typeof head !== "string" || !revision.test(head)) throw Error("无法固定 GitHub 默认分支提交。");
       return head;
     },
-    async reviewChanges(pull, signal) {
+    async reviewChanges(pull, signal, expectedBaseRevision) {
       if (!pull.head || !revision.test(pull.head) || !Number.isSafeInteger(pull.number) || pull.number < 1) {
         throw Error("缺少可复核的 PR 提交。");
       }
@@ -99,6 +228,7 @@ export function createGitHubDelivery(repo: string, api: (args: string[]) => Prom
         return base.sha;
       };
       const base = await read();
+      if (expectedBaseRevision && expectedBaseRevision !== base) throw Error("PR 的目标分支已变化。");
       const workspace = await mkdtemp(join(tmpdir(), "souflow-pr-review-"));
       try {
         const env = await credentialEnv();

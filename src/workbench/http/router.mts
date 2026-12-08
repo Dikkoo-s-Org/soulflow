@@ -41,7 +41,7 @@ const files = [
   ["/monitor/style.css", "monitor/style.css", "text/css", "/dispatch-monitor.css"],
 ] as const;
 
-export function createWorkbenchRequestHandler(options: WorkbenchHttpOptions) {
+export function createWorkbenchRequestHandler(options: WorkbenchHttpOptions, githubRepo?: string, requireClaimRepo = false) {
   const { address, getAddress, memberFor, audit, inputLimits, snapshot, github, dispatchStatus } = options;
   const { promptMaxLength, answerMaxLength } = inputLimits;
   // JSON 可能将每个 UTF-16 码元转义为六个字节，给包裹字段另留空间。
@@ -122,7 +122,7 @@ export function createWorkbenchRequestHandler(options: WorkbenchHttpOptions) {
         return send(403, { error: "请求来源与工作台地址不一致。" });
       }
       if (await routeRemotePost(context, options)) return;
-      if (await routeGitHubPost(context, github, canClaim)) return;
+      if (await routeGitHubPost(context, github, canClaim, githubRepo, requireClaimRepo)) return;
       if (await routeActivityPost(context, audit)) return;
       if (await routeTicketIntake(context, options)) return;
       if (await routeWorkflowPost(context, workflowRoutes)) return;

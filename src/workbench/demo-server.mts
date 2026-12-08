@@ -16,8 +16,9 @@ import { createGitHubDeliveryReviewer } from "./issue/pull-review.mts";
 import { loadTrustedVerifications } from "./trusted-verification.mts";
 import { createPrePrAmendments, type PrePrAmendmentEvent } from "./issue/amendment/record.mts";
 import { createServer, type Server } from "node:http";
-import { hostname } from "node:os";
-import { resolve } from "node:path";
+import { homedir, hostname } from "node:os";
+import { join, resolve } from "node:path";
+import { sha256Hex } from "../integrity/sha256.mts";
 import { fileURLToPath } from "node:url";
 import { defaultAuditThresholds, openActivityStore } from "../audit/store.mts";
 import { scrubAuditText } from "../audit/redaction.mts";
@@ -48,19 +49,30 @@ import { createWorkbenchSnapshot } from "./snapshot/page.mts";
 import { createDispatchStatus } from "./snapshot/dispatch.mts";
 import { createPlanRevision } from "./plan-revision.mts";
 import { planDiscoveredIssues } from "./issue/discovery.mts";
+import { createStageBackfill } from "./issue/stage-backfill.mts";
+import { createGitHubIssues } from "../connections/github/tracker.mts";
+import type { AutoMergeDispatchOptions } from "./issue/auto-merge.mts";
+import { createRepositoryWorkbench, type RepositoryWorkbenchContext } from "./issue/repositories.mts";
+import type { ReviewIssueDelivery } from "./issue/contracts.mts";
 import type { BusinessEvent } from "./business-events.mts";
 
 const address = "127.0.0.1";
 const defaultLimits = workbenchLimits({});
 const defaultInputLimits = readInputLimits({});
 
-export function createWorkbenchServer(receiptDelay?: number, live?: LiveOptions, auditPath?: string, {
+export function createWorkbenchServer(receiptDelay?: number, live?: LiveOptions, auditPath?: string, options: WorkbenchOptions = {}) {
+  return options.repositories
+    ? createRepositoryWorkbench(createSingleWorkbenchServer, address, receiptDelay, live, auditPath, options, options.repositories)
+    : createSingleWorkbenchServer(receiptDelay, live, auditPath, options);
+}
+
+function createSingleWorkbenchServer(receiptDelay?: number, live?: LiveOptions, auditPath?: string, {
   limits = defaultLimits, inputLimits = defaultInputLimits, auditThresholds = defaultAuditThresholds,
   dispatchConcurrency = readDispatchConcurrency({}), githubExecutionMode = readGitHubExecutionMode({}),
   dispatchAdapters, project, members, issueTracker, verifyIssue, issueDelivery, candidateDiscovery, autoPlanIssues,
   memberTrackers, hostName = hostname(), codexAccounts, remoteLan, codeDevices, qualityReviewer, ticketSourceReviewer, qualityModel,
-  createWorkers = createCodeWorkerPool,
-}: WorkbenchOptions = {}) {
+  createWorkers = createCodeWorkerPool, stageBackfill, autoMerge,
+}: WorkbenchOptions = {}, repository?: RepositoryWorkbenchContext) {
   if (codeDevices?.size && (!remoteLan || !issueDelivery || !issueTracker)) {
     throw Error("代码设备需要开启设备接入和 GitHub 对话工单交付。");
   }
@@ -74,17 +86,58 @@ export function createWorkbenchServer(receiptDelay?: number, live?: LiveOptions,
     throw Error("自动规划需要持久化、匹配仓库的项目计划和已绑定 GitHub 的默认实施成员，并开启后台发现。");
   }
   const database = auditPath && auditPath !== ":memory:" ? resolve(auditPath) : undefined;
+  const stageTracker = stageBackfill && (memberTrackers?.size ? memberTrackers.get(discoveryActor) : issueTracker);
+  if (stageBackfill && (!loadProject || !database || !issueDelivery?.conversation || !issueTracker || !stageTracker?.creation
+    || !project?.planPath || project.githubRepo?.toLowerCase() !== issueTracker.repo.toLowerCase()
+    || stageTracker.repo.toLowerCase() !== issueTracker.repo.toLowerCase()
+    || stageBackfill.approval.repo !== stageTracker.repo.toLowerCase())) {
+    throw Error("阶段补单需要持久化工作台、匹配仓库的项目计划与支持建单的 GitHub 对话工单连接。");
+  }
+  if (autoMerge && (!live || !database || !issueDelivery?.conversation
+    || issueTracker?.repo.toLowerCase() !== autoMerge.policy.repo.toLowerCase())) {
+    throw Error("自动合并需要持久化的 GitHub 对话工单交付，且配置仓库须与交付仓库一致。");
+  }
   const release = database ? lockWorkbench(database) : undefined;
+  const closeAutomation: (() => void)[] = [];
+  let backfillAudit: ReturnType<typeof openActivityStore<BusinessEvent>> | undefined;
+  let mergeAudit: ReturnType<typeof openActivityStore<BusinessEvent>> | undefined;
+  function openAutomationAudit(path: string) {
+    const unlock = lockWorkbench(path);
+    try {
+      const store = openActivityStore<BusinessEvent>(path, Date.now, auditThresholds);
+      closeAutomation.push(() => { try { store.close(); } finally { unlock(); } });
+      return store;
+    } catch (error) {
+      unlock();
+      throw error;
+    }
+  }
+  function closeAutomationStores() {
+    for (const close of closeAutomation) close();
+  }
   const audit = (() => {
     try {
+      if (stageBackfill) {
+        const key = sha256Hex(stageBackfill.approval.repo);
+        // 补单水位属于仓库。不同阶段共用控制器锁和在途请求的存储。
+        const statePath = join(homedir(), ".souflow", "stage-backfill", `${key}.sqlite`);
+        backfillAudit = openAutomationAudit(statePath);
+      }
+      if (autoMerge) {
+        const { repo } = autoMerge.policy;
+        const key = sha256Hex(repo.toLowerCase());
+        mergeAudit = openAutomationAudit(join(homedir(), ".souflow", "auto-merge", `${key}.sqlite`));
+      }
       return openActivityStore<BusinessEvent>(database, Date.now, auditThresholds);
     } catch (error) {
-      release?.();
+      try { closeAutomationStores(); } finally { release?.(); }
       throw error;
     }
   })();
   const closeStore = () => {
-    try { audit.close(); } finally { release?.(); }
+    try { audit.close(); } finally {
+      try { closeAutomationStores(); } finally { release?.(); }
+    }
   };
   const { answerMaxLength } = inputLimits;
   const demo = createDecisionDemo(receiptDelay, audit.record, answerMaxLength);
@@ -140,7 +193,7 @@ export function createWorkbenchServer(receiptDelay?: number, live?: LiveOptions,
       throw error;
     }
   })();
-  const localCodex = createLocalCodexRuntime(dispatchConcurrency, issueUsage);
+  const localCodex = createLocalCodexRuntime(dispatchConcurrency, issueUsage, repository?.codex);
   let queueFlows: ReturnType<typeof createConversationFlows> | undefined;
   let ticketDrafts: ReturnType<typeof createTicketDrafts> | undefined;
   const { codex, inbox, flows, dispatch, acceptance, github, issuePlanning, issueAmendments } = (() => {
@@ -199,10 +252,27 @@ export function createWorkbenchServer(receiptDelay?: number, live?: LiveOptions,
       let reviewSourceHandoff: NonNullable<IssueDeliveryOptions["reviewSourceHandoff"]> | undefined;
       const trustedVerification = issueDelivery?.verificationBundle !== undefined && live && issueTracker
         ? { repo: issueTracker.repo, bundle: loadTrustedVerifications(issueDelivery.verificationBundle, live[0]) } : undefined;
-      const github = issueTracker && monitor ? createIssueDispatch(issueTracker,
+      const mergeOptions: AutoMergeDispatchOptions | undefined = autoMerge && live && mergeAudit ? {
+        policy: autoMerge.policy,
+        connection: autoMerge.connection ?? createGitHubIssues(live[0], autoMerge.policy.repo, autoMerge.policy.account),
+        store: mergeAudit.checkpoint(`github-auto-merge:${autoMerge.policy.repo.toLowerCase()}`),
+      } : undefined;
+      const verify = monitor && (verifyIssue ?? createIssueVerifier(monitor, { startAttempt: readOnly,
+        ...(codexAccounts ? { codexAccounts } : {}) }));
+      const prepare = monitor && issueDelivery && createIssueDeveloper(monitor, {
+        ...issueDelivery, root: `${database}.artifacts/github`, startTask: readOnly,
+        ...(codexAccounts ? { codexAccounts } : {}), ...(deliveryWorkers ? { workers: deliveryWorkers } : {}),
+      });
+      const review: ReviewIssueDelivery | undefined = live && issueDelivery && issueTracker
+        ? issueDelivery.review ?? createGitHubDeliveryReviewer(live[0], claim => reviewScope?.(claim),
+          createCodexDeliveryReviewer(live[0], issueDelivery.timeoutMs, qualityModel ?? issueDelivery.planningModel, readOnly), trustedVerification)
+        : undefined;
+      const scopedReview = repository && review
+        ? Object.assign(repository.limit(review), review.version ? { version: review.version } : {}) : review;
+      const github = issueTracker && monitor && verify ? createIssueDispatch(issueTracker,
         audit.checkpoint<Claim>(`github-issues:${issueTracker.repo.toLowerCase()}`),
-        verifyIssue ?? createIssueVerifier(monitor, { startAttempt: readOnly, ...(codexAccounts ? { codexAccounts } : {}) }),
-        audit.record, dispatchConcurrency, memberTrackers, issueDelivery && {
+        repository ? repository.limit(verify) : verify,
+        audit.record, dispatchConcurrency, memberTrackers, issueDelivery && prepare && {
           specs: issueDelivery.specs, pollMs: issueDelivery.pollMs, conversation: true, requireQuality: true,
           executionMode: deliveryWorkers ? "device" : "local",
           ...createDeliveryRecoveryHistory(audit.readBusinessDetails),
@@ -225,13 +295,10 @@ export function createWorkbenchServer(receiptDelay?: number, live?: LiveOptions,
             if (!reviewSourceHandoff) throw Error("无法复核上游源码交接。");
             return reviewSourceHandoff(claim, proof, sources, signal);
           },
-          ...(live ? { review: issueDelivery.review ?? createGitHubDeliveryReviewer(live[0], claim => reviewScope?.(claim),
-            createCodexDeliveryReviewer(live[0], issueDelivery.timeoutMs, qualityModel ?? issueDelivery.planningModel, readOnly), trustedVerification),
+          ...(scopedReview ? { review: scopedReview,
             reviewScopeCurrent: issueDelivery.reviewScopeCurrent ?? (claim => !!reviewScope?.(claim)) } : {}),
-          prepare: createIssueDeveloper(monitor, { ...issueDelivery, root: `${database}.artifacts/github`, startTask: readOnly,
-            ...(codexAccounts ? { codexAccounts } : {}),
-            ...(deliveryWorkers ? { workers: deliveryWorkers } : {}) }),
-        }, candidateDiscovery, deliveryWorkers?.hasAvailableDevice, issueUsage) : undefined;
+          prepare: repository ? repository.limit(prepare) : prepare,
+        }, candidateDiscovery || !!stageBackfill, deliveryWorkers?.hasAvailableDevice, issueUsage, mergeOptions) : undefined;
       const issuePlanning = live && github && issueTracker && issueDelivery?.conversation && reviewQuality
         ? createConversationDelivery(github, audit.checkpoint<IssueProposal>(`github-proposals:${issueTracker.repo.toLowerCase()}`),
           createGitHubSelector(live[0], { timeoutMs: issueDelivery.timeoutMs, newIssues: !!(dispatch && issueTracker.creation),
@@ -307,8 +374,26 @@ export function createWorkbenchServer(receiptDelay?: number, live?: LiveOptions,
           authorize: github.authorizeAmendment,
         }) : undefined;
       queueFlows = flows;
-      if (autoPlanIssues && issueTracker && issuePlanning && github) {
-        github.enableCandidatePlanning(planDiscoveredIssues(issueTracker, discoveryActor, autoPlanIssues, flows));
+      const planCandidates = autoPlanIssues && issueTracker && issuePlanning && github
+        ? planDiscoveredIssues(issueTracker, discoveryActor, autoPlanIssues, flows) : undefined;
+      const backfill = stageBackfill && stageTracker && loadProject && github && backfillAudit ? createStageBackfill({
+        config: stageBackfill, tracker: stageTracker, actor: discoveryActor, readProject: loadProject,
+        store: backfillAudit.checkpoint(`github-stage-backfill:${stageTracker.repo.toLowerCase()}`),
+        queuedWorkCount: claims => [...claims.keys()].filter(number => {
+          const claim = github.amendmentClaim(number);
+          return claim?.state === "OPEN" && ["claiming", "waiting", "waitingDevice", "checkingSources"].includes(claim.phase);
+        }).length,
+        report(result) {
+          audit.record({ kind: "github.issue", subject: `${stageTracker.repo}:${stageBackfill.approval.stage}`,
+            details: { action: "stage-backfill", ...result } });
+          console.info("GitHub 阶段补单", stageTracker.repo, stageBackfill.approval.stage, result);
+        },
+      }) : undefined;
+      if (github && (planCandidates || backfill)) {
+        github.enableCandidatePlanning(async (claims, signal) => {
+          await planCandidates?.(claims, signal);
+          await backfill?.(claims, signal);
+        });
       }
       flows.reopenReady();
       if (codex && recovery) flows.openQueue(codex.canBegin);
@@ -324,10 +409,10 @@ export function createWorkbenchServer(receiptDelay?: number, live?: LiveOptions,
     replanFeedback: planRevision.replanFeedback, inputLimits, acceptanceNoteMaxLength: maxAcceptanceNote });
   const dispatchStatus = createDispatchStatus({ flows, dispatch, monitor, localCodex, remoteLink });
   const server: Server = createServer(createWorkbenchRequestHandler({
-    address, getAddress: () => server.address(), memberFor, workspace: live?.[0], audit, codexLimit: limits.codex,
+    address, getAddress: repository?.getAddress ?? (() => server.address()), memberFor, workspace: live?.[0], audit, codexLimit: limits.codex,
     inputLimits, demo, codex, inbox, flows, dispatch, acceptance, github,
     issuePlanning, issueAmendments, remoteLink, snapshot, dispatchStatus, replanFeedback: planRevision.replanFeedback, planRevision, ticketDrafts,
-  }));
+  }, issueTracker?.repo, !!repository));
   if (remoteLink) server.once("listening", remoteLink.ingress.start);
   server.on("close", () => {
     flows.closeQueue();

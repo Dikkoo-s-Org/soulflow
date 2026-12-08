@@ -2,13 +2,19 @@ import { IssueActionError } from "../issue/contracts.mts";
 import type { WorkbenchHttpOptions } from "./options.mts";
 import { readJson, type WorkbenchRequest } from "./request.mts";
 
-export async function routeGitHubPost({ request, path, githubActor, allowed, send }: WorkbenchRequest, github: WorkbenchHttpOptions["github"], canClaim: boolean) {
+export async function routeGitHubPost({ request, path, githubActor, allowed, send }: WorkbenchRequest,
+  github: WorkbenchHttpOptions["github"], canClaim: boolean, githubRepo?: string, requireClaimRepo = false) {
   if (github && (path === "/api/github/issues/refresh" || path === "/api/github/issues/claim")) {
     const claim = path.endsWith("/claim");
     if (claim && !allowed("implementer", "github.claim")) return true;
     const body = await readJson(request);
     if ("status" in body) return send(body.status, { error: body.error });
-    const id = (body.value as { requestId?: unknown } | null)?.requestId;
+    const input = body.value as { requestId?: unknown; repo?: unknown } | null;
+    if (claim && requireClaimRepo && input?.repo === undefined) return send(422, { error: "多仓认领须提供原请求绑定的仓库。" });
+    if (input?.repo !== undefined && (typeof input.repo !== "string" || input.repo.trim().toLowerCase() !== githubRepo?.toLowerCase())) {
+      return send(403, { error: "工单仓库与当前请求选择的仓库不一致。" });
+    }
+    const id = input?.requestId;
     if (claim && (typeof id !== "string" || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(id))) {
       return send(422, { error: "认领请求缺少有效标识。" });
     }

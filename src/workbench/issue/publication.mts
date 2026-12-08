@@ -13,6 +13,7 @@ export type IssuePublication = {
 
 const clockSkewAllowance = 86_400_000;
 const maxIssueNumberCharacters = String(Number.MAX_SAFE_INTEGER).length;
+const publicationMarker = (key: string) => `<!-- souflow-issue:${key} -->`;
 
 export function hasPublicationMarker(body: string) {
   return /(?:^|\n)<!-- souflow-issue:[a-f0-9]{64} -->$/m.test(body);
@@ -43,7 +44,7 @@ export function preparePlannedIssues(batch: PlannedIssueBatch, repo: string) {
   }
   return sorted.map(draft => {
     const key = sha256Hex(JSON.stringify([repo.toLowerCase(), batch.id, draft.id]));
-    const marker = `<!-- souflow-issue:${key} -->`;
+    const marker = publicationMarker(key);
     // 审核时还没有 GitHub 编号，按最多可能的位数验证完整发布正文。
     const maximum = render(batch, draft, marker, draft.dependsOn.map(() => "9".repeat(maxIssueNumberCharacters)));
     if (!maximum.title || /[\r\n\0]/.test(maximum.title) || maximum.body.includes("\0")
@@ -76,6 +77,23 @@ async function readReservedIssueNumber(prior: IssuePublication,
   const found = await creation.findCreated(marker, account, since);
   if (found.length !== 1) throw Error("GitHub 建单结果待核对，尚未找到唯一回执。");
   return found[0];
+}
+
+export async function recoverPlannedIssuePublication(record: IssuePublication, tracker: IssueTracker, signal: AbortSignal) {
+  const creator = tracker.creation;
+  if (!creator || !/^[a-f0-9]{64}$/.test(record.key)) throw Error("无法核对原建单标记。");
+  signal.throwIfAborted();
+  const marker = publicationMarker(record.key);
+  const number = await readReservedIssueNumber(record, creator, marker, record.account);
+  if (number === undefined || !Number.isSafeInteger(number) || number < 1) throw Error("GitHub 建单回执无效。");
+  signal.throwIfAborted();
+  const issue = await tracker.read(number);
+  if (issue.number !== number || !issue.body.split(/\r?\n/).includes(marker)
+    || sha256Hex(JSON.stringify([issue.title, issue.body])) !== record.digest) {
+    throw Error("回读 Issue 与原建单意图不一致。");
+  }
+  signal.throwIfAborted();
+  return { ...record, number };
 }
 
 export function createPlannedIssuePublication(store: Checkpoint<IssuePublication, GitHubIssueEvent>) {

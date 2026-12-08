@@ -30,6 +30,12 @@ export function createIssueDeliveryReviews({ claims, delivery, repo, signal, max
   const lastReview = (c: Claim, observed: string) => [...(c.deliveryReviews ?? [])].reverse().find(row => row.observed === observed);
   const activeReviewScope = (c: Claim) => c.observedIssueRevision === c.approval?.issueRevision && c.observedReviewLink === true
     && (delivery?.reviewScopeCurrent?.(c) ?? true);
+  function currentDeliveryReview(c: Claim) {
+    if (!delivery?.reviewScopeCurrent || !activeReviewScope(c)) return;
+    const receipt = lastReview(c, reviewVersion(c))?.receipt;
+    const verification = receipt?.key.verification;
+    if (!verification || (delivery?.review?.version?.(c) && Date.parse(verification.expiresAt) > Date.now())) return receipt;
+  }
   const repairTarget = (c: Claim) => activeReviewScope(c) && canManageRepairIssues(c, connectionFor(c.claimedBy))
     ? repairAcceptanceTarget(c, lastReview(c, reviewVersion(c))?.receipt) : undefined;
   function repairProposal(c: Claim) {
@@ -150,5 +156,5 @@ export function createIssueDeliveryReviews({ claims, delivery, repo, signal, max
       });
   }
   return { activeReviewScope, currentRepair, markRepairClosed, queueReview, repairCards, hasRepair, answerRepair, acceptRepairs,
-    reviewStatus, pending: () => reviewJobs.values() };
+    reviewStatus, currentDeliveryReview, pending: () => reviewJobs.values() };
 }
