@@ -1,6 +1,8 @@
 import { realpathSync } from "node:fs";
 import { runtimeTimeout } from "../../config/runtime.mts";
-import { type CommandDecision, isRequestId, record, type RequestId, untrustedEntries } from "./app-server/messages.mts";
+import {
+  type CodexTokenUsage, type CommandDecision, isRequestId, readTokenUsage, record, type RequestId, untrustedEntries,
+} from "./app-server/messages.mts";
 import { createAppServerDecisions, type CodexAttemptEvent } from "./app-server/decisions.mts";
 import { connectAppServer } from "./app-server/transport.mts";
 import type { AccountOptions } from "./accounts/dispatch.mts";
@@ -13,6 +15,7 @@ export type CodexAttempt = {
   started?: Promise<boolean>;
 };
 export type { CodexAttemptEvent } from "./app-server/decisions.mts";
+export type { CodexTokenUsage } from "./app-server/messages.mts";
 
 type Options = AccountOptions & {
   workspace: string;
@@ -21,6 +24,7 @@ type Options = AccountOptions & {
   onStarting?: (() => void) | undefined;
   model?: string;
   onEvent: (event: CodexAttemptEvent) => void;
+  onTokenUsage?: (usage: CodexTokenUsage) => void;
   onModel?: (model: string) => void;
   onThread?: (threadId: string) => void;
   onAccount?: (accountRef: string) => void;
@@ -50,6 +54,7 @@ function startAttempt(options: Options, mode: "commands" | "questions" | "local-
   let threadId: string | undefined;
   let turnId: string | undefined;
   let output: string | undefined;
+  let tokenUsage: CodexTokenUsage | undefined;
   let startingTurn = false;
   let closed = false;
   let callId = 0;
@@ -106,6 +111,12 @@ function startAttempt(options: Options, mode: "commands" | "questions" | "local-
 
   function handleNotification(method: string, params: Record<string, unknown>) {
     if (!threadId || params.threadId !== threadId) return;
+    if (method === "thread/tokenUsage/updated") {
+      if (options.onTokenUsage && turnId && params.turnId === turnId) {
+        tokenUsage = readTokenUsage(params.tokenUsage) ?? tokenUsage;
+      }
+      return;
+    }
     const turn = record(params.turn);
     if (options.outputSchema && method === "item/completed" && turnId && params.turnId === turnId) {
       const item = record(params.item);
@@ -121,8 +132,18 @@ function startAttempt(options: Options, mode: "commands" | "questions" | "local-
     if (method === "turn/completed" && turnId && turn?.id === turnId) {
       const status = turn.status;
       observeLimit(turn.error);
-      if (status === "completed" || status === "failed" || status === "interrupted") finish(status);
-      else connectionLost();
+      if (status !== "completed" && status !== "failed" && status !== "interrupted") {
+        connectionLost();
+        return;
+      }
+      finish(status);
+      if (tokenUsage && options.onTokenUsage) {
+        try {
+          void Promise.resolve(options.onTokenUsage(tokenUsage)).catch(() => {});
+        } catch {
+          // 用量回调在会话终态确定后执行，消费失败不影响该终态。
+        }
+      }
     }
   }
 

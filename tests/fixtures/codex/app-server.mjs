@@ -7,6 +7,7 @@ let delayedAccount;
 const threadId = basename(process.cwd());
 const turnId = "turn-1";
 const questionMode = scenario.startsWith("question-");
+const tokenUsageMode = scenario.startsWith("token-usage-");
 const question = {
   id: 1,
   method: "item/tool/requestUserInput",
@@ -36,6 +37,38 @@ const approval = {
 
 function send(...messages) {
   process.stdout.write(`${messages.map(message => JSON.stringify(message)).join("\n")}\n`);
+}
+
+function tokenUsageNotifications() {
+  if (scenario === "token-usage-none") return [];
+  const first = { inputTokens: 12, cachedInputTokens: 4, outputTokens: 8, reasoningOutputTokens: 3, totalTokens: 20 };
+  const latest = { inputTokens: 30, cachedInputTokens: 8, outputTokens: 12, reasoningOutputTokens: 5, totalTokens: 42 };
+  const update = (tokenUsage, ids = { threadId, turnId }) => ({
+    method: "thread/tokenUsage/updated",
+    params: { ...ids, tokenUsage },
+  });
+  if (scenario === "token-usage-single") return [update({ total: first, last: latest })];
+
+  const rejected = [
+    update({ total: first }, { threadId: "foreign-thread", turnId }),
+    update({ total: first }, { threadId, turnId: "foreign-turn" }),
+    update({ last: first }),
+    update({ total: { ...latest, reasoningOutputTokens: undefined } }),
+    update({ total: { ...latest, cachedInputTokens: -1 } }),
+    update({ total: { ...latest, reasoningOutputTokens: 1.5 } }),
+    update({ total: { ...latest, inputTokens: 2 ** 53, totalTokens: 2 ** 53 + latest.outputTokens } }),
+    update({ total: { ...latest, outputTokens: String(latest.outputTokens) } }),
+    update({ total: { ...latest, cachedInputTokens: latest.inputTokens + 1 } }),
+    update({ total: { ...latest, reasoningOutputTokens: latest.outputTokens + 1 } }),
+    update({ total: { ...latest, totalTokens: latest.totalTokens + 1 } }),
+  ];
+  if (scenario === "token-usage-invalid") return rejected;
+  return [
+    update({ total: first }),
+    update({ total: latest, last: first }),
+    ...rejected,
+    { method: "turn/completed", params: { threadId, turn: { id: "foreign-turn", status: "failed" } } },
+  ];
 }
 
 const input = createInterface({ input: process.stdin });
@@ -124,7 +157,9 @@ input.on("line", line => {
       if (scenario === "accept-only") request.params.availableDecisions = ["accept"];
       if (scenario === "legacy") delete request.params.availableDecisions;
       const started = { id: message.id, result: { turn: { id: turnId } } };
-      if (scenario.startsWith("early-")) {
+      if (tokenUsageMode) {
+        send(started, ...tokenUsageNotifications(), request);
+      } else if (scenario.startsWith("early-")) {
         send({ method: "turn/started", params: { threadId, turn: { id: request.params.turnId } } }, request, started);
       } else if (scenario === "conflicting-id") {
         const conflict = structuredClone(request);
@@ -173,13 +208,17 @@ input.on("line", line => {
   const declined = message.result?.decision === "decline";
   const cancelled = message.result?.decision === "cancel";
   const denied = message.error?.code === -32601;
-  const passed = (["accept", "early-current-turn", "foreign-notifications"].includes(scenario) && accepted)
+  const passed = ((tokenUsageMode || ["accept", "early-current-turn", "foreign-notifications"].includes(scenario)) && accepted)
     || (["decline", "legacy"].includes(scenario) && declined)
     || (scenario === "cancel" && cancelled)
     || (["foreign-thread", "early-foreign-turn", "network", "terminal-input", "additional-permissions", "outside-workspace", "unknown-type", "accept-only"].includes(scenario) && denied);
-  const status = passed && cancelled ? "interrupted" : passed ? "completed" : "failed";
+  const status = scenario === "token-usage-unknown-terminal" ? "unknown"
+    : scenario === "token-usage-failed" ? "failed"
+      : passed && cancelled ? "interrupted" : passed ? "completed" : "failed";
+  const completion = { method: "turn/completed", params: { threadId, turn: { id: turnId, status } } };
   send(
     { method: "serverRequest/resolved", params: { threadId, requestId: message.id } },
-    { method: "turn/completed", params: { threadId, turn: { id: turnId, status } } },
+    completion,
+    ...(tokenUsageMode ? [completion] : []),
   );
 });

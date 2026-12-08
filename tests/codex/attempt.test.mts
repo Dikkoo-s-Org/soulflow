@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 import {
   startCodexCommandAttempt,
   type CodexAttemptEvent,
+  type CodexTokenUsage,
 } from "../../src/execution/codex/attempt.mts";
 
 const fixture = fileURLToPath(new URL("../fixtures/codex/app-server.mjs", import.meta.url));
@@ -18,7 +19,14 @@ async function workspace(t: TestContext) {
   return directory;
 }
 
-function run(t: TestContext, directory: string, scenario: string, notify?: (event: CodexAttemptEvent) => void, model?: string) {
+function run(
+  t: TestContext,
+  directory: string,
+  scenario: string,
+  notify?: (event: CodexAttemptEvent) => void,
+  model?: string,
+  onTokenUsage?: (usage: CodexTokenUsage) => void,
+) {
   const events: CodexAttemptEvent[] = [];
   const updates = new EventEmitter();
   const attempt = startCodexCommandAttempt({
@@ -26,6 +34,7 @@ function run(t: TestContext, directory: string, scenario: string, notify?: (even
     prompt: "验证本地命令审批",
     command: [process.execPath, fixture, scenario, ...(model ? [model] : [])],
     ...(model ? { model } : {}),
+    ...(onTokenUsage ? { onTokenUsage } : {}),
     onEvent(event) {
       events.push(event);
       updates.emit("update");
@@ -167,6 +176,47 @@ test("settles after a malformed handshake", { timeout: 5_000 }, async t => {
   const { attempt, events } = run(t, await workspace(t), "malformed");
   assert.equal(await attempt.finished, "failed");
   assert.deepEqual(events, []);
+});
+
+const firstTokenUsage: CodexTokenUsage = {
+  inputTokens: 12, cachedInputTokens: 4, outputTokens: 8, reasoningOutputTokens: 3, totalTokens: 20,
+};
+const latestTokenUsage: CodexTokenUsage = {
+  inputTokens: 30, cachedInputTokens: 8, outputTokens: 12, reasoningOutputTokens: 5, totalTokens: 42,
+};
+
+for (const { scenario, expected, outcome = "completed" } of [
+  { scenario: "token-usage-single", expected: [firstTokenUsage] },
+  { scenario: "token-usage-updates", expected: [latestTokenUsage] },
+  { scenario: "token-usage-invalid", expected: [] },
+  { scenario: "token-usage-none", expected: [] },
+  { scenario: "token-usage-failed", expected: [latestTokenUsage], outcome: "failed" },
+  { scenario: "token-usage-unknown-terminal", expected: [], outcome: "needs-reconciliation" },
+]) {
+  test(`reports only the final valid token usage at turn completion (${scenario})`, { timeout: 5_000 }, async t => {
+    const received: CodexTokenUsage[] = [];
+    const { attempt, waitFor } = run(t, await workspace(t), scenario, undefined, undefined, usage => {
+      received.push(usage);
+    });
+    const { approval } = await waitFor("approval-requested");
+    assert.deepEqual(received, []);
+    assert.equal(attempt.answer(approval.id, "accept"), true);
+    assert.equal(await attempt.finished, outcome);
+    assert.deepEqual(received, expected);
+  });
+}
+
+test("preserves the turn outcome when the token usage consumer throws", { timeout: 5_000 }, async t => {
+  const received: CodexTokenUsage[] = [];
+  const { attempt, events, waitFor } = run(t, await workspace(t), "token-usage-single", undefined, undefined, usage => {
+    received.push(usage);
+    throw new Error("synthetic token usage failure");
+  });
+  const { approval } = await waitFor("approval-requested");
+  assert.equal(attempt.answer(approval.id, "accept"), true);
+  assert.equal(await attempt.finished, "completed");
+  assert.deepEqual(received, [firstTokenUsage]);
+  assert.deepEqual(events.map(event => event.kind), ["approval-requested", "approval-submitted", "approval-cleared"]);
 });
 
 test("settles even if the event consumer throws during delivery and cleanup", { timeout: 5_000 }, async t => {

@@ -31,6 +31,7 @@ test("直接录入后独立放行 C，仅重试 A 的无效引用，验收 A 后
   let failStart = true;
   const executions: string[] = [];
   const reviews: string[] = [];
+  const usage = { totalTokens: 125, inputTokens: 100, cachedInputTokens: 20, outputTokens: 25, reasoningOutputTokens: 5 };
   const monitor = createDispatchMonitor("fixture");
   const open = () => createLocalDispatch(workspace, 2, {
     monitor,
@@ -51,7 +52,11 @@ test("直接录入后独立放行 C，仅重试 A 的无效引用，验收 A 后
       const input = JSON.parse(options.prompt.split("\n").at(-1) ?? "") as { title: keyof typeof originals };
       const id = input.title;
       executions.push(id);
-      return { finished: Promise.resolve("completed" as const), close() {},
+      const finished = Promise.resolve().then(() => {
+        if (id === "C") options.onTokenUsage?.(usage);
+        return "completed" as const;
+      });
+      return { finished, close() {},
         output: () => JSON.stringify({ report: `工单 ${id} 已运行`, edits: [{
           path: `src/${id}.mts`, before: originals[id], after: originals[id].replace(/\d+/, "999"),
         }] }) };
@@ -85,10 +90,15 @@ test("直接录入后独立放行 C，仅重试 A 的无效引用，验收 A 后
   assert.deepEqual(executions, ["C"]);
   assert.equal(status("A")?.status, "needs-evidence");
   assert.equal(status("B")?.status, "waiting-dependency");
-  const board = createDispatchStatus({ dispatch, monitor, flows: { list: () => [] }, localCodex: createLocalCodexRuntime(2) });
-  const ownerBoard = board({ id: "implementer", label: "实施成员" });
+  const localCodex = createLocalCodexRuntime(2);
+  const board = () => createDispatchStatus({ dispatch, monitor, flows: { list: () => [] }, localCodex });
+  const owner = { id: "implementer", label: "实施成员" } as const;
+  const other = { ...owner, login: "second", label: "其他实施成员" };
+  const ownerBoard = board()(owner);
   assert.equal(ownerBoard?.hosts[0]?.recent[0]?.ticketId, "C");
-  const otherBoard = board({ id: "implementer", login: "second", label: "其他实施成员" });
+  const jobsWithUsage = ownerBoard?.jobs.filter(job => Object.hasOwn(job, "usage"));
+  assert.deepEqual(jobsWithUsage?.map(job => [job.ticketId, job.usage]), [["C", usage]]);
+  const otherBoard = board()(other);
   assert.deepEqual(otherBoard?.jobs, []);
   assert.deepEqual(otherBoard?.hosts.flatMap(host => [...host.active, ...host.recent]), []);
   const resultC = status("C")?.finding;
@@ -101,11 +111,18 @@ test("直接录入后独立放行 C，仅重试 A 的无效引用，验收 A 后
   await waitUntil(() => status("A")?.status === "ready");
   assert.equal(status("B")?.status, "waiting-dependency");
   await dispatch.close();
+  const savedJobsWithUsage = stored?.jobs.filter(job => Object.hasOwn(job, "usage"));
+  assert.deepEqual(savedJobsWithUsage?.map(job => [job.id, job.usage]), [["C", usage]]);
   dispatch = open();
+  const restoredBoard = board();
+  assert.deepEqual(restoredBoard(owner)?.jobs.find(job => job.ticketId === "C")?.usage, usage);
+  assert.deepEqual(restoredBoard(other)?.jobs, []);
   const pending = dispatch.reviews().find(item => item.job.id === "A") ?? assert.fail("前置验收卡丢失");
   assert.equal(await dispatch.review(pending.artifact.id, { review: "通过此版本" }, [], "implementer"), 409);
   assert.equal(await dispatch.review(pending.artifact.id, { review: "通过此版本" }, [], "reviewer"), 200);
   await waitUntil(() => status("B")?.status === "ready");
+  const finishedJobs = restoredBoard(owner)?.jobs ?? assert.fail("重开后未读取到调度状态");
+  assert.deepEqual(finishedJobs.filter(job => Object.hasOwn(job, "usage")).map(job => [job.ticketId, job.usage]), [["C", usage]]);
   assert.equal(dispatch.intake.approve("implementer", batch.batchId, "B"), 200);
   assert.deepEqual(executions, ["C", "A", "B"]);
   assert.deepEqual(reviews, ["B", "C", "A", "A"]);
