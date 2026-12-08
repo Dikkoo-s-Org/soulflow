@@ -6,6 +6,9 @@ export type IssuePull = {
   number: number; state: string; url: string;
   ci?: string; head?: string; mergeCommit?: string; draft?: boolean;
   baseName?: string;
+  mergeable?: "CONFLICTING" | "MERGEABLE" | "UNKNOWN";
+  mergeStateStatus?: "BEHIND" | "BLOCKED" | "CLEAN" | "DIRTY" | "DRAFT" | "HAS_HOOKS" | "UNKNOWN" | "UNSTABLE";
+  reviewDecision?: "APPROVED" | "CHANGES_REQUESTED" | "REVIEW_REQUIRED";
 };
 export type IssuePullChanges = { mergeBase: string; files: { path: string; diff: string }[] };
 export type IssueDetail = IssueSummary & {
