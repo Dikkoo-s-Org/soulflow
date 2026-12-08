@@ -412,7 +412,7 @@ function createSingleWorkbenchServer(receiptDelay?: number, live?: LiveOptions, 
     address, getAddress: repository?.getAddress ?? (() => server.address()), memberFor, workspace: live?.[0], audit, codexLimit: limits.codex,
     inputLimits, demo, codex, inbox, flows, dispatch, acceptance, github,
     issuePlanning, issueAmendments, remoteLink, snapshot, dispatchStatus, replanFeedback: planRevision.replanFeedback, planRevision, ticketDrafts,
-  }, issueTracker?.repo));
+  }, issueTracker?.repo, !!repository));
   if (remoteLink) server.once("listening", remoteLink.ingress.start);
   server.on("close", () => {
     flows.closeQueue();

@@ -48,8 +48,17 @@ function retainedRepository(auditPath: string, configured: string | undefined, d
     const previous = new DatabaseSync(auditPath, { readOnly: true });
     try {
       const table = previous.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'workbench_checkpoints'").get();
-      const rows = table ? previous.prepare("SELECT DISTINCT area FROM workbench_checkpoints WHERE area LIKE 'github-issues:%'").all() : [];
-      if (rows.some(row => row.area !== `github-issues:${defaultRepo}`)) {
+      const rows = table ? previous.prepare(`
+        SELECT DISTINCT substr(area, instr(area, ':') + 1) AS repo
+        FROM workbench_checkpoints
+        WHERE area LIKE 'github-issues:%' OR area LIKE 'github-proposals:%'
+          OR area LIKE 'github-publications:%' OR area LIKE 'github-pre-pr-amendments:%' OR area LIKE 'github-issue-usage:%'
+        UNION
+        SELECT DISTINCT json_extract(payload, '$.flow.project.github.repo') AS repo
+        FROM workbench_checkpoints
+        WHERE area = 'flows' AND json_valid(payload)
+      `).all() : [];
+      if (rows.some(row => row.repo != null && (typeof row.repo !== "string" || row.repo.toLowerCase() !== defaultRepo))) {
         throw Error("旧工作台的 GitHub 工单与本次首次绑定的仓库不一致。");
       }
     } finally { previous.close(); }

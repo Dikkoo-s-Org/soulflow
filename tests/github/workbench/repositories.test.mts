@@ -75,10 +75,7 @@ test("AC-1 AC-2 AC-3 工作台按仓库授权认领，同号工单进入各自�
   const auditPath = join(root, "audit.sqlite");
   const old = openActivityStore(auditPath, Date.now, defaultAuditThresholds);
   try {
-    const historical: Claim = { number: 9, title: "原工作台工单", url: `https://github.com/${first}/issues/9`,
-      state: "CLOSED", assignees: ["alpha"], pulls: [], syncedAt: 0, requestId: randomUUID(),
-      claimedBy: "implementer", account: "alpha", phase: "done", report: "原有回执" };
-    assert.ok(old.checkpoint<Claim>(`github-issues:${first}`).save("9", historical));
+    assert.ok(old.checkpoint(`github-proposals:${first}`).save("proposal", { id: "proposal" }));
   } finally { old.close(); }
   let server: ReturnType<typeof createWorkbenchServer> | undefined;
   async function close() {
@@ -120,6 +117,13 @@ test("AC-1 AC-2 AC-3 工作台按仓库授权认领，同号工单进入各自�
     return `http://127.0.0.1:${address.port}`;
   }
   await assert.rejects(start(second), /旧工作台的 GitHub 工单与本次首次绑定的仓库不一致/);
+  const history = openActivityStore(auditPath, Date.now, defaultAuditThresholds);
+  try {
+    const historical: Claim = { number: 9, title: "原工作台工单", url: `https://github.com/${first}/issues/9`,
+      state: "CLOSED", assignees: ["alpha"], pulls: [], syncedAt: 0, requestId: randomUUID(),
+      claimedBy: "implementer", account: "alpha", phase: "done", report: "原有回执" };
+    assert.ok(history.checkpoint<Claim>(`github-issues:${first}`).save("9", historical));
+  } finally { history.close(); }
   let origin = await start(first);
   const get = (route: string, authorization = implementer) => fetch(origin + route, { headers: { authorization } });
   const post = (action: string, repo?: string, body: object = {}, authorization = implementer) => {
@@ -135,7 +139,7 @@ test("AC-1 AC-2 AC-3 工作台按仓库授权认领，同号工单进入各自�
   assert.deepEqual(listed.repositories.map(row => row.repo), [first, second]);
   const requestId = randomUUID();
   const [claimA, claimB] = await Promise.all([
-    post("claim", undefined, { requestId }),
+    post("claim", undefined, { requestId, repo: first }),
     post("claim", second, { requestId, repo: second }),
   ]);
   assert.equal(claimA.status, 200);
@@ -165,6 +169,10 @@ test("AC-1 AC-2 AC-3 工作台按仓库授权认领，同号工单进入各自�
   origin = await start(second);
   const fallback = await (await get("/api/github/issues")).json() as { repo: string };
   assert.equal(fallback.repo, second);
+  assert.equal((await post("claim", undefined, { requestId })).status, 422);
+  assert.equal((await post("claim", undefined, { requestId, repo: first })).status, 403);
+  assert.equal((await post("claim", first, { requestId, repo: first })).status, 200);
+  assert.deepEqual(assignments, [`${first}:alpha`, `${second}:beta`]);
   assert.equal((await read(first)).items.find(row => row.number === 1)?.report, first);
   assert.equal((await read(second)).items.find(row => row.number === 1)?.report, second);
 });

@@ -59,6 +59,8 @@ gh api repos/DikkooXie/souflow --jq .delete_branch_on_merge
 
 每仓可用 `verificationBundle` 配置该仓的可信验收凭据，格式与 `SOULFLOW_GITHUB_VERIFICATION_EVIDENCE` 相同。旧的单仓凭据及恢复设置绑定原仓库。
 
+多仓认领请求须在正文同时提供 `requestId` 和 `repo`。重试沿用原请求的仓库和标识，保证更换默认仓库后不会把旧请求写到另一个仓库。
+
 ## 按批准计划自动补单
 
 `SOULFLOW_GITHUB_STAGE_BACKFILL_FILE` 指向由维护者核准的本机 JSON 文件。批准绑定仓库、阶段、Git 计划原文摘要、建单账号、有效期及任务清单。摘要可用 `git show HEAD:docs/plan.md | shasum -a 256` 计算。将下例的摘要和有效期替换成当前值。

@@ -16,7 +16,10 @@ export function createGithubPanel(node, reportView) {
   const repo = document.querySelector("#github-repo");
   const mode = document.querySelector("#github-mode");
   const requestKey = "souflow.github.claimRequestId";
+  const requestRepoKey = "souflow.github.claimRepository";
   let requestId = sessionStorage.getItem(requestKey);
+  let requestRepo = requestId ? sessionStorage.getItem(requestRepoKey) : null;
+  let displayedRepo;
   let canClaim = false;
   let pending = false;
   let generation = 0;
@@ -98,6 +101,7 @@ export function createGithubPanel(node, reportView) {
   }
 
   function render(snapshot) {
+    displayedRepo = snapshot.repo;
     canClaim = !selection && snapshot.canClaim === true;
     claim.hidden = !!selection || snapshot.conversationEnabled === true;
     const claimStatus = selection ? "" : snapshot.conversationEnabled ? "从对话提交需求，在待决策授权工单。"
@@ -198,12 +202,14 @@ export function createGithubPanel(node, reportView) {
     const revision = generation;
     try {
       if (action === "claim" && !requestId) {
+        requestRepo = displayedRepo;
         requestId = crypto.randomUUID();
+        if (requestRepo) sessionStorage.setItem(requestRepoKey, requestRepo);
         sessionStorage.setItem(requestKey, requestId);
       }
       const options = action === "read" || action === "poll" ? { signal: AbortSignal.timeout(5000) } : {
         method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(action === "claim" ? { requestId } : {}),
+        body: JSON.stringify(action === "claim" ? { requestId, ...(requestRepo ? { repo: requestRepo } : {}) } : {}),
         signal: AbortSignal.timeout(60_000),
       };
       const response = await fetch(action === "read" || action === "poll" ? "/api/github/issues" : `/api/github/issues/${action}`, options);
@@ -211,7 +217,9 @@ export function createGithubPanel(node, reportView) {
       if (!response.ok) throw new Error(safeText(result.error || "请求失败，请重试。"));
       if (action === "claim") {
         requestId = undefined;
+        requestRepo = null;
         sessionStorage.removeItem(requestKey);
+        sessionStorage.removeItem(requestRepoKey);
       }
       if (revision === generation && panel.open) {
         if (!stickyError) error.hidden = true;
@@ -239,6 +247,7 @@ export function createGithubPanel(node, reportView) {
     generation += 1;
     clearTimeout(timer);
     lastRendered = undefined;
+    displayedRepo = undefined;
     canClaim = false;
     claim.hidden = true;
     claim.disabled = true;
