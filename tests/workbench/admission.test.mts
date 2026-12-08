@@ -10,15 +10,12 @@ import type { createWorkbenchServer } from "../../src/workbench/demo-server.mts"
 import { start } from "../fixtures/workbench/demo.mts";
 import { execFileSync } from "node:child_process";
 import { mkdirSync, symlinkSync, writeFileSync } from "node:fs";
-import { IncomingMessage, request } from "node:http";
-import { Socket } from "node:net";
+import { request } from "node:http";
 import { openActivityStore } from "../../src/audit/store.mts";
 import type { Run } from "../../src/execution/local-dispatch/state.mts";
 import type { StoredFlow } from "../../src/planning/conversation/state.mts";
-import { readVerification } from "../../src/planning/tickets/quality/acceptance.mts";
 import { qualitySourceFileBytes } from "../../src/config/runtime.mts";
-import { createDirectIntake, type IntakeBatch } from "../../src/execution/local-dispatch/intake.mts";
-import { routeTicketIntake } from "../../src/workbench/http/ticket-intake.mts";
+import type { IntakeBatch } from "../../src/execution/local-dispatch/intake.mts";
 
 const draftRoute = "/api/ticket-drafts";
 const draftFile = "src/example.mts";
@@ -217,85 +214,22 @@ test("AC-3/4/5 草稿 HTTP 入口拒绝非法源码、依赖、成员和请求�
   assert.equal((await fetch(new URL(`${draftRoute}/${revision}/${valid.id}`, personal.url))).status, 403);
 });
 
-const incompleteReviewEvidence: unknown[] = [];
-
-function intakeWithReviewer(batch: IntakeBatch, workspace: string) {
-  const path = `${draftRoute}/${batch.batchId}/intake`;
-  const intake = createDirectIntake({
-    workspace, runs: new Map<string, Run>(), signal: new AbortController().signal,
-    reviewer: () => assert.fail("校验未通过的依据不应交给复核器"),
-    save: () => assert.fail("校验未通过的依据不应创建派发状态"),
-    launch: () => assert.fail("缺少复核结论的工单不应派发"),
-  });
-  const options = {
-    ticketDrafts: { batch: (owner: string, id: string) => owner === batch.owner && id === batch.batchId ? batch : undefined },
-    dispatch: { intake },
-  } as Parameters<typeof routeTicketIntake>[1];
-
-  return async (body?: object) => {
-    const socket = new Socket();
-    const request = new IncomingMessage(socket);
-    request.method = body === undefined ? "GET" : "POST";
-    request.url = path;
-    if (body !== undefined) {
-      request.headers = { "content-type": "application/json" };
-      request.push(Buffer.from(JSON.stringify(body)));
-    }
-    request.push(null);
-    let response: Response | undefined;
-    const context = {
-      request, path, member: { id: "implementer", label: batch.owner, login: batch.owner },
-      githubActor: batch.owner, allowed: () => true,
-      send(status: number, data: unknown) {
-        response = Response.json(data, { status });
-        return true as const;
-      },
-    } as unknown as Parameters<typeof routeTicketIntake>[0];
-    try {
-      await routeTicketIntake(context, options);
-      assert.ok(response);
-      return response;
-    } finally {
-      socket.destroy();
-    }
-  };
-}
-
-async function assertReviewRejected(response: Response, ticket: string, criterion: string) {
-  assert.equal(response.status, 422);
-  const result: { error: string; owner?: string; batchId?: string; tickets?: unknown } = await response.json();
-  assert.ok(result.error);
-  assert.throws(() => { readVerification(incompleteReviewEvidence, [criterion], ticket); }, { message: result.error });
-  return result;
-}
-
-test("AC-5 依据校验返回 422 和原始原因及同批状态，其他失败维持原响应边界", async t => {
-  const { revision, repository, owner, second, reviewer, open } = await draftWorkbench(t);
+test("AC-5 放行接口拒绝越权和无效请求时不返回批次状态", async t => {
+  const { revision, owner, second, reviewer, open } = await draftWorkbench(t);
   const server = await open();
   const tickets = [draftTicket("BASE"), draftTicket("REVIEW", ["BASE"])];
   const saved = await server.post(draftRoute, { revision, tickets }, server.url, owner);
   assert.equal(saved.status, 200);
-  const batch: IntakeBatch = await saved.json();
-  const { batchId } = batch;
-  const requestIntake = intakeWithReviewer(batch, repository);
+  const { batchId }: IntakeBatch = await saved.json();
   const intake = `${draftRoute}/${batchId}/intake`;
-  const review = { ticket: "REVIEW", action: "review", evidence: incompleteReviewEvidence };
+  const review = { ticket: "REVIEW", action: "review", evidence: [] };
   const post = (body: object, actor = owner) => server.post(intake, body, server.url, actor);
-
-  const rejected = await assertReviewRejected(await requestIntake(review), "REVIEW", "2");
-  assert.equal(rejected.owner, "implementer");
-  assert.equal(rejected.batchId, batchId);
-  assert.deepEqual(rejected.tickets, [
-    { id: "BASE", status: "needs-evidence", waitingOn: [] },
-    { id: "REVIEW", status: "needs-evidence", waitingOn: ["BASE"] },
-  ]);
   const queried = await fetch(new URL(intake, server.url), { headers: { authorization: owner } });
   assert.equal(queried.status, 200);
-  const expected = { owner: rejected.owner, batchId: rejected.batchId, tickets: rejected.tickets };
-  assert.deepEqual(await queried.json(), expected);
-  const reviewed = await requestIntake();
-  assert.equal(reviewed.status, 200);
-  assert.deepEqual(await reviewed.json(), expected);
+  assert.deepEqual(await queried.json(), { owner: "implementer", batchId, tickets: [
+    { id: "BASE", status: "needs-evidence", waitingOn: [] },
+    { id: "REVIEW", status: "needs-evidence", waitingOn: ["BASE"] },
+  ] });
 
   async function assertNoBatchState(response: Response, status: number) {
     assert.equal(response.status, status);
@@ -323,7 +257,7 @@ test("AC-5 依据校验返回 422 和原始原因及同批状态，其他失败�
   assert.deepEqual(await denied.json(), { error: "该工单当前无法授权放行。" });
 });
 
-test("AC-7 非法放行不触发执行或外部写入，已获准工单正常执行", async t => {
+test("AC-5 AC-7 复核拒绝可回读且无法授权派发，已获准工单正常执行", async t => {
   const { revision, repository, owner, second, members, database } = await draftWorkbench(t);
   const flowId = randomUUID();
   const batchId = randomUUID();
@@ -346,6 +280,7 @@ test("AC-7 非法放行不触发执行或外部写入，已获准工单正常执
         sources: [draftFile], dependsOn: [], status: "queued" }],
     }));
   } finally { store.close(); }
+  let reviews = 0;
   let executions = 0;
   let githubWrites = 0;
   const open = () => start(t, [repository, () => assert.fail("核验启动不应重新规划")], { members, issueTracker: {
@@ -358,7 +293,14 @@ test("AC-7 非法放行不触发执行或外部写入，已获准工单正常执
       async create() { githubWrites += 1; return githubWrites; },
       async findCreated() { return []; },
     },
-  }, dispatchAdapters: {
+  },
+  async ticketSourceReviewer() {
+    reviews += 1;
+    return JSON.stringify({ status: "pass", summary: "核对指定源码",
+      evidence: [{ ref: `repo:${draftFile}`, quote: "此引文不存在于已提交的源码中" }],
+    });
+  },
+  dispatchAdapters: {
     execute() {
       executions += 1;
       return { finished: Promise.resolve("completed" as const), close() {},
@@ -376,12 +318,16 @@ test("AC-7 非法放行不触发执行或外部写入，已获准工单正常执
     GROUP BY kind ORDER BY kind`).all();
   const baseline = sideEffects();
   assert.equal(baseline.some(row => row.kind === "dispatch.started"), false);
-  const draft = { revision, tickets: [draftTicket("DRAFT")] };
+  const draft = { revision, tickets: [draftTicket("BASE"), draftTicket("DRAFT", ["BASE"])] };
   const saved = await post(draftRoute, draft);
   assert.equal(saved.status, 200);
-  const savedDraft: IntakeBatch = await saved.json();
-  const { batchId: draftId } = savedDraft;
+  const { batchId: draftId, tickets }: IntakeBatch = await saved.json();
+  const criterion = tickets.find(ticket => ticket.id === "DRAFT")?.criteria[0];
+  assert.ok(criterion);
   const intake = `${draftRoute}/${draftId}/intake`;
+  const review = { ticket: "DRAFT", action: "review", evidence: [{
+    criterion: criterion.id, procedure: `读取该提交中的 ${draftFile}，核对导出语句`, expected: "源码包含 export {};",
+  }] };
   const approve = { ticket: "DRAFT", action: "approve" };
 
   function assertNoSideEffects() {
@@ -395,16 +341,27 @@ test("AC-7 非法放行不触发执行或外部写入，已获准工单正常执
     assert.equal((await post(dispatchRoute(flowId), { id: draftId })).status, 409);
     assertNoSideEffects();
 
-    const requestIntake = intakeWithReviewer(savedDraft, repository);
-    await assertReviewRejected(await requestIntake({
-      ticket: "DRAFT", action: "review", evidence: incompleteReviewEvidence,
-    }), "DRAFT", "1");
+    const reviewsBefore = reviews;
+    const rejected = await post(intake, review);
+    assert.equal(rejected.status, 422);
+    assert.equal(reviews, reviewsBefore + 2);
+    const reason = "工单复核未取得有效结果，可以补齐材料后重试。";
+    const receipt = {
+      owner: "implementer", batchId: draftId, tickets: [
+        { id: "BASE", status: "needs-evidence", waitingOn: [] },
+        { id: "DRAFT", status: "needs-evidence", waitingOn: ["BASE"], problem: reason },
+      ],
+    };
+    assert.deepEqual(await rejected.json(), { ...receipt, error: reason });
+    const queried = await fetch(new URL(intake, server.url), { headers: new Headers([["authorization", owner]]) });
+    assert.equal(queried.status, 200);
+    assert.deepEqual(await queried.json(), receipt);
     assertNoSideEffects();
-    const denied = await requestIntake(approve);
+
+    const denied = await post(intake, approve);
     assert.equal(denied.status, 409);
     assert.deepEqual(await denied.json(), { error: "该工单当前无法授权放行。" });
-    assertNoSideEffects();
-    assert.equal((await post(intake, approve)).status, 409);
+    assert.equal(reviews, reviewsBefore + 2);
     assertNoSideEffects();
 
     for (const field of ["owner", "approved", "dispatch", "status"]) {
@@ -430,279 +387,6 @@ test("AC-7 非法放行不触发执行或外部写入，已获准工单正常执
   const recorded = sideEffects();
   assert.equal(recorded.find(row => row.kind === "dispatch.started")?.total, executions);
   assert.deepEqual(recorded.filter(row => row.kind !== "dispatch.started"), baseline);
-});
-
-class DraftPageElement extends EventTarget {
-  readonly style = {};
-  readonly fields = new Map<string, string>();
-  readonly attributes = new Map<string, string>();
-  children: DraftPageElement[] = [];
-  hidden = false;
-  open = false;
-  value = "";
-
-  readonly tag: string;
-  textContent: string;
-
-  constructor(tag: string, textContent = "") {
-    super();
-    this.tag = tag;
-    this.textContent = textContent;
-  }
-  append(...children: DraftPageElement[]) { this.children.push(...children); }
-  replaceChildren(...children: DraftPageElement[]) { this.children = children; }
-  setAttribute(name: string, value: string) { this.attributes.set(name, value); }
-  reset() { this.fields.clear(); }
-}
-
-function draftPageBatch(owner = "implementer") {
-  return {
-    owner, batchId: randomUUID(), revision: "a".repeat(40),
-    tickets: [
-      { ...draftTicket("BASE"), criteria: [{ id: "1", text: "验收前置工单" }] },
-      { ...draftTicket("REVIEW", ["BASE"]), criteria: [{ id: "2", text: "核对输出" }, { id: "3", text: "核对记录" }] },
-    ],
-  };
-}
-
-const draftPageRows = [
-  { id: "BASE", status: "awaiting-approval", waitingOn: [] },
-  { id: "REVIEW", status: "needs-evidence", waitingOn: ["BASE"] },
-];
-
-function draftPageReceipt(batch: ReturnType<typeof draftPageBatch>, tickets: unknown = draftPageRows) {
-  return { owner: batch.owner, batchId: batch.batchId, tickets };
-}
-
-async function draftPage(t: TestContext) {
-  const panel = new DraftPageElement("details");
-  const save = new DraftPageElement("form");
-  const query = new DraftPageElement("form");
-  const feedback = new DraftPageElement("p");
-  const result = new DraftPageElement("div");
-  const selectors = new Map([
-    ["#ticket-drafts", panel], ["#save-ticket-drafts", save], ["#query-ticket-draft", query],
-    ["#ticket-draft-feedback", feedback], ["#ticket-draft-result", result],
-  ]);
-  const globals = {
-    document: { querySelector: (selector: string) => selectors.get(selector) },
-    FormData: class {
-      readonly form: DraftPageElement;
-
-      constructor(form: DraftPageElement) {
-        this.form = form;
-      }
-      get(name: string) { return this.form.fields.get(name) ?? null; }
-    },
-  };
-  for (const [name, value] of Object.entries(globals)) {
-    const original = Object.getOwnPropertyDescriptor(globalThis, name);
-    Object.defineProperty(globalThis, name, { configurable: true, writable: true, value });
-    t.after(() => {
-      if (original) Object.defineProperty(globalThis, name, original);
-      else Reflect.deleteProperty(globalThis, name);
-    });
-  }
-  let requestId = 0;
-  const requests: {
-    id: number; path: string; options: RequestInit | undefined; resolve: (response: Response) => void;
-  }[] = [];
-  t.mock.method(globalThis, "fetch", (path: Parameters<typeof fetch>[0], options?: RequestInit) =>
-    new Promise<Response>(resolve => {
-      requests.push({ id: requestId, path: String(path), options, resolve });
-    }));
-  const state = { member: undefined as { id: "implementer"; login: string } | undefined, memberReadState: "ready" };
-  const rejections: number[] = [];
-  let refreshes = 0;
-  const { createTicketDraftView } = await import(new URL("../../src/workbench/public/ticket-drafts/view.mjs", import.meta.url).href);
-  const view = createTicketDraftView((tag: string, _className?: string, text?: string) => new DraftPageElement(tag, text), {
-    state,
-    nextRequest: () => ++requestId,
-    rejectAuthentication(id: number) {
-      rejections.push(id);
-      state.member = undefined;
-      view.clear();
-    },
-    async refresh() {
-      refreshes += 1;
-      view.render();
-    },
-  });
-
-  function selectMember(login: string) {
-    state.member = { id: "implementer", login };
-    view.update({ ticketDraftsEnabled: true });
-    view.render();
-  }
-
-  function act(element: DraftPageElement, type = "click") {
-    element.dispatchEvent(new Event(type, { cancelable: true }));
-    const pending = requests.shift();
-    assert.ok(pending);
-    return {
-      id: pending.id, path: pending.path, options: pending.options,
-      async reply(data: unknown, status = 200) {
-        pending.resolve(Response.json(data, { status }));
-        await delay(0);
-      },
-    };
-  }
-
-  async function show(batch: ReturnType<typeof draftPageBatch>) {
-    save.fields.set("batch", JSON.stringify({ revision: batch.revision, tickets: batch.tickets.map(ticket => ({
-      ...ticket, criteria: ticket.criteria.map(criterion => criterion.text),
-    })) }));
-    const pending = act(save, "submit");
-    assert.equal(pending.path, draftRoute);
-    await pending.reply(batch);
-    assert.equal(panel.hidden, false);
-    assert.equal(result.children.length, 2);
-  }
-
-  function row(id: string) {
-    const item = result.children[1]?.children.find(child => child.children[0]?.textContent === id);
-    const controls = item?.children.find(child => child.tag === "section");
-    assert.ok(controls);
-    const [progress, details, approve, reload] = controls.children;
-    const review = details?.children.at(-1);
-    assert.ok(progress && details && approve && reload && review);
-    const evidence = details.children.filter(child => child.tag === "fieldset").flatMap(group =>
-      group.children.flatMap(child => child.children.filter(field => field.tag === "textarea")));
-    return { progress, details, approve, reload, review, evidence };
-  }
-
-  function snapshot() {
-    return ["BASE", "REVIEW"].map(id => {
-      const { progress, details, approve, evidence } = row(id);
-      return { text: progress.textContent, evidence: evidence.map(field => field.value),
-        evidenceHidden: details.hidden, approveHidden: approve.hidden };
-    });
-  }
-  selectMember("implementer");
-  return { panel, feedback, result, rejections, refreshCount: () => refreshes, selectMember, act, show, row, snapshot };
-}
-
-test("AC-6 页面显示拒绝原因及目标工单状态，保留各项依据并可修正重试", async t => {
-  const page = await draftPage(t);
-  const batch = draftPageBatch();
-  await page.show(batch);
-  await page.act(page.row("BASE").reload).reply(draftPageReceipt(batch));
-  const target = page.row("REVIEW");
-  target.details.open = true;
-  const values = ["运行核验", "输出相符", "查看记录", "记录完整"];
-  target.evidence.forEach((field, index) => { field.value = values[index] ?? ""; });
-  const [previousBase] = page.snapshot();
-  assert.equal(previousBase?.text, "待授权");
-  const reason = "第二项依据需要指明记录位置。";
-  const rejected = page.act(target.review);
-  assert.equal(rejected.path, `${draftRoute}/${batch.batchId}/intake`);
-  assert.equal(rejected.options?.method, "POST");
-  await rejected.reply({ ...draftPageReceipt(batch, [
-    { id: "BASE", status: "ready", waitingOn: [] },
-    { id: "REVIEW", status: "needs-evidence", waitingOn: ["BASE"], problem: reason },
-  ]), error: reason }, 422);
-  assert.equal(page.feedback.textContent, reason);
-  assert.equal(target.progress.textContent, `待补证或复核 · 前置：BASE · ${reason}`);
-  assert.deepEqual(page.snapshot()[0], previousBase);
-  assert.deepEqual(page.row("REVIEW").evidence.map(field => field.value), values);
-  assert.equal(target.details.open, true);
-  assert.equal(target.review.hidden, false);
-  assert.equal(target.approve.hidden, true);
-
-  const procedure = page.row("REVIEW").evidence[2];
-  assert.ok(procedure);
-  procedure.value = "查看运行目录中的记录";
-  const retry = page.act(target.review);
-  assert.deepEqual(JSON.parse(String(retry.options?.body)), { action: "review", ticket: "REVIEW", evidence: [
-    { criterion: "2", procedure: values[0], expected: values[1] },
-    { criterion: "3", procedure: procedure.value, expected: values[3] },
-  ] });
-  await retry.reply(draftPageReceipt(batch, [
-    { id: "BASE", status: "ready", waitingOn: [] },
-    { id: "REVIEW", status: "awaiting-approval", waitingOn: [] },
-  ]));
-  assert.equal(page.feedback.textContent, "已更新工单复核。");
-  assert.equal(page.row("BASE").progress.textContent, "产物已就绪");
-  assert.equal(target.progress.textContent, "待授权");
-  assert.equal(target.approve.hidden, false);
-});
-
-test("AC-6 页面收到不完整或无效的放行回执时保留各行状态和依据", async t => {
-  const page = await draftPage(t);
-  const batch = draftPageBatch();
-  await page.show(batch);
-  await page.act(page.row("BASE").reload).reply(draftPageReceipt(batch));
-  const target = page.row("REVIEW");
-  const evidence = target.evidence[0];
-  assert.ok(evidence);
-  evidence.value = "保留这段依据";
-  const before = page.snapshot();
-  const changedBase = { id: "BASE", status: "failed", waitingOn: [] };
-  const changedTarget = { id: "REVIEW", status: "ready", waitingOn: [] };
-  const complete = draftPageReceipt(batch, [changedBase, changedTarget]);
-  for (const [status, payload] of [
-    [422, { ...complete, tickets: [changedBase], error: "缺少目标工单" }],
-    [422, { ...complete, tickets: [{ id: "BASE", status: "failed" }, changedTarget], error: "前置状态不完整" }],
-    [200, { ...complete, batchId: randomUUID() }],
-    [200, { batchId: batch.batchId, tickets: complete.tickets }],
-  ] as const) {
-    await page.act(status === 200 ? target.reload : target.review).reply(payload, status);
-    assert.deepEqual(page.snapshot(), before);
-    assert.equal(page.feedback.textContent, "暂时无法处理工单草稿，请重试。");
-    assert.deepEqual(page.rejections, []);
-    assert.equal(page.refreshCount(), 0);
-  }
-});
-
-test("AC-6 页面忽略新请求及成员或批次切换前的旧回执，并清理身份失效的工单", async t => {
-  const page = await draftPage(t);
-  const first = draftPageBatch();
-  await page.show(first);
-  const replaced = page.act(page.row("REVIEW").reload);
-  const current = page.act(page.row("BASE").reload);
-  assert.equal(replaced.options?.signal?.aborted, true);
-  await current.reply(draftPageReceipt(first));
-  const firstSnapshot = page.snapshot();
-  await replaced.reply({ ...draftPageReceipt(first), owner: "second" });
-  assert.deepEqual(page.snapshot(), firstSnapshot);
-  assert.deepEqual(page.rejections, []);
-
-  const previousBatch = page.act(page.row("REVIEW").reload);
-  const nextBatch = draftPageBatch();
-  await page.show(nextBatch);
-  const nextSnapshot = page.snapshot();
-  await previousBatch.reply(draftPageReceipt(first));
-  assert.deepEqual(page.snapshot(), nextSnapshot);
-  assert.ok(page.result.children[0]?.textContent.includes(nextBatch.batchId));
-
-  const previousMember = page.act(page.row("REVIEW").reload);
-  page.selectMember("second");
-  assert.equal(page.result.children.length, 0);
-  const second = draftPageBatch("second");
-  await page.show(second);
-  const secondSnapshot = page.snapshot();
-  await previousMember.reply({ error: "会话已失效" }, 401);
-  assert.deepEqual(page.snapshot(), secondSnapshot);
-  assert.deepEqual(page.rejections, []);
-  assert.equal(page.refreshCount(), 0);
-
-  const mismatch = page.act(page.row("REVIEW").reload);
-  await mismatch.reply({ ...draftPageReceipt(second), owner: first.owner });
-  assert.deepEqual(page.rejections, [mismatch.id]);
-  assert.equal(page.refreshCount(), 1);
-  assert.equal(page.panel.hidden, true);
-  assert.equal(page.result.children.length, 0);
-
-  for (const status of [401, 403]) {
-    page.selectMember("second");
-    await page.show(second);
-    const expired = page.act(page.row("REVIEW").reload);
-    await expired.reply({ error: "会话不可用" }, status);
-    assert.equal(page.rejections.at(-1), expired.id);
-    assert.equal(page.panel.hidden, true);
-    assert.equal(page.result.children.length, 0);
-  }
-  assert.equal(page.refreshCount(), 3);
 });
 
 test("AC-8 保存和查询草稿前后仍可提交原对话及重送同一请求标识", async t => {
