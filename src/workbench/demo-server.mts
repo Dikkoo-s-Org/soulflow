@@ -48,19 +48,27 @@ import { createWorkbenchSnapshot } from "./snapshot/page.mts";
 import { createDispatchStatus } from "./snapshot/dispatch.mts";
 import { createPlanRevision } from "./plan-revision.mts";
 import { planDiscoveredIssues } from "./issue/discovery.mts";
+import { createRepositoryWorkbench, type RepositoryWorkbenchContext } from "./issue/repositories.mts";
+import type { ReviewIssueDelivery } from "./issue/contracts.mts";
 import type { BusinessEvent } from "./business-events.mts";
 
 const address = "127.0.0.1";
 const defaultLimits = workbenchLimits({});
 const defaultInputLimits = readInputLimits({});
 
-export function createWorkbenchServer(receiptDelay?: number, live?: LiveOptions, auditPath?: string, {
+export function createWorkbenchServer(receiptDelay?: number, live?: LiveOptions, auditPath?: string, options: WorkbenchOptions = {}) {
+  return options.repositories
+    ? createRepositoryWorkbench(createSingleWorkbenchServer, address, receiptDelay, live, auditPath, options, options.repositories)
+    : createSingleWorkbenchServer(receiptDelay, live, auditPath, options);
+}
+
+function createSingleWorkbenchServer(receiptDelay?: number, live?: LiveOptions, auditPath?: string, {
   limits = defaultLimits, inputLimits = defaultInputLimits, auditThresholds = defaultAuditThresholds,
   dispatchConcurrency = readDispatchConcurrency({}), githubExecutionMode = readGitHubExecutionMode({}),
   dispatchAdapters, project, members, issueTracker, verifyIssue, issueDelivery, candidateDiscovery, autoPlanIssues,
   memberTrackers, hostName = hostname(), codexAccounts, remoteLan, codeDevices, qualityReviewer, ticketSourceReviewer, qualityModel,
   createWorkers = createCodeWorkerPool,
-}: WorkbenchOptions = {}) {
+}: WorkbenchOptions = {}, repository?: RepositoryWorkbenchContext) {
   if (codeDevices?.size && (!remoteLan || !issueDelivery || !issueTracker)) {
     throw Error("代码设备需要开启设备接入和 GitHub 对话工单交付。");
   }
@@ -140,7 +148,7 @@ export function createWorkbenchServer(receiptDelay?: number, live?: LiveOptions,
       throw error;
     }
   })();
-  const localCodex = createLocalCodexRuntime(dispatchConcurrency, issueUsage);
+  const localCodex = createLocalCodexRuntime(dispatchConcurrency, issueUsage, repository?.codex);
   let queueFlows: ReturnType<typeof createConversationFlows> | undefined;
   let ticketDrafts: ReturnType<typeof createTicketDrafts> | undefined;
   const { codex, inbox, flows, dispatch, acceptance, github, issuePlanning, issueAmendments } = (() => {
@@ -199,10 +207,22 @@ export function createWorkbenchServer(receiptDelay?: number, live?: LiveOptions,
       let reviewSourceHandoff: NonNullable<IssueDeliveryOptions["reviewSourceHandoff"]> | undefined;
       const trustedVerification = issueDelivery?.verificationBundle !== undefined && live && issueTracker
         ? { repo: issueTracker.repo, bundle: loadTrustedVerifications(issueDelivery.verificationBundle, live[0]) } : undefined;
-      const github = issueTracker && monitor ? createIssueDispatch(issueTracker,
+      const verify = monitor && (verifyIssue ?? createIssueVerifier(monitor, { startAttempt: readOnly,
+        ...(codexAccounts ? { codexAccounts } : {}) }));
+      const prepare = monitor && issueDelivery && createIssueDeveloper(monitor, {
+        ...issueDelivery, root: `${database}.artifacts/github`, startTask: readOnly,
+        ...(codexAccounts ? { codexAccounts } : {}), ...(deliveryWorkers ? { workers: deliveryWorkers } : {}),
+      });
+      const review: ReviewIssueDelivery | undefined = live && issueDelivery && issueTracker
+        ? issueDelivery.review ?? createGitHubDeliveryReviewer(live[0], claim => reviewScope?.(claim),
+          createCodexDeliveryReviewer(live[0], issueDelivery.timeoutMs, qualityModel ?? issueDelivery.planningModel, readOnly), trustedVerification)
+        : undefined;
+      const scopedReview = repository && review
+        ? Object.assign(repository.limit(review), review.version ? { version: review.version } : {}) : review;
+      const github = issueTracker && monitor && verify ? createIssueDispatch(issueTracker,
         audit.checkpoint<Claim>(`github-issues:${issueTracker.repo.toLowerCase()}`),
-        verifyIssue ?? createIssueVerifier(monitor, { startAttempt: readOnly, ...(codexAccounts ? { codexAccounts } : {}) }),
-        audit.record, dispatchConcurrency, memberTrackers, issueDelivery && {
+        repository ? repository.limit(verify) : verify,
+        audit.record, dispatchConcurrency, memberTrackers, issueDelivery && prepare && {
           specs: issueDelivery.specs, pollMs: issueDelivery.pollMs, conversation: true, requireQuality: true,
           executionMode: deliveryWorkers ? "device" : "local",
           ...createDeliveryRecoveryHistory(audit.readBusinessDetails),
@@ -225,12 +245,9 @@ export function createWorkbenchServer(receiptDelay?: number, live?: LiveOptions,
             if (!reviewSourceHandoff) throw Error("无法复核上游源码交接。");
             return reviewSourceHandoff(claim, proof, sources, signal);
           },
-          ...(live ? { review: issueDelivery.review ?? createGitHubDeliveryReviewer(live[0], claim => reviewScope?.(claim),
-            createCodexDeliveryReviewer(live[0], issueDelivery.timeoutMs, qualityModel ?? issueDelivery.planningModel, readOnly), trustedVerification),
+          ...(scopedReview ? { review: scopedReview,
             reviewScopeCurrent: issueDelivery.reviewScopeCurrent ?? (claim => !!reviewScope?.(claim)) } : {}),
-          prepare: createIssueDeveloper(monitor, { ...issueDelivery, root: `${database}.artifacts/github`, startTask: readOnly,
-            ...(codexAccounts ? { codexAccounts } : {}),
-            ...(deliveryWorkers ? { workers: deliveryWorkers } : {}) }),
+          prepare: repository ? repository.limit(prepare) : prepare,
         }, candidateDiscovery, deliveryWorkers?.hasAvailableDevice, issueUsage) : undefined;
       const issuePlanning = live && github && issueTracker && issueDelivery?.conversation && reviewQuality
         ? createConversationDelivery(github, audit.checkpoint<IssueProposal>(`github-proposals:${issueTracker.repo.toLowerCase()}`),
@@ -324,10 +341,10 @@ export function createWorkbenchServer(receiptDelay?: number, live?: LiveOptions,
     replanFeedback: planRevision.replanFeedback, inputLimits, acceptanceNoteMaxLength: maxAcceptanceNote });
   const dispatchStatus = createDispatchStatus({ flows, dispatch, monitor, localCodex, remoteLink });
   const server: Server = createServer(createWorkbenchRequestHandler({
-    address, getAddress: () => server.address(), memberFor, workspace: live?.[0], audit, codexLimit: limits.codex,
+    address, getAddress: repository?.getAddress ?? (() => server.address()), memberFor, workspace: live?.[0], audit, codexLimit: limits.codex,
     inputLimits, demo, codex, inbox, flows, dispatch, acceptance, github,
     issuePlanning, issueAmendments, remoteLink, snapshot, dispatchStatus, replanFeedback: planRevision.replanFeedback, planRevision, ticketDrafts,
-  }));
+  }, issueTracker?.repo));
   if (remoteLink) server.once("listening", remoteLink.ingress.start);
   server.on("close", () => {
     flows.closeQueue();

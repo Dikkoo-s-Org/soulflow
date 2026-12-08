@@ -16,6 +16,12 @@ import type { RemoteLanConfig } from "./device/ingress.mts";
 import type { TrustedVerificationConfigs } from "./trusted-verification.mts";
 
 export type LiveOptions = [workspace: string, startAttempt?: Parameters<typeof createCodexInbox>[1]["startAttempt"]];
+export type RepositorySettings = Readonly<Record<string, {
+  workspace: string;
+  planPath?: string;
+  members: Readonly<Record<string, string>>;
+  verificationBundle?: TrustedVerificationConfigs;
+}>>;
 export type WorkbenchOptions = {
   limits?: ReturnType<typeof workbenchLimits>;
   inputLimits?: ReturnType<typeof readInputLimits>;
@@ -26,6 +32,8 @@ export type WorkbenchOptions = {
   project?: ProjectSettings;
   members?: MemberKeys;
   issueTracker?: IssueTracker;
+  repositories?: RepositorySettings;
+  repositoryTracker?: (workspace: string, repo: string, login: string) => IssueTracker;
   verifyIssue?: VerifyIssue;
   issueDelivery?: Omit<IssueDeliveryOptions, "prepare"> & { image: string; model?: string; planningModel?: string; timeoutMs: number;
     verificationBundle?: TrustedVerificationConfigs };

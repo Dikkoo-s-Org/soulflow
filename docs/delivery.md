@@ -32,6 +32,33 @@ gh api repos/DikkooXie/souflow --jq .delete_branch_on_merge
 
 试点先把批准与点击合并分开。团队如需免逐单批准，要再确定适用范围和可由平台执行的策略。已经开放的 #26 不会被预览命令合并。
 
+## 单机多仓派发
+
+在启用 GitHub 认领的 Codex 工作台设置 `SOULFLOW_GITHUB_REPOSITORIES`。每个仓库绑定一个本机 Git 工作区、各成员的 GitHub 账号，以及对话交付所用的仓内计划路径。工作台校验工作区的拉取与推送地址。代码交付仍沿用各仓的规划、质量复核与授权。
+
+```json
+[
+  {
+    "repo": "owner/first",
+    "workspace": "/absolute/first",
+    "planPath": "docs/plan.md",
+    "members": { "implementer": "github-login" }
+  },
+  {
+    "repo": "owner/second",
+    "workspace": "/absolute/second",
+    "planPath": "docs/plan.md",
+    "members": { "implementer": "github-login" }
+  }
+]
+```
+
+`GET /api/github/repositories` 返回当前成员获准访问的仓库。工作台的 `/api/` 请求用 `?repo=owner%2Fsecond` 选择仓库。例如读取该仓工单用 `GET /api/github/issues?repo=owner%2Fsecond`，启动该仓对话用 `POST /api/workflows?repo=owner%2Fsecond`。现有页面默认进入 `SOULFLOW_PROJECT_GITHUB_REPO`，未指定时使用配置中的第一个仓库。
+
+同号工单、审批和执行记录随仓库分别存储，各仓共享本机 Codex 并发上限。从已有单仓库工作台启用多仓时，先让 `SOULFLOW_PROJECT_GITHUB_REPO` 保持为原工作台的仓库。成功启动后，工作台会保存旧数据库的仓库归属。以后更换默认仓库仍能分别读回原有记录。
+
+每仓可用 `verificationBundle` 配置该仓的可信验收凭据，格式与 `SOULFLOW_GITHUB_VERIFICATION_EVIDENCE` 相同。旧的单仓凭据及恢复设置绑定原仓库。
+
 ## 合并后收尾
 
 ```sh
