@@ -14,6 +14,7 @@ import { request } from "node:http";
 import { openActivityStore } from "../../src/audit/store.mts";
 import type { Run } from "../../src/execution/local-dispatch/state.mts";
 import type { StoredFlow } from "../../src/planning/conversation/state.mts";
+import { readVerification } from "../../src/planning/tickets/quality/acceptance.mts";
 import { qualitySourceFileBytes } from "../../src/config/runtime.mts";
 
 const draftRoute = "/api/ticket-drafts";
@@ -213,8 +214,70 @@ test("AC-3/4/5 草稿 HTTP 入口拒绝非法源码、依赖、成员和请求�
   assert.equal((await fetch(new URL(`${draftRoute}/${revision}/${valid.id}`, personal.url))).status, 403);
 });
 
-test("AC-7 已授权的本地工单可以派发，草稿和伪造的授权字段都不会触发派发", async t => {
-  const { revision, repository, owner, members, database } = await draftWorkbench(t);
+const incompleteReviewEvidence: unknown[] = [];
+
+async function assertReviewRejected(response: Response, ticket: string, criterion: string) {
+  const result: { error: string; owner?: string; batchId?: string; tickets?: unknown } = await response.json();
+  assert.ok(result.error);
+  if (response.status === 503) {
+    assert.equal(result.error, "逐单复核不可用。");
+  } else {
+    assert.equal(response.status, 422);
+    assert.throws(() => { readVerification(incompleteReviewEvidence, [criterion], ticket); }, { message: result.error });
+  }
+  return result;
+}
+
+test("AC-5 复核拒绝保留原错误及同批状态，其他失败维持原响应边界", async t => {
+  const { revision, owner, second, reviewer, open } = await draftWorkbench(t);
+  const server = await open();
+  const tickets = [draftTicket("BASE"), draftTicket("REVIEW", ["BASE"])];
+  const saved = await server.post(draftRoute, { revision, tickets }, server.url, owner);
+  assert.equal(saved.status, 200);
+  const { batchId }: { batchId: string } = await saved.json();
+  const intake = `${draftRoute}/${batchId}/intake`;
+  const review = { ticket: "REVIEW", action: "review", evidence: incompleteReviewEvidence };
+  const post = (body: object, actor = owner) => server.post(intake, body, server.url, actor);
+
+  const rejected = await assertReviewRejected(await post(review), "REVIEW", "2");
+  assert.equal(rejected.owner, "implementer");
+  assert.equal(rejected.batchId, batchId);
+  assert.deepEqual(rejected.tickets, [
+    { id: "BASE", status: "needs-evidence", waitingOn: [] },
+    { id: "REVIEW", status: "needs-evidence", waitingOn: ["BASE"] },
+  ]);
+  const queried = await fetch(new URL(intake, server.url), { headers: { authorization: owner } });
+  assert.equal(queried.status, 200);
+  assert.deepEqual(await queried.json(), { owner: rejected.owner, batchId: rejected.batchId, tickets: rejected.tickets });
+
+  async function assertNoBatchState(response: Response, status: number) {
+    assert.equal(response.status, status);
+    assert.doesNotMatch(await response.text(), /"(?:owner|batchId|tickets)"\s*:/);
+  }
+  const headers = { origin: server.url, "content-type": "application/json" };
+  await assertNoBatchState(await fetch(new URL(intake, server.url), {
+    method: "POST", headers, body: JSON.stringify(review),
+  }), 401);
+  await assertNoBatchState(await post(review, reviewer), 403);
+  await assertNoBatchState(await post(review, second), 404);
+  await assertNoBatchState(await server.post(`${draftRoute}/${randomUUID()}/intake`, review, server.url, owner), 404);
+
+  const invalidTicket = await post({ ...review, ticket: "UNKNOWN" });
+  assert.equal(invalidTicket.status, 422);
+  assert.deepEqual(await invalidTicket.json(), { error: "请选择本批次工单。" });
+  const invalidAction = await post({ ...review, action: "invalid" });
+  assert.equal(invalidAction.status, 422);
+  assert.deepEqual(await invalidAction.json(), { error: "请选择有效操作。" });
+  await assertNoBatchState(await fetch(new URL(intake, server.url), {
+    method: "POST", headers: { ...headers, authorization: owner }, body: "{",
+  }), 400);
+  const denied = await post({ ticket: "REVIEW", action: "approve" });
+  assert.equal(denied.status, 409);
+  assert.deepEqual(await denied.json(), { error: "该工单当前无法授权放行。" });
+});
+
+test("AC-7 非法放行不触发执行或外部写入，已获准工单正常执行", async t => {
+  const { revision, repository, owner, second, members, database } = await draftWorkbench(t);
   const flowId = randomUUID();
   const batchId = randomUUID();
   const plan = { id: `${flowId}/development-plan`, kind: "development-plan" as const, version: 1, upstream: [],
@@ -259,37 +322,61 @@ test("AC-7 已授权的本地工单可以派发，草稿和伪造的授权字段
   assert.equal((await fetch(new URL("/api/github/issues", server.url), { headers: { authorization: owner } })).status, 200);
   const post = (path: string, body: object) => server.post(path, body, server.url, owner);
   const dispatchRoute = (id: string) => `/api/workflows/${id}/local-dispatch/start`;
-  assert.equal((await post(dispatchRoute(flowId), { id: batchId })).status, 200);
-  for (let attempt = 0; attempt < 100 && executions === 0; attempt++) await delay(15);
-  assert.equal(executions, 1);
   const receiptDb = new DatabaseSync(database, { readOnly: true });
   t.after(() => receiptDb.close());
   const sideEffects = () => receiptDb.prepare(`SELECT kind, COUNT(*) AS total FROM activity_events
     WHERE kind IN ('dispatch.started', 'github.issue', 'github.selection', 'remote.code')
     GROUP BY kind ORDER BY kind`).all();
   const baseline = sideEffects();
-  assert.ok(baseline.some(row => row.kind === "dispatch.started" && row.total === 1));
+  assert.equal(baseline.some(row => row.kind === "dispatch.started"), false);
   const draft = { revision, tickets: [draftTicket("DRAFT")] };
   const saved = await post(draftRoute, draft);
   assert.equal(saved.status, 200);
-  const { batchId: draftId } = await saved.json();
+  const { batchId: draftId }: { batchId: string } = await saved.json();
+  const intake = `${draftRoute}/${draftId}/intake`;
+  const approve = { ticket: "DRAFT", action: "approve" };
+
+  function assertNoSideEffects() {
+    assert.equal(executions, 0);
+    assert.equal(githubWrites, 0);
+    assert.deepEqual(sideEffects(), baseline);
+  }
+
   async function assertDraftCannotDispatch() {
     assert.equal((await post(dispatchRoute(draftId), { id: draftId })).status, 404);
     assert.equal((await post(dispatchRoute(flowId), { id: draftId })).status, 409);
+    assertNoSideEffects();
+
+    await assertReviewRejected(await post(intake, {
+      ticket: "DRAFT", action: "review", evidence: incompleteReviewEvidence,
+    }), "DRAFT", "1");
+    assertNoSideEffects();
+    assert.equal((await post(intake, approve)).status, 409);
+    assertNoSideEffects();
+
     for (const field of ["owner", "approved", "dispatch", "status"]) {
       assert.equal((await post(draftRoute, { ...draft, [field]: "approved" })).status, 422);
+      assertNoSideEffects();
     }
+    assert.equal((await server.post(intake, approve, server.url, second)).status, 404);
+    assertNoSideEffects();
+
     const remaining = await queryDraft(server, revision, "DRAFT", owner);
     assert.equal(remaining.status, 200);
     assert.equal((await remaining.json()).ticket.status, "pending-review");
-    assert.equal(executions, 1);
-    assert.equal(githubWrites, 0);
-    assert.deepEqual(sideEffects(), baseline);
   }
   await assertDraftCannotDispatch();
   await server.close();
   server = await open();
   await assertDraftCannotDispatch();
+
+  assert.equal((await post(dispatchRoute(flowId), { id: batchId })).status, 200);
+  for (let attempt = 0; attempt < 100 && executions === 0; attempt++) await delay(15);
+  assert.equal(executions, 1);
+  assert.equal(githubWrites, 0);
+  const recorded = sideEffects();
+  assert.equal(recorded.find(row => row.kind === "dispatch.started")?.total, executions);
+  assert.deepEqual(recorded.filter(row => row.kind !== "dispatch.started"), baseline);
 });
 
 test("AC-8 保存和查询草稿前后仍可提交原对话及重送同一请求标识", async t => {
