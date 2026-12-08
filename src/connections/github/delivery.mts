@@ -186,8 +186,15 @@ export function createGitHubDelivery(repo: string, api: (args: string[]) => Prom
       signal.throwIfAborted();
       await beforeWrite();
       signal.throwIfAborted();
-      const result = JSON.parse(await api(["--method", "PUT", `repos/${repo}/pulls/${number}/merge`,
-        "-f", "merge_method=squash", "-f", `sha=${head}`]));
+      const raw = await api(["--method", "PUT", `repos/${repo}/pulls/${number}/merge`,
+        "-f", "merge_method=squash", "-f", `sha=${head}`]).catch((error: unknown) => {
+        // 仅把 GitHub 明确拒绝合并的响应交给下一轮重查。断线和超时仍要回读。
+        if (error && typeof error === "object" && "code" in error && error.code === 1
+          && "stderr" in error && typeof error.stderr === "string" && /^gh: [^\r\n]+ \(HTTP (?:405|409)\)$/.test(error.stderr.trimEnd())) return null;
+        throw error;
+      });
+      if (raw === null) return null;
+      const result = JSON.parse(raw);
       if (result.merged === false) return null;
       if (result.merged !== true || typeof result.sha !== "string" || !revision.test(result.sha)) throw Error("GitHub 未确认合并。");
       return result.sha;

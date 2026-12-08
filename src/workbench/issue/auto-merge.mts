@@ -174,7 +174,7 @@ export function createIssueAutoMerge({ policy, connection, store }: AutoMergeDis
         const issue = await connection.read(claim.number);
         if (issue.number !== claim.number || issue.state !== "OPEN" || issueRevision(issue) !== approval.issueRevision
           || issue.assignees.length !== 1 || issue.assignees[0]?.toLowerCase() !== claim.account.toLowerCase()
-          || !issue.pulls.some(candidate => matchingPull(candidate, pull.number, head, policy.base))) {
+          || !issue.pulls.some(candidate => matchingPull(candidate, pull.number, head, policy.base) && readyPull(candidate))) {
           throw Error("合并前工单的状态或授权已变化。");
         }
         signal.throwIfAborted();

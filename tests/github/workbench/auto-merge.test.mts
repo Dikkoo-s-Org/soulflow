@@ -265,6 +265,16 @@ test("AC-2 发出合并前工单已关闭则不写入", async () => {
   assert.equal(rows.get(mergeKey)?.submitted, false);
 });
 
+test("AC-2 最后一次读到同一头的 PR 转为草稿时不提交合并", async () => {
+  const { start, calls, controls, rows } = fixture();
+  const workbench = start();
+  workbench.recordReview();
+  controls.beforeSquash = () => { controls.pull.draft = true; };
+  await workbench.sync();
+  assert.equal(calls.includes("squash"), false);
+  assert.equal(rows.get(mergeKey)?.submitted, false);
+});
+
 test("AC-3 GitHub 明确返回未合并时，下次可以重新核对并提交", async () => {
   const { start, calls, controls, rows } = fixture();
   const workbench = start();
@@ -281,11 +291,14 @@ test("AC-3 GitHub 明确返回未合并时，下次可以重新核对并提交",
 test("AC1 AC2 GitHub 读取受保护分支及指定应用的必需检查，用审核 SHA 请求 squash", async () => {
   const calls: string[][] = [];
   const data = { protected: true, app: 44, head, baseRevision: baseHead, conclusion: "success", missingRules: false,
-    base: "main", strict: true, rules: [[]] as object[][] };
+    base: "main", strict: true, rules: [[]] as object[][], failure: undefined as Error | undefined };
   const adapter = createGitHubDelivery(repo, async args => {
     calls.push(args);
     const [endpoint] = args;
-    if (endpoint === "--method") return JSON.stringify({ merged: true, sha: merge });
+    if (endpoint === "--method") {
+      if (data.failure) throw data.failure;
+      return JSON.stringify({ merged: true, sha: merge });
+    }
     if (endpoint?.endsWith("/protection")) return JSON.stringify({ url: "https://api.github.com/protection", allow_force_pushes: { enabled: false },
       required_status_checks: { strict: data.strict, contexts: ["build"], checks: [{ context: "build", app_id: 44 }] } });
     if (endpoint?.includes("/rules/branches/")) {
@@ -334,6 +347,10 @@ test("AC1 AC2 GitHub 读取受保护分支及指定应用的必需检查，用�
   data.baseRevision = baseHead;
   assert.equal(await adapter.squash(approved, signal, () => {}), merge);
   assert.deepEqual(calls.at(-1), ["--method", "PUT", `repos/${repo}/pulls/19/merge`, "-f", "merge_method=squash", "-f", `sha=${head}`]);
+  data.failure = Object.assign(Error("拒绝合并"), { code: 1, stderr: "gh: Pull Request is not mergeable (HTTP 405)\n" });
+  assert.equal(await adapter.squash(approved, signal, () => {}), null);
+  data.failure = Error("请求超时");
+  await assert.rejects(adapter.squash(approved, signal, () => {}), /超时/);
 });
 
 test("自动合并配置默认关闭并要求完整部署范围", () => {
