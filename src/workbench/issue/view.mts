@@ -2,6 +2,7 @@ import { isDeepStrictEqual } from "node:util";
 import { type Claim, issuePhases, type RemoteIssueState } from "../../delivery/issue/state.mts";
 import { describeIsolationEvidence } from "../../execution/isolation-evidence.mts";
 import { describeLegacyFileSize, describePatchDiagnostics } from "../../execution/patch-diagnostics.mts";
+import type { IssueUsage } from "./usage.mts";
 import type { IssueDeliveryOptions } from "./contracts.mts";
 
 const stageNames = { preflight: "工单状态核对", checkout: "工作区准备", codex: "Codex 运行", dependencies: "依赖安装",
@@ -53,9 +54,9 @@ function waitingDependencyDetails(claims: ReadonlyMap<number, Claim>, number: nu
 }
 
 export function issueDispatchSnapshot(repo: string, claims: ReadonlyMap<number, Claim>, candidates: readonly RemoteIssueState[],
-  canClaim: boolean, delivery?: Pick<IssueDeliveryOptions, "conversation">, actor?: string) {
+  canClaim: boolean, delivery?: Pick<IssueDeliveryOptions, "conversation">, actor?: string, usage?: IssueUsage) {
   return { repo, canClaim: canClaim && !delivery?.conversation, ...(delivery ? { deliveryEnabled: true, conversationEnabled: delivery.conversation === true } : {}), items: [
-    ...[...claims.values()].reverse().map(({ requestId: _id, account: _account, phase, delivery, pull, approval, failure,
+    ...[...claims.values()].reverse().map(({ requestId, account: _account, phase, delivery, pull, approval, failure,
       checked: _checked, deliveryReviews: _reviews, reviewRepairs: _repairs, repairAcceptance: _repairAcceptance,
       sourceHandoff: _sourceHandoff, sourceRefresh: _sourceRefresh, handoffRelease, handoffReleaseNotRequired,
       observedIssueRevision: _issueRevision, observedReviewLink: _reviewLink, retriedWorkerAttempt: _retriedWorkerAttempt,
@@ -67,6 +68,9 @@ export function issueDispatchSnapshot(repo: string, claims: ReadonlyMap<number, 
       deviceWait: _deviceWait,
       ...item }) => ({ ...item,
       ...(delivery ? { dependsOn: delivery.dependsOn, mode: "delivery" } : {}),
+      ...(actor && actor === item.claimedBy && usage ? { tokenUsage: usage.project({
+        number: item.number, requestId, ...(approval ? { flowId: approval.flowId } : {}),
+      }) } : {}),
       ...(actor === item.claimedBy ? { dependencyWait: waitingDependencyDetails(claims, item.number) } : {}),
       ...(actor === item.claimedBy && handoffRelease ? { handoffRelease: {
         id: handoffRelease.id,

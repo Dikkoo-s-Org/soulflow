@@ -4,6 +4,7 @@ import { deliveryPath } from "../../delivery/plan.mts";
 import { maxCodeProposalBytes } from "../local-code-changes.mts";
 import { readIsolationEvidence, type IsolationEvidence } from "../isolation-evidence.mts";
 import { readPatchDiagnostics, type PatchDiagnostic } from "../patch-diagnostics.mts";
+import { readWorkerTokenTurns, type WorkerTokenTurn } from "./usage.mts";
 
 import type { CandidateFile } from "../../delivery/candidate-evidence.mts";
 import type { WorkerFailureStage, WorkerProof } from "../../delivery/execution-contracts.mts";
@@ -32,9 +33,10 @@ export type CodeReceipt = { id: string; digest: string } & (
   | { phase: "accepted"; at: number }
   | { phase: "started"; at: number; thread: string }
   | { phase: "tested"; at: number; output: string; patch: string; patchDiagnostics?: PatchDiagnostic[];
-      codexTiming?: CodexTiming; codexInterval?: CodexInterval }
-  | { phase: "declined" | "interrupted"; at: number }
-  | { phase: "failed"; at: number; failureStage?: WorkerFailureStage; failureReason?: "receipt-too-large";
+      codexTiming?: CodexTiming; codexInterval?: CodexInterval; tokenTurns?: WorkerTokenTurn[] }
+  | { phase: "declined"; at: number }
+  | { phase: "interrupted"; at: number; tokenTurns?: WorkerTokenTurn[] }
+  | { phase: "failed"; at: number; failureStage?: WorkerFailureStage; failureReason?: "receipt-too-large"; tokenTurns?: WorkerTokenTurn[];
       isolation?: IsolationEvidence; patchDiagnostics?: PatchDiagnostic[];
       candidateDigest?: string; candidateFiles?: CandidateFile[]; candidatePatch?: string; candidatePatchDigest?: string }
 );
@@ -42,9 +44,10 @@ export type CodeReceipt = { id: string; digest: string } & (
 export function compactCodeFailure(receipt: CodeReceipt): CodeReceipt {
   const compact = { id: receipt.id, digest: receipt.digest, at: receipt.at, phase: "failed" } as const;
   // 旧主机仍能接受省略阶段的失败回执。已通过检查的回执无需携带此前已修正的补丁诊断。
-  if (receipt.phase === "tested") return { ...compact, failureReason: "receipt-too-large" };
+  const usage = "tokenTurns" in receipt ? { tokenTurns: receipt.tokenTurns } : {};
+  if (receipt.phase === "tested") return { ...compact, ...usage, failureReason: "receipt-too-large" };
   if (receipt.phase !== "failed") return compact;
-  return { ...compact, ...(receipt.failureStage ? { failureStage: receipt.failureStage } : {}),
+  return { ...compact, ...usage, ...(receipt.failureStage ? { failureStage: receipt.failureStage } : {}),
     ...(receipt.failureReason ? { failureReason: receipt.failureReason } : {}),
     ...(receipt.patchDiagnostics ? { patchDiagnostics: receipt.patchDiagnostics } : {}) };
 }
@@ -114,8 +117,10 @@ export function readCodeOffer(input: unknown, config = readCodeWorkerConfig()): 
 export function readCodeReceipt(input: unknown, config = readCodeWorkerConfig()): CodeReceipt | undefined {
   const value = object(input);
   if (!value || !matches(value.id, workerId) || !matches(value.digest, workerDigest) || !positive(value.at)) return;
-  const fields = { id: value.id, digest: value.digest, at: value.at };
   const phase = value.phase;
+  const tokenTurns = readWorkerTokenTurns(value.tokenTurns);
+  if (value.tokenTurns !== undefined && (!tokenTurns || !["tested", "failed", "interrupted"].includes(String(phase)))) return;
+  const fields = { id: value.id, digest: value.digest, at: value.at, ...(tokenTurns ? { tokenTurns } : {}) };
   const patchDiagnostics = value.patchDiagnostics === undefined ? undefined : readPatchDiagnostics(value.patchDiagnostics);
   if (value.patchDiagnostics !== undefined && (!patchDiagnostics || !["failed", "tested"].includes(String(phase)))) return;
   if (phase === "accepted" || phase === "declined" || phase === "interrupted") return { ...fields, phase };

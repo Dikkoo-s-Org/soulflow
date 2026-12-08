@@ -9,13 +9,14 @@ import { codexDeadline } from "../admission.mts";
 export { qualitySourcePath, qualitySources } from "../../../connections/git/sources.mts";
 
 export function createCodexQualityReviewer(workspace: string, model?: string, timeoutMs = runtimeTimeout("SOULFLOW_QUALITY_REVIEW_TIMEOUT_MS"),
-  startAttempt = startCodexReadOnlyTask): QualityReviewer {
+  startAttempt = startCodexReadOnlyTask, scope?: "github"): QualityReviewer {
   return async (packet, signal, flowId) => {
     signal.throwIfAborted();
     const planned = packet.tickets.some(ticket => ticket.delivery);
     let overflow = false;
     const attempt = startAttempt({
       workspace, admissionGroup: flowId, ...(model ? { model } : {}), localLoginOnly: true, disableWebSearch: true,
+      ...(scope === "github" && flowId ? { issueUsage: { stage: "batch-review", flowId } } : {}),
       outputSchema: qualityReviewSchema(planned), onEvent() {},
       outputMaxBytes: qualityReviewOutputBytes(packet), onOutputOverflow(bytes) { overflow = bytes !== undefined; },
       prompt: [
@@ -54,8 +55,8 @@ export function createCodexQualityReviewer(workspace: string, model?: string, ti
 }
 
 export function createCodexTicketSourceReviewer(workspace: string, model: string | undefined, timeoutMs: number,
-  startAttempt = startCodexReadOnlyTask): TicketSourceReviewer {
-  return async (packet, signal, correction, flowId) => {
+  startAttempt = startCodexReadOnlyTask, scope?: "github"): TicketSourceReviewer {
+  return async (packet, signal, correction, flowId, usage) => {
     signal.throwIfAborted();
     const { summaryCharacters, quoteMinCharacters, quoteCharacters } = qualityReviewLimits;
     const verifiedHandoff = !!packet.handoff?.verifiedUpstream?.length;
@@ -65,6 +66,8 @@ export function createCodexTicketSourceReviewer(workspace: string, model: string
     const outputMaxBytes = 512 + 6 * (summaryCharacters + referenceLimit * (quoteCharacters + longestReference + 36));
     let overflowBytes: number | undefined;
     const attempt = startAttempt({ workspace, admissionGroup: flowId, ...(model ? { model } : {}), localLoginOnly: true, disableWebSearch: true,
+      ...(usage && "issue" in usage ? { issueUsage: { stage: "handoff-review", issue: usage.issue } as const }
+        : scope === "github" && flowId ? { issueUsage: { stage: "source-review", flowId, ...usage } as const } : {}),
       outputSchema: ticketSourceReviewSchema(references, referenceLimit), outputMaxBytes,
       onOutputOverflow(bytes) { overflowBytes = bytes; }, onEvent() {}, prompt: [
         "只复核这一张准备派发的工单。用固定提交的真实源码核对就绪前置、编辑范围、可复用接口、相对实现成本、关键失败路径和对应的可执行验收。摘要写出可供批次复核比较的实际就绪或阻塞依据。",

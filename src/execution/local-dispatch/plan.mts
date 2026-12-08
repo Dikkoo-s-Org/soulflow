@@ -105,6 +105,7 @@ export function createLocalDispatchPlanner({ workspace, split, routing, monitor,
       const output = await result(() => {
         const attempt = split({
           workspace, admissionGroup: flow.id, prompt: feedback ? `${prompt}\n\n上一份草稿未用于授权：${feedback}\n对照相同计划完整重写 JSON。` : prompt,
+          ...(github ? { issueUsage: { stage: "drafting", flowId: flow.id } } : {}),
           outputSchema: ticketSchema(run.kind, !!routing, !!reviewer, github), outputMaxBytes: ticketOutputMaxBytes,
           onOutputOverflow(bytes) { overflowBytes = bytes; },
           disableWebSearch: true, onModel(model) { run.planningModel = model; session?.model(model); },

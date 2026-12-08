@@ -16,6 +16,7 @@ import { storedClaimField } from "./checkpoint.mts";
 import { createIssueDeliveryPoll } from "./poll.mts";
 import { createIssueReadyQueue } from "./ready-queue.mts";
 import { issueDispatchSnapshot } from "./view.mts";
+import type { IssueUsage } from "./usage.mts";
 import { createIssueReviewRepairs } from "./repair/dispatch.mts";
 import { hasPublicationMarker } from "./publication.mts";
 import { createPrePrAmendmentAuthorization } from "./amendment/authorization.mts";
@@ -32,7 +33,7 @@ function retryable(failure: DeliveryFailure | undefined) {
 export function createIssueDispatch(tracker: IssueTracker, store: Checkpoint<Claim, GitHubIssueEvent>, verify: VerifyIssue,
   log: (event: GitHubIssueEvent) => boolean, maxActive: number, memberTrackers: ReadonlyMap<string, IssueTracker> = new Map(),
   delivery?: IssueDeliveryOptions, candidateDiscovery = false,
-  hasAvailableDevice?: (repo: string, issue: number, flowId: string, requiredFileBytes?: number) => boolean) {
+  hasAvailableDevice?: (repo: string, issue: number, flowId: string, requiredFileBytes?: number) => boolean, usage?: IssueUsage) {
   // 持久化工作台独占数据库，已启动工单按仓库与编号去重。
   const claims = new Map<number, Claim>();
   const abort = new AbortController();
@@ -191,7 +192,7 @@ export function createIssueDispatch(tracker: IssueTracker, store: Checkpoint<Cla
     connection: connectionFor, delivery, permits, busy: number => deliveries.has(number), dispatch: dispatchReady,
     latestFailure(c) { const scope = workerScope(tracker.repo, c); return scope && delivery?.failedWorkerAttempt?.(scope); } });
   return {
-    snapshot: (canClaim: boolean, actor?: string) => issueDispatchSnapshot(tracker.repo, claims, candidates, canClaim, delivery, actor),
+    snapshot: (canClaim: boolean, actor?: string) => issueDispatchSnapshot(tracker.repo, claims, candidates, canClaim, delivery, actor, usage),
     enableCandidatePlanning(plan: NonNullable<typeof planCandidates>) { planCandidates = plan; },
     permits,
     amendmentClaim(number: number) { const c = claims.get(number); return c && structuredClone(c); },

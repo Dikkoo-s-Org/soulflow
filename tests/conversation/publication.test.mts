@@ -203,12 +203,14 @@ async function exerciseNewIssuePublication(t: TestContext, directory?: string) {
       },
     }, false, device?.pool.hasAvailableDevice);
   let github = makeDispatcher();
+  const reviewedDraftKeys = new Map<string, string>();
   const makeService = () => createConversationDelivery(github, store(proposals, "proposals"), async () => "new", passingQualityReview,
     async (_revision, paths) => Object.fromEntries(paths.map(path => [path, "冻结的源码"])), {
-      sourceReview: { concurrency: 2, async reviewer(packet, _signal, correction) {
+      sourceReview: { concurrency: 2, async reviewer(packet, _signal, correction, _flowId, usage) {
         const [ref, quote] = Object.entries(packet.references)[0] ?? [];
         assert.ok(ref && quote);
         if (packet.handoff) {
+          assert.deepEqual(usage, { issue: 11 });
           assert.equal(packet.handoff.original, revision);
           assert.equal(quote, sourceText);
           reviewedRevisions.push(packet.revision);
@@ -218,6 +220,8 @@ async function exerciseNewIssuePublication(t: TestContext, directory?: string) {
           return JSON.stringify({ status: "pass", summary: "按固定资料核对实际接口",
             evidence: up.files.map(path => ({ ref: `repo:${path}`, quote })) });
         }
+        assert.ok(usage && "draftKey" in usage);
+        reviewedDraftKeys.set(packet.ticket.id, usage.draftKey);
         return JSON.stringify({ status: "pass", summary: "按固定资料核对接口", evidence: [{ ref, quote }] });
       } },
       draft: async () => ({ batchAcceptance, tickets: [
@@ -361,6 +365,11 @@ async function exerciseNewIssuePublication(t: TestContext, directory?: string) {
     assert.doesNotMatch(read(11).body, /AC-2|AC-3|Markdown/);
     assert.equal(claims.get("11")?.phase, "waiting");
     assert.deepEqual(restarted.statuses([flow], "member")[0]?.issues, [10, 11]);
+    for (const [number, ticket] of [[10, "T1"], [11, "T2"]] as const) {
+      const keys = restarted.draftUsageKeys(flow.id, card.id, number);
+      assert.equal(keys.issue, reviewedDraftKeys.get(ticket));
+      assert.deepEqual(keys.published, new Set(reviewedDraftKeys.values()));
+    }
     assert.deepEqual(restarted.statuses([flow], "member")[0]?.batchAcceptance, batchAcceptance);
     assert.equal(await resume(), 409);
     if (http) {

@@ -1,14 +1,9 @@
 import { type DecisionQuestion, maxQuestionsPerDecision } from "../../../decisions/questions.mts";
+import { readTokenCounts, type CodexTokenUsage } from "../usage.mts";
 
 export type CommandDecision = "accept" | "decline" | "cancel";
 export type RequestId = number | string;
-export type CodexTokenUsage = {
-  inputTokens: number;
-  cachedInputTokens: number;
-  outputTokens: number;
-  reasoningOutputTokens: number;
-  totalTokens: number;
-};
+export type { CodexTokenUsage } from "../usage.mts";
 
 const defaultDecisions = Object.freeze<CommandDecision[]>(["accept", "decline"]);
 
@@ -42,19 +37,8 @@ export function record(value: unknown): Record<string, unknown> | undefined {
   }
 }
 
-function isTokenCount(value: unknown): value is number {
-  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
-}
-
 export function readTokenUsage(value: unknown): CodexTokenUsage | undefined {
-  const total = record(record(value)?.total);
-  if (!total) return;
-  const { inputTokens, cachedInputTokens, outputTokens, reasoningOutputTokens, totalTokens } = total;
-  if (!isTokenCount(inputTokens) || !isTokenCount(cachedInputTokens) || !isTokenCount(outputTokens)
-    || !isTokenCount(reasoningOutputTokens) || !isTokenCount(totalTokens)) return;
-  if (cachedInputTokens > inputTokens || reasoningOutputTokens > outputTokens
-    || inputTokens + outputTokens !== totalTokens) return;
-  return { inputTokens, cachedInputTokens, outputTokens, reasoningOutputTokens, totalTokens };
+  return readTokenCounts(record(value)?.total);
 }
 
 export function isRequestId(value: unknown): value is RequestId {

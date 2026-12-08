@@ -29,6 +29,7 @@ import { readCodeWorkerConfig, runtimeInteger, runtimeTimeout } from "../config/
 import { dispatchConcurrency as readDispatchConcurrency,
   githubExecutionMode as readGitHubExecutionMode, inputLimits as readInputLimits, workbenchLimits } from "../config/workbench.mts";
 import { createLocalCodexRuntime } from "./local-codex-runtime.mts";
+import { createIssueUsage } from "./issue/usage.mts";
 import { codexDeadline } from "../execution/codex/admission.mts";
 import { startCodexQuestionAttempt } from "../execution/codex/attempt.mts";
 import { createRemoteWorkerIngress, } from "./device/ingress.mts";
@@ -87,7 +88,6 @@ export function createWorkbenchServer(receiptDelay?: number, live?: LiveOptions,
   };
   const { answerMaxLength } = inputLimits;
   const demo = createDecisionDemo(receiptDelay, audit.record, answerMaxLength);
-  const localCodex = createLocalCodexRuntime(dispatchConcurrency);
   const recovery = !!(live && database);
   const monitor = (() => {
     if (!live) return;
@@ -124,6 +124,23 @@ export function createWorkbenchServer(receiptDelay?: number, live?: LiveOptions,
       throw error;
     }
   })();
+  let draftUsageKeys: ReturnType<typeof createConversationDelivery>["draftUsageKeys"] | undefined;
+  const { offlineWorkerHistory, issueUsage } = (() => {
+    try {
+      const offlineWorkerHistory = recovery && issueTracker && !remoteLink?.code
+        ? audit.checkpoint<WorkerAttempt>("remote-code").load() : undefined;
+      const issueUsage = recovery && issueTracker ? createIssueUsage(
+        audit.checkpoint(`github-issue-usage:${issueTracker.repo.toLowerCase()}`),
+        issue => remoteLink?.code?.attemptsForIssue(issueTracker.repo, issue) ?? offlineWorkerHistory?.filter(row =>
+          row.repo.toLowerCase() === issueTracker.repo.toLowerCase() && row.issue === issue) ?? [],
+        (flowId, requestId, issue) => draftUsageKeys?.(flowId, requestId, issue)) : undefined;
+      return { offlineWorkerHistory, issueUsage };
+    } catch (error) {
+      closeStore();
+      throw error;
+    }
+  })();
+  const localCodex = createLocalCodexRuntime(dispatchConcurrency, issueUsage);
   let queueFlows: ReturnType<typeof createConversationFlows> | undefined;
   let ticketDrafts: ReturnType<typeof createTicketDrafts> | undefined;
   const { codex, inbox, flows, dispatch, acceptance, github, issuePlanning, issueAmendments } = (() => {
@@ -182,8 +199,6 @@ export function createWorkbenchServer(receiptDelay?: number, live?: LiveOptions,
       let reviewSourceHandoff: NonNullable<IssueDeliveryOptions["reviewSourceHandoff"]> | undefined;
       const trustedVerification = issueDelivery?.verificationBundle !== undefined && live && issueTracker
         ? { repo: issueTracker.repo, bundle: loadTrustedVerifications(issueDelivery.verificationBundle, live[0]) } : undefined;
-      const offlineWorkerHistory = issueDelivery?.localCandidates && !remoteLink?.code
-        ? audit.checkpoint<WorkerAttempt>("remote-code").load() : undefined;
       const github = issueTracker && monitor ? createIssueDispatch(issueTracker,
         audit.checkpoint<Claim>(`github-issues:${issueTracker.repo.toLowerCase()}`),
         verifyIssue ?? createIssueVerifier(monitor, { startAttempt: readOnly, ...(codexAccounts ? { codexAccounts } : {}) }),
@@ -201,7 +216,7 @@ export function createWorkbenchServer(receiptDelay?: number, live?: LiveOptions,
           ...(issueDelivery.reviewIntegrationRetry ? { reviewIntegrationRetry: issueDelivery.reviewIntegrationRetry } : {}),
           ...(issueDelivery.sourceRefresh ? { sourceRefresh: issueDelivery.sourceRefresh } : {}),
           ...(remoteLink?.code ? { hasWorkerAttempt: remoteLink.code.hasAttempt, hasAnyWorkerAttempt: remoteLink.code.hasAnyAttempt }
-            : offlineWorkerHistory ? { hasAnyWorkerAttempt: (repo, issue) => offlineWorkerHistory.some(attempt =>
+            : issueDelivery.localCandidates && offlineWorkerHistory ? { hasAnyWorkerAttempt: (repo, issue) => offlineWorkerHistory.some(attempt =>
               attempt.repo.toLowerCase() === repo.toLowerCase() && attempt.issue === issue) } : {}),
           ...(publishIssues ? { publishRepair: publishIssues } : {}),
           ...(remoteLink?.code ? { failedWorkerAttempt: remoteLink.code.failedAttempt } : {}),
@@ -216,12 +231,13 @@ export function createWorkbenchServer(receiptDelay?: number, live?: LiveOptions,
           prepare: createIssueDeveloper(monitor, { ...issueDelivery, root: `${database}.artifacts/github`, startTask: readOnly,
             ...(codexAccounts ? { codexAccounts } : {}),
             ...(deliveryWorkers ? { workers: deliveryWorkers } : {}) }),
-        }, candidateDiscovery, deliveryWorkers?.hasAvailableDevice) : undefined;
+        }, candidateDiscovery, deliveryWorkers?.hasAvailableDevice, issueUsage) : undefined;
       const issuePlanning = live && github && issueTracker && issueDelivery?.conversation && reviewQuality
         ? createConversationDelivery(github, audit.checkpoint<IssueProposal>(`github-proposals:${issueTracker.repo.toLowerCase()}`),
           createGitHubSelector(live[0], { timeoutMs: issueDelivery.timeoutMs, newIssues: !!(dispatch && issueTracker.creation),
             ...(issueDelivery.planningModel ? { model: issueDelivery.planningModel } : {}) }, createPlanningFileCatalog(live[0]), async (input, signal, timeoutMs) => {
-            const attempt = readOnly({ ...input, localLoginOnly: true, onEvent() {} });
+            const attempt = readOnly({ ...input, issueUsage: { stage: "selection", flowId: input.admissionGroup },
+              localLoginOnly: true, onEvent() {} });
             const stop = () => attempt.close();
             const cancelDeadline = codexDeadline(attempt, timeoutMs);
             signal.addEventListener("abort", stop, { once: true });
@@ -234,7 +250,7 @@ export function createWorkbenchServer(receiptDelay?: number, live?: LiveOptions,
               cancelDeadline();
               signal.removeEventListener("abort", stop);
             }
-          }), reviewQuality,
+          }), qualityReviewer ?? createCodexQualityReviewer(live[0], qualityModel ?? issueDelivery.planningModel, undefined, readOnly, "github"),
           (revision, paths, signal) => qualitySources(live[0], revision, paths, signal),
           dispatch && publishIssues ? {
             draft: dispatch.planGitHub,
@@ -242,8 +258,9 @@ export function createWorkbenchServer(receiptDelay?: number, live?: LiveOptions,
             connection: actor => github.permits(actor) ? memberTrackers?.get(actor) ?? issueTracker : undefined,
             ...(!qualityReviewer || ticketSourceReviewer ? { sourceReview: { concurrency: dispatchConcurrency,
               reviewer: ticketSourceReviewer ?? createCodexTicketSourceReviewer(live[0], qualityModel ?? issueDelivery.planningModel,
-                issueDelivery.timeoutMs, readOnly) } } : {}),
+                issueDelivery.timeoutMs, readOnly, "github") } } : {}),
           } : undefined) : undefined;
+      draftUsageKeys = issuePlanning?.draftUsageKeys;
       const projectContext = loadProject && live ? async (flow: Flow) => {
         const suggestions = issuePlanning && github ? github.suggest(flow.discoveredIssue?.number) : Promise.resolve(undefined);
         const [context, issues] = await Promise.all([
@@ -320,6 +337,7 @@ export function createWorkbenchServer(receiptDelay?: number, live?: LiveOptions,
     localCodex.close();
     // 结束尝试时仍会产生最终状态，先让编排写完这些事件再关闭存储。
     void Promise.allSettled([attempts, flows.settled(), dispatch?.close(), issuePlanning?.close(), github?.close()]).then(() => {
+      issueUsage?.close();
       closeStore();
       server.emit("workbenchClosed");
     });

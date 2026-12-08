@@ -243,6 +243,7 @@ export function createIssueDeveloper(monitor: DispatchMonitor, options: {
         const safePriorPatch = priorPatch ? scrubAuditText(priorPatch) : undefined;
         const attempt = startTask({
           ...accountOptions,
+          issueUsage: { issue: number, stage: reviewTarget ? "review-fix" : diagnostic || previousFailure ? "patch-retry" : "development" },
           workspace, admissionGroup: flowId ?? `issue:${number}`, ...(model ? { model } : {}), localLoginOnly: true, outputSchema: codeResultSchema,
           outputMaxBytes: maxCodeProposalBytes,
           onOutputOverflow(bytes) { overflowBytes = bytes; },
