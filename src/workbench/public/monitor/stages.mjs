@@ -23,4 +23,14 @@ export function stageFor(job, session) {
   return session?.status ?? "preparing";
 }
 
-export const stageLabel = (state, job) => job?.blockedByBatch ? "批次拦截 · 未派发" : labels[state];
+export function stageLabel(state, job) {
+  if (job?.blockedByBatch) return "批次拦截 · 未派发";
+  if (state === "queued" || state === "dependencies") {
+    switch (job?.waitingReason) {
+      case "approval": return "待执行授权";
+      case "dependencies": return labels.dependencies;
+      case "queue": return labels.queued;
+    }
+  }
+  return labels[state];
+}

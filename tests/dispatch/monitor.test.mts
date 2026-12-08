@@ -15,6 +15,38 @@ test("概览按状态与时间合并本机和远端工单，保留最新完成�
     ["waiting", "remote-0", "new-local", "remote-1", "remote-2", "remote-3"]);
 });
 
+test("AC-4：派发看板显示本地工单的等待原因并优先显示批次拦截", async () => {
+  const { stageFor, stageLabel } = await import(
+    new URL("../../src/workbench/public/monitor/stages.mjs", import.meta.url).href
+  );
+  const queued = { status: "queued", waitingOn: [] };
+  const withDependencies = { ...queued, waitingOn: ["前置工单"] };
+  const cases = [
+    ["待执行授权", { ...queued, waitingReason: "approval" }, "queued", "待执行授权"],
+    ["未授权且有依赖", { ...withDependencies, waitingReason: "approval" }, "dependencies", "待执行授权"],
+    ["等待前置", { ...withDependencies, waitingReason: "dependencies" }, "dependencies", "等待前置"],
+    ["排队中", { ...queued, waitingReason: "queue" }, "queued", "排队中"],
+    ["旧排队回执", queued, "queued", "排队中"],
+    ["旧依赖回执", withDependencies, "dependencies", "等待前置"],
+    ["排队阶段收到未知原因", { ...queued, waitingReason: "constructor" }, "queued", "排队中"],
+    ["依赖阶段收到未知原因", { ...withDependencies, waitingReason: "future-reason" }, "dependencies", "等待前置"],
+    ["批次拦截", { status: "blocked", waitingOn: [], blockedByBatch: true }, "blocked", "批次拦截 · 未派发"],
+    ["批次拦截优先于授权提示", { ...withDependencies, blockedByBatch: true, waitingReason: "approval" }, "dependencies", "批次拦截 · 未派发"],
+    ["产物就绪时忽略等待原因", { status: "ready", waitingReason: "approval" }, "ready", "产物就绪"],
+  ] as const;
+
+  for (const [description, job, expectedStage, expectedLabel] of cases) {
+    const stage = stageFor(job);
+    assert.equal(stage, expectedStage, `${description}的阶段`);
+    assert.equal(stageLabel(stage, job), expectedLabel, `${description}的文案`);
+  }
+
+  const running = { status: "running", waitingReason: "queue" };
+  const stage = stageFor(running, { status: "completed" });
+  assert.equal(stage, "finalizing");
+  assert.equal(stageLabel(stage, running), "正在整理产物");
+});
+
 test("保存的调度快照不随连接和结束而变化", () => {
   const monitor = createDispatchMonitor("本机");
   const session = monitor.begin({ title: "工单", task: "核对快照" });
