@@ -12,6 +12,7 @@ import { currentDevelopmentPlan, } from "../../src/planning/conversation/flow.mt
 import { createPlanningFileCatalog } from "../../src/connections/git/sources.mts";
 import { createGitHubSelector, readGitHubSelection } from "../../src/planning/github-selection.mts";
 import { qualityPacket, reviewQuality } from "../../src/planning/tickets/quality.mts";
+import type { TicketSourcePacket } from "../../src/planning/tickets/quality/source-review.mts";
 import { createConversationDelivery, type IssueProposal } from "../../src/workbench/conversation/delivery.mts";
 import type { Claim, } from "../../src/workbench/issue/dispatch.mts";
 import { passingQualityReview, readyQualityFlow, validation } from "../fixtures/planning-quality.mts";
@@ -45,13 +46,23 @@ test("实际源码复核请求逐上游收到已核验的指定交接凭据", as
   const sources = Object.fromEntries([...paths, ...down.files].map(path => [path, text]));
   let calls = 0;
   let outputStatus = "pass";
+  let checkedPacket: TicketSourcePacket | undefined;
+  const trustedHandoff = /工作台已回读 handoff\.verifiedUpstream.*默认分支第一父历史/;
   const reviewer = createCodexTicketSourceReviewer("fixture", undefined, 1000, options => {
     calls++;
-    const packet = JSON.parse(options.untrustedContext ?? "");
+    const packet: TicketSourcePacket = JSON.parse(options.untrustedContext ?? "");
     assert.equal(packet.revision, execution);
-    assert.equal(packet.handoff.original, original);
-    assert.deepEqual(packet.handoff.verifiedUpstream, producers.map(({ issue, pull, merge, sources }) =>
-      ({ issue, pull, mergeCommit: merge, paths: sources })));
+    if (calls <= 3) {
+      assert.match(options.prompt, trustedHandoff);
+      assert.match(options.prompt, /不要求工单正文重复附上 GitHub 回执、批次复核或授权凭据/);
+      assert.match(options.prompt, /有具体源码或验收冲突时返回 block/);
+      assert.equal(packet.handoff?.original, original);
+      assert.deepEqual(packet.handoff.verifiedUpstream, producers.map(({ issue, pull, merge, sources }) =>
+        ({ issue, pull, mergeCommit: merge, paths: sources })));
+      checkedPacket = packet;
+    } else {
+      assert.doesNotMatch(options.prompt, trustedHandoff);
+    }
     return { close() {}, finished: Promise.resolve("completed"), output: () => JSON.stringify({
       status: outputStatus, summary: "核对固定凭据", evidence: [{ ref: `repo:${first}`, quote: text }],
     }) };
@@ -71,6 +82,11 @@ test("实际源码复核请求逐上游收到已核验的指定交接凭据", as
     await assert.rejects(service.reviewHandoff(claim, flow, { ...proof, producers: producers.slice(0, 1) }, sources, signal),
       /依赖合并改变了已校验的源码/);
     assert.equal(calls, 3);
+    assert.ok(checkedPacket?.handoff);
+    const { handoff, ...beforeHandoff } = checkedPacket;
+    await reviewer(beforeHandoff, signal);
+    await reviewer({ ...beforeHandoff, handoff: { ...handoff, verifiedUpstream: [] } }, signal);
+    assert.equal(calls, 5);
   } finally { await service.close(); }
 });
 
