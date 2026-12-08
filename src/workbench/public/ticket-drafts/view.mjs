@@ -147,6 +147,12 @@ export function createTicketDraftView(node, { state, refresh, rejectAuthenticati
       }
       const data = await response.json();
       if (!current()) return;
+      if (response.ok && data && data.owner !== owner
+        && (!release || (typeof data.owner === "string" && data.owner.length > 0))) {
+        rejectAuthentication(requestId);
+        void refresh();
+        return;
+      }
       if (release) {
         const plainError = !response.ok && typeof data?.error === "string" && Object.keys(data).length === 1;
         if (!plainError && !applyReleaseReceipt(data, release, response.ok)) {
@@ -154,11 +160,6 @@ export function createTicketDraftView(node, { state, refresh, rejectAuthenticati
           return;
         }
       } else if (response.ok) {
-        if (data.owner !== owner) {
-          rejectAuthentication(requestId);
-          void refresh();
-          return;
-        }
         renderTicketDrafts(data);
       }
       ticketDraftFeedback.textContent = response.ok ? success ?? "" : data.error ?? "暂时无法处理工单草稿。";
