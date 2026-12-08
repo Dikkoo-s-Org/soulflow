@@ -166,7 +166,7 @@ test("continuing a project binds every stage to the same committed plan, with un
   const git = async (...args: string[]) => (await exec("git", ["-C", repo, ...args])).stdout.trim();
   await git("init", "-q");
   await mkdir(join(repo, "docs"));
-  const originalPlan = "已跟踪的首版计划\n";
+  const originalPlan = "\uFEFF已跟踪的首版计划\n";
   await writeFile(join(repo, "docs/plan.md"), originalPlan);
   await symlink("plan.md", join(repo, "docs/link.md"));
   await git("add", "docs");
@@ -189,9 +189,9 @@ test("continuing a project binds every stage to the same committed plan, with un
   await flows.settled();
   assert.equal(flow.status, "ready");
   assert.equal(captures, 1);
-  const readPlan = async (commit: string) => (await exec("git", ["-C", repo, "show", `${commit}:docs/plan.md`])).stdout;
-  const digest = (text: string) => createHash("sha256").update(text).digest("hex");
-  assert.equal(await readPlan(revision), originalPlan);
+  const readPlan = async (commit: string) => (await exec("git", ["-C", repo, "show", `${commit}:docs/plan.md`], { encoding: "buffer" })).stdout;
+  const digest = (text: string | Uint8Array) => createHash("sha256").update(text).digest("hex");
+  assert.deepEqual(await readPlan(revision), Buffer.from(originalPlan));
   assert.deepEqual(flow.project?.plan, {
     status: "read", path: "docs/plan.md", sha256: digest(await readPlan(revision)),
   });
@@ -254,4 +254,11 @@ process.stdout.write(readFileSync("fixture-pulls.json"));
   assert.equal(flow.project?.plan.sha256, digest(originalPlan));
   assert.doesNotMatch(second.planText ?? "", /example-password/);
   assert.notEqual(second.evidence.plan.sha256, digest(second.planText ?? ""));
+
+  await writeFile(join(repo, "docs/plan.md"), Buffer.from([0xff, 0x0a]));
+  await git("add", "docs/plan.md");
+  await git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "--no-gpg-sign", "-m", "Track invalid UTF-8 plan fixture");
+  const unreadable = await gitPlanReader();
+  assert.deepEqual(unreadable.evidence.plan, { status: "unavailable", path: "docs/plan.md" });
+  assert.equal(unreadable.planText, undefined);
 });
