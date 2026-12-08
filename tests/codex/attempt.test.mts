@@ -191,7 +191,7 @@ for (const { scenario, expected, outcome = "completed" } of [
   { scenario: "token-usage-invalid", expected: [] },
   { scenario: "token-usage-none", expected: [] },
   { scenario: "token-usage-failed", expected: [latestTokenUsage], outcome: "failed" },
-  { scenario: "token-usage-unknown-terminal", expected: [], outcome: "failed" },
+  { scenario: "token-usage-unknown-terminal", expected: [], outcome: "needs-reconciliation" },
 ]) {
   test(`reports only the final valid token usage at turn completion (${scenario})`, { timeout: 5_000 }, async t => {
     const received: CodexTokenUsage[] = [];
