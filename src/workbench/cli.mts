@@ -17,6 +17,7 @@ import { readTrustedVerificationConfigs } from "./trusted-verification.mts";
 import { readCandidatePlanningScope } from "./issue/discovery.mts";
 import { readRepositorySettings } from "./issue/repositories.mts";
 import { loadStageBackfillConfig } from "./issue/stage-backfill.mts";
+import { readAutoMergePolicy } from "./issue/auto-merge.mts";
 
 function stringMapSetting(name: string): Record<string, string> {
   const raw = process.env[name];
@@ -140,6 +141,7 @@ export async function runWorkbenchCli(start: StartWorkbench, address: string) {
   const deviceIds = process.env.SOULFLOW_CODE_DEVICE_IDS?.trim().split(",").map(id => id.trim()).filter(Boolean) ?? [];
   const autoPlanIssues = readCandidatePlanningScope(process.env.SOULFLOW_GITHUB_AUTO_PLAN_ISSUES);
   const stageBackfill = await loadStageBackfillConfig(process.env.SOULFLOW_GITHUB_STAGE_BACKFILL_FILE?.trim());
+  const autoMerge = readAutoMergePolicy(process.env.SOULFLOW_GITHUB_AUTO_MERGE);
   if (deviceIds.some(id => !workerId.test(id))) throw Error("代码设备配置必须使用已登记的设备 ID。");
   // 成员凭据只用于工作台登录，子进程沿用清理后的环境。
   delete process.env.SOULFLOW_MEMBER_IMPLEMENTER_KEY;
@@ -150,6 +152,7 @@ export async function runWorkbenchCli(start: StartWorkbench, address: string) {
     candidateDiscovery: !!issueDelivery && process.env.SOULFLOW_GITHUB_CANDIDATE_DISCOVERY === "1",
     ...(autoPlanIssues ? { autoPlanIssues } : {}),
     ...(stageBackfill ? { stageBackfill } : {}),
+    ...(autoMerge ? { autoMerge: { policy: autoMerge } } : {}),
     ...(codexAccounts ? { codexAccounts } : {}),
     ...(advanced ? { qualityModel: advanced } : {}),
     ...(remoteLan ? { remoteLan } : {}),

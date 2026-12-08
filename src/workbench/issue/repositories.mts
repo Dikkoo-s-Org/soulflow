@@ -176,7 +176,10 @@ export function createRepositoryWorkbench(
   const defaultRepo = options.project?.githubRepo?.trim().toLowerCase() ?? configurations[0]?.[0];
   if (!defaultRepo || !configurations.some(([repo]) => repo === defaultRepo)) throw Error("默认 GitHub 仓库不在多仓配置中。");
   const stageRepo = options.stageBackfill?.approval.repo;
-  if (stageRepo && !configurations.some(([configured]) => configured === stageRepo)) throw Error("补单仓库不在多仓配置中。");
+  const mergeRepo = options.autoMerge?.policy.repo.toLowerCase();
+  for (const repo of [stageRepo, mergeRepo]) {
+    if (repo && !configurations.some(([configured]) => configured === repo)) throw Error("自动交付的仓库不在多仓配置中。");
+  }
   const memberFor = options.members && createMembers(options.members);
   const actors = options.members ? new Set(["implementer", "reviewer", ...Object.keys(options.members.additionalImplementers ?? {})])
     : new Set(["personal"]);
@@ -239,7 +242,7 @@ export function createRepositoryWorkbench(
     service.server.emit("request", request, response);
   });
   try {
-    const { autoPlanIssues, remoteLan, codeDevices, issueDelivery: delivery, stageBackfill, ...shared } = options;
+    const { autoPlanIssues, remoteLan, codeDevices, issueDelivery: delivery, stageBackfill, autoMerge, ...shared } = options;
     for (const { repo, workspace, planPath, tracker, members, verificationBundle } of connections) {
       const useLegacyOptions = repo === retained.repo;
       // 旧工单恢复配置保留在原仓库，编号不能跨仓复用。
@@ -261,6 +264,7 @@ export function createRepositoryWorkbench(
           ...(useLegacyOptions && remoteLan ? { remoteLan } : {}),
           ...(useLegacyOptions && codeDevices ? { codeDevices } : {}),
           ...(repo === stageRepo && stageBackfill ? { stageBackfill } : {}),
+          ...(repo === mergeRepo && autoMerge ? { autoMerge } : {}),
         }, { getAddress: () => front.address(), limit, codex: { admission, repo } });
       services.set(repo, { server, members });
     }

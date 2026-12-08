@@ -1,0 +1,345 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
+import type { Checkpoint } from "../../../src/audit/contracts.mts";
+import { createGitHubDelivery } from "../../../src/connections/github/delivery.mts";
+import { issueRevision, type DeliveryTracker, type IssueMergeChecks, type IssuePull } from "../../../src/connections/issue-tracker.mts";
+import type { GitHubIssueEvent } from "../../../src/delivery/issue/events.mts";
+import type { Claim } from "../../../src/delivery/issue/state.mts";
+import type { DeliveryReviewReceipt } from "../../../src/planning/delivery-review.mts";
+import { qualityPolicyVersion } from "../../../src/planning/tickets/quality/policy.mts";
+import { createIssueAutoMerge, readAutoMergePolicy, type AutoMergeRecord } from "../../../src/workbench/issue/auto-merge.mts";
+import { createIssueDispatch } from "../../../src/workbench/issue/dispatch.mts";
+
+const repo = "example/project";
+const head = "a".repeat(40);
+const baseHead = "b".repeat(40);
+const merge = "c".repeat(40);
+const policy = { repo, base: "main", account: "merge-user", branchRestricted: true } as const;
+const finding = { status: "pass" as const, summary: "verified", evidence: [{ ref: "evidence", quote: "verified" }] };
+const mergeKey = `pull:19:${head}`;
+
+function fixture() {
+  const issue = { number: 7, state: "OPEN", title: "Deliver feature", body: "Add feature", url: "", assignees: ["author"] };
+  const pull: IssuePull = { number: 19, url: "", state: "OPEN", draft: false, head, baseName: "main", ci: "SUCCESS",
+    mergeable: "MERGEABLE", mergeStateStatus: "CLEAN" };
+  const quality = { policy: qualityPolicyVersion, flowDigest: "e".repeat(64), batchDigest: "f".repeat(64) };
+  const claim: Claim = { ...issue, pull, pulls: [pull], target: { branch: "feat/7-0123456789ab", head }, account: "author",
+    claimedBy: "implementer", requestId: "request", syncedAt: 0, phase: "submitted",
+    delivery: { baseRevision: baseHead, instructions: "实现功能", dependsOn: [], files: ["src/workbench/demo-server.mts"] },
+    approval: { flowId: "flow", planId: "plan", version: 1, quality, issueRevision: issueRevision(issue) } };
+  const receipts: { review: DeliveryReviewReceipt; version: string } = {
+    review: { packetId: "d".repeat(64), key: { repo, issue: 7, issueRevision: issueRevision(issue), pull: 19, head,
+      mergeBase: baseHead, plan: { id: "plan", version: 1, quality } },
+    implementation: finding, requirements: { criteria: [{ criterion: "C1", ...finding }] }, status: "pass" },
+    version: "test-verification",
+  };
+  const rows = new Map<string, AutoMergeRecord>();
+  const calls: string[] = [];
+  const store: Checkpoint<AutoMergeRecord, GitHubIssueEvent> = {
+    load: () => [...rows.values()].map(row => structuredClone(row)),
+    save(id, row, event) {
+      rows.set(id, structuredClone(row));
+      if (event) calls.push(event.details.action);
+      return true;
+    },
+  };
+  const controls: { pull: IssuePull; checks: IssueMergeChecks; issueState: string; rejectMerge: boolean;
+    beforeSquash: () => void; onSquash: () => Promise<void> } = {
+    pull: { ...pull }, checks: { baseRevision: baseHead }, issueState: "OPEN", rejectMerge: false, beforeSquash() {}, async onSquash() {
+      controls.pull = { ...controls.pull, state: "MERGED", mergeCommit: merge, mergedBy: policy.account };
+    },
+  };
+  const connection: DeliveryTracker = {
+    repo, async candidates() { return []; }, async read() { return { ...issue, state: controls.issueState, pulls: [controls.pull] }; },
+    async account() { return policy.account; }, async assign() { throw Error("unexpected assignment"); },
+    delivery: {
+      async checkout() { throw Error("unexpected checkout"); }, async publish() { throw Error("unexpected publication"); },
+      async find() { calls.push("find"); return { ...controls.pull }; },
+      async reviewChanges(_pull, _signal, expectedBase) {
+        assert.equal(expectedBase, baseHead);
+        return { mergeBase: baseHead, files: [] };
+      },
+      async mergeChecks() { calls.push("checks"); return controls.checks; },
+      async squash(value, _signal, beforeWrite) {
+        assert.deepEqual(value, { number: pull.number, head: controls.pull.head, base: policy.base, baseRevision: baseHead });
+        controls.beforeSquash();
+        await beforeWrite();
+        assert.equal(rows.get(`pull:${pull.number}:${value.head}`)?.kind, "intent");
+        calls.push("squash");
+        if (controls.rejectMerge) return null;
+        await controls.onSquash();
+        return merge;
+      },
+    },
+  };
+  const claims = new Map([[claim.number, claim]]);
+  const signal = new AbortController().signal;
+  let persisted: { review: DeliveryReviewReceipt; version: string } | undefined;
+  function start() {
+    const currentReview = () => {
+      if (!persisted || persisted.version !== receipts.version) return;
+      const verification = persisted.review.key.verification;
+      if (!verification || Date.parse(verification.expiresAt) > Date.now()) return persisted.review;
+    };
+    const automation = createIssueAutoMerge({ policy, connection, store }, repo, claims,
+      currentReview, signal, () => true);
+    return {
+      sync: automation.afterSync(async () => { calls.push("poll"); }),
+      recordReview: () => { persisted = structuredClone(receipts); },
+    };
+  }
+  return { start, calls, controls, receipts, rows, claim, connection, store };
+}
+
+test("AC-1 正常 GitHub 交付轮询复用已保存的双项评审，无人工操作完成合并", async t => {
+  const { claim, receipts, connection, store, rows, calls } = fixture();
+  let saved = claim;
+  const dispatch = createIssueDispatch(connection, {
+    load: () => [saved],
+    save(_id, row, event) {
+      saved = row;
+      if (event) calls.push(event.details.action);
+      return true;
+    },
+  }, async () => assert.fail("已交付工单不应重新开发"), () => true, 1, new Map(), {
+    specs: new Map(), pollMs: 10, conversation: true, requireQuality: true,
+    prepare: async () => assert.fail("已交付工单不应重新开发"),
+    review: async () => receipts.review,
+    reviewScopeCurrent: () => true,
+  }, false, undefined, undefined, { policy, connection, store });
+  t.after(() => dispatch.close());
+  const deadline = Date.now() + 3000;
+  while (rows.get(mergeKey)?.merge !== merge && Date.now() < deadline) await delay(10);
+  assert.equal(rows.get(mergeKey)?.merge, merge);
+  assert.ok(calls.includes("delivery-review-pass"));
+  assert.ok(calls.indexOf("delivery-review-pass") < calls.indexOf("auto-merge-reserved"));
+  assert.equal(calls.filter(call => call === "squash").length, 1);
+});
+
+test("AC1 后台同步保留意图、合并一次并回读合并提交", async () => {
+  const { start, calls, rows } = fixture();
+  const workbench = start();
+  await workbench.recordReview();
+  await workbench.sync();
+  await workbench.sync();
+  assert.deepEqual(calls, ["poll", "find", "checks", "find", "auto-merge-reserved", "auto-merge-submitting",
+    "squash", "auto-merge-acknowledged", "find", "auto-merge-confirmed", "poll"]);
+  const result = rows.get(mergeKey);
+  assert.equal(result?.kind === "intent" && result.merge, merge);
+});
+
+test("AC2 必需检查失败或待检、头提交变化、单项评审、过期回执、草稿和未知规则均不写入 GitHub", async t => {
+  const cases: Record<string, (input: ReturnType<typeof fixture>) => void> = {
+    "检查失败": ({ controls }) => { controls.checks = "failed"; },
+    "检查待检": ({ controls }) => { controls.checks = "pending"; },
+    "头提交变化": ({ controls }) => { controls.pull.head = "e".repeat(40); },
+    "目标分支变化": ({ controls }) => { controls.pull.baseName = "release"; },
+    "单项评审": ({ receipts }) => { delete receipts.review.requirements; },
+    "外部证据版本变化": ({ receipts }) => { receipts.version = "new-version"; },
+    "过期回执": ({ receipts }) => {
+      const expired = new Date(0).toISOString();
+      receipts.review.key.verification = { digest: "f".repeat(64), integration: baseHead, observedAt: expired, expiresAt: expired };
+    },
+    "草稿": ({ controls }) => { controls.pull.draft = true; },
+    "未知规则": ({ controls }) => { controls.checks = "unknown"; },
+    "未受保护": ({ controls }) => { controls.checks = "unprotected"; },
+  };
+  for (const [name, arrange] of Object.entries(cases)) {
+    await t.test(name, async () => {
+      const input = fixture();
+      const workbench = input.start();
+      if (name === "外部证据版本变化") {
+        await workbench.recordReview();
+        arrange(input);
+      } else {
+        arrange(input);
+        await workbench.recordReview();
+      }
+      await workbench.sync();
+      assert.equal(input.calls.includes("squash"), false);
+      assert.equal(input.rows.has(mergeKey), false);
+    });
+  }
+});
+
+test("AC3 重叠轮询、合并响应丢失和重启均通过回读确认原意图", async () => {
+  const { start, calls, controls, rows } = fixture();
+  let entered!: () => void;
+  let release!: () => void;
+  const submitted = new Promise<void>(resolve => { entered = resolve; });
+  const lostResponse = new Promise<void>(resolve => { release = resolve; });
+  controls.onSquash = async () => {
+    entered();
+    await lostResponse;
+    throw Error("lost response");
+  };
+  const workbench = start();
+  await workbench.recordReview();
+  const first = workbench.sync();
+  await submitted;
+  const overlapping = workbench.sync();
+  release();
+  await Promise.all([first, overlapping]);
+  assert.equal(calls.filter(call => call === "squash").length, 1);
+  assert.equal(calls.at(-1), "find");
+  const restarted = start();
+  const beforeRestart = calls.length;
+  await restarted.sync();
+  assert.deepEqual(calls.slice(beforeRestart), ["poll", "find"]);
+  controls.pull = { ...controls.pull, state: "MERGED", mergeCommit: merge, mergedBy: "human-maintainer" };
+  await restarted.sync();
+  assert.deepEqual(calls.slice(-3), ["poll", "find", "auto-merge-observed"]);
+  assert.equal(calls.filter(call => call === "squash").length, 1);
+  const result = rows.get(mergeKey);
+  assert.equal(result?.kind === "intent" && result.merge, merge);
+  assert.equal(result?.mergedBy, "human-maintainer");
+});
+
+test("AC-3 重启重新核对已保留但尚未发出的合并", async () => {
+  const { start, calls, rows, receipts, claim } = fixture();
+  const pull = claim.pull;
+  const target = claim.target;
+  const approval = claim.approval;
+  assert.ok(pull?.head && target && approval);
+  rows.set(mergeKey, { kind: "intent", issue: claim.number, pull: pull.number, branch: target.branch,
+    base: policy.base, head: pull.head, account: policy.account, packetId: receipts.review.packetId, flowId: approval.flowId,
+    submitted: false });
+  const restarted = start();
+  restarted.recordReview();
+  await restarted.sync();
+  assert.equal(calls.filter(call => call === "squash").length, 1);
+  assert.equal(rows.get(mergeKey)?.merge, merge);
+});
+
+test("AC-2 最后读取 PR 期间复核失效时保留意图，未跨过提交边界", async () => {
+  const { start, calls, rows, receipts, controls } = fixture();
+  const workbench = start();
+  workbench.recordReview();
+  controls.beforeSquash = () => { receipts.version = "revoked"; };
+  await workbench.sync();
+  assert.equal(rows.get(mergeKey)?.submitted, false);
+  assert.equal(calls.includes("squash"), false);
+  const restarted = start();
+  controls.beforeSquash = () => {};
+  restarted.recordReview();
+  await restarted.sync();
+  assert.equal(rows.get(mergeKey)?.merge, merge);
+});
+
+test("AC-3 PR 切到新头再切回旧头时，原提交意图仍在并继续只回读", async () => {
+  const { start, calls, rows, receipts, controls, claim } = fixture();
+  const workbench = start();
+  const pull = claim.pull;
+  const target = claim.target;
+  function useHead(next: string) {
+    assert.ok(pull && target);
+    pull.head = next;
+    target.head = next;
+    controls.pull.head = next;
+    receipts.review.key.head = next;
+    workbench.recordReview();
+  }
+  controls.onSquash = async () => { throw Error("结果丢失"); };
+  useHead(head);
+  await workbench.sync();
+  const next = "1".repeat(40);
+  controls.beforeSquash = () => { throw Error("新头请求未发出"); };
+  useHead(next);
+  await workbench.sync();
+  assert.equal(rows.get(`pull:19:${next}`)?.submitted, false);
+  assert.equal(rows.get(mergeKey)?.submitted, true);
+  controls.beforeSquash = () => {};
+  useHead(head);
+  await workbench.sync();
+  assert.equal(calls.filter(call => call === "squash").length, 1);
+});
+
+test("AC-2 发出合并前工单已关闭则不写入", async () => {
+  const { start, calls, controls, rows } = fixture();
+  const workbench = start();
+  workbench.recordReview();
+  controls.beforeSquash = () => { controls.issueState = "CLOSED"; };
+  await workbench.sync();
+  assert.equal(calls.includes("squash"), false);
+  assert.equal(rows.get(mergeKey)?.submitted, false);
+});
+
+test("AC-3 GitHub 明确返回未合并时，下次可以重新核对并提交", async () => {
+  const { start, calls, controls, rows } = fixture();
+  const workbench = start();
+  workbench.recordReview();
+  controls.rejectMerge = true;
+  await workbench.sync();
+  assert.equal(rows.get(mergeKey)?.submitted, false);
+  controls.rejectMerge = false;
+  await workbench.sync();
+  assert.equal(calls.filter(call => call === "squash").length, 2);
+  assert.equal(rows.get(mergeKey)?.merge, merge);
+});
+
+test("AC1 AC2 GitHub 读取受保护分支及指定应用的必需检查，用审核 SHA 请求 squash", async () => {
+  const calls: string[][] = [];
+  const data = { protected: true, app: 44, head, baseRevision: baseHead, conclusion: "success", missingRules: false,
+    base: "main", strict: true, rules: [[]] as object[][] };
+  const adapter = createGitHubDelivery(repo, async args => {
+    calls.push(args);
+    const [endpoint] = args;
+    if (endpoint === "--method") return JSON.stringify({ merged: true, sha: merge });
+    if (endpoint?.endsWith("/protection")) return JSON.stringify({ url: "https://api.github.com/protection", allow_force_pushes: { enabled: false },
+      required_status_checks: { strict: data.strict, contexts: ["build"], checks: [{ context: "build", app_id: 44 }] } });
+    if (endpoint?.includes("/rules/branches/")) {
+      if (data.missingRules) throw Error("rules unavailable");
+      return JSON.stringify(data.rules);
+    }
+    if (endpoint?.endsWith("/branches/main")) return JSON.stringify({ name: "main", protected: data.protected, commit: { sha: baseHead } });
+    if (endpoint?.includes(`/commits/${head}/statuses`)) return "[[]]";
+    if (endpoint?.includes(`/commits/${head}/check-runs`)) return JSON.stringify([{ check_runs: [{ name: "build",
+      head_sha: data.head, app: { id: data.app }, status: "completed", conclusion: data.conclusion }] }]);
+    if (endpoint?.endsWith("/pulls/19")) return JSON.stringify({ number: 19, state: "open", draft: false, merged: false,
+      mergeable: true, mergeable_state: "clean", head: { sha: head, repo: { full_name: repo } },
+      base: { ref: data.base, sha: data.baseRevision, repo: { full_name: repo } } });
+    throw Error("unexpected GitHub API call");
+  }, async () => ({}));
+  const signal = new AbortController().signal;
+  const target = { number: 19, base: "main", head };
+  assert.ok(adapter.mergeChecks);
+  assert.ok(adapter.squash);
+  assert.deepEqual(await adapter.mergeChecks(target, signal), { baseRevision: baseHead });
+  data.strict = false;
+  assert.equal(await adapter.mergeChecks(target, signal), "unknown");
+  data.strict = true;
+  data.app = 45;
+  assert.equal(await adapter.mergeChecks(target, signal), "pending");
+  data.app = 44;
+  data.conclusion = "failure";
+  assert.equal(await adapter.mergeChecks(target, signal), "failed");
+  data.conclusion = "success";
+  data.baseRevision = merge;
+  assert.equal(await adapter.mergeChecks(target, signal), "changed");
+  data.baseRevision = baseHead;
+  data.rules = [[], [{ type: "merge_queue" }]];
+  assert.equal(await adapter.mergeChecks(target, signal), "unknown");
+  data.missingRules = true;
+  assert.equal(await adapter.mergeChecks(target, signal), "unknown");
+  data.protected = false;
+  assert.equal(await adapter.mergeChecks(target, signal), "unprotected");
+  data.base = "release";
+  const approved = { ...target, baseRevision: baseHead };
+  await assert.rejects(adapter.squash(approved, signal, () => assert.fail("目标变化后不能提交")), /目标已变化/);
+  assert.equal(calls.some(args => args[0] === "--method"), false);
+  data.base = "main";
+  data.baseRevision = merge;
+  await assert.rejects(adapter.squash(approved, signal, () => assert.fail("目标提交变化后不能提交")), /目标已变化/);
+  data.baseRevision = baseHead;
+  assert.equal(await adapter.squash(approved, signal, () => {}), merge);
+  assert.deepEqual(calls.at(-1), ["--method", "PUT", `repos/${repo}/pulls/19/merge`, "-f", "merge_method=squash", "-f", `sha=${head}`]);
+});
+
+test("自动合并配置默认关闭并要求完整部署范围", () => {
+  assert.equal(readAutoMergePolicy(undefined), undefined);
+  assert.deepEqual(readAutoMergePolicy(JSON.stringify(policy)), policy);
+  assert.throws(() => readAutoMergePolicy(JSON.stringify({ repo, base: "main" })));
+  assert.throws(() => readAutoMergePolicy(JSON.stringify({ ...policy, branchRestricted: false })));
+  assert.throws(() => readAutoMergePolicy(JSON.stringify({ ...policy, base: "main..old" })));
+});

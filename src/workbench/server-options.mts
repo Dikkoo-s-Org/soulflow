@@ -11,6 +11,7 @@ import type { ProjectSettings } from "../planning/project-context.mts";
 import type { createCodexInbox } from "./decisions/inbox.mts";
 import type { CandidatePlanningScope } from "./issue/discovery.mts";
 import type { StageBackfillConfig } from "./issue/stage-backfill.mts";
+import type { AutoMergePolicy } from "./issue/auto-merge.mts";
 import type { IssueDeliveryOptions } from "./issue/contracts.mts";
 import type { MemberKeys } from "./members.mts";
 import type { RemoteLanConfig } from "./device/ingress.mts";
@@ -42,6 +43,7 @@ export type WorkbenchOptions = {
   candidateDiscovery?: boolean;
   autoPlanIssues?: CandidatePlanningScope;
   stageBackfill?: StageBackfillConfig;
+  autoMerge?: { policy: AutoMergePolicy; connection?: IssueTracker };
   hostName?: string;
   codexAccounts?: CodexAccountDispatch;
   remoteLan?: RemoteLanConfig;

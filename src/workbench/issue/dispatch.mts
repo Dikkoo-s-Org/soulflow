@@ -22,6 +22,7 @@ import { hasPublicationMarker } from "./publication.mts";
 import { createPrePrAmendmentAuthorization } from "./amendment/authorization.mts";
 import { createIssueDeliveryReviews } from "./reviews.mts";
 import { queueWorkerRecovery, workerScope } from "./recovery/worker.mts";
+import { createIssueAutoMerge, type AutoMergeDispatchOptions } from "./auto-merge.mts";
 
 export type { Claim } from "../../delivery/issue/state.mts";
 export { IssueActionError, type IssueDeliveryOptions } from "./contracts.mts";
@@ -33,7 +34,8 @@ function retryable(failure: DeliveryFailure | undefined) {
 export function createIssueDispatch(tracker: IssueTracker, store: Checkpoint<Claim, GitHubIssueEvent>, verify: VerifyIssue,
   log: (event: GitHubIssueEvent) => boolean, maxActive: number, memberTrackers: ReadonlyMap<string, IssueTracker> = new Map(),
   delivery?: IssueDeliveryOptions, candidateDiscovery = false,
-  hasAvailableDevice?: (repo: string, issue: number, flowId: string, requiredFileBytes?: number) => boolean, usage?: IssueUsage) {
+  hasAvailableDevice?: (repo: string, issue: number, flowId: string, requiredFileBytes?: number) => boolean, usage?: IssueUsage,
+  mergeOptions?: AutoMergeDispatchOptions) {
   // 持久化工作台独占数据库，已启动工单按仓库与编号去重。
   const claims = new Map<number, Claim>();
   const abort = new AbortController();
@@ -94,6 +96,8 @@ export function createIssueDispatch(tracker: IssueTracker, store: Checkpoint<Cla
   }
   const reviews = createIssueDeliveryReviews({ claims, delivery, repo: tracker.repo, signal: abort.signal, maxActive,
     connectionFor, save, log, permits, syncDelivery: () => syncDelivery() });
+  const autoMerge = mergeOptions && delivery
+    && createIssueAutoMerge(mergeOptions, tracker.repo, claims, reviews.currentDeliveryReview, abort.signal, log);
   const { activeReviewScope, currentRepair, queueReview, markRepairClosed } = reviews;
   const { dispatchReviewFix, confirmReviewFix } = createIssueReviewRepairs({
     delivery, claims, jobs, maxActive, signal: abort.signal, repo: tracker.repo, connectionFor,
@@ -172,7 +176,7 @@ export function createIssueDispatch(tracker: IssueTracker, store: Checkpoint<Cla
 
   const polling = createIssueDeliveryPoll({ claims, delivery, signal: abort.signal, connectionFor,
     confirmReviewFix, save, queueReview, markRepairClosed, dispatchReady });
-  const syncDelivery = polling.sync;
+  const syncDelivery = autoMerge ? autoMerge.afterSync(polling.sync) : polling.sync;
   const timer = delivery && setInterval(() => {
     void syncDelivery().catch(() => undefined);
     if (delivery.conversation) {
@@ -224,7 +228,8 @@ export function createIssueDispatch(tracker: IssueTracker, store: Checkpoint<Cla
     async close() {
       abort.abort();
       clearInterval(timer);
-      await Promise.allSettled([claiming.current(), refreshing, polling.current(), scanning, reconciling, autoScanning, ...jobs, ...reviews.pending(), amendments.close()]);
+      await Promise.allSettled([claiming.current(), refreshing, polling.current(), autoMerge?.current(), scanning, reconciling,
+        autoScanning, ...jobs, ...reviews.pending(), amendments.close()]);
     },
   };
 }
