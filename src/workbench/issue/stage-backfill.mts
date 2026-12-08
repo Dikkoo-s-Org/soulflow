@@ -6,7 +6,8 @@ import type { GitHubIssueEvent } from "../../delivery/issue/events.mts";
 import { sha256Hex } from "../../integrity/sha256.mts";
 import type { ProjectContext } from "../../planning/project-context.mts";
 import type { ClaimedIssueNumbers } from "./discovery.mts";
-import { createPlannedIssuePublication, preparePlannedIssues, type IssuePublication, type PlannedIssueBatch } from "./publication.mts";
+import { createPlannedIssuePublication, preparePlannedIssues, recoverPlannedIssuePublication,
+  type IssuePublication, type PlannedIssueBatch } from "./publication.mts";
 
 type StageTask = { id: string; title: string; body: string; issue?: number };
 export type StageBackfillApproval = {
@@ -153,31 +154,45 @@ export function createStageBackfill({ config, tracker, actor, store, readProject
     }
   }
 
-  const publicationTracker = (signal: AbortSignal, beforeCreate?: () => Promise<void>, onCreate?: () => void): IssueTracker => ({
+  const publicationTracker = (signal: AbortSignal, beforeCreate: () => Promise<void>, onCreate: () => void): IssueTracker => ({
     ...tracker,
     read: number => tracker.read(number),
     async account() {
       const account = await boundAccount();
       // 发布器在 account 返回后先保存写入意图，再同步调用 create。
-      await beforeCreate?.();
+      await beforeCreate();
       return account;
     },
     creation: {
       findCreated: (...args) => creation.findCreated(...args),
       create(input, account) {
-        if (!beforeCreate) throw new BackfillPaused("publication-pending");
         requireLive(signal);
-        onCreate?.();
+        onCreate();
         return creation.create(input, account);
       },
     },
   });
 
   async function backfill(claims: ClaimedIssueNumbers, signal: AbortSignal): Promise<StageBackfillResult> {
+    if (tracker.repo.toLowerCase() !== approval.repo) throw new BackfillPaused("repository-mismatch");
+    const receipts = new Map(store.load().map(receipt => [receipt.key, receipt]));
+    // 仓库内的旧阶段共用候选水位。即使更换批准，也先只读确认所有在途请求。
+    for (const receipt of receipts.values()) {
+      if (receipt.number !== undefined) continue;
+      try {
+        const confirmed = await recoverPlannedIssuePublication(receipt, tracker, signal);
+        if (!store.save(confirmed.key, confirmed, { kind: "github.issue", subject: confirmed.key, details: {
+          action: "creation-reconciled", batch: confirmed.batch, ticket: confirmed.ticket,
+          number: confirmed.number, githubAccount: confirmed.account,
+        } })) throw Error("无法保存建单回执。");
+        receipts.set(confirmed.key, confirmed);
+      } catch {
+        throw new BackfillPaused("publication-pending");
+      }
+    }
     await requireApproval(signal);
     await requirePlan();
     await boundAccount();
-    const receipts = new Map(store.load().map(receipt => [receipt.key, receipt]));
     let next: (typeof tasks)[number] | undefined;
     for (const row of tasks) {
       requireLive(signal);
@@ -187,13 +202,6 @@ export function createStageBackfill({ config, tracker, actor, store, readProject
         await readCoverage(row.task.issue);
       } else if (receipt?.number !== undefined) {
         await readCoverage(receipt.number, row.marker);
-      } else if (receipt) {
-        // 回执补录允许在队列已有候选时进行，连接禁止再次建单。
-        try {
-          await publish(row.batch, publicationTracker(signal), signal, approval.approvedBy);
-        } catch {
-          throw new BackfillPaused("publication-pending");
-        }
       } else {
         const numbers = await creation.findCreated(row.marker, approval.approvedBy, new Date(0).toISOString());
         if (numbers.length > 1) throw new BackfillPaused("source-unavailable");

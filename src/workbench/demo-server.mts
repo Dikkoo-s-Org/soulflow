@@ -101,8 +101,8 @@ function createSingleWorkbenchServer(receiptDelay?: number, live?: LiveOptions, 
   const closeAutomation: (() => void)[] = [];
   let backfillAudit: ReturnType<typeof openActivityStore<BusinessEvent>> | undefined;
   let mergeAudit: ReturnType<typeof openActivityStore<BusinessEvent>> | undefined;
-  function openAutomationAudit(path: string) {
-    const unlock = lockWorkbench(path);
+  function openAutomationAudit(path: string, lockPath = path) {
+    const unlock = lockWorkbench(lockPath);
     try {
       const store = openActivityStore<BusinessEvent>(path, Date.now, auditThresholds);
       closeAutomation.push(() => { try { store.close(); } finally { unlock(); } });
@@ -120,8 +120,8 @@ function createSingleWorkbenchServer(receiptDelay?: number, live?: LiveOptions, 
       if (stageBackfill) {
         const key = sha256Hex(stageBackfill.approval.repo);
         // 补单水位属于仓库。不同阶段共用控制器锁和在途请求的存储。
-        const statePath = stageBackfill.statePath ?? join(homedir(), ".souflow", "stage-backfill", `${key}.sqlite`);
-        backfillAudit = openAutomationAudit(statePath);
+        const statePath = join(homedir(), ".souflow", "stage-backfill", `${key}.sqlite`);
+        backfillAudit = openAutomationAudit(stageBackfill.statePath ?? statePath, statePath);
       }
       if (autoMerge) {
         const { repo } = autoMerge.policy;

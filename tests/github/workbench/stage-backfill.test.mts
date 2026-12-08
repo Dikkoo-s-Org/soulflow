@@ -63,10 +63,10 @@ function fixture(tasks: StageBackfillApproval["tasks"] = [task], targetQueueDept
     return { evidence: { repository: { revision: "1".repeat(40), commits: [] }, github: { repo, status: "read" },
       plan: { status: "read", sha256: state.changeAtWrite && state.planReads > 1 ? "b".repeat(64) : state.digest } } };
   }
-  function worker(audit: ReturnType<typeof openActivityStore<GitHubIssueEvent>>, results: StageBackfillResult[]) {
+  function worker(audit: ReturnType<typeof openActivityStore<GitHubIssueEvent>>, results: StageBackfillResult[], activeApproval = approval) {
     const store = audit.checkpoint<IssuePublication>("github-stage-backfill");
     const tick = createStageBackfill({ tracker, actor: "personal", store, readProject, now: () => state.now,
-      config: { approval, async readApproval() {
+      config: { approval: activeApproval, async readApproval() {
         if (state.failApproval) throw Error("批准读取失败");
         return state.approval;
       } },
@@ -157,7 +157,7 @@ test("AC-1 工作台从 Git 固定计划与本机批准文件启动后台补单"
       assert.throws(() => createWorkbenchServer(0, [workspace], join(workspace, "duplicate.sqlite"), options), /另一个工作台打开/);
       const next = { ...stageBackfill.approval, stage: "p3" };
       assert.throws(() => createWorkbenchServer(0, [workspace], join(workspace, "next-stage.sqlite"), {
-        ...options, stageBackfill: { ...options.stageBackfill, approval: next, readApproval: async () => next },
+        ...options, stageBackfill: { approval: next, readApproval: async () => next, statePath: join(workspace, "next.sqlite") },
       }), /另一个工作台打开/);
       server.listen(0, "127.0.0.1");
       await once(server, "listening");
@@ -229,6 +229,44 @@ test("AC1 建单响应丢失后，后台轮询重启读回唯一回执", async (
       assert.equal(subject.state.creates, 1);
     } finally { await dispatch.close(); second.close(); }
   } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
+test("切换阶段先核对旧建单意图，旧批准撤销也能只读补录", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "souflow-stage-change-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const path = join(dir, "stage.sqlite");
+  const subject = fixture();
+  const signal = new AbortController().signal;
+  subject.state.loseResponse = true;
+  const first = openAudit(path);
+  try {
+    await subject.worker(first, []).tick(new Map(), signal);
+    assert.equal(subject.state.creates, 1);
+  } finally { first.close(); }
+  const oldIssue = subject.issues.get(101);
+  assert.ok(oldIssue);
+  subject.issues.delete(101);
+  subject.state.loseResponse = false;
+  const next = { ...subject.approval, stage: "p3", tasks: [{ ...task, id: "next" }] };
+  const results: StageBackfillResult[] = [];
+  const second = openAudit(path);
+  try {
+    const { tick, store } = subject.worker(second, results, next);
+    subject.state.approval = next;
+    await tick(new Map(), signal);
+    assert.equal(results.at(-1)?.status, "publication-pending");
+    assert.equal(subject.state.creates, 1);
+    subject.state.approval = undefined;
+    subject.issues.set(101, { ...oldIssue, state: "CLOSED" });
+    await tick(new Map(), signal);
+    assert.equal(results.at(-1)?.status, "approval-revoked");
+    assert.equal(store.load().find(receipt => receipt.ticket === task.id)?.number, 101);
+    assert.equal(subject.state.creates, 1);
+    subject.state.approval = next;
+    await tick(new Map(), signal);
+    assert.equal(results.at(-1)?.status, "created");
+    assert.equal(subject.state.creates, 2);
+  } finally { second.close(); }
 });
 
 test("AC2 候选、已排队认领、读取失败、错版本、撤销和过期均拒绝建单", async t => {
