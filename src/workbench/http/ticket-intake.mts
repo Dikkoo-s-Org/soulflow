@@ -22,7 +22,9 @@ export async function routeTicketIntake(context: WorkbenchRequest, { ticketDraft
     if (code !== 200) return send(code, { error: "该工单当前无法授权放行。" });
   } else if (body.action === "review") {
     const result = await dispatch.intake.review(batch, ticket, body.evidence);
-    if (result.status !== 200) return send(result.status, { error: result.error });
+    if (result.status !== 200) {
+      return send(result.status, { error: result.error, owner: githubActor, batchId: id, tickets: status() });
+    }
   } else return send(422, { error: "请选择有效操作。" });
   return send(200, { owner: githubActor, batchId: id, tickets: status() });
 }
