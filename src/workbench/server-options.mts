@@ -10,6 +10,7 @@ import type { QualityReviewer, TicketSourceReviewer } from "../planning/tickets/
 import type { ProjectSettings } from "../planning/project-context.mts";
 import type { createCodexInbox } from "./decisions/inbox.mts";
 import type { CandidatePlanningScope } from "./issue/discovery.mts";
+import type { StageBackfillConfig } from "./issue/stage-backfill.mts";
 import type { IssueDeliveryOptions } from "./issue/contracts.mts";
 import type { MemberKeys } from "./members.mts";
 import type { RemoteLanConfig } from "./device/ingress.mts";
@@ -40,6 +41,7 @@ export type WorkbenchOptions = {
   memberTrackers?: ReadonlyMap<string, IssueTracker>;
   candidateDiscovery?: boolean;
   autoPlanIssues?: CandidatePlanningScope;
+  stageBackfill?: StageBackfillConfig;
   hostName?: string;
   codexAccounts?: CodexAccountDispatch;
   remoteLan?: RemoteLanConfig;

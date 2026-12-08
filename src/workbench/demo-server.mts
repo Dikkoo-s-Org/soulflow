@@ -16,8 +16,9 @@ import { createGitHubDeliveryReviewer } from "./issue/pull-review.mts";
 import { loadTrustedVerifications } from "./trusted-verification.mts";
 import { createPrePrAmendments, type PrePrAmendmentEvent } from "./issue/amendment/record.mts";
 import { createServer, type Server } from "node:http";
-import { hostname } from "node:os";
-import { resolve } from "node:path";
+import { homedir, hostname } from "node:os";
+import { join, resolve } from "node:path";
+import { sha256Hex } from "../integrity/sha256.mts";
 import { fileURLToPath } from "node:url";
 import { defaultAuditThresholds, openActivityStore } from "../audit/store.mts";
 import { scrubAuditText } from "../audit/redaction.mts";
@@ -48,6 +49,7 @@ import { createWorkbenchSnapshot } from "./snapshot/page.mts";
 import { createDispatchStatus } from "./snapshot/dispatch.mts";
 import { createPlanRevision } from "./plan-revision.mts";
 import { planDiscoveredIssues } from "./issue/discovery.mts";
+import { createStageBackfill } from "./issue/stage-backfill.mts";
 import { createRepositoryWorkbench, type RepositoryWorkbenchContext } from "./issue/repositories.mts";
 import type { ReviewIssueDelivery } from "./issue/contracts.mts";
 import type { BusinessEvent } from "./business-events.mts";
@@ -67,7 +69,7 @@ function createSingleWorkbenchServer(receiptDelay?: number, live?: LiveOptions, 
   dispatchConcurrency = readDispatchConcurrency({}), githubExecutionMode = readGitHubExecutionMode({}),
   dispatchAdapters, project, members, issueTracker, verifyIssue, issueDelivery, candidateDiscovery, autoPlanIssues,
   memberTrackers, hostName = hostname(), codexAccounts, remoteLan, codeDevices, qualityReviewer, ticketSourceReviewer, qualityModel,
-  createWorkers = createCodeWorkerPool,
+  createWorkers = createCodeWorkerPool, stageBackfill,
 }: WorkbenchOptions = {}, repository?: RepositoryWorkbenchContext) {
   if (codeDevices?.size && (!remoteLan || !issueDelivery || !issueTracker)) {
     throw Error("代码设备需要开启设备接入和 GitHub 对话工单交付。");
@@ -82,17 +84,48 @@ function createSingleWorkbenchServer(receiptDelay?: number, live?: LiveOptions, 
     throw Error("自动规划需要持久化、匹配仓库的项目计划和已绑定 GitHub 的默认实施成员，并开启后台发现。");
   }
   const database = auditPath && auditPath !== ":memory:" ? resolve(auditPath) : undefined;
+  const stageTracker = stageBackfill && (memberTrackers?.size ? memberTrackers.get(discoveryActor) : issueTracker);
+  if (stageBackfill && (!loadProject || !database || !issueDelivery?.conversation || !issueTracker || !stageTracker?.creation
+    || !project?.planPath || project.githubRepo?.toLowerCase() !== issueTracker.repo.toLowerCase()
+    || stageTracker.repo.toLowerCase() !== issueTracker.repo.toLowerCase()
+    || stageBackfill.approval.repo !== stageTracker.repo.toLowerCase())) {
+    throw Error("阶段补单需要持久化工作台、匹配仓库的项目计划与支持建单的 GitHub 对话工单连接。");
+  }
   const release = database ? lockWorkbench(database) : undefined;
+  const closeAutomation: (() => void)[] = [];
+  let backfillAudit: ReturnType<typeof openActivityStore<BusinessEvent>> | undefined;
+  function openAutomationAudit(path: string) {
+    const unlock = lockWorkbench(path);
+    try {
+      const store = openActivityStore<BusinessEvent>(path, Date.now, auditThresholds);
+      closeAutomation.push(() => { try { store.close(); } finally { unlock(); } });
+      return store;
+    } catch (error) {
+      unlock();
+      throw error;
+    }
+  }
+  function closeAutomationStores() {
+    for (const close of closeAutomation) close();
+  }
   const audit = (() => {
     try {
+      if (stageBackfill) {
+        const key = sha256Hex(stageBackfill.approval.repo);
+        // 补单水位属于仓库。不同阶段共用控制器锁和在途请求的存储。
+        const statePath = stageBackfill.statePath ?? join(homedir(), ".souflow", "stage-backfill", `${key}.sqlite`);
+        backfillAudit = openAutomationAudit(statePath);
+      }
       return openActivityStore<BusinessEvent>(database, Date.now, auditThresholds);
     } catch (error) {
-      release?.();
+      try { closeAutomationStores(); } finally { release?.(); }
       throw error;
     }
   })();
   const closeStore = () => {
-    try { audit.close(); } finally { release?.(); }
+    try { audit.close(); } finally {
+      try { closeAutomationStores(); } finally { release?.(); }
+    }
   };
   const { answerMaxLength } = inputLimits;
   const demo = createDecisionDemo(receiptDelay, audit.record, answerMaxLength);
@@ -248,7 +281,7 @@ function createSingleWorkbenchServer(receiptDelay?: number, live?: LiveOptions, 
           ...(scopedReview ? { review: scopedReview,
             reviewScopeCurrent: issueDelivery.reviewScopeCurrent ?? (claim => !!reviewScope?.(claim)) } : {}),
           prepare: repository ? repository.limit(prepare) : prepare,
-        }, candidateDiscovery, deliveryWorkers?.hasAvailableDevice, issueUsage) : undefined;
+        }, candidateDiscovery || !!stageBackfill, deliveryWorkers?.hasAvailableDevice, issueUsage) : undefined;
       const issuePlanning = live && github && issueTracker && issueDelivery?.conversation && reviewQuality
         ? createConversationDelivery(github, audit.checkpoint<IssueProposal>(`github-proposals:${issueTracker.repo.toLowerCase()}`),
           createGitHubSelector(live[0], { timeoutMs: issueDelivery.timeoutMs, newIssues: !!(dispatch && issueTracker.creation),
@@ -324,8 +357,26 @@ function createSingleWorkbenchServer(receiptDelay?: number, live?: LiveOptions, 
           authorize: github.authorizeAmendment,
         }) : undefined;
       queueFlows = flows;
-      if (autoPlanIssues && issueTracker && issuePlanning && github) {
-        github.enableCandidatePlanning(planDiscoveredIssues(issueTracker, discoveryActor, autoPlanIssues, flows));
+      const planCandidates = autoPlanIssues && issueTracker && issuePlanning && github
+        ? planDiscoveredIssues(issueTracker, discoveryActor, autoPlanIssues, flows) : undefined;
+      const backfill = stageBackfill && stageTracker && loadProject && github && backfillAudit ? createStageBackfill({
+        config: stageBackfill, tracker: stageTracker, actor: discoveryActor, readProject: loadProject,
+        store: backfillAudit.checkpoint(`github-stage-backfill:${stageTracker.repo.toLowerCase()}`),
+        queuedWorkCount: claims => [...claims.keys()].filter(number => {
+          const claim = github.amendmentClaim(number);
+          return claim?.state === "OPEN" && ["claiming", "waiting", "waitingDevice", "checkingSources"].includes(claim.phase);
+        }).length,
+        report(result) {
+          audit.record({ kind: "github.issue", subject: `${stageTracker.repo}:${stageBackfill.approval.stage}`,
+            details: { action: "stage-backfill", ...result } });
+          console.info("GitHub 阶段补单", stageTracker.repo, stageBackfill.approval.stage, result);
+        },
+      }) : undefined;
+      if (github && (planCandidates || backfill)) {
+        github.enableCandidatePlanning(async (claims, signal) => {
+          await planCandidates?.(claims, signal);
+          await backfill?.(claims, signal);
+        });
       }
       flows.reopenReady();
       if (codex && recovery) flows.openQueue(codex.canBegin);

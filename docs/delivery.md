@@ -59,6 +59,28 @@ gh api repos/DikkooXie/souflow --jq .delete_branch_on_merge
 
 每仓可用 `verificationBundle` 配置该仓的可信验收凭据，格式与 `SOULFLOW_GITHUB_VERIFICATION_EVIDENCE` 相同。旧的单仓凭据及恢复设置绑定原仓库。
 
+## 按批准计划自动补单
+
+`SOULFLOW_GITHUB_STAGE_BACKFILL_FILE` 指向由维护者核准的本机 JSON 文件。批准绑定仓库、阶段、Git 计划原文摘要、建单账号、有效期及任务清单。摘要可用 `git show HEAD:docs/plan.md | shasum -a 256` 计算。将下例的摘要和有效期替换成当前值。
+
+```json
+{
+  "id": "stage-2-approval",
+  "repo": "owner/first",
+  "stage": "stage-2",
+  "planSha256": "<64 位摘要>",
+  "approvedBy": "github-login",
+  "expiresAt": 1893456000000,
+  "targetQueueDepth": 1,
+  "tasks": [
+    { "id": "handoff", "title": "补齐交接验收", "body": "完成计划中的交接验收。" },
+    { "id": "audit", "title": "补齐审计回读", "body": "已登记原工单。", "issue": 12 }
+  ]
+}
+```
+
+`targetQueueDepth` 默认是 1。候选和等待工单低于该值时，每轮最多补一张。已有工单通过 `issue` 关联，曾自动创建的工单通过其稳定发布标记和本机回执回读。一个仓库只在一台主机运行一个补单控制器。该主机在用户目录的 `.souflow/stage-backfill/` 保留已提交意图，切换阶段或更换工作台审计库时仍使用原记录。批准文件删除、内容变化、到期、计划摘要不符或来源读失败时暂停后续建单。批准更新后重启工作台加载批准。建单后沿用正常工单发现和授权流程。
+
 ## 合并后收尾
 
 ```sh

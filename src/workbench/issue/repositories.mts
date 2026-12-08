@@ -175,6 +175,8 @@ export function createRepositoryWorkbench(
   const configurations = Object.entries(repositorySettings(settings));
   const defaultRepo = options.project?.githubRepo?.trim().toLowerCase() ?? configurations[0]?.[0];
   if (!defaultRepo || !configurations.some(([repo]) => repo === defaultRepo)) throw Error("默认 GitHub 仓库不在多仓配置中。");
+  const stageRepo = options.stageBackfill?.approval.repo;
+  if (stageRepo && !configurations.some(([configured]) => configured === stageRepo)) throw Error("补单仓库不在多仓配置中。");
   const memberFor = options.members && createMembers(options.members);
   const actors = options.members ? new Set(["implementer", "reviewer", ...Object.keys(options.members.additionalImplementers ?? {})])
     : new Set(["personal"]);
@@ -237,7 +239,7 @@ export function createRepositoryWorkbench(
     service.server.emit("request", request, response);
   });
   try {
-    const { autoPlanIssues, remoteLan, codeDevices, issueDelivery: delivery, ...shared } = options;
+    const { autoPlanIssues, remoteLan, codeDevices, issueDelivery: delivery, stageBackfill, ...shared } = options;
     for (const { repo, workspace, planPath, tracker, members, verificationBundle } of connections) {
       const useLegacyOptions = repo === retained.repo;
       // 旧工单恢复配置保留在原仓库，编号不能跨仓复用。
@@ -258,6 +260,7 @@ export function createRepositoryWorkbench(
           ...(useLegacyOptions && autoPlanIssues ? { autoPlanIssues } : {}),
           ...(useLegacyOptions && remoteLan ? { remoteLan } : {}),
           ...(useLegacyOptions && codeDevices ? { codeDevices } : {}),
+          ...(repo === stageRepo && stageBackfill ? { stageBackfill } : {}),
         }, { getAddress: () => front.address(), limit, codex: { admission, repo } });
       services.set(repo, { server, members });
     }
