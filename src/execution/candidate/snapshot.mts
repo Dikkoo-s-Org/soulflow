@@ -1,6 +1,6 @@
 import { isCandidateArtifactId, type CandidateSnapshot, type FailedReviewDraft } from "../../delivery/candidate-evidence.mts";
 export type { CandidateSnapshot } from "../../delivery/candidate-evidence.mts";
-import { gitFileMode } from "../../connections/git/file-mode.mts";
+import { gitFileMode, isGitFileMode } from "../../connections/git/file-mode.mts";
 import { execFile } from "node:child_process";
 import { readdir, realpath } from "node:fs/promises";
 import { basename, join } from "node:path";
@@ -23,7 +23,7 @@ export function validCandidateFiles(files: readonly CandidateFile[], allowed: re
   return files.length > 0 && files.length <= 16 && new Set(files.map(file => file.path)).size === files.length
     && files.every(file => deliveryPath.test(file.path) && allowed.includes(file.path)
       && workerDigest.test(file.before) && workerDigest.test(file.after) && file.before !== file.after
-      && [0o100644, 0o100755].includes(file.mode));
+      && isGitFileMode(file.mode));
 }
 
 export async function readCandidateSnapshot(workspace: string, head: string, allowed: readonly string[], signal: AbortSignal): Promise<CandidateSnapshot> {

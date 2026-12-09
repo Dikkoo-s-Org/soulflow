@@ -1,3 +1,4 @@
+import { gitFileMode } from "../../connections/git/file-mode.mts";
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
@@ -105,7 +106,7 @@ export async function doWork(offer: CodeOffer, root: string, image: string, time
     catch (error) {
       if (error instanceof IssueDeliveryFailed && error.failure.isolation) {
         const candidateFiles = checked.changes.map(file => ({ path: file.path, before: file.before, after: file.after,
-          mode: (file.mode === 0o100755 ? 0o100755 : 0o100644) as 0o100644 | 0o100755 }));
+          mode: gitFileMode(file.mode) }));
         const candidatePatch = await readFile(applied.patchPath, "utf8");
         throw new IssueDeliveryFailed({ ...error.failure, candidateDigest: contentDigest(JSON.stringify(candidateFiles)), candidateFiles,
           candidatePatch, candidatePatchDigest: applied.patchSha256 });

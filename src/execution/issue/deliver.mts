@@ -1,3 +1,4 @@
+import { gitFileMode } from "../../connections/git/file-mode.mts";
 import { execFile } from "node:child_process";
 import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
 import { join } from "node:path";
@@ -262,7 +263,7 @@ export function createIssueDeveloper(monitor: DispatchMonitor, options: {
           throw new IssueDeliveryFailed({ ...error.failure, isolation: { ...isolation, reviewCheckout },
             candidateDigest: contentDigest(JSON.stringify(checked.changes)),
             candidateFiles: checked.changes.map(file => ({ path: file.path, before: file.before, after: file.after,
-              mode: (file.mode === 0o100755 ? 0o100755 : 0o100644) as 0o100644 | 0o100755 })),
+              mode: gitFileMode(file.mode) })),
             candidatePatch, candidatePatchDigest: applied.patchSha256, candidateSnapshot });
         }
         throw error;

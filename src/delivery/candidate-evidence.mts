@@ -1,4 +1,6 @@
-export type CandidateFile = { path: string; before: string; after: string; mode: 0o100644 | 0o100755 };
+import type { GitFileMode } from "../connections/git/file-mode.mts";
+
+export type CandidateFile = { path: string; before: string; after: string; mode: GitFileMode };
 
 export type CandidateSnapshot = { version: 1; artifact: string; head: string; sha256: string; files: CandidateFile[]; digest: string };
 export type FailedReviewDraft = { artifact: string; sha256: string };
