@@ -1,11 +1,41 @@
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { openActivityStore } from "../audit/store.mts";
 import { sha256Hex } from "../integrity/sha256.mts";
 import type { BusinessEvent } from "./business-events.mts";
 import { lockWorkbench } from "./recovery.mts";
 
 type AuditThresholds = Parameters<typeof openActivityStore<BusinessEvent>>[2];
+
+function stageBackfillPath(repo: string) {
+  return join(homedir(), ".souflow", "stage-backfill", `${sha256Hex(repo)}.sqlite`);
+}
+
+export function stageBackfillArea(repo: string) {
+  return `github-stage-backfill:${repo.toLowerCase()}`;
+}
+
+export function readStageBackfillIssue(repo: string, key: string, number: number) {
+  const canonical = repo.toLowerCase();
+  try {
+    const database = new DatabaseSync(stageBackfillPath(canonical), { readOnly: true });
+    try {
+      const row = database.prepare(`
+        SELECT 1 AS confirmed
+        FROM workbench_checkpoints
+        WHERE area = ? AND id = ? AND version = 1
+          AND json_extract(payload, '$.key') = ?
+          AND json_extract(payload, '$.number') = ?
+      `).get(stageBackfillArea(canonical), key, key, number);
+      return row?.confirmed === 1;
+    } finally {
+      database.close();
+    }
+  } catch {
+    return false;
+  }
+}
 
 function openAutomationAudit(path: string, auditThresholds: AuditThresholds) {
   const unlock = lockWorkbench(path);
@@ -62,8 +92,7 @@ export function openWorkbenchStores({ database, auditThresholds, backfillRepo, m
   try {
     if (backfillRepo !== undefined) {
       // 同一仓库的各阶段共用补单水位、控制器锁和在途请求。
-      const key = sha256Hex(backfillRepo);
-      backfill = openAutomationAudit(join(homedir(), ".souflow", "stage-backfill", `${key}.sqlite`), auditThresholds);
+      backfill = openAutomationAudit(stageBackfillPath(backfillRepo.toLowerCase()), auditThresholds);
     }
     if (mergeRepo !== undefined) {
       const key = sha256Hex(mergeRepo.toLowerCase());

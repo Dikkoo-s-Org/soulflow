@@ -37,6 +37,7 @@ export type IssueDeliveryOptions = DeviceWaitPolicy & { specs: ReadonlyMap<numbe
   sourceRefresh?: ApprovedSourceRefresh;
   hasWorkerAttempt?: (repo: string, issue: number) => boolean;
   publishRepair?: ReturnType<typeof createPlannedIssuePublication>;
+  isStageBackfillIssue?: (key: string, number: number) => boolean;
   reviewScopeCurrent?: (claim: Claim) => boolean;
   failedWorkerAttempt?: (scope: WorkerFailureScope) => { id: string; failureStage?: WorkerFailureStage;
     failureReason?: NonNullable<WorkerAttempt["receipt"]>["failureReason"];

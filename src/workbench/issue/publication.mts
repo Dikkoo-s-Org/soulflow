@@ -15,8 +15,8 @@ const clockSkewAllowance = 86_400_000;
 const maxIssueNumberCharacters = String(Number.MAX_SAFE_INTEGER).length;
 const publicationMarker = (key: string) => `<!-- souflow-issue:${key} -->`;
 
-export function hasPublicationMarker(body: string) {
-  return /(?:^|\n)<!-- souflow-issue:[a-f0-9]{64} -->$/m.test(body);
+export function issuePublicationKeys(body: string) {
+  return [...body.matchAll(/^<!-- souflow-issue:([a-f0-9]{64}) -->$/gm)].flatMap(([, key]) => key ? [key] : []);
 }
 
 function render(batch: PlannedIssueBatch, draft: PlannedIssueDraft, marker: string, dependencies: readonly string[]) {
