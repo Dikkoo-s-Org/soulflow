@@ -14,7 +14,7 @@ import { readApprovedLocalCandidates } from "./issue/recovery/local-candidate.mt
 import type { StartWorkbench } from "./server-options.mts";
 import { remoteWorkerNetwork } from "./device/ingress.mts";
 import { readTrustedVerificationConfigs } from "./trusted-verification.mts";
-import { readCandidatePlanningScope } from "./issue/discovery.mts";
+import { readCandidatePlanningScope, readCandidateProjects } from "./issue/discovery.mts";
 import { readRepositorySettings } from "./issue/repositories.mts";
 import { loadStageBackfillConfig } from "./issue/stage-backfill.mts";
 import { readAutoMergePolicy } from "./issue/auto-merge.mts";
@@ -157,6 +157,7 @@ export async function runWorkbenchCli(start: StartWorkbench, address: string) {
     limits, inputLimits, auditThresholds, dispatchConcurrency, githubExecutionMode: readGitHubExecutionMode(),
     ...(issueDelivery ? { issueDelivery } : {}),
     candidateDiscovery: !!issueDelivery && process.env.SOULFLOW_GITHUB_CANDIDATE_DISCOVERY === "1",
+    candidateProjects: readCandidateProjects(process.env.SOULFLOW_GITHUB_CANDIDATE_PROJECTS, githubAccounts),
     ...(autoPlanIssues ? { autoPlanIssues } : {}),
     ...(stageBackfill ? { stageBackfill } : {}),
     ...(autoMerge ? { autoMerge: { policy: autoMerge,

@@ -41,6 +41,7 @@ export type WorkbenchOptions = {
     verificationBundle?: TrustedVerificationConfigs };
   memberTrackers?: ReadonlyMap<string, IssueTracker>;
   candidateDiscovery?: boolean;
+  candidateProjects?: import("./issue/discovery.mts").CandidateProjectOptions | undefined;
   autoPlanIssues?: CandidatePlanningScope;
   stageBackfill?: StageBackfillConfig;
   autoMerge?: { policy: AutoMergePolicy; connection?: IssueTracker };

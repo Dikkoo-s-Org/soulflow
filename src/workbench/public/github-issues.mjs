@@ -191,7 +191,103 @@ export function createGithubPanel(node, reportView) {
     status.textContent = claimStatus;
   }
 
+  const projectTimeout = Number(document.querySelector('meta[name="souflow-project-candidates-timeout"]')?.content);
+  const projectPath = "/api/github/project-candidates";
+  const memberHeader = "X-Souflow-Member";
+  let projectIdentity;
+  let projectRequest;
+
+  function projectView() {
+    return projectTimeout > 0 && !selection;
+  }
+
+  function renderProjects(projects) {
+    mode.textContent = "各仓库的未分配工单候选";
+    status.textContent = "";
+    const groups = projects.map(project => {
+      const group = node("li", "github-issue");
+      group.append(node("h3", "", safeText(project.repo)));
+      if (!project.ok) {
+        const message = project.error === "timeout" ? "读取超时，可刷新重试。" : "读取失败，可刷新重试。";
+        group.append(node("p", "github-meta", message));
+      } else if (!project.candidates.length) {
+        group.append(node("p", "github-meta", "暂无候选工单。"));
+      } else {
+        const list = node("ul", "github-issues");
+        for (const issue of project.candidates) {
+          const row = node("li");
+          row.dataset.issueKey = `${project.repo}#${issue.number}`;
+          row.append(link(issue.url, `#${issue.number} · ${issue.title}`));
+          list.append(row);
+        }
+        group.append(list);
+      }
+      return group;
+    });
+    items.replaceChildren(...groups);
+    if (!groups.length) items.append(node("li", "github-meta", "暂无获准读取的项目。"));
+  }
+
+  async function readProjectMember(signal) {
+    const response = await fetch(projectPath, { method: "HEAD", signal: AbortSignal.any([signal, AbortSignal.timeout(5000)]) });
+    const identity = response.headers.get(memberHeader);
+    if (!response.ok || !identity) throw new Error("请以 souflow 成员身份登录后刷新工单。");
+    return identity;
+  }
+
+  async function loadProjects(action) {
+    if (projectRequest || action === "claim") return;
+    clearTimeout(timer);
+    const request = new AbortController();
+    projectRequest = request;
+    const revision = generation;
+    const current = () => revision === generation && panel.open;
+    reload.disabled = true;
+    if (action !== "poll") {
+      items.replaceChildren();
+      error.hidden = true;
+      status.textContent = "正在读取工单…";
+    }
+    try {
+      if (action === "poll") {
+        const identity = await readProjectMember(request.signal);
+        if (current() && identity !== projectIdentity) {
+          clearView();
+          void load("read");
+        }
+        return;
+      }
+      const response = await fetch(projectPath, {
+        signal: AbortSignal.any([request.signal, AbortSignal.timeout(projectTimeout + 5000)]),
+      });
+      if (response.status === 401 || response.status === 403) throw new Error("请以 souflow 成员身份登录后刷新工单。");
+      if (!response.ok) throw new Error("候选工单读取失败，请刷新重试。");
+      const result = await response.json();
+      if (!current()) return;
+      const identity = await readProjectMember(request.signal);
+      if (!current()) return;
+      if (identity !== response.headers.get(memberHeader)) throw new Error("成员身份已变化，请刷新工单。");
+      projectIdentity = identity;
+      renderProjects(result.projects);
+    } catch (problem) {
+      if (current()) {
+        projectIdentity = undefined;
+        items.replaceChildren();
+        status.textContent = "候选工单暂不可查看。";
+        error.textContent = problem instanceof TypeError || problem.name === "TimeoutError" ? "请求未完成，请重试。" : safeText(problem.message);
+        error.hidden = false;
+      }
+    } finally {
+      if (projectRequest === request) {
+        projectRequest = undefined;
+        reload.disabled = false;
+        if (current() && projectIdentity) timer = setTimeout(() => void load("poll"), 2000);
+      }
+    }
+  }
+
   async function load(action) {
+    if (projectView()) return loadProjects(action);
     if (pending) return;
     clearTimeout(timer);
     pending = true;
@@ -245,6 +341,9 @@ export function createGithubPanel(node, reportView) {
 
   function clearView() {
     generation += 1;
+    projectRequest?.abort();
+    projectRequest = undefined;
+    projectIdentity = undefined;
     clearTimeout(timer);
     lastRendered = undefined;
     displayedRepo = undefined;
@@ -264,18 +363,41 @@ export function createGithubPanel(node, reportView) {
   function show(scope) {
     clearView();
     selection = scope;
-    reload.textContent = selection ? "刷新工单状态" : "同步 GitHub";
+    reload.textContent = selection || projectView() ? "刷新工单状态" : "同步 GitHub";
     status.textContent = "正在读取工单…";
     panel.showModal();
     reportView();
     void load("read");
   }
 
+  if (projectTimeout > 0) {
+    const memberLabel = document.querySelector("#member-label");
+    const labelText = () => memberLabel.hidden ? "" : memberLabel.textContent;
+    let previousLabel = labelText();
+    new MutationObserver(() => {
+      const label = labelText();
+      if (label === previousLabel) return;
+      previousLabel = label;
+      if (!panel.open || !projectView()) return;
+      clearView();
+      void load("read");
+    }).observe(memberLabel, { childList: true, subtree: true, characterData: true, attributeFilter: ["hidden"] });
+    window.addEventListener("pagehide", () => { if (panel.open && projectView()) clearView(); });
+    window.addEventListener("pageshow", event => { if (event.persisted && panel.open && projectView()) void load("read"); });
+  }
+
   trigger.addEventListener("click", () => show());
   document.querySelector("#close-github").addEventListener("click", () => panel.close());
-  panel.addEventListener("close", () => { generation += 1; clearTimeout(timer); reportView(); });
+  panel.addEventListener("close", () => {
+    if (projectView()) clearView();
+    else {
+      generation += 1;
+      clearTimeout(timer);
+    }
+    reportView();
+  });
   claim.addEventListener("click", () => void load("claim"));
-  reload.addEventListener("click", () => void load(selection ? "read" : "refresh"));
+  reload.addEventListener("click", () => void load(selection || projectView() ? "read" : "refresh"));
   return {
     get visible() { return panel.open; },
     get available() { return !trigger.hidden; },

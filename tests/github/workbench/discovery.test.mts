@@ -1,7 +1,13 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
+import { once } from "node:events";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
 import { setImmediate } from "node:timers/promises";
+import { createWorkbenchServer } from "../../../src/workbench/demo-server.mts";
+import { readCandidateProjects } from "../../../src/workbench/issue/discovery.mts";
 import { openActivityStore } from "../../../src/audit/store.mts";
 import type { IssueSummary } from "../../../src/connections/issue-tracker.mts";
 import { createConversationFlows, type StoredFlow } from "../../../src/planning/conversation/flow.mts";
@@ -286,3 +292,199 @@ test("AC-5 单仓自动规划按配置和本仓状态受理，返回 202 后再�
   } finally { audit.close(); }
 });
 
+test("AC-1 AC-2 AC-3 AC-5 鉴权入口按配置读取完整候选并隔离仓库与成员", { timeout: 15_000 }, async t => {
+  const workspace = await mkdtemp(join(tmpdir(), "souflow-project-candidates-"));
+  const database = join(workspace, "audit.sqlite");
+  const secondWorkspace = join(workspace, "repo-b");
+  const checkpoint = `github-issues:${canonicalA}`;
+  const firstRead = controlledRead();
+  const aRows = repositoryRows(repoA, [7, 8]);
+  const bRows = repositoryRows(repoB, [7, 8, ...Array.from({ length: 28 }, (_, index) => 100 - index)]);
+  const [bFirst, bSecond] = bRows;
+  assert.ok(bFirst && bSecond);
+  Object.assign(bFirst, { url: "https://example.org/other", body: "夹具正文" });
+  const connects: { repo: string; workspace: string; login: string }[] = [];
+  const reads: { repo: string; excluded: ReadonlySet<number> }[] = [];
+  const returned: string[] = [];
+  let holdPrimary = true;
+  let mismatchedConnection = false;
+  let server: ReturnType<typeof createWorkbenchServer> | undefined;
+  t.after(async () => {
+    firstRead.resolve(aRows);
+    try {
+      if (server?.listening) {
+        const closed = once(server, "workbenchClosed");
+        server.close();
+        await closed;
+      }
+    } finally {
+      await rm(workspace, { recursive: true, force: true });
+    }
+  });
+
+  const members = ["implementer", "unmapped"];
+  const projects = [
+    { repo: repoA, workspace, members },
+    { repo: repoB, workspace: secondWorkspace, members },
+    { repo: "example/restricted", workspace, members: ["reviewer"] },
+  ];
+  const accounts = { implementer: "gh-implementer", reviewer: "gh-reviewer" };
+  assert.throws(() => readCandidateProjects(JSON.stringify([...projects, { repo: canonicalA, workspace, members }]), accounts), /重复/);
+  const configured = readCandidateProjects(JSON.stringify(projects), accounts);
+  assert.ok(configured);
+  const implementerKey = randomUUID();
+  const reviewerKey = randomUUID();
+  const unmappedKey = randomUUID();
+  server = createWorkbenchServer(undefined, [workspace], database, {
+    project: { githubRepo: repoA },
+    members: { implementer: implementerKey, reviewer: reviewerKey, additionalImplementers: { unmapped: unmappedKey } },
+    candidateProjects: {
+      ...configured,
+      timeoutMs: 5000,
+      connect(projectWorkspace, repo, login) {
+        connects.push({ repo, workspace: projectWorkspace, login });
+        return {
+          repo: mismatchedConnection && repo === canonicalA ? canonicalB : repo,
+          async candidates(excluded?: ReadonlySet<number>) {
+            assert.ok(excluded);
+            reads.push({ repo, excluded });
+            let rows = repo === canonicalA ? aRows : bRows;
+            if (repo === canonicalA && holdPrimary) {
+              holdPrimary = false;
+              rows = await firstRead.promise;
+            }
+            returned.push(repo);
+            return rows.filter(row => !excluded.has(row.number) && !row.assignees.length);
+          },
+        };
+      },
+    },
+  });
+  const listening = once(server, "listening");
+  server.listen(0, "127.0.0.1");
+  await listening;
+  const address = server.address();
+  assert.ok(address && typeof address !== "string");
+  const root = `http://127.0.0.1:${address.port}`;
+  const url = `${root}/api/github/project-candidates`;
+  const authorization = (login: string, key: string) => ({ Authorization: `Basic ${Buffer.from(`${login}:${key}`).toString("base64")}` });
+  const headers = authorization("implementer", implementerKey);
+  const reviewerHeaders = authorization("reviewer", reviewerKey);
+  const read = async (auth = headers) => {
+    const response = await fetch(url, { headers: auth });
+    assert.equal(response.status, 200);
+    return response.json();
+  };
+
+  assert.equal((await fetch(url)).status, 401);
+  assert.deepEqual(await read(reviewerHeaders), { projects: [] });
+  assert.deepEqual(await read(authorization("unmapped", unmappedKey)), { projects: [] });
+  const identity = await fetch(url, { method: "HEAD", headers });
+  assert.equal(identity.status, 204);
+  assert.ok(identity.headers.get("X-Souflow-Member"));
+  const reviewerIdentity = await fetch(url, { method: "HEAD", headers: reviewerHeaders });
+  assert.equal(reviewerIdentity.status, 204);
+  assert.notEqual(reviewerIdentity.headers.get("X-Souflow-Member"), identity.headers.get("X-Souflow-Member"));
+  const state = await fetch(`${root}/api/decisions`, { headers });
+  assert.equal(state.status, 200);
+  assert.equal((await state.json()).githubEnabled, true);
+  assert.equal(connects.length, 0);
+  assert.equal(reads.length, 0);
+
+  const opening = read();
+  await waitForDiscovery(() => returned.includes(canonicalB));
+  assert.deepEqual(returned, [canonicalB]);
+  firstRead.resolve(aRows);
+  const expected = (repo: string, rows: IssueSummary[]) => ({ repo, ok: true, candidates: rows.map(({ number, title }) => ({
+    number, title, url: `https://github.com/${repo}/issues/${number}`,
+  })) });
+  assert.equal(bRows.length, 30);
+  assert.deepEqual(await opening, { projects: [expected(canonicalA, aRows), expected(canonicalB, bRows)] });
+  assert.deepEqual(reads.map(({ repo, excluded }) => [repo, [...excluded]]), [[canonicalA, []], [canonicalB, []]]);
+
+  const audit = openActivityStore(database);
+  try {
+    const claims = audit.checkpoint<{ number: number }>(checkpoint);
+    assert.equal(claims.save("7", { number: 7 }), true);
+    bSecond.assignees.push("another-member");
+    const remainingB = bRows.filter(row => row.number !== 8);
+    assert.deepEqual(await read(), { projects: [expected(canonicalA, aRows.slice(1)), expected(canonicalB, remainingB)] });
+    const refreshedReads = reads.slice(2);
+    assert.deepEqual(refreshedReads.map(({ repo, excluded }) => [repo, [...excluded]]), [[canonicalA, [7]], [canonicalB, []]]);
+    const [mainRead, extraRead] = refreshedReads;
+    assert.ok(mainRead && extraRead);
+    assert.notEqual(mainRead.excluded, extraRead.excluded);
+    mismatchedConnection = true;
+    assert.deepEqual(await read(), { projects: [{ repo: canonicalA, ok: false, error: "read_failed" }, expected(canonicalB, remainingB)] });
+    assert.deepEqual(reads.slice(4).map(row => row.repo), [canonicalB]);
+    assert.deepEqual([...claims.load()], [{ number: 7 }]);
+    assert.deepEqual([...audit.checkpoint(`github-issues:${canonicalB}`).load()], []);
+  } finally { audit.close(); }
+  const expectedConnections = [
+    { repo: canonicalA, workspace, login: "gh-implementer" },
+    { repo: canonicalB, workspace: secondWorkspace, login: "gh-implementer" },
+  ];
+  assert.deepEqual(connects, [...expectedConnections, ...expectedConnections, ...expectedConnections]);
+});
+
+test("AC-4 连接准备与查询共享截止时间，旧准备到期后不会发起读取", { timeout: 5000 }, async t => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 0 });
+  const scheduled = t.mock.method(globalThis, "setTimeout");
+  const cleared = t.mock.method(globalThis, "clearTimeout");
+  const aRows = repositoryRows(repoA, [7]);
+  const bRows = repositoryRows(repoB, [7, 8]);
+  for (const prepareBeforeDeadline of [false, true]) {
+    scheduled.mock.resetCalls();
+    cleared.mock.resetCalls();
+    const prepared = controlledRead();
+    const querying = controlledRead();
+    const startedAt = Date.now();
+    const starts: number[] = [];
+    let completedAt: number | undefined;
+    const response = readCandidatesByRepository([
+      { repo: repoA, async prepare() {
+        await prepared.promise;
+        return { claims: new Map<number, unknown>(), tracker: { repo: repoA, candidates() {
+          starts.push(Date.now() - startedAt);
+          return querying.promise;
+        } } };
+      } },
+      { repo: repoB, async prepare() {
+        return { claims: new Map<number, unknown>(), tracker: { repo: repoB, async candidates() { return bRows; } } };
+      } },
+    ], 50).then(result => {
+      completedAt = Date.now();
+      return result;
+    });
+    await setImmediate();
+    assert.equal(cleared.mock.callCount(), 1);
+    t.mock.timers.tick(30);
+    if (prepareBeforeDeadline) prepared.resolve([]);
+    await setImmediate();
+    assert.deepEqual(starts, prepareBeforeDeadline ? [30] : []);
+    t.mock.timers.tick(19);
+    await setImmediate();
+    assert.equal(completedAt, undefined);
+    t.mock.timers.tick(1);
+    const result = await response;
+    assert.equal(completedAt, startedAt + 50);
+    assert.deepEqual(result, [
+      { repo: canonicalA, ok: false, error: "timeout" },
+      { repo: canonicalB, ok: true, candidates: bRows },
+    ]);
+    const timerHandles = new Set(scheduled.mock.calls.map(call => call.result));
+    assert.equal(timerHandles.size, 2);
+    assert.equal(cleared.mock.callCount(), 2);
+    assert.deepEqual(new Set(cleared.mock.calls.map(call => call.arguments[0])), timerHandles);
+
+    const fresh = await readCandidatesByRepository([
+      { tracker: { repo: repoA, async candidates() { return aRows; } }, claims: new Map() },
+    ], 50);
+    if (prepareBeforeDeadline) querying.reject(Error("夹具模拟迟到拒绝"));
+    else prepared.resolve([]);
+    await setImmediate();
+    assert.deepEqual(starts, prepareBeforeDeadline ? [30] : []);
+    assert.deepEqual(fresh, [{ repo: canonicalA, ok: true, candidates: aRows }]);
+    assert.deepEqual(result[0], { repo: canonicalA, ok: false, error: "timeout" });
+  }
+});

@@ -47,7 +47,7 @@ import { createTicketDrafts } from "./ticket-drafts/service.mts";
 import { createWorkbenchSnapshot } from "./snapshot/page.mts";
 import { createDispatchStatus } from "./snapshot/dispatch.mts";
 import { createPlanRevision } from "./plan-revision.mts";
-import { planDiscoveredIssues } from "./issue/discovery.mts";
+import { createProjectCandidateReader, planDiscoveredIssues } from "./issue/discovery.mts";
 import { createStageBackfill } from "./issue/stage-backfill.mts";
 import { createGitHubIssues } from "../connections/github/tracker.mts";
 import type { AutoMergeDispatchOptions } from "./issue/auto-merge.mts";
@@ -70,7 +70,7 @@ function createSingleWorkbenchServer(receiptDelay?: number, live?: LiveOptions, 
   dispatchConcurrency = readDispatchConcurrency({}), githubExecutionMode = readGitHubExecutionMode({}),
   dispatchAdapters, project, members, issueTracker, verifyIssue, issueDelivery, candidateDiscovery, autoPlanIssues,
   memberTrackers, hostName = hostname(), codexAccounts, remoteLan, codeDevices, qualityReviewer, ticketSourceReviewer, qualityModel,
-  createWorkers = createCodeWorkerPool, stageBackfill, autoMerge,
+  createWorkers = createCodeWorkerPool, stageBackfill, autoMerge, candidateProjects,
 }: WorkbenchOptions = {}, repository?: RepositoryWorkbenchContext) {
   if (codeDevices?.size && (!remoteLan || !issueDelivery || !issueTracker)) {
     throw Error("代码设备需要开启设备接入和 GitHub 对话工单交付。");
@@ -84,6 +84,7 @@ function createSingleWorkbenchServer(receiptDelay?: number, live?: LiveOptions, 
     || !memberTrackers?.has(discoveryActor) || !auditPath || auditPath === ":memory:")) {
     throw Error("自动规划需要持久化、匹配仓库的项目计划和已绑定 GitHub 的默认实施成员，并开启后台发现。");
   }
+  if (candidateProjects && !memberFor) throw Error("多仓候选需要开启工作台成员登录。");
   const database = auditPath && auditPath !== ":memory:" ? resolve(auditPath) : undefined;
   const stageTracker = stageBackfill && (memberTrackers?.size ? memberTrackers.get(discoveryActor) : issueTracker);
   if (stageBackfill && (!loadProject || !database || !issueDelivery?.conversation || !issueTracker || !stageTracker?.creation
@@ -113,6 +114,12 @@ function createSingleWorkbenchServer(receiptDelay?: number, live?: LiveOptions, 
       throw error;
     }
   }
+  const projectCandidates = initialize(() => candidateProjects && createProjectCandidateReader(candidateProjects, repo => {
+    const primaryRepo = (issueTracker?.repo ?? project?.githubRepo)?.toLowerCase();
+    if (!database || !primaryRepo || (repo !== primaryRepo && repo !== issueTracker?.remoteRepo?.toLowerCase())) return new Set<number>();
+    const claims = audit.checkpoint<Claim>(`github-issues:${primaryRepo}`).load();
+    return new Set(claims.map(claim => claim.number));
+  }));
   const { answerMaxLength } = inputLimits;
   const demo = initialize(() => createDecisionDemo(receiptDelay, audit.record, answerMaxLength));
   const recovery = !!(live && database);
@@ -370,7 +377,7 @@ function createSingleWorkbenchServer(receiptDelay?: number, live?: LiveOptions, 
     const dispatchStatus = createDispatchStatus({ flows, dispatch, monitor, localCodex, remoteLink });
     const server: Server = createServer(createWorkbenchRequestHandler({
       address, getAddress: repository?.getAddress ?? (() => server.address()), memberFor, workspace: live?.[0], audit, codexLimit: limits.codex,
-      inputLimits, demo, codex, inbox, flows, dispatch, acceptance, github,
+      inputLimits, demo, codex, inbox, flows, dispatch, acceptance, github, projectCandidates,
       issuePlanning, issueAmendments, remoteLink, snapshot, dispatchStatus, replanFeedback: planRevision.replanFeedback, planRevision, ticketDrafts,
     }, issueTracker?.repo, !!repository, assets));
     if (remoteLink) server.once("listening", remoteLink.ingress.start);
