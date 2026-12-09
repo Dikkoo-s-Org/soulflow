@@ -53,7 +53,7 @@ import { createGitHubIssues } from "../connections/github/tracker.mts";
 import type { AutoMergeDispatchOptions } from "./issue/auto-merge.mts";
 import { createRepositoryWorkbench, type RepositoryWorkbenchContext } from "./issue/repositories.mts";
 import type { ReviewIssueDelivery } from "./issue/contracts.mts";
-import { openWorkbenchStores } from "./workbench-stores.mts";
+import { openWorkbenchStores, readStageBackfillIssue, stageBackfillArea } from "./workbench-stores.mts";
 
 const address = "127.0.0.1";
 const defaultLimits = workbenchLimits({});
@@ -258,6 +258,8 @@ function createSingleWorkbenchServer(receiptDelay?: number, live?: LiveOptions, 
             : issueDelivery.localCandidates && offlineWorkerHistory ? { hasAnyWorkerAttempt: (repo, issue) => offlineWorkerHistory.some(attempt =>
               attempt.repo.toLowerCase() === repo.toLowerCase() && attempt.issue === issue) } : {}),
           ...(publishIssues ? { publishRepair: publishIssues } : {}),
+          isStageBackfillIssue: (key, number) => readStageBackfillIssue(issueTracker.repo, key, number)
+            || (!!issueTracker.remoteRepo && readStageBackfillIssue(issueTracker.remoteRepo, key, number)),
           ...(remoteLink?.code ? { failedWorkerAttempt: remoteLink.code.failedAttempt } : {}),
           inspectRepairCandidate: createRepairCandidateInspector({ ...issueDelivery, root: `${database}.artifacts/github` }),
           async reviewSourceHandoff(claim, proof, sources, signal) {
@@ -344,10 +346,11 @@ function createSingleWorkbenchServer(receiptDelay?: number, live?: LiveOptions, 
         }) : undefined;
       queueFlows = flows;
       const planCandidates = autoPlanIssues && issueTracker && issuePlanning && github
-        ? planDiscoveredIssues(issueTracker, discoveryActor, autoPlanIssues, flows) : undefined;
+        ? planDiscoveredIssues({ repo: issueTracker.repo, candidates: github.planningCandidates }, discoveryActor, autoPlanIssues, flows)
+        : undefined;
       const backfill = stageBackfill && stageTracker && loadProject && github && backfillAudit ? createStageBackfill({
         config: stageBackfill, tracker: stageTracker, actor: discoveryActor, readProject: loadProject,
-        store: backfillAudit.checkpoint(`github-stage-backfill:${stageTracker.repo.toLowerCase()}`),
+        store: backfillAudit.checkpoint(stageBackfillArea(stageTracker.repo)),
         queuedWorkCount: claims => [...claims.keys()].filter(number => {
           const claim = github.amendmentClaim(number);
           return claim?.state === "OPEN" && ["claiming", "waiting", "waitingDevice", "checkingSources"].includes(claim.phase);

@@ -1,17 +1,22 @@
 import assert from "node:assert/strict";
+import { createHash, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { mkdtemp, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { setImmediate } from "node:timers/promises";
-import { openActivityStore } from "../src/audit/store.mts";
-import { issueRevision, type IssueDetail } from "../src/connections/issue-tracker.mts";
+import { defaultAuditThresholds, openActivityStore } from "../src/audit/store.mts";
+import { issueRevision, type IssueDetail, type IssueTracker } from "../src/connections/issue-tracker.mts";
 import { createConversationFlows, type StoredFlow } from "../src/planning/conversation/flow.mts";
 import { snapshotIssueCandidates } from "../src/planning/project-context.mts";
 import { createConversationDelivery, type IssueProposal } from "../src/workbench/conversation/delivery.mts";
 import { createWorkbenchServer } from "../src/workbench/demo-server.mts";
 import { planDiscoveredIssues, readCandidatePlanningScope } from "../src/workbench/issue/discovery.mts";
+import { createIssueDispatch, type Claim } from "../src/workbench/issue/dispatch.mts";
+import type { IssuePublication } from "../src/workbench/issue/publication.mts";
+import { openWorkbenchStores, readStageBackfillIssue, stageBackfillArea } from "../src/workbench/workbench-stores.mts";
 import { readyQualityFlow } from "./fixtures/planning-quality.mts";
 
 const repo = "example/repo";
@@ -125,6 +130,75 @@ test("后台发现经工作台接线把配置内工单写入受理记录", { tim
     server.close();
     server.closeAllConnections();
     await closed;
+  }
+});
+
+test("AC-1 AC-2 同仓已确认阶段补单在重启后可选单和受理，其他发布标记继续排除", async t => {
+  const repository = `owner/stage-handoff-${randomUUID()}`;
+  const stateKey = createHash("sha256").update(repository).digest("hex");
+  const statePath = join(homedir(), ".souflow", "stage-backfill", `${stateKey}.sqlite`);
+  t.after(async () => {
+    for (const suffix of ["", ".workbench-lock", "-shm", "-wal"]) await rm(statePath + suffix, { force: true });
+  });
+  const confirmedKey = "a".repeat(64);
+  const pendingKey = "b".repeat(64);
+  const marked = (number: number, key: string) => ({ ...issue(number), body: `<!-- souflow-issue:${key} -->` });
+  const rows = [issue(40), marked(42, confirmedKey), marked(43, confirmedKey), marked(44, pendingKey), marked(45, "c".repeat(64))];
+  function saveReceipt(key: string, number?: number) {
+    const stores = openWorkbenchStores({ database: undefined, auditThresholds: defaultAuditThresholds,
+      backfillRepo: repository, mergeRepo: undefined });
+    try {
+      const store = stores.backfillAudit?.checkpoint<IssuePublication>(stageBackfillArea(repository));
+      assert.ok(store?.save(key, { key, batch: "stage-backfill-fixture", ticket: "verification", account: "maintainer",
+        preparedAt: Date.now(), digest: "d".repeat(64), ...(number === undefined ? {} : { number }) }));
+    } finally { stores.close(); }
+  }
+  saveReceipt(confirmedKey, 42);
+  saveReceipt(pendingKey);
+  const tracker: IssueTracker = {
+    repo: repository,
+    async candidates() { return rows; },
+    async read(number) {
+      const row = rows.find(candidate => candidate.number === number);
+      assert.ok(row);
+      return row;
+    },
+    async account() { return assert.fail("规划无需读取写入账号"); },
+    async assign() { return assert.fail("规划不得认领"); },
+  };
+  const audit = openActivityStore();
+  const flows = createConversationFlows(async () => assert.fail("只验证受理"), 1, audit.record,
+    undefined, audit.checkpoint<StoredFlow>("flows"));
+  const dispatch = createIssueDispatch(tracker, audit.checkpoint<Claim>("github-issues"),
+    async () => assert.fail("规划不得认领"), audit.record, 1, new Map(),
+    { specs: new Map(), conversation: true, requireQuality: true, executionMode: "local", pollMs: 5000,
+      prepare: async () => assert.fail("规划不得开发"),
+      isStageBackfillIssue: (key, number) => readStageBackfillIssue(repository, key, number) });
+  const plan = planDiscoveredIssues({ repo: repository, candidates: dispatch.planningCandidates }, "personal", "all", flows);
+  const signal = new AbortController().signal;
+  try {
+    assert.deepEqual((await dispatch.suggest()).map(row => row.number), [40, 42]);
+    await plan(new Map(), signal);
+    assert.deepEqual(flows.list().map(flow => flow.discoveredIssue?.number), [40, 42]);
+    assert.equal(readStageBackfillIssue(repo, confirmedKey, 42), false);
+    saveReceipt(pendingKey, 44);
+    await plan(new Map(), signal);
+    await plan(new Map(), signal);
+    assert.deepEqual(flows.list().map(flow => flow.discoveredIssue?.number), [40, 42, 44]);
+    assert.deepEqual((await dispatch.suggest(44)).map(row => row.number), [44]);
+    const later = new DatabaseSync(statePath);
+    try {
+      later.prepare("UPDATE workbench_checkpoints SET version = 2 WHERE area = ? AND id = ?")
+        .run(stageBackfillArea(repository), pendingKey);
+    } finally { later.close(); }
+    assert.deepEqual(await dispatch.suggest(44), []);
+    const original = rows.find(row => row.number === 42);
+    assert.ok(original);
+    original.body += "\n" + marked(46, "e".repeat(64)).body;
+    assert.deepEqual(await dispatch.suggest(42), []);
+  } finally {
+    await dispatch.close();
+    audit.close();
   }
 });
 

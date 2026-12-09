@@ -18,7 +18,7 @@ import { createIssueReadyQueue } from "./ready-queue.mts";
 import { issueDispatchSnapshot } from "./view.mts";
 import type { IssueUsage } from "./usage.mts";
 import { createIssueReviewRepairs } from "./repair/dispatch.mts";
-import { hasPublicationMarker } from "./publication.mts";
+import { issuePublicationKeys } from "./publication.mts";
 import { createPrePrAmendmentAuthorization } from "./amendment/authorization.mts";
 import { createIssueDeliveryReviews } from "./reviews.mts";
 import { queueWorkerRecovery, workerScope } from "./recovery/worker.mts";
@@ -192,6 +192,13 @@ export function createIssueDispatch(tracker: IssueTracker, store: Checkpoint<Sto
   function permits(actor: string) {
     return !memberTrackers.size || memberTrackers.has(actor);
   }
+  function planningEligible(issue: IssueDetail) {
+    if (issue.state !== "OPEN" || issue.assignees.length || issue.pulls.length || claims.has(issue.number)) return false;
+    const keys = issuePublicationKeys(issue.body);
+    // 普通会话和修复工单的发布标记仍由原批准流程接管。
+    const key = keys[0];
+    return key === undefined || (keys.length === 1 && delivery?.isStageBackfillIssue?.(key, issue.number) === true);
+  }
   const amendments = createPrePrAmendmentAuthorization({ claim: number => claims.get(number), save,
     connection: connectionFor, delivery, permits, busy: number => deliveries.has(number), dispatch: dispatchReady,
     latestFailure(c) { const scope = workerScope(tracker.repo, c); return scope && delivery?.failedWorkerAttempt?.(scope); } });
@@ -203,6 +210,18 @@ export function createIssueDispatch(tracker: IssueTracker, store: Checkpoint<Sto
     amendmentCandidate: amendments.candidate, authorizeAmendment: amendments.authorize,
     repairCards: reviews.repairCards, hasRepair: reviews.hasRepair, answerRepair: reviews.answerRepair,
     acceptRepairs: reviews.acceptRepairs, reviewStatus: reviews.reviewStatus,
+    async planningCandidates(excluded?: ReadonlySet<number>, allowed?: ReadonlySet<number>) {
+      if (!delivery?.conversation) return [];
+      const rows = await tracker.candidates(excluded, allowed);
+      const available: IssueDetail[] = [];
+      for (const { number } of rows) {
+        if (abort.signal.aborted) return [];
+        if (excluded?.has(number) || (allowed && !allowed.has(number))) continue;
+        const issue = await tracker.read(number).catch(() => undefined);
+        if (issue?.number === number && planningEligible(issue)) available.push(issue);
+      }
+      return available;
+    },
     async suggest(number?: number) {
       if (!delivery?.conversation) return [];
       const rows = (await tracker.candidates(new Set(claims.keys()), number === undefined ? undefined : new Set([number])))
@@ -213,8 +232,7 @@ export function createIssueDispatch(tracker: IssueTracker, store: Checkpoint<Sto
       while (offset < rows.length && available.length < limit) {
         const batch = rows.slice(offset, offset + limit - available.length);
         const issues = await Promise.all(batch.map(row => tracker.read(row.number)));
-        available.push(...issues.filter(issue => issue.state === "OPEN" && !issue.assignees.length && !issue.pulls.length
-          && !claims.has(issue.number) && !hasPublicationMarker(issue.body)));
+        available.push(...issues.filter((issue, index) => issue.number === batch[index]?.number && planningEligible(issue)));
         offset += batch.length;
       }
       return available;
