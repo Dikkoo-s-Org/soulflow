@@ -12,7 +12,7 @@ const digest = /^[a-f0-9]{64}$/;
 const invalidBranchCharacters = "~^:?*[\\";
 const intentId = (pull: number, head: string) => `pull:${pull}:${head}`;
 
-export type AutoMergePolicy = { repo: string; base: string; account: string; branchRestricted: true };
+export type AutoMergePolicy = { repo: string; base: string; account: string; rulesAccount?: string; branchRestricted: true };
 export type AutoMergeRecord = { kind: "intent"; issue: number; pull: number; branch: string; base: string; head: string;
   account: string; packetId: string; flowId: string; submitted: boolean; requestMerge?: string; merge?: string; mergedBy?: string };
 export type AutoMergeDispatchOptions = { policy: AutoMergePolicy; connection: IssueTracker;
@@ -22,7 +22,7 @@ export function readAutoMergePolicy(raw: string | undefined): AutoMergePolicy | 
   if (raw === undefined) return;
   try {
     const value = JSON.parse(raw) as Partial<AutoMergePolicy> | null;
-    if (value && Object.keys(value).length === 4 && value.branchRestricted === true
+    if (value && Object.keys(value).length === (value.rulesAccount === undefined ? 4 : 5) && value.branchRestricted === true
       && typeof value.repo === "string" && /^[a-z\d][a-z\d-]*\/[a-z\d_.-]+$/i.test(value.repo)
       && !value.repo.endsWith("/.") && !value.repo.endsWith("/..")
       && typeof value.base === "string" && value.base !== "@" && !value.base.endsWith(".")
@@ -30,8 +30,10 @@ export function readAutoMergePolicy(raw: string | undefined): AutoMergePolicy | 
       && ![...value.base].some(character => character.charCodeAt(0) <= 32 || character.charCodeAt(0) === 127
         || invalidBranchCharacters.includes(character))
       && value.base.split("/").every(part => part.length > 0 && !part.startsWith(".") && !part.endsWith(".lock"))
-      && typeof value.account === "string" && /^[a-z\d][a-z\d-]{0,38}$/i.test(value.account)) {
-      return { repo: value.repo, base: value.base, account: value.account, branchRestricted: true };
+      && typeof value.account === "string" && /^[a-z\d][a-z\d-]{0,38}$/i.test(value.account)
+      && (value.rulesAccount === undefined || (typeof value.rulesAccount === "string" && /^[a-z\d][a-z\d-]{0,38}$/i.test(value.rulesAccount)))) {
+      return { repo: value.repo, base: value.base, account: value.account, branchRestricted: true,
+        ...(value.rulesAccount === undefined ? {} : { rulesAccount: value.rulesAccount }) };
     }
   } catch { /* 配置错误只报告字段要求。 */ }
   throw Error("SOULFLOW_GITHUB_AUTO_MERGE 必须提供 repo、base、account，并确认 GitHub 将该身份的合并权限限制在目标分支。");
@@ -153,7 +155,7 @@ export function createIssueAutoMerge({ policy, connection, store }: AutoMergeDis
     if (prior?.merge || prior?.submitted) return;
     const receipt = currentReceipt(claim);
     if (!receipt) return pause("review-not-current");
-    if (!remote?.mergeChecks || !remote.squash || !remote.reviewChanges) return pause("merge-capability-unavailable");
+    if (!remote?.mergeChecks || !remote.merge || !remote.reviewChanges) return pause("merge-capability-unavailable");
     const input = { number: pull.number, head, base: policy.base };
     const observed = await remote.find(target.branch, head, pull.number);
     if (!matchingPull(observed, pull.number, head, policy.base) || !readyPull(observed)) return pause("pull-changed");
@@ -174,7 +176,7 @@ export function createIssueAutoMerge({ policy, connection, store }: AutoMergeDis
     if (reservation !== prior) saveIntent(reservation);
     const submitted = { ...intent, submitted: true };
     try {
-      const requestMerge = await remote.squash({ ...input, baseRevision: checks.baseRevision }, signal, async () => {
+      const requestMerge = await remote.merge({ ...input, baseRevision: checks.baseRevision }, signal, async () => {
         const issue = await connection.read(claim.number);
         if (issue.number !== claim.number || issue.state !== "OPEN" || issueRevision(issue) !== approval.issueRevision
           || issue.assignees.length !== 1 || issue.assignees[0]?.toLowerCase() !== claim.account.toLowerCase()

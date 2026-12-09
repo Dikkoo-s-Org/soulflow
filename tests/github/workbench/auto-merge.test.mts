@@ -45,8 +45,8 @@ function fixture() {
     },
   };
   const controls: { pull: IssuePull; checks: IssueMergeChecks; issueState: string; rejectMerge: boolean;
-    beforeSquash: () => void; onSquash: () => Promise<void> } = {
-    pull: { ...pull }, checks: { baseRevision: baseHead }, issueState: "OPEN", rejectMerge: false, beforeSquash() {}, async onSquash() {
+    beforeMerge: () => void; onMerge: () => Promise<void> } = {
+    pull: { ...pull }, checks: { baseRevision: baseHead }, issueState: "OPEN", rejectMerge: false, beforeMerge() {}, async onMerge() {
       controls.pull = { ...controls.pull, state: "MERGED", mergeCommit: merge, mergedBy: policy.account };
     },
   };
@@ -61,14 +61,14 @@ function fixture() {
         return { mergeBase: baseHead, files: [] };
       },
       async mergeChecks() { calls.push("checks"); return controls.checks; },
-      async squash(value, _signal, beforeWrite) {
+      async merge(value, _signal, beforeWrite) {
         assert.deepEqual(value, { number: pull.number, head: controls.pull.head, base: policy.base, baseRevision: baseHead });
-        controls.beforeSquash();
+        controls.beforeMerge();
         await beforeWrite();
         assert.equal(rows.get(`pull:${pull.number}:${value.head}`)?.kind, "intent");
-        calls.push("squash");
+        calls.push("merge");
         if (controls.rejectMerge) return null;
-        await controls.onSquash();
+        await controls.onMerge();
         return merge;
       },
     },
@@ -114,7 +114,7 @@ test("AC-1 正常 GitHub 交付轮询复用已保存的双项评审，无人工�
   assert.equal(rows.get(mergeKey)?.merge, merge);
   assert.ok(calls.includes("delivery-review-pass"));
   assert.ok(calls.indexOf("delivery-review-pass") < calls.indexOf("auto-merge-reserved"));
-  assert.equal(calls.filter(call => call === "squash").length, 1);
+  assert.equal(calls.filter(call => call === "merge").length, 1);
 });
 
 test("AC1 后台同步保留意图、合并一次并回读合并提交", async () => {
@@ -124,7 +124,7 @@ test("AC1 后台同步保留意图、合并一次并回读合并提交", async (
   await workbench.sync();
   await workbench.sync();
   assert.deepEqual(calls, ["poll", "find", "checks", "find", "auto-merge-reserved", "auto-merge-submitting",
-    "squash", "auto-merge-acknowledged", "find", "auto-merge-confirmed", "poll"]);
+    "merge", "auto-merge-acknowledged", "find", "auto-merge-confirmed", "poll"]);
   const result = rows.get(mergeKey);
   assert.equal(result?.kind === "intent" && result.merge, merge);
 });
@@ -157,7 +157,7 @@ test("AC2 必需检查失败或待检、头提交变化、单项评审、过期�
         await workbench.recordReview();
       }
       await workbench.sync();
-      assert.equal(input.calls.includes("squash"), false);
+      assert.equal(input.calls.includes("merge"), false);
       assert.equal(input.rows.has(mergeKey), false);
     });
   }
@@ -169,7 +169,7 @@ test("AC3 重叠轮询、合并响应丢失和重启均通过回读确认原意�
   let release!: () => void;
   const submitted = new Promise<void>(resolve => { entered = resolve; });
   const lostResponse = new Promise<void>(resolve => { release = resolve; });
-  controls.onSquash = async () => {
+  controls.onMerge = async () => {
     entered();
     await lostResponse;
     throw Error("lost response");
@@ -181,7 +181,7 @@ test("AC3 重叠轮询、合并响应丢失和重启均通过回读确认原意�
   const overlapping = workbench.sync();
   release();
   await Promise.all([first, overlapping]);
-  assert.equal(calls.filter(call => call === "squash").length, 1);
+  assert.equal(calls.filter(call => call === "merge").length, 1);
   assert.equal(calls.at(-1), "find");
   const restarted = start();
   const beforeRestart = calls.length;
@@ -190,7 +190,7 @@ test("AC3 重叠轮询、合并响应丢失和重启均通过回读确认原意�
   controls.pull = { ...controls.pull, state: "MERGED", mergeCommit: merge, mergedBy: "human-maintainer" };
   await restarted.sync();
   assert.deepEqual(calls.slice(-3), ["poll", "find", "auto-merge-observed"]);
-  assert.equal(calls.filter(call => call === "squash").length, 1);
+  assert.equal(calls.filter(call => call === "merge").length, 1);
   const result = rows.get(mergeKey);
   assert.equal(result?.kind === "intent" && result.merge, merge);
   assert.equal(result?.mergedBy, "human-maintainer");
@@ -208,7 +208,7 @@ test("AC-3 重启重新核对已保留但尚未发出的合并", async () => {
   const restarted = start();
   restarted.recordReview();
   await restarted.sync();
-  assert.equal(calls.filter(call => call === "squash").length, 1);
+  assert.equal(calls.filter(call => call === "merge").length, 1);
   assert.equal(rows.get(mergeKey)?.merge, merge);
 });
 
@@ -216,12 +216,12 @@ test("AC-2 最后读取 PR 期间复核失效时保留意图，未跨过提交�
   const { start, calls, rows, receipts, controls } = fixture();
   const workbench = start();
   workbench.recordReview();
-  controls.beforeSquash = () => { receipts.version = "revoked"; };
+  controls.beforeMerge = () => { receipts.version = "revoked"; };
   await workbench.sync();
   assert.equal(rows.get(mergeKey)?.submitted, false);
-  assert.equal(calls.includes("squash"), false);
+  assert.equal(calls.includes("merge"), false);
   const restarted = start();
-  controls.beforeSquash = () => {};
+  controls.beforeMerge = () => {};
   restarted.recordReview();
   await restarted.sync();
   assert.equal(rows.get(mergeKey)?.merge, merge);
@@ -240,28 +240,28 @@ test("AC-3 PR 切到新头再切回旧头时，原提交意图仍在并继续只
     receipts.review.key.head = next;
     workbench.recordReview();
   }
-  controls.onSquash = async () => { throw Error("结果丢失"); };
+  controls.onMerge = async () => { throw Error("结果丢失"); };
   useHead(head);
   await workbench.sync();
   const next = "1".repeat(40);
-  controls.beforeSquash = () => { throw Error("新头请求未发出"); };
+  controls.beforeMerge = () => { throw Error("新头请求未发出"); };
   useHead(next);
   await workbench.sync();
   assert.equal(rows.get(`pull:19:${next}`)?.submitted, false);
   assert.equal(rows.get(mergeKey)?.submitted, true);
-  controls.beforeSquash = () => {};
+  controls.beforeMerge = () => {};
   useHead(head);
   await workbench.sync();
-  assert.equal(calls.filter(call => call === "squash").length, 1);
+  assert.equal(calls.filter(call => call === "merge").length, 1);
 });
 
 test("AC-2 发出合并前工单已关闭则不写入", async () => {
   const { start, calls, controls, rows } = fixture();
   const workbench = start();
   workbench.recordReview();
-  controls.beforeSquash = () => { controls.issueState = "CLOSED"; };
+  controls.beforeMerge = () => { controls.issueState = "CLOSED"; };
   await workbench.sync();
-  assert.equal(calls.includes("squash"), false);
+  assert.equal(calls.includes("merge"), false);
   assert.equal(rows.get(mergeKey)?.submitted, false);
 });
 
@@ -269,9 +269,9 @@ test("AC-2 最后一次读到同一头的 PR 转为草稿时不提交合并", as
   const { start, calls, controls, rows } = fixture();
   const workbench = start();
   workbench.recordReview();
-  controls.beforeSquash = () => { controls.pull.draft = true; };
+  controls.beforeMerge = () => { controls.pull.draft = true; };
   await workbench.sync();
-  assert.equal(calls.includes("squash"), false);
+  assert.equal(calls.includes("merge"), false);
   assert.equal(rows.get(mergeKey)?.submitted, false);
 });
 
@@ -284,26 +284,21 @@ test("AC-3 GitHub 明确返回未合并时，下次可以重新核对并提交",
   assert.equal(rows.get(mergeKey)?.submitted, false);
   controls.rejectMerge = false;
   await workbench.sync();
-  assert.equal(calls.filter(call => call === "squash").length, 2);
+  assert.equal(calls.filter(call => call === "merge").length, 2);
   assert.equal(rows.get(mergeKey)?.merge, merge);
 });
 
-test("AC1 AC2 GitHub 读取受保护分支及指定应用的必需检查，用审核 SHA 请求 squash", async () => {
+test("AC1 AC2 GitHub 读取受保护分支及指定应用的必需检查，用审核 SHA 创建 merge commit", async () => {
   const calls: string[][] = [];
+  const ruleCalls: string[][] = [];
   const data = { protected: true, app: 44, head, baseRevision: baseHead, conclusion: "success", missingRules: false,
-    base: "main", strict: true, rules: [[]] as object[][], failure: undefined as Error | undefined };
+    base: "main", strict: true, linear: false, rules: [[]] as object[][], failure: undefined as Error | undefined };
   const adapter = createGitHubDelivery(repo, async args => {
     calls.push(args);
     const [endpoint] = args;
     if (endpoint === "--method") {
       if (data.failure) throw data.failure;
       return JSON.stringify({ merged: true, sha: merge });
-    }
-    if (endpoint?.endsWith("/protection")) return JSON.stringify({ url: "https://api.github.com/protection", allow_force_pushes: { enabled: false },
-      required_status_checks: { strict: data.strict, contexts: ["build"], checks: [{ context: "build", app_id: 44 }] } });
-    if (endpoint?.includes("/rules/branches/")) {
-      if (data.missingRules) throw Error("rules unavailable");
-      return JSON.stringify(data.rules);
     }
     if (endpoint?.endsWith("/branches/main")) return JSON.stringify({ name: "main", protected: data.protected, commit: { sha: baseHead } });
     if (endpoint?.includes(`/commits/${head}/statuses`)) return "[[]]";
@@ -313,12 +308,25 @@ test("AC1 AC2 GitHub 读取受保护分支及指定应用的必需检查，用�
       mergeable: true, mergeable_state: "clean", head: { sha: head, repo: { full_name: repo } },
       base: { ref: data.base, sha: data.baseRevision, repo: { full_name: repo } } });
     throw Error("unexpected GitHub API call");
-  }, async () => ({}));
+  }, async () => ({}), { async rulesApi(args) {
+    ruleCalls.push(args);
+    const [endpoint] = args;
+    if (endpoint?.endsWith("/protection")) return JSON.stringify({ url: "https://api.github.com/protection",
+      allow_force_pushes: { enabled: false }, required_linear_history: { enabled: data.linear },
+      required_status_checks: { strict: data.strict, contexts: ["build"], checks: [{ context: "build", app_id: 44 }] } });
+    assert.match(endpoint ?? "", /\/rules\/branches\//);
+    if (data.missingRules) throw Error("rules unavailable");
+    return JSON.stringify(data.rules);
+  } });
   const signal = new AbortController().signal;
   const target = { number: 19, base: "main", head };
   assert.ok(adapter.mergeChecks);
-  assert.ok(adapter.squash);
+  assert.ok(adapter.merge);
   assert.deepEqual(await adapter.mergeChecks(target, signal), { baseRevision: baseHead });
+  assert.deepEqual(ruleCalls, [
+    [`repos/${repo}/branches/main/protection`],
+    [`repos/${repo}/rules/branches/main?per_page=100`, "--paginate", "--slurp"],
+  ]);
   data.strict = false;
   assert.equal(await adapter.mergeChecks(target, signal), "unknown");
   data.strict = true;
@@ -331,6 +339,13 @@ test("AC1 AC2 GitHub 读取受保护分支及指定应用的必需检查，用�
   data.baseRevision = merge;
   assert.equal(await adapter.mergeChecks(target, signal), "changed");
   data.baseRevision = baseHead;
+  data.linear = true;
+  assert.equal(await adapter.mergeChecks(target, signal), "unknown");
+  data.linear = false;
+  data.rules = [[{ type: "required_linear_history" }]];
+  assert.equal(await adapter.mergeChecks(target, signal), "unknown");
+  data.rules = [[{ type: "pull_request", parameters: { allowed_merge_methods: ["squash"] } }]];
+  assert.equal(await adapter.mergeChecks(target, signal), "unknown");
   data.rules = [[], [{ type: "merge_queue" }]];
   assert.equal(await adapter.mergeChecks(target, signal), "unknown");
   data.missingRules = true;
@@ -339,23 +354,26 @@ test("AC1 AC2 GitHub 读取受保护分支及指定应用的必需检查，用�
   assert.equal(await adapter.mergeChecks(target, signal), "unprotected");
   data.base = "release";
   const approved = { ...target, baseRevision: baseHead };
-  await assert.rejects(adapter.squash(approved, signal, () => assert.fail("目标变化后不能提交")), /目标已变化/);
+  await assert.rejects(adapter.merge(approved, signal, () => assert.fail("目标变化后不能提交")), /目标已变化/);
   assert.equal(calls.some(args => args[0] === "--method"), false);
   data.base = "main";
   data.baseRevision = merge;
-  await assert.rejects(adapter.squash(approved, signal, () => assert.fail("目标提交变化后不能提交")), /目标已变化/);
+  await assert.rejects(adapter.merge(approved, signal, () => assert.fail("目标提交变化后不能提交")), /目标已变化/);
   data.baseRevision = baseHead;
-  assert.equal(await adapter.squash(approved, signal, () => {}), merge);
-  assert.deepEqual(calls.at(-1), ["--method", "PUT", `repos/${repo}/pulls/19/merge`, "-f", "merge_method=squash", "-f", `sha=${head}`]);
+  assert.equal(await adapter.merge(approved, signal, () => {}), merge);
+  assert.deepEqual(calls.at(-1), ["--method", "PUT", `repos/${repo}/pulls/19/merge`, "-f", "merge_method=merge", "-f", `sha=${head}`]);
   data.failure = Object.assign(Error("拒绝合并"), { code: 1, stderr: "gh: Pull Request is not mergeable (HTTP 405)\n" });
-  assert.equal(await adapter.squash(approved, signal, () => {}), null);
+  assert.equal(await adapter.merge(approved, signal, () => {}), null);
   data.failure = Error("请求超时");
-  await assert.rejects(adapter.squash(approved, signal, () => {}), /超时/);
+  await assert.rejects(adapter.merge(approved, signal, () => {}), /超时/);
 });
 
 test("自动合并配置默认关闭并要求完整部署范围", () => {
   assert.equal(readAutoMergePolicy(undefined), undefined);
   assert.deepEqual(readAutoMergePolicy(JSON.stringify(policy)), policy);
+  assert.deepEqual(readAutoMergePolicy(JSON.stringify({ ...policy, rulesAccount: "rule-reader" })),
+    { ...policy, rulesAccount: "rule-reader" });
+  assert.throws(() => readAutoMergePolicy(JSON.stringify({ ...policy, rulesAccount: "--invalid" })));
   assert.throws(() => readAutoMergePolicy(JSON.stringify({ repo, base: "main" })));
   assert.throws(() => readAutoMergePolicy(JSON.stringify({ ...policy, branchRestricted: false })));
   assert.throws(() => readAutoMergePolicy(JSON.stringify({ ...policy, base: "main..old" })));

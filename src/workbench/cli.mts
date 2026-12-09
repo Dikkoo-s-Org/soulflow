@@ -4,7 +4,7 @@ import { resolve } from "node:path";
 import { loadLocalEnv, runtimeInteger } from "../config/runtime.mts";
 import { auditThresholds as readAuditThresholds, dispatchConcurrency as readDispatchConcurrency,
   githubExecutionMode as readGitHubExecutionMode, inputLimits as readInputLimits, workbenchLimits } from "../config/workbench.mts";
-import { createGitHubIssues } from "../connections/github/tracker.mts";
+import { createGitHubIssues, verifyGitHubRepositoryTransfer } from "../connections/github/tracker.mts";
 import { readLegacyDeviceWait } from "../delivery/device-wait.mts";
 import { createCodexAccountDispatch, readCodexProfiles } from "../execution/codex/accounts/dispatch.mts";
 import { workerCommit, workerId } from "../execution/code-worker/protocol.mts";
@@ -142,6 +142,13 @@ export async function runWorkbenchCli(start: StartWorkbench, address: string) {
   const autoPlanIssues = readCandidatePlanningScope(process.env.SOULFLOW_GITHUB_AUTO_PLAN_ISSUES);
   const stageBackfill = await loadStageBackfillConfig(process.env.SOULFLOW_GITHUB_STAGE_BACKFILL_FILE?.trim());
   const autoMerge = readAutoMergePolicy(process.env.SOULFLOW_GITHUB_AUTO_MERGE);
+  const transferredRepo = process.env.SOULFLOW_GITHUB_TRANSFERRED_REPO?.trim();
+  if (transferredRepo && (!claimEnabled || !githubRepo || repositories || stageBackfill)) {
+    throw Error("迁移仓库连接要求保留原单仓工作台配置，且当前未启用阶段补单。");
+  }
+  const issueLogin = githubAccounts.implementer ?? githubAccounts.personal;
+  const remoteRepo = transferredRepo && githubRepo
+    ? await verifyGitHubRepositoryTransfer(process.cwd(), githubRepo, transferredRepo, issueLogin) : undefined;
   if (deviceIds.some(id => !workerId.test(id))) throw Error("代码设备配置必须使用已登记的设备 ID。");
   // 成员凭据只用于工作台登录，子进程沿用清理后的环境。
   delete process.env.SOULFLOW_MEMBER_IMPLEMENTER_KEY;
@@ -152,7 +159,9 @@ export async function runWorkbenchCli(start: StartWorkbench, address: string) {
     candidateDiscovery: !!issueDelivery && process.env.SOULFLOW_GITHUB_CANDIDATE_DISCOVERY === "1",
     ...(autoPlanIssues ? { autoPlanIssues } : {}),
     ...(stageBackfill ? { stageBackfill } : {}),
-    ...(autoMerge ? { autoMerge: { policy: autoMerge } } : {}),
+    ...(autoMerge ? { autoMerge: { policy: autoMerge,
+      ...(remoteRepo ? { connection: createGitHubIssues(process.cwd(), autoMerge.repo, autoMerge.account,
+        { remoteRepo, rulesAccount: autoMerge.rulesAccount }) } : {}) } } : {}),
     ...(codexAccounts ? { codexAccounts } : {}),
     ...(advanced ? { qualityModel: advanced } : {}),
     ...(remoteLan ? { remoteLan } : {}),
@@ -160,8 +169,8 @@ export async function runWorkbenchCli(start: StartWorkbench, address: string) {
     ...(implementer !== undefined || reviewer !== undefined || extra ? { members: { implementer: implementer ?? "", reviewer: reviewer ?? "", additionalImplementers } } : {}),
     ...(repositories ? { repositories } : {}),
     ...(claimEnabled && githubRepo && !repositories ? {
-      issueTracker: createGitHubIssues(process.cwd(), githubRepo, githubAccounts.implementer ?? githubAccounts.personal),
-      memberTrackers: new Map(Object.entries(githubAccounts).map(([name, login]) => [name, createGitHubIssues(process.cwd(), githubRepo, login)])),
+      issueTracker: createGitHubIssues(process.cwd(), githubRepo, issueLogin, { remoteRepo }),
+      memberTrackers: new Map(Object.entries(githubAccounts).map(([name, login]) => [name, createGitHubIssues(process.cwd(), githubRepo, login, { remoteRepo })])),
     } : {}),
     ...(hostName ? { hostName } : {}),
     ...(planPath || githubRepo ? { project: { ...(planPath ? { planPath } : {}), ...(githubRepo ? { githubRepo } : {}) } } : {}),
