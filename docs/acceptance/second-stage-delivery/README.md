@@ -41,3 +41,12 @@
 ## 验收范围
 
 本轮覆盖同仓库、单机和经授权的维护者合并。当前仓库关闭 GitHub 自动合并，执行账号无规则管理权限。跨项目调度、外接设备协同及无人合并使用各自可执行的实际场景验证。
+
+## 2026 年 12 月 9 日回读
+
+- #307 经 PR #317 使用双父合并提交 `5670070` 合入，主干 Quality 通过。隔离工作台使用合成数据，在桌面和移动视口覆盖同号工单分仓、单仓读取失败时保留健康仓库候选，以及身份变化后丢弃迟到回执。此次合并由维护者接续。 [工单 #307](https://github.com/Dikkoo-s-Org/soulflow/issues/307) · [PR #317](https://github.com/Dikkoo-s-Org/soulflow/pull/317) · [主干 Quality](https://github.com/Dikkoo-s-Org/soulflow/actions/runs/48219259027)
+- PR #316 接入由工作台常驻运行的主干合并流程。GitHub 的 `main` 要求提交 PR 和通过必需检查，仓库允许 merge commit。首张实际由常驻进程合并的业务 PR 另行取证。 [PR #316](https://github.com/Dikkoo-s-Org/soulflow/pull/316)
+- 根据批准计划，在真实空队列自动创建 #318。使用同一批准及账本重启后回读为已覆盖，建单总数为一。原工作台发现 #318 后，因选单排除带发布标记的工单而暂停。隔离修复候选已在组织仓库的真实数据中读到同一工单及其原始发布标记。 [补单 #318](https://github.com/Dikkoo-s-Org/soulflow/issues/318) · [交接修复 #319](https://github.com/Dikkoo-s-Org/soulflow/issues/319)
+- 使用 #319 的修复提交 `8946fca`，以两次独立进程启动隔离工作台，沿用同一数据库和经验证的迁移仓库连接。两次均读到 #318 的原正文、修订摘要及发布标记，数据库中只有一次受理，GitHub 写入为零。原址工作台此前以正式授权复验并发布了 #319 的草稿 PR，维护者在同一分支接续补齐指定测试。 [PR #320](https://github.com/Dikkoo-s-Org/soulflow/pull/320)
+
+第二阶段仍待完成真实的跨仓交付、外接设备同批协作及常驻合并样本。
