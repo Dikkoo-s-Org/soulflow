@@ -61,6 +61,10 @@ export function createWorkbenchRequestHandler(options: WorkbenchHttpOptions, git
   const answerBodyBytes = jsonMetadataBudget + 6 * answerMaxLength * maxQuestionsPerDecision;
   const workflowRoutes = { ...options, promptBodyBytes, promptMaxLength };
   const decisionRoutes = { ...options, answerBodyBytes, answerMaxLength };
+  const { projectCandidates } = options;
+  const page = assets.get("/");
+  const candidatePage = projectCandidates && page ? { ...page, content: Buffer.from(page.content.toString("utf8")
+    .replace("<head>", `<head>\n    <meta name="souflow-project-candidates-timeout" content="${projectCandidates.timeoutMs}">`)) } : undefined;
   return async (request: IncomingMessage, response: ServerResponse) => {
     response.setHeader("Cache-Control", "no-store");
     response.setHeader("X-Content-Type-Options", "nosniff");
@@ -82,11 +86,25 @@ export function createWorkbenchRequestHandler(options: WorkbenchHttpOptions, git
       if (path === "/" && request.method === "GET") response.setHeader("WWW-Authenticate", 'Basic realm="souflow", charset="UTF-8"');
       return send(401, { error: "请以 souflow 成员身份登录。" });
     }
+    const githubActor = member?.login ?? member?.id ?? "personal";
+    if (projectCandidates && path === "/api/github/project-candidates"
+      && (request.method === "GET" || request.method === "HEAD")) {
+      if (!member) return send(401, { error: "请以 souflow 成员身份登录。" });
+      response.setHeader("X-Souflow-Member", encodeURIComponent(`${member.id}/${githubActor}`));
+      // 弹窗用 HEAD 核对登录身份，避免为身份检查重复读取 GitHub。
+      if (request.method === "HEAD") {
+        response.writeHead(204);
+        response.end();
+        return;
+      }
+      const projects = member.id === "implementer" ? await projectCandidates.read(githubActor) : [];
+      return send(200, { projects });
+    }
     const state = () => ({
       ...snapshot(member),
+      ...(member?.id === "implementer" && projectCandidates?.canRead(githubActor) ? { githubEnabled: true } : {}),
       ...(options.ticketDrafts && member?.id === "implementer" ? { ticketDraftsEnabled: true } : {}),
     });
-    const githubActor = member?.login ?? member?.id ?? "personal";
     const canClaim = member?.id !== "reviewer" && !!github?.permits(githubActor);
     function allowed(role: "implementer" | "reviewer", action: string, subject?: string) {
       if (!member || member.id === role) return true;
@@ -107,7 +125,7 @@ export function createWorkbenchRequestHandler(options: WorkbenchHttpOptions, git
         if (status) return send(200, status);
       }
       if (routeAuditReport(context, audit)) return;
-      const asset = assets.get(path);
+      const asset = path === "/" && candidatePage ? candidatePage : assets.get(path);
       if (asset) {
         response.writeHead(200, { "Content-Type": `${asset.mime}; charset=utf-8` });
         response.end(asset.content);

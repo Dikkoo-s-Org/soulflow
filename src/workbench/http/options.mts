@@ -60,6 +60,7 @@ export type WorkbenchHttpOptions = {
   dispatch: ReturnType<typeof createLocalDispatch> | undefined;
   acceptance: ReturnType<typeof createAcceptance> | undefined;
   github: ReturnType<typeof createIssueDispatch> | undefined;
+  projectCandidates?: ReturnType<typeof import("../issue/discovery.mts").createProjectCandidateReader> | undefined;
   issuePlanning: ReturnType<typeof createConversationDelivery> | undefined;
   issueAmendments: ReturnType<typeof createPrePrAmendments> | undefined;
   remoteLink: {
