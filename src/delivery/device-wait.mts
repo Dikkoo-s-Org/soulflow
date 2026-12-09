@@ -1,6 +1,6 @@
 import { sha256Hex, sha256HexPattern } from "../integrity/sha256.mts";
-import { qualityBindingCurrent } from "../planning/tickets/quality/policy.mts";
 import type { Claim } from "./issue/state.mts";
+import { qualityBindingCurrent } from "./quality-receipt.mts";
 
 export type LegacyDeviceWait = { issue: number; claimDigest: string; originalMode: "device" };
 export type DeviceWaitPolicy = {

@@ -1,6 +1,6 @@
 import { isDeepStrictEqual } from "node:util";
-import { qualityBindingCurrent } from "../../planning/tickets/quality/policy.mts";
 import { type DeviceWaitPolicy, restoreDeviceWait } from "../device-wait.mts";
+import { qualityBindingCurrent } from "../quality-receipt.mts";
 import type { Claim } from "./state.mts";
 
 type RecoveryPolicy = DeviceWaitPolicy & { hasWorkerAttempt?: (repo: string, issue: number) => boolean };

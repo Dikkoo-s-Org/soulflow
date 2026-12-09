@@ -66,7 +66,6 @@ test("生产源码无循环，交付模块不依赖执行实现或类型", async
 test("规划、恢复和执行辅助模块可以脱离 SQLite、Codex 与交付执行器加载", async t => {
   const src = new URL("../../src/", import.meta.url).href;
   const tickets = new URL("../../src/planning/tickets/", import.meta.url).href;
-  const qualityPolicy = new URL("quality/policy.mts", tickets).href;
   let loadingRecovery = true;
   let loadingPlanning = false;
   const adapters = new Set([
@@ -83,7 +82,7 @@ test("规划、恢复和执行辅助模块可以脱离 SQLite、Codex 与交付�
       assert.ok(!adapters.has(result.url), `${context.parentURL} 引入了 ${result.url}`);
       if (loadingPlanning) assert.notEqual(result.url, "node:child_process", `${context.parentURL} 引入了 ${result.url}`);
       if (loadingRecovery && result.url.startsWith(src)) {
-        if (result.url.startsWith(tickets)) assert.equal(result.url, qualityPolicy, `${context.parentURL} 引入了 ${result.url}`);
+        assert.ok(!result.url.startsWith(tickets), `${context.parentURL} 引入了 ${result.url}`);
         assert.ok(!result.url.startsWith(new URL("execution/", src).href), `${context.parentURL} 引入了 ${result.url}`);
         assert.doesNotMatch(result.url.slice(src.length), /^(?:connections\/.*github|execution\/.*codex|(?:github|codex)\/)/i,
           `${context.parentURL} 引入了 ${result.url}`);
