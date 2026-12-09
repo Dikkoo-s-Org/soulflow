@@ -1,7 +1,7 @@
-import { qualitySources } from "../../connections/git/sources.mts";
-import { readVerification } from "../../planning/tickets/quality/acceptance.mts";
-import type { QualityTicket } from "../../planning/tickets/quality/packet.mts";
-import { reviewTicketSources, type TicketSourceReviewer } from "../../planning/tickets/quality/source-review.mts";
+import { qualitySources } from "../connections/git/sources.mts";
+import { readVerification } from "../planning/tickets/quality/acceptance.mts";
+import type { QualityTicket } from "../planning/tickets/quality/packet.mts";
+import { reviewTicketSources, type TicketSourceReviewer } from "../planning/tickets/quality/source-review.mts";
 import type { Run } from "./state.mts";
 
 export type IntakeBatch = {

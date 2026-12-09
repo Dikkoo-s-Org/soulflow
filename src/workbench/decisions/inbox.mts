@@ -5,7 +5,7 @@ import type { CodexInboxEvent } from "../events.mts";
 import { readDecisionAnswers } from "../../decisions/questions.mts";
 import { startCodexQuestionAttempt, type CodexAttemptEvent } from "../../execution/codex/attempt.mts";
 import type { DispatchMonitor } from "../../execution/dispatch-monitor.mts";
-import { frozenPlanningInput } from "../../execution/frozen-planning-sources.mts";
+import { frozenPlanningInput } from "../frozen-planning-sources.mts";
 import { clarificationOrigin, type Flow, makePhasePrompt, type Phase, type PhaseTarget, readPhaseOutput } from "../../planning/conversation/flow.mts";
 import type { DecisionCard } from "./demo.mts";
 

@@ -3,7 +3,7 @@ import { open } from "node:fs/promises";
 import { scrubAuditText } from "../audit/redaction.mts";
 import type { Checkpoint } from "../audit/contracts.mts";
 import type { AcceptanceEvent } from "./events.mts";
-import type { createLocalDispatch } from "../execution/local-dispatch/batch.mts";
+import type { createLocalDispatch } from "../local-dispatch/batch.mts";
 import { readLocalCodePatch } from "../execution/local-code-changes.mts";
 import { currentDevelopmentPlan, type Flow } from "../planning/conversation/flow.mts";
 import type { Member } from "./members.mts";

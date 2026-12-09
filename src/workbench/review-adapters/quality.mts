@@ -1,12 +1,12 @@
-import { runtimeTimeout } from "../../../config/runtime.mts";
-import { qualityReviewOutputBytes, qualityReviewSchema, type QualityReviewer } from "../../../planning/tickets/quality.mts";
-import { ReviewFindingFormatError } from "../../../planning/tickets/quality/finding.mts";
-import { qualityReviewLimits } from "../../../planning/tickets/quality/policy.mts";
-import { ticketSourceReviewReferenceLimit, ticketSourceReviewSchema, type TicketSourceReviewer } from "../../../planning/tickets/quality/source-review.mts";
-import { startCodexReadOnlyTask } from "../attempt.mts";
-import { codexDeadline } from "../admission.mts";
+import { runtimeTimeout } from "../../config/runtime.mts";
+import { qualityReviewOutputBytes, qualityReviewSchema, type QualityReviewer } from "../../planning/tickets/quality.mts";
+import { ReviewFindingFormatError } from "../../planning/tickets/quality/finding.mts";
+import { qualityReviewLimits } from "../../planning/tickets/quality/policy.mts";
+import { ticketSourceReviewReferenceLimit, ticketSourceReviewSchema, type TicketSourceReviewer } from "../../planning/tickets/quality/source-review.mts";
+import { startCodexReadOnlyTask } from "../../execution/codex/attempt.mts";
+import { codexDeadline } from "../../execution/codex/admission.mts";
 
-export { qualitySourcePath, qualitySources } from "../../../connections/git/sources.mts";
+export { qualitySourcePath, qualitySources } from "../../connections/git/sources.mts";
 
 export function createCodexQualityReviewer(workspace: string, model?: string, timeoutMs = runtimeTimeout("SOULFLOW_QUALITY_REVIEW_TIMEOUT_MS"),
   startAttempt = startCodexReadOnlyTask, scope?: "github"): QualityReviewer {

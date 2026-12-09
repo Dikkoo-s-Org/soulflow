@@ -6,8 +6,8 @@ import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import test from "node:test";
 import { createDispatchMonitor } from "../../src/execution/dispatch-monitor.mts";
-import { createLocalDispatch, type Run } from "../../src/execution/local-dispatch/batch.mts";
-import type { IntakeBatch } from "../../src/execution/local-dispatch/intake.mts";
+import { createLocalDispatch, type Run } from "../../src/local-dispatch/batch.mts";
+import type { IntakeBatch } from "../../src/local-dispatch/intake.mts";
 import { createLocalCodexRuntime } from "../../src/workbench/local-codex-runtime.mts";
 import { createDispatchStatus } from "../../src/workbench/snapshot/dispatch.mts";
 

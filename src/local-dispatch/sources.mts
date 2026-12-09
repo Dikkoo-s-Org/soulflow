@@ -1,8 +1,8 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { codeEditFileBytes, qualitySourceFileBytes } from "../../config/runtime.mts";
-import { qualitySourcePath } from "../../connections/git/sources.mts";
-import { deliveryPath } from "../../delivery/plan.mts";
+import { codeEditFileBytes, qualitySourceFileBytes } from "../config/runtime.mts";
+import { qualitySourcePath } from "../connections/git/sources.mts";
+import { deliveryPath } from "../delivery/plan.mts";
 
 const exec = promisify(execFile);
 

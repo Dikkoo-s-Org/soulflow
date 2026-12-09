@@ -7,7 +7,7 @@ import { delimiter, join } from "node:path";
 import test from "node:test";
 import { promisify } from "node:util";
 import type { PlanningReference } from "../src/connections/issue-tracker.mts";
-import { freezePlanningSources, frozenPlanningInput } from "../src/execution/frozen-planning-sources.mts";
+import { freezePlanningSources, frozenPlanningInput } from "../src/workbench/frozen-planning-sources.mts";
 import { createConversationFlows, makePhasePrompt, phases } from "../src/planning/conversation/flow.mts";
 import { readRelatedIssues, snapshotIssueCandidates } from "../src/planning/project-context.mts";
 import { createWorkbenchProjectContext } from "../src/workbench/project-sources.mts";

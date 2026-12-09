@@ -1,6 +1,6 @@
-import type { EventOf } from "../../audit/contracts.mts";
-import type { QualityReceipt } from "../../planning/tickets/quality.mts";
-import type { AccountAssignment } from "../codex/accounts/dispatch.mts";
+import type { EventOf } from "../audit/contracts.mts";
+import type { QualityReceipt } from "../planning/tickets/quality.mts";
+import type { AccountAssignment } from "../execution/codex/accounts/dispatch.mts";
 import type { Run } from "./state.mts";
 
 type DispatchJob = Run["jobs"][number];

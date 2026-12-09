@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { getEventListeners } from "node:events";
 import test from "node:test";
 import { setImmediate as nextTurn } from "node:timers/promises";
-import { createCodexDeliveryReviewer } from "../src/execution/codex/review/delivery.mts";
+import { createCodexDeliveryReviewer } from "../src/workbench/review-adapters/delivery.mts";
 import { deliveryReviewEligibility, deliveryReviewPacketId, type DeliveryReviewer, type DeliveryReviewPacket,
   type DeliveryReviewReceipt, reviewDelivery } from "../src/planning/delivery-review.mts";
 

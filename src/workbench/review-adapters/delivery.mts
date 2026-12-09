@@ -1,6 +1,6 @@
-import { deliveryReviewLimits, deliveryReviewSchema, type DeliveryReviewer } from "../../../planning/delivery-review.mts";
-import { startCodexReadOnlyTask } from "../attempt.mts";
-import { codexDeadline } from "../admission.mts";
+import { deliveryReviewLimits, deliveryReviewSchema, type DeliveryReviewer } from "../../planning/delivery-review.mts";
+import { startCodexReadOnlyTask } from "../../execution/codex/attempt.mts";
+import { codexDeadline } from "../../execution/codex/admission.mts";
 
 const instructions = {
   implementation: [

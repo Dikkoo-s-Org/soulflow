@@ -3,7 +3,7 @@ import { once } from "node:events";
 import { DatabaseSync } from "node:sqlite";
 import type { TestContext } from "node:test";
 import type { Flow, } from "../../../src/planning/conversation/flow.mts";
-import type { createLocalDispatch } from "../../../src/execution/local-dispatch/batch.mts";
+import type { createLocalDispatch } from "../../../src/local-dispatch/batch.mts";
 import { createWorkbenchServer } from "../../../src/workbench/demo-server.mts";
 import type { createDecisionDemo } from "../../../src/workbench/decisions/demo.mts";
 import { passingQualityReview, } from "../planning-quality.mts";

@@ -1,4 +1,4 @@
-import { ancestorsOf, type TicketDraft } from "../../planning/tickets/validate.mts";
+import { ancestorsOf, type TicketDraft } from "../planning/tickets/validate.mts";
 
 export type LocalJobState = {
   status: "queued" | "running" | "ready" | "failed" | "blocked";

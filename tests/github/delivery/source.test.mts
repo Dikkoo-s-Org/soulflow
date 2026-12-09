@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import test from "node:test";
 import { githubPull } from "../../../src/connections/github/delivery.mts";
-import { qualitySources } from "../../../src/execution/codex/review/quality.mts";
+import { qualitySources } from "../../../src/workbench/review-adapters/quality.mts";
 import { proveRefreshedSources } from "../../../src/execution/issue/source-handoff.mts";
 import { createDispatchMonitor } from "../../../src/execution/dispatch-monitor.mts";
 import { checkoutReviewedIssueBase, createIssueDeveloper, IssueDeliverySourcesChanged, parseDeliveryPlan,} from "../../../src/execution/issue/deliver.mts";

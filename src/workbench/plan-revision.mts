@@ -1,6 +1,6 @@
 import type { RecordEvents } from "../audit/contracts.mts";
 import type { MemberEvent } from "./events.mts";
-import type { createLocalDispatch } from "../execution/local-dispatch/batch.mts";
+import type { createLocalDispatch } from "../local-dispatch/batch.mts";
 import { currentDevelopmentPlan, type createConversationFlows, type Flow, type readPlanRevision } from "../planning/conversation/flow.mts";
 import type { createAcceptance } from "./acceptance.mts";
 import type { createConversationDelivery } from "./conversation/delivery.mts";

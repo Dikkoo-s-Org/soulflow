@@ -14,7 +14,7 @@ import { startCodexReadOnlyTask } from "../../src/execution/codex/attempt.mts";
 import { contentDigest, readCodeReceipt, workerProtocolVersion, type CodeReceipt } from "../../src/execution/code-worker/protocol.mts";
 import { createDispatchMonitor } from "../../src/execution/dispatch-monitor.mts";
 import { createIssueDeveloper, IssueDeliveryFailed } from "../../src/execution/issue/deliver.mts";
-import { createLocalDispatch, type Run } from "../../src/execution/local-dispatch/batch.mts";
+import { createLocalDispatch, type Run } from "../../src/local-dispatch/batch.mts";
 import type { Flow } from "../../src/planning/conversation/state.mts";
 import { createPatchOutputGuard } from "../../src/execution/patch-diagnostics.mts";
 import { codeResultSchema, maxCodeProposalBytes, maxEdits, type PatchIssue, PatchRejection,

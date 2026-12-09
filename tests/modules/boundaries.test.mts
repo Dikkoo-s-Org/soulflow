@@ -20,7 +20,7 @@ test("审计模块不导入上层业务实现或类型", async () => {
   }
 });
 
-test("生产源码无循环，交付模块不依赖执行实现或类型", async () => {
+test("生产源码无循环，交付模块不依赖执行，执行模块不依赖规划", async () => {
   const root = new URL("../../src/", import.meta.url);
   const files = (await readdir(root, { recursive: true })).filter(name => /\.[cm]?[jt]sx?$/.test(name));
   const sources = new Map(files.map(name => [new URL(name, root).href, name]));
@@ -40,6 +40,12 @@ test("生产源码无循环，交付模块不依赖执行实现或类型", async
         const href = new URL(specifier.text, file).href;
         if (name.startsWith("delivery/")) {
           assert.ok(!href.startsWith(new URL("execution/", root).href), `${name} 引入了 ${specifier.text}`);
+        }
+        if (name.startsWith("planning/")) {
+          assert.ok(!href.startsWith(new URL("execution/", root).href), `${name} 引入了 ${specifier.text}`);
+        }
+        if (name.startsWith("execution/")) {
+          assert.ok(!href.startsWith(new URL("planning/", root).href), `${name} 引入了 ${specifier.text}`);
         }
         if (sources.has(href)) targets.add(href);
       }
@@ -72,7 +78,7 @@ test("规划、恢复和执行辅助模块可以脱离 SQLite、Codex 与交付�
     "node:sqlite",
     new URL("../../src/execution/issue/deliver.mts", import.meta.url).href,
     new URL("../../src/execution/issue/verify.mts", import.meta.url).href,
-    new URL("../../src/execution/codex/review/quality.mts", import.meta.url).href,
+    new URL("../../src/workbench/review-adapters/quality.mts", import.meta.url).href,
     new URL("../../src/execution/codex/attempt.mts", import.meta.url).href,
     new URL("../../src/execution/codex/admission.mts", import.meta.url).href,
   ]);
