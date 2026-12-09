@@ -19,21 +19,57 @@ export async function matchesGitHubOrigin(workspace: string, repo: string) {
   return found?.replace(/\.git$/i, "").toLowerCase() === repo.toLowerCase();
 }
 
-export function createGitHubIssues(workspace: string, repo: string, login?: string): DeliveryTracker {
+async function githubCredentials(account?: string) {
+  const env = { ...process.env, GH_PROMPT_DISABLED: "1" };
+  // 按连接取本机凭据，无需切换 gh 的活动账号。
+  if (account !== undefined) {
+    if (!/^[a-z0-9][a-z0-9-]{0,38}$/i.test(account)) throw Error("GitHub 登录名格式无效。");
+    const credential = await exec("gh", ["auth", "token", "--hostname", "github.com", "--user", account], queryLimits());
+    Object.assign(env, { GH_TOKEN: credential.stdout.trim() });
+  }
+  return env;
+}
+
+export async function verifyGitHubRepositoryTransfer(workspace: string, repo: string, remoteRepo: string, login?: string) {
   validateGitHubRepo(repo);
-  const limit = queryLimits();
-  if (login !== undefined && !/^[a-z0-9][a-z0-9-]{0,38}$/i.test(login)) throw Error("GitHub 登录名格式无效。");
+  validateGitHubRepo(remoteRepo);
+  if (repo.toLowerCase() === remoteRepo.toLowerCase() || !await matchesGitHubOrigin(workspace, repo)) {
+    throw Error("仓库迁移前的标识或工作区 origin 不符。");
+  }
   const [owner, name] = repo.split("/");
-  const root = `https://github.com/${repo}`;
+  const [remoteOwner, remoteName] = remoteRepo.split("/");
+  const query = `query($owner:String!,$name:String!,$remoteOwner:String!,$remoteName:String!){
+    previous:repository(owner:$owner,name:$name){id}
+    current:repository(owner:$remoteOwner,name:$remoteName){id nameWithOwner}
+  }`;
+  try {
+    const { stdout } = await exec("gh", ["api", "--hostname", "github.com", "graphql",
+      "-f", `query=${query}`, "-f", `owner=${owner}`, "-f", `name=${name}`,
+      "-f", `remoteOwner=${remoteOwner}`, "-f", `remoteName=${remoteName}`], {
+      ...queryLimits(), cwd: workspace, env: await githubCredentials(login),
+    });
+    const { data } = JSON.parse(stdout);
+    if (data?.current?.id && data.previous?.id === data.current.id
+      && data.current.nameWithOwner?.toLowerCase() === remoteRepo.toLowerCase()) return remoteRepo;
+  } catch { /* 查询失败时保留原工作台记录并拒绝切换 GitHub 连接。 */ }
+  throw Error("无法证实迁移前后的 GitHub 仓库是同一仓库。");
+}
+
+export function createGitHubIssues(workspace: string, repo: string, login?: string,
+  { rulesAccount, remoteRepo = repo }: { rulesAccount?: string | undefined; remoteRepo?: string | undefined } = {}): DeliveryTracker {
+  validateGitHubRepo(repo);
+  validateGitHubRepo(remoteRepo);
+  const limit = queryLimits();
+  if ([login, rulesAccount].some(account => account !== undefined && !/^[a-z0-9][a-z0-9-]{0,38}$/i.test(account))) {
+    throw Error("GitHub 登录名格式无效。");
+  }
+  const [owner, name] = remoteRepo.split("/");
+  const apiRepo = `repos/${remoteRepo}`;
+  const root = `https://github.com/${remoteRepo}`;
+  const transferred = remoteRepo.toLowerCase() !== repo.toLowerCase();
   async function credentialEnv(account = login) {
     if (!await matchesGitHubOrigin(workspace, repo)) throw Error("GitHub 仓库与当前 origin 不一致。");
-    const env = { ...process.env, GH_PROMPT_DISABLED: "1" };
-    // 从本机 gh 凭据库按连接取凭据，仅传给这次 gh 子进程，不修改其他成员的活动账号。
-    if (account) {
-      const credential = await exec("gh", ["auth", "token", "--hostname", "github.com", "--user", account], limit);
-      Object.assign(env, { GH_TOKEN: credential.stdout.trim() });
-    }
-    return env;
+    return githubCredentials(account);
   }
   async function gh(args: string[], account = login) {
     const env = await credentialEnv(account);
@@ -52,7 +88,8 @@ export function createGitHubIssues(workspace: string, repo: string, login?: stri
     const pulls = item.closedByPullRequestsReferences.nodes as (Parameters<typeof githubPull>[1] & { repository: {nameWithOwner: string} })[];
     return { number, title: scrubAuditText(item.title), body: scrubAuditText(item.body).slice(0, maxIssueBodyCharacters), state: item.state,
       url: `${root}/issues/${number}`, assignees: item.assignees.nodes.map((a: {login: string}) => a.login),
-      pulls: pulls.filter(pr => pr.repository.nameWithOwner.toLowerCase() === repo.toLowerCase())
+      ...(transferred ? { previousUrl: `https://github.com/${repo}/issues/${number}` } : {}),
+      pulls: pulls.filter(pr => pr.repository.nameWithOwner.toLowerCase() === remoteRepo.toLowerCase())
         .map(pr => githubPull(repo, pr)) };
   }
   async function readPlanningReferences(numbers: readonly number[]) {
@@ -91,30 +128,32 @@ export function createGitHubIssues(workspace: string, repo: string, login?: stri
     return references;
   }
   return {
-    repo, read, readPlanningReferences, delivery: createGitHubDelivery(repo, gh, credentialEnv),
+    repo, ...(transferred ? { remoteRepo } : {}), read, readPlanningReferences, delivery: createGitHubDelivery(repo, gh, credentialEnv, {
+      remoteRepo, ...(rulesAccount === undefined ? {} : { rulesApi: args => gh(args, rulesAccount) }),
+    }),
     repairIssues: {
       async comment(number, body, account) {
-        await gh(["--method", "POST", `repos/${repo}/issues/${number}/comments`, "-f", `body=${body}`, "--silent"], account);
+        await gh(["--method", "POST", `${apiRepo}/issues/${number}/comments`, "-f", `body=${body}`, "--silent"], account);
       },
       async commentsWithMarker(number, marker, account) {
-        const pages = JSON.parse(await gh([`repos/${repo}/issues/${number}/comments?per_page=100`, "--paginate", "--slurp"], account)) as
+        const pages = JSON.parse(await gh([`${apiRepo}/issues/${number}/comments?per_page=100`, "--paginate", "--slurp"], account)) as
           { body: string | null; user: { login: string } | null }[][];
         return pages.flat().filter(row => row.user?.login.toLowerCase() === account.toLowerCase()
           && row.body?.split("\n").includes(marker)).flatMap(row => row.body ? [row.body] : []);
       },
       async close(number, account) {
-        await gh(["--method", "PATCH", `repos/${repo}/issues/${number}`, "-f", "state=closed", "-f", "state_reason=completed", "--silent"], account);
+        await gh(["--method", "PATCH", `${apiRepo}/issues/${number}`, "-f", "state=closed", "-f", "state_reason=completed", "--silent"], account);
       },
       async containsCommit(head, ancestor) {
         if (!/^[a-f0-9]{40}$/.test(head) || !/^[a-f0-9]{40}$/.test(ancestor)) return false;
-        const status = (await gh([`repos/${repo}/compare/${ancestor}...${head}`, "--jq", ".status"])).trim();
+        const status = (await gh([`${apiRepo}/compare/${ancestor}...${head}`, "--jq", ".status"])).trim();
         return status === "ahead" || status === "identical";
       },
     },
     creation: {
       async create({ title, body }, account = login) {
         if (login && account?.toLowerCase() !== login.toLowerCase()) throw Error("建单账号与连接的账号不符。");
-        const number = Number(await gh(["--method", "POST", `repos/${repo}/issues`,
+        const number = Number(await gh(["--method", "POST", `${apiRepo}/issues`,
           "-f", `title=${title}`, "-f", `body=${body}`, "--jq", ".number"], account));
         if (!Number.isSafeInteger(number) || number < 1) throw Error("GitHub 未返回有效的 Issue 编号。");
         return number;
@@ -124,7 +163,7 @@ export function createGitHubIssues(workspace: string, repo: string, login?: stri
         for (let page = 1; ; page++) {
           const query = new URLSearchParams({ state: "all", creator, since, sort: "created",
             direction: "asc", per_page: "100", page: String(page) });
-          const rows = JSON.parse(await gh([`repos/${repo}/issues?${query}`,
+          const rows = JSON.parse(await gh([`${apiRepo}/issues?${query}`,
             "--jq", "map({number,body,pull_request,creator:.user.login})"])) as
             { number: number; body: string | null; pull_request?: object; creator?: string }[];
           for (const row of rows) {
@@ -139,7 +178,7 @@ export function createGitHubIssues(workspace: string, repo: string, login?: stri
       // Issues REST 列表也可能包含 PR，先过滤，再从最早创建的无人负责工单中选择。
       const items = [];
       for (let page = 1; items.length < 30; page++) {
-        const rows = JSON.parse(await gh([`repos/${repo}/issues?state=open&assignee=none&sort=created&direction=asc&per_page=100&page=${page}`,
+        const rows = JSON.parse(await gh([`${apiRepo}/issues?state=open&assignee=none&sort=created&direction=asc&per_page=100&page=${page}`,
           "--jq", "map({number,title,pull_request,assignees:[.assignees[].login]})"])) as {
           number: number; title: string; pull_request: unknown; assignees: string[];
         }[];
@@ -157,7 +196,7 @@ export function createGitHubIssues(workspace: string, repo: string, login?: stri
     },
     async assign(number, assignee) {
       if (login && login.toLowerCase() !== assignee.toLowerCase()) throw Error("负责人和连接的账号不符。");
-      await gh(["--method", "POST", `repos/${repo}/issues/${number}/assignees`, "-f", `assignees[]=${assignee}`, "--silent"], assignee);
+      await gh(["--method", "POST", `${apiRepo}/issues/${number}/assignees`, "-f", `assignees[]=${assignee}`, "--silent"], assignee);
     },
   };
 }

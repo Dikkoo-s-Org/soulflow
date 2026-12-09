@@ -48,10 +48,13 @@ export function githubPull(repo: string, pr: PullNode): IssuePull {
 }
 
 export function createGitHubDelivery(repo: string, api: (args: string[]) => Promise<string>,
-  credentialEnv: () => Promise<NodeJS.ProcessEnv>): IssuePublisher {
+  credentialEnv: () => Promise<NodeJS.ProcessEnv>,
+  { rulesApi = api, remoteRepo = repo }: { rulesApi?: typeof api; remoteRepo?: string } = {}): IssuePublisher {
   const commandLimit = { timeout: runtimeTimeout("SOULFLOW_GITHUB_TRANSFER_TIMEOUT_MS"), maxBuffer: 2 * 1024 * 1024 };
-  const [owner, name] = repo.split("/");
-  const url = `https://github.com/${repo}.git`;
+  const [owner, name] = remoteRepo.split("/");
+  const apiRepo = `repos/${remoteRepo}`;
+  const repoKey = remoteRepo.toLowerCase();
+  const url = `https://github.com/${remoteRepo}.git`;
   async function git(args: string[], signal: AbortSignal, env?: NodeJS.ProcessEnv) {
     // 凭据只进入固定 Git 命令。测试与 Codex 不使用此环境，也不读取全局 Git 助手。
     try {
@@ -68,17 +71,17 @@ export function createGitHubDelivery(repo: string, api: (args: string[]) => Prom
     const { data } = JSON.parse(await api(["graphql", "-f", `query=${query}`, "-f", `owner=${owner}`,
       "-f", `name=${name}`, "-f", `branch=${branch}`]));
     const match = (data.repository.pullRequests.nodes as (PullNode & { headRepository: { nameWithOwner: string } | null })[])
-      .find(pr => (knownPull === undefined ? pr.headRefOid === head : pr.number === knownPull) && pr.headRepository?.nameWithOwner.toLowerCase() === repo.toLowerCase());
+      .find(pr => (knownPull === undefined ? pr.headRefOid === head : pr.number === knownPull) && pr.headRepository?.nameWithOwner.toLowerCase() === repoKey);
     return match && githubPull(repo, match);
   }
   return {
     find,
     async mergeChecks({ number, base, head }, signal) {
       if (!Number.isSafeInteger(number) || number < 1 || !base || !revision.test(head)) return "unknown";
-      const branchPath = `repos/${repo}/branches/${encodeURIComponent(base)}`;
-      const read = async (args: string[]) => {
+      const branchPath = `${apiRepo}/branches/${encodeURIComponent(base)}`;
+      const read = async (args: string[], request = api) => {
         signal.throwIfAborted();
-        const result = JSON.parse(await api(args));
+        const result = JSON.parse(await request(args));
         signal.throwIfAborted();
         return result;
       };
@@ -88,20 +91,23 @@ export function createGitHubDelivery(repo: string, api: (args: string[]) => Prom
         if (branch.protected === false) return "unprotected";
         if (branch.protected !== true) return "unknown";
         const [protection, rulePages] = await Promise.all([
-          read([`${branchPath}/protection`]).catch((error: unknown) => {
+          read([`${branchPath}/protection`], rulesApi).catch((error: unknown) => {
             if (error && typeof error === "object" && "stdout" in error && typeof error.stdout === "string"
               && JSON.parse(error.stdout).message === "Branch not protected") return null;
             throw error;
           }),
-          read([`repos/${repo}/rules/branches/${encodeURIComponent(base)}?per_page=100`, "--paginate", "--slurp"]),
+          read([`${apiRepo}/rules/branches/${encodeURIComponent(base)}?per_page=100`, "--paginate", "--slurp"], rulesApi),
         ]);
         if (!Array.isArray(rulePages) || !rulePages.length || !rulePages.every(Array.isArray)) return "unknown";
         const rules = rulePages.flat();
-        const knownRules = new Set(["creation", "deletion", "non_fast_forward", "required_linear_history",
+        const knownRules = new Set(["creation", "deletion", "non_fast_forward",
           "required_signatures", "pull_request", "required_status_checks"]);
         if ((protection === null ? !rules.length : typeof protection !== "object" || Array.isArray(protection)
           || typeof protection.url !== "string") || rules.some(rule => !knownRules.has(rule?.type))) return "unknown";
         if (protection?.allow_force_pushes?.enabled !== false && !rules.some(rule => rule.type === "non_fast_forward")) return "unknown";
+        if (protection?.required_linear_history?.enabled === true || rules.some(rule =>
+          rule.type === "pull_request" && Array.isArray(rule.parameters?.allowed_merge_methods)
+          && !rule.parameters.allowed_merge_methods.includes("merge"))) return "unknown";
 
         const required: { context: string; app?: number }[] = [];
         let strict = false;
@@ -134,7 +140,7 @@ export function createGitHubDelivery(repo: string, api: (args: string[]) => Prom
         // 合并请求只锁定 head。由 GitHub 严格检查阻止落后于目标分支的 PR 被合并。
         if (!strict || !required.length) return "unknown";
 
-        const commitPath = `repos/${repo}/commits/${head}`;
+        const commitPath = `${apiRepo}/commits/${head}`;
         const [statusPages, runPages] = await Promise.all([
           read([`${commitPath}/statuses?per_page=100`, "--paginate", "--slurp"]),
           read([`${commitPath}/check-runs?filter=latest&per_page=100`, "--paginate", "--slurp"]),
@@ -162,32 +168,32 @@ export function createGitHubDelivery(repo: string, api: (args: string[]) => Prom
             if (!["success", "neutral", "skipped"].includes(run.conclusion ?? "")) return "failed";
           }
         }
-        const pull = await read([`repos/${repo}/pulls/${number}`]);
+        const pull = await read([`${apiRepo}/pulls/${number}`]);
         if (pull.number !== number || pull.state !== "open" || pull.draft !== false || pull.merged !== false
           || pull.mergeable !== true || pull.mergeable_state !== "clean" || pull.head?.sha !== head
           || pull.base?.ref !== base || pull.base?.sha !== branch.commit.sha
-          || [pull.head?.repo, pull.base?.repo].some(item => item?.full_name?.toLowerCase() !== repo.toLowerCase())) return "changed";
+          || [pull.head?.repo, pull.base?.repo].some(item => item?.full_name?.toLowerCase() !== repoKey)) return "changed";
         return { baseRevision: branch.commit.sha };
       } catch {
         return "unknown";
       }
     },
-    async squash({ number, head, base, baseRevision }, signal, beforeWrite) {
+    async merge({ number, head, base, baseRevision }, signal, beforeWrite) {
       if (!Number.isSafeInteger(number) || number < 1 || !revision.test(head) || !base || !revision.test(baseRevision)) {
         throw Error("自动合并目标无效。");
       }
       signal.throwIfAborted();
-      const pull = JSON.parse(await api([`repos/${repo}/pulls/${number}`]));
+      const pull = JSON.parse(await api([`${apiRepo}/pulls/${number}`]));
       if (pull.number !== number || pull.state !== "open" || pull.draft !== false || pull.head?.sha !== head || pull.base?.ref !== base
         || pull.mergeable !== true || pull.mergeable_state !== "clean" || pull.base?.sha !== baseRevision
-        || [pull.head?.repo, pull.base?.repo].some(item => item?.full_name?.toLowerCase() !== repo.toLowerCase())) {
+        || [pull.head?.repo, pull.base?.repo].some(item => item?.full_name?.toLowerCase() !== repoKey)) {
         throw Error("自动合并前 GitHub PR 目标已变化。");
       }
       signal.throwIfAborted();
       await beforeWrite();
       signal.throwIfAborted();
-      const raw = await api(["--method", "PUT", `repos/${repo}/pulls/${number}/merge`,
-        "-f", "merge_method=squash", "-f", `sha=${head}`]).catch((error: unknown) => {
+      const raw = await api(["--method", "PUT", `${apiRepo}/pulls/${number}/merge`,
+        "-f", "merge_method=merge", "-f", `sha=${head}`]).catch((error: unknown) => {
         // 仅把 GitHub 明确拒绝合并的响应交给下一轮重查。断线和超时仍要回读。
         if (error && typeof error === "object" && "code" in error && error.code === 1
           && "stderr" in error && typeof error.stderr === "string" && /^gh: [^\r\n]+ \(HTTP (?:405|409)\)$/.test(error.stderr.trimEnd())) return null;
@@ -214,7 +220,7 @@ export function createGitHubDelivery(repo: string, api: (args: string[]) => Prom
       const merged = pull.state === "MERGED";
       const merge = merged ? pull.mergeCommit : undefined;
       if (merged && (!merge || !revision.test(merge))) throw Error("已合并 PR 缺少合并提交。");
-      const endpoint = `repos/${repo}/pulls/${pull.number}`;
+      const endpoint = `${apiRepo}/pulls/${pull.number}`;
       type PullRefs = { head: { sha: string; repo: { full_name: string } | null }; base: { sha: string; repo: { full_name: string } };
         merged: boolean; merge_commit_sha: string | null };
       const read = async () => {
@@ -222,7 +228,7 @@ export function createGitHubDelivery(repo: string, api: (args: string[]) => Prom
         const detail = JSON.parse(await api([endpoint])) as PullRefs;
         const { head, base } = detail;
         if (head.sha !== pull.head || !revision.test(base.sha) || detail.merged !== merged || (merged && detail.merge_commit_sha !== merge)
-          || [head.repo, base.repo].some(item => item?.full_name.toLowerCase() !== repo.toLowerCase())) {
+          || [head.repo, base.repo].some(item => item?.full_name.toLowerCase() !== repoKey)) {
           throw Error("PR 提交或关联仓库已变化。");
         }
         return base.sha;
@@ -299,7 +305,7 @@ export function createGitHubDelivery(repo: string, api: (args: string[]) => Prom
       return updated;
     },
     async checkout(target, signal) {
-      const { default_branch: base } = JSON.parse(await api([`repos/${repo}`]));
+      const { default_branch: base } = JSON.parse(await api([apiRepo]));
       const { login: author, id } = JSON.parse(await api(["user"]));
       if (typeof base !== "string" || !base || !/^[a-z0-9][a-z0-9-]{0,38}$/i.test(author) || !Number.isSafeInteger(id)) {
         throw Error("无法核对 GitHub 默认分支或作者。");
@@ -314,7 +320,7 @@ export function createGitHubDelivery(repo: string, api: (args: string[]) => Prom
       const ref = `refs/heads/${branch}`;
       await git(["-C", workspace, "push", `--force-with-lease=${ref}:`, url, `${head}:${ref}`], signal);
       signal.throwIfAborted();
-      const { number } = JSON.parse(await api(["--method", "POST", `repos/${repo}/pulls`,
+      const { number } = JSON.parse(await api(["--method", "POST", `${apiRepo}/pulls`,
         "-f", `head=${branch}`, "-f", `base=${base}`, "-f", `title=${title}`,
         "-f", `body=Closes #${issue}\n\n本机 Codex 在独立工作区生成改动，npm run check 通过。请核对工单验收条件、差异和 GitHub CI。`, "-F", "draft=true"]));
       const pull = await find(branch, head);

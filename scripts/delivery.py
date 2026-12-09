@@ -86,7 +86,7 @@ def pilot(root, repo, number, pr, apply):
     reasons = pilot_reasons(pr, live_rules(repo, "main"), [item for page in files for item in page], rules)
     if reasons or not apply:
         return {"head": pr["headRefOid"], "eligible": not reasons, "reasons": reasons}
-    command("gh", "pr", "merge", str(number), "--repo", repo, "--squash", "--match-head-commit", pr["headRefOid"])
+    command("gh", "pr", "merge", str(number), "--repo", repo, "--merge", "--match-head-commit", pr["headRefOid"])
     result = read_pr(repo, number)
     if result["state"] != "MERGED":
         raise DeliveryError("GitHub 尚未确认合并")

@@ -15,6 +15,7 @@ export type IssuePullChanges = { mergeBase: string; files: { path: string; diff:
 export type IssueDetail = IssueSummary & {
   pulls: IssuePull[];
   body: string;
+  previousUrl?: string;
 };
 export type IssueCreation = { title: string; body: string };
 export type PlanningReference = { number: number; title: string; body: string } & (
@@ -34,6 +35,7 @@ export type RepairIssueTracker = {
 };
 export type IssueTracker = {
   repo: string;
+  remoteRepo?: string;
   candidates(exclude?: ReadonlySet<number>, allowed?: ReadonlySet<number>): Promise<IssueSummary[]>;
   read(number: number): Promise<IssueDetail>;
   readPlanningReferences?(numbers: readonly number[]): Promise<ReadonlyMap<number, PlanningReference>>;
@@ -49,7 +51,7 @@ export type IssueMergeChecks = { baseRevision: string } | "pending" | "failed" |
 export type IssuePublisher = {
   currentRevision?(): Promise<string>;
   mergeChecks?(target: IssueMergeTarget, signal: AbortSignal): Promise<IssueMergeChecks>;
-  squash?(target: IssueMergeTarget & { baseRevision: string }, signal: AbortSignal, beforeWrite: () => void | Promise<void>): Promise<string | null>;
+  merge?(target: IssueMergeTarget & { baseRevision: string }, signal: AbortSignal, beforeWrite: () => void | Promise<void>): Promise<string | null>;
   checkout(target: string, signal: AbortSignal): Promise<{ base: string; author: string; email: string }>;
   publish(input: { workspace: string; issue: number; branch: string; base: string; head: string; title: string }, signal: AbortSignal): Promise<IssuePull>;
   find(branch: string, head: string, knownPull?: number): Promise<IssuePull | undefined>;

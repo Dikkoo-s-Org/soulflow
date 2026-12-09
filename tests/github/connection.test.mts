@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter, join } from "node:path";
 import test from "node:test";
 import { createGitHubDelivery } from "../../src/connections/github/delivery.mts";
-import { createGitHubIssues, matchesGitHubOrigin } from "../../src/connections/github/tracker.mts";
+import { createGitHubIssues, matchesGitHubOrigin, verifyGitHubRepositoryTransfer } from "../../src/connections/github/tracker.mts";
 
 test("GitHub 写操作只允许同一 origin 和连接自身的负责人", async () => {
   const workspace = await mkdtemp(join(tmpdir(), "souflow-origin-"));
@@ -25,6 +25,42 @@ test("GitHub 写操作只允许同一 origin 和连接自身的负责人", async
   } finally {
     await rm(workspace, { recursive: true, force: true });
   }
+});
+
+test("仓库迁移核对 GitHub ID 后保留本机仓库标识，并按新地址回读", { skip: process.platform === "win32" }, async t => {
+  const workspace = await mkdtemp(join(tmpdir(), "souflow-repo-transfer-"));
+  const env = process.env;
+  t.after(async () => { process.env = env; await rm(workspace, { recursive: true, force: true }); });
+  const previous = "previous/project";
+  const current = "current/renamed";
+  execFileSync("git", ["init", "-q", workspace]);
+  execFileSync("git", ["-C", workspace, "remote", "add", "origin", `https://github.com/${previous}.git`]);
+  const gh = join(workspace, "gh");
+  await writeFile(gh, `#!/bin/sh
+case "$*" in
+  *previous:repository*) printf '%s\\n' "$SOUFLOW_TEST_TRANSFER_RESPONSE";;
+  *owner=current*name=renamed*number=7*) printf '%s\\n' '{"data":{"repository":{"issue":{"number":7,"title":"验收","body":"正文","state":"OPEN","assignees":{"nodes":[]},"closedByPullRequestsReferences":{"nodes":[]}}}}}';;
+  *) exit 1;;
+esac
+`, { mode: 0o700 });
+  process.env = { ...env, PATH: [workspace, env.PATH].join(delimiter) };
+  const identity = (previousId: string, currentId: string) => {
+    process.env.SOUFLOW_TEST_TRANSFER_RESPONSE = JSON.stringify({ data: {
+      previous: { id: previousId }, current: { id: currentId, nameWithOwner: current },
+    } });
+  };
+  identity("one", "two");
+  await assert.rejects(verifyGitHubRepositoryTransfer(workspace, previous, current), /同一仓库/);
+  identity("", "");
+  await assert.rejects(verifyGitHubRepositoryTransfer(workspace, previous, current), /同一仓库/);
+  identity("one", "one");
+  const remoteRepo = await verifyGitHubRepositoryTransfer(workspace, previous, current);
+  const connection = createGitHubIssues(workspace, previous, undefined, { remoteRepo });
+  assert.equal(connection.repo, previous);
+  assert.equal(connection.remoteRepo, current);
+  const issue = await connection.read(7);
+  assert.equal(issue.url, `https://github.com/${current}/issues/7`);
+  assert.equal(issue.previousUrl, `https://github.com/${previous}/issues/7`);
 });
 
 test("GitHub 通过只读查询回读当前 PR 的合并事实", async () => {

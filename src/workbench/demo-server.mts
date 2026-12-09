@@ -215,7 +215,8 @@ function createSingleWorkbenchServer(receiptDelay?: number, live?: LiveOptions, 
         ? { repo: issueTracker.repo, bundle: loadTrustedVerifications(issueDelivery.verificationBundle, live[0]) } : undefined;
       const mergeOptions: AutoMergeDispatchOptions | undefined = autoMerge && live && mergeAudit ? {
         policy: autoMerge.policy,
-        connection: autoMerge.connection ?? createGitHubIssues(live[0], autoMerge.policy.repo, autoMerge.policy.account),
+        connection: autoMerge.connection ?? createGitHubIssues(live[0], autoMerge.policy.repo, autoMerge.policy.account,
+          { rulesAccount: autoMerge.policy.rulesAccount }),
         store: mergeAudit.checkpoint(`github-auto-merge:${autoMerge.policy.repo.toLowerCase()}`),
       } : undefined;
       const verify = monitor && (verifyIssue ?? createIssueVerifier(monitor, { startAttempt: readOnly,

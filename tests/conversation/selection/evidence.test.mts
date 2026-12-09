@@ -11,6 +11,16 @@ import { type Claim, createIssueDispatch } from "../../../src/workbench/issue/di
 import { passingQualityReview, qualityReviewOutput, readyQualityFlow, validation } from "../../fixtures/planning-quality.mts";
 import { makeIssue, available, route, readable, up, down } from "../fixtures/batch.mts";
 
+test("仓库迁移后旧链接声明的前置仍约束选单", () => {
+  const current = "https://github.com/organization/renamed/issues/2";
+  const previous = "https://github.com/a/b/issues/2";
+  const candidate = { ...makeIssue(2, "依赖：https://github.com/a/b/issues/1"), url: current, previousUrl: previous };
+  const choices = [makeIssue(1), candidate];
+  const select = (rows: object[]) => readGitHubSelection(JSON.stringify({ issues: rows }), choices, available, ["AC-1"], readable);
+  assert.throws(() => select([up, { ...down, dependsOn: [] }]), /候选资料/);
+  assert.deepEqual(select([up, down]).map(item => item.dependsOn), [[], [1]]);
+});
+
 test("批量认领先核对所有 Issue 内容，变更时不执行外部写操作", async () => {
   const items = [makeIssue(1), makeIssue(2)];
   const changed = makeIssue(2, "需求已变化。");

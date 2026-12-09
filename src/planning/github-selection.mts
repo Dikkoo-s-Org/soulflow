@@ -37,11 +37,11 @@ const schema = {
 };
 
 function declaredDependencies(issue: IssueDetail) {
-  const root = issue.url.replace(/\d+$/, "");
+  const roots = [issue.url, issue.previousUrl].flatMap(url => url ? [url.toLowerCase().replace(/\d+$/, "")] : []);
   const lines = issue.body.split("\n").filter(line => /^\s*(?:[-*+]\s+)?(?:依赖|depends on)\s*[:：]?/i.test(line));
   return lines.flatMap(line => [
     ...[...line.matchAll(/#(\d+)/g)].map(match => Number(match[1])),
-    ...line.split(root).slice(1).flatMap(reference => {
+    ...roots.flatMap(root => line.toLowerCase().split(root).slice(1)).flatMap(reference => {
       const match = /^\d+/.exec(reference);
       return match ? [Number(match[0])] : [];
     }),

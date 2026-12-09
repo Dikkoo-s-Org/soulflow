@@ -28,7 +28,7 @@ gh api repos/DikkooXie/souflow --jq .delete_branch_on_merge
 
 ## 低风险合并试点
 
-先用 `python3 -B scripts/delivery.py pilot 26` 查看资格。主干规则生效后，经授权者可给调用加 `--apply`。入口只接受同仓库指向 `main` 的非草稿 PR，差异只含验收文档或追加回归测试。GitHub 必须确认当前提交符合已启用的合并条件，仍有要求修改的评审时停止。命令以该提交 SHA 执行 squash merge。涉及权限、调度、CI 或生产状态的代码改动仍走普通评审。
+先用 `python3 -B scripts/delivery.py pilot 26` 查看资格。主干规则生效后，经授权者可给调用加 `--apply`。入口只接受同仓库指向 `main` 的非草稿 PR，差异只含验收文档或追加回归测试。GitHub 必须确认当前提交符合已启用的合并条件，仍有要求修改的评审时停止。命令以该提交 SHA 创建 merge commit，保留 PR 的原始提交。涉及权限、调度、CI 或生产状态的代码改动仍走普通评审。
 
 试点先把批准与点击合并分开。团队如需免逐单批准，要再确定适用范围和可由平台执行的策略。已经开放的 #26 不会被预览命令合并。
 
@@ -90,10 +90,14 @@ gh api repos/DikkooXie/souflow --jq .delete_branch_on_merge
 `SOULFLOW_GITHUB_AUTO_MERGE` 默认关闭。启用后，工作台只考虑已由授权交付流程提交的非草稿 PR，并核对同一提交的两项评审、目标分支、必需 CI 和 GitHub 的合并状态。遇到无法读取的保护规则、未知检查或不匹配的评审时暂停。
 
 ```json
-{"repo":"owner/first","base":"main","account":"merge-login","branchRestricted":true}
+{"repo":"owner/first","base":"main","account":"merge-login","rulesAccount":"rule-reader","branchRestricted":true}
 ```
 
-`branchRestricted` 表示仓库管理者已在 GitHub 强制限制该专用账号只能向配置的目标分支合并，且该账号不能绕过该分支的保护规则。GitHub 的 squash 接口只原子校验头提交 SHA。目标分支需启用严格的必需状态检查，并禁止强制推送。配置前需在隔离仓库用该账号验证目标分支允许合并、其他分支拒绝合并，并确认能读取该分支的规则和检查。工作台在发起请求前再次读取 PR 的目标分支和提交。
+`branchRestricted` 表示仓库管理者已在 GitHub 强制限制该专用账号只能向配置的目标分支合并，且该账号不能绕过该分支的保护规则。工作台以 merge commit 保留 PR 的原始提交。GitHub 的合并接口只原子校验头提交 SHA，因此目标分支需启用严格的必需状态检查，并禁止强制推送。配置前在隔离仓库或专用测试分支验证允许和拒绝合并的行为，再核对生产目标分支的规则。工作台在发起请求前再次读取 PR 的目标分支和提交。
+
+如果受限合并账号无法查看经典分支保护，`rulesAccount` 可指定能读规则的本机 `gh` 账号。该账号仅用于读取规则。工作台仍以 `account` 查询工单和 PR、检查状态和发出合并请求。
+
+已有单仓工作台遇到 GitHub 仓库转移时，保留原 `origin`、`SOULFLOW_PROJECT_GITHUB_REPO` 和自动合并的 `repo`，将新地址填入 `SOULFLOW_GITHUB_TRANSFERRED_REPO`。启动时核对新旧地址解析出的 GitHub 仓库 ID 一致。工作台继续从原仓库标识的记录回读历史和合并意图，GitHub 操作使用核验后的新地址。该设置用于单仓工作台。
 
 工作台先保存意图，再标记提交请求。重启后可继续核对尚未提交的意图。已进入提交状态后通过 GitHub 回读合并结果。已合并的 PR 按 GitHub 返回的实际操作者记录。请求结果不确定且 PR 仍开放时保留记录供维护者核对。
 
