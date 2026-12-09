@@ -17,9 +17,12 @@ export function observeRemoteIssue(item: Omit<IssueDetail, "body">): RemoteIssue
 }
 
 // 按职责组合类型，持久化仍使用扁平 v1 记录；可选字段缺失时不补默认值。
-export type Claim = RemoteIssueState & IssueAuthorizationState & IssueDevelopmentState & IssueRepairState & IssueHandoffState & {
+export type StoredClaim = RemoteIssueState & IssueAuthorizationState & IssueDevelopmentState & IssueRepairState & IssueHandoffState & {
   phase: keyof typeof issuePhases;
 };
+// 调度中的历史数据仍保留原字段，具体操作按各自所需证据窄化。
+export type Claim = StoredClaim;
+
 export const issuePhases = { claiming: "正在认领", waiting: "等待上游 PR 合并", checkingSources: "正在核对上游源码",
   waitingDevice: "等待可用的授权设备", deviceOffered: "工单已派发，等待设备开工",
   developing: "Codex 正在开发与测试", readyToPublish: "本地检查通过，等待 GitHub 核对",

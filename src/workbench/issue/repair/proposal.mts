@@ -1,3 +1,4 @@
+import { narrowClaim } from "../../../delivery/issue/phase-narrow.mts";
 import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { scrubAuditText } from "../../../audit/redaction.mts";
@@ -48,11 +49,14 @@ export function readRepairDecision(input: unknown, existing?: number): "approved
 }
 
 export function repairFromReceipt(repo: string, claim: Claim, receipt: DeliveryReviewReceipt): ReviewRepair | RepairUnavailable | undefined {
-  const { approval, delivery, pull, target } = claim;
+  const submission = narrowClaim(claim);
+  if (submission?.phase !== "submitted") return;
+  const { pull, target } = submission;
+  const { approval, delivery } = claim;
   const key = receipt.key;
   if (receipt.status !== "block" || !receipt.implementation || !receipt.requirements || !/^[a-f0-9]{64}$/.test(receipt.packetId)
-    || claim.phase !== "submitted" || claim.state !== "OPEN" || !approval?.quality || !delivery?.baseRevision || !delivery.files.length
-    || pull?.state !== "OPEN" || !pull.baseName || !target || target.head !== pull.head
+    || claim.state !== "OPEN" || !approval?.quality || !delivery?.baseRevision || !delivery.files.length
+    || pull.state !== "OPEN" || !pull.baseName || target.head !== pull.head
     || repo.toLowerCase() !== key.repo.toLowerCase() || claim.number !== key.issue || pull.number !== key.pull || pull.head !== key.head
     || approval.planId !== key.plan.id || approval.version !== key.plan.version || approval.issueRevision !== key.issueRevision
     || !isDeepStrictEqual(approval.quality, key.plan.quality)) return;
