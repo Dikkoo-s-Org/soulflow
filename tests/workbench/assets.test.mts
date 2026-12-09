@@ -1,6 +1,12 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
+import { existsSync } from "node:fs";
+import { mkdtemp, rm } from "node:fs/promises";
+import { registerHooks } from "node:module";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
+import { pathToFileURL } from "node:url";
 import { createWorkbenchServer } from "../../src/workbench/demo-server.mts";
 
 test("按模块提供嵌套浏览器资源，旧地址仍能加载相同文件", async t => {
@@ -29,4 +35,22 @@ test("按模块提供嵌套浏览器资源，旧地址仍能加载相同文件",
   const worker = await fetch(`${base}/souflow-worker.mjs`, { redirect: "manual" });
   assert.equal(worker.status, 200);
   await worker.text();
+});
+
+test("缺失浏览器资源时在打开工作台数据库之前中止", async t => {
+  const directory = await mkdtemp(join(tmpdir(), "souflow-missing-asset-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const database = join(directory, "workbench.sqlite");
+  const asset = pathToFileURL(join(directory, "missing.mjs")).href;
+  const hooks = registerHooks({
+    resolve(specifier, context, next) {
+      return specifier === "markdown-it/browser" ? { url: asset, shortCircuit: true } : next(specifier, context);
+    },
+  });
+  try {
+    assert.throws(() => createWorkbenchServer(undefined, undefined, database), { code: "ENOENT" });
+    assert.equal(existsSync(database), false);
+  } finally {
+    hooks.deregister();
+  }
 });

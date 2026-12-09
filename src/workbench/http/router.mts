@@ -41,14 +41,7 @@ const files = [
   ["/monitor/style.css", "monitor/style.css", "text/css", "/dispatch-monitor.css"],
 ] as const;
 
-export function createWorkbenchRequestHandler(options: WorkbenchHttpOptions, githubRepo?: string, requireClaimRepo = false) {
-  const { address, getAddress, memberFor, audit, inputLimits, snapshot, github, dispatchStatus } = options;
-  const { promptMaxLength, answerMaxLength } = inputLimits;
-  // JSON 可能将每个 UTF-16 码元转义为六个字节，给包裹字段另留空间。
-  const promptBodyBytes = jsonMetadataBudget + 6 * promptMaxLength;
-  const answerBodyBytes = jsonMetadataBudget + 6 * answerMaxLength * maxQuestionsPerDecision;
-  const workflowRoutes = { ...options, promptBodyBytes, promptMaxLength };
-  const decisionRoutes = { ...options, answerBodyBytes, answerMaxLength };
+export function readWorkbenchAssets() {
   const assets = new Map<string, { content: Buffer; mime: string }>(files.map(([path, name, mime]) => [
     path, { content: readFileSync(new URL(`../public/${name}`, import.meta.url)), mime },
   ]));
@@ -56,6 +49,18 @@ export function createWorkbenchRequestHandler(options: WorkbenchHttpOptions, git
   assets.set("/vendor/markdown-it.mjs", {
     content: readFileSync(new URL(import.meta.resolve("markdown-it/browser"))), mime: "text/javascript",
   });
+  return { assets, assetRedirects };
+}
+
+export function createWorkbenchRequestHandler(options: WorkbenchHttpOptions, githubRepo?: string, requireClaimRepo = false,
+  { assets, assetRedirects } = readWorkbenchAssets()) {
+  const { address, getAddress, memberFor, audit, inputLimits, snapshot, github, dispatchStatus } = options;
+  const { promptMaxLength, answerMaxLength } = inputLimits;
+  // JSON 可能将每个 UTF-16 码元转义为六个字节，给包裹字段另留空间。
+  const promptBodyBytes = jsonMetadataBudget + 6 * promptMaxLength;
+  const answerBodyBytes = jsonMetadataBudget + 6 * answerMaxLength * maxQuestionsPerDecision;
+  const workflowRoutes = { ...options, promptBodyBytes, promptMaxLength };
+  const decisionRoutes = { ...options, answerBodyBytes, answerMaxLength };
   return async (request: IncomingMessage, response: ServerResponse) => {
     response.setHeader("Cache-Control", "no-store");
     response.setHeader("X-Content-Type-Options", "nosniff");
