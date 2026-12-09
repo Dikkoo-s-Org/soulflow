@@ -1,6 +1,6 @@
-import type { CandidateSnapshot } from "../../delivery/candidate-evidence.mts";
+import { isCandidateArtifactId, type CandidateSnapshot, type FailedReviewDraft } from "../../delivery/candidate-evidence.mts";
 export type { CandidateSnapshot } from "../../delivery/candidate-evidence.mts";
-import { gitFileMode } from "../../connections/git/file-mode.mts";
+import { gitFileMode, isGitFileMode } from "../../connections/git/file-mode.mts";
 import { execFile } from "node:child_process";
 import { readdir, realpath } from "node:fs/promises";
 import { basename, join } from "node:path";
@@ -10,7 +10,6 @@ import { contentDigest, type CandidateFile, workerCommit, workerDigest } from ".
 import { deliveryPath } from "../../delivery/plan.mts";
 import { maxCodeProposalBytes, readEditableFile } from "../local-code-changes.mts";
 import { verifyCandidatePatch } from "./patch.mts";
-import type { FailedReviewDraft } from "../../delivery/candidate-evidence.mts";
 import type { DeliveryFailure } from "../../delivery/execution-contracts.mts";
 
 export type CandidateParent = { draft: FailedReviewDraft; files: CandidateFile[]; digest: string };
@@ -24,7 +23,7 @@ export function validCandidateFiles(files: readonly CandidateFile[], allowed: re
   return files.length > 0 && files.length <= 16 && new Set(files.map(file => file.path)).size === files.length
     && files.every(file => deliveryPath.test(file.path) && allowed.includes(file.path)
       && workerDigest.test(file.before) && workerDigest.test(file.after) && file.before !== file.after
-      && [0o100644, 0o100755].includes(file.mode));
+      && isGitFileMode(file.mode));
 }
 
 export async function readCandidateSnapshot(workspace: string, head: string, allowed: readonly string[], signal: AbortSignal): Promise<CandidateSnapshot> {
@@ -49,7 +48,7 @@ export async function readCandidateSnapshot(workspace: string, head: string, all
 }
 
 export async function candidateWorkspace(root: string, issue: number, artifact: string) {
-  if (!new RegExp(`^issue-${issue}-[A-Za-z0-9]+$`).test(artifact)) throw Error("候选产物标识无效。");
+  if (!isCandidateArtifactId(issue, artifact)) throw Error("候选产物标识无效。");
   const workspace = join(await realpath(root), artifact, "source");
   if (await realpath(workspace) !== workspace) throw Error("候选必须位于原隔离目录。");
   return workspace;
@@ -93,7 +92,7 @@ export async function locateFailedCandidate(root: string, issue: number, head: s
   const expected = [...combined.values()].sort((a, b) => a.path.localeCompare(b.path));
   const matches: CandidateSnapshot[] = [];
   const entries = (await readdir(root, { withFileTypes: true })).filter(entry => entry.isDirectory()
-    && new RegExp(`^issue-${issue}-[A-Za-z0-9]+$`).test(entry.name));
+    && isCandidateArtifactId(issue, entry.name));
   if (entries.length > 128) throw Error("候选目录过多，需先核对留存产物。");
   for (const entry of entries) {
     signal.throwIfAborted();

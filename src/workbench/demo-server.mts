@@ -6,8 +6,8 @@ import { X509Certificate } from "node:crypto";
 import { createIssueDeveloper } from "../execution/issue/deliver.mts";
 import { createDeliveryRecoveryHistory } from "../delivery/recovery-history.mts";
 import { createRepairCandidateInspector } from "../execution/candidate/repair-inspection.mts";
-import { createCodexDeliveryReviewer } from "../execution/codex/review/delivery.mts";
-import { createCodexQualityReviewer, createCodexTicketSourceReviewer } from "../execution/codex/review/quality.mts";
+import { createCodexDeliveryReviewer } from "./review-adapters/delivery.mts";
+import { createCodexQualityReviewer, createCodexTicketSourceReviewer } from "./review-adapters/quality.mts";
 import { createPlanningFileCatalog, qualitySources } from "../connections/git/sources.mts";
 import type { DeliveryReviewScope } from "../planning/delivery-review.mts";
 import { createIssueVerifier, } from "../execution/issue/verify.mts";
@@ -16,13 +16,12 @@ import { createGitHubDeliveryReviewer } from "./issue/pull-review.mts";
 import { loadTrustedVerifications } from "./trusted-verification.mts";
 import { createPrePrAmendments, type PrePrAmendmentEvent } from "./issue/amendment/record.mts";
 import { createServer, type Server } from "node:http";
-import { homedir, hostname } from "node:os";
-import { join, resolve } from "node:path";
-import { sha256Hex } from "../integrity/sha256.mts";
+import { hostname } from "node:os";
+import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { defaultAuditThresholds, openActivityStore } from "../audit/store.mts";
+import { defaultAuditThresholds } from "../audit/store.mts";
 import { scrubAuditText } from "../audit/redaction.mts";
-import { createLocalDispatch, type Run } from "../execution/local-dispatch/batch.mts";
+import { createLocalDispatch, type Run } from "../local-dispatch/batch.mts";
 import { createDispatchMonitor } from "../execution/dispatch-monitor.mts";
 import { createRemoteHandoff, type RemoteDevice, type RemoteJob } from "../execution/remote/handoff.mts";
 import { createCodeWorkerPool, type WorkerAttempt } from "../execution/code-worker/pool.mts";
@@ -38,13 +37,13 @@ import { createConversationFlows, type Flow, type StoredFlow } from "../planning
 import { readRelatedIssues, snapshotIssueCandidates } from "../planning/project-context.mts";
 import { createWorkbenchProjectContext } from "./project-sources.mts";
 import { createCodexInbox } from "./decisions/inbox.mts";
-import { freezePlanningSources } from "../execution/frozen-planning-sources.mts";
+import { freezePlanningSources } from "./frozen-planning-sources.mts";
 import { createDecisionDemo, type DecisionCard } from "./decisions/demo.mts";
 import { createAcceptance, maxAcceptanceNote, type StoredAcceptance } from "./acceptance.mts";
 import { createMembers } from "./members.mts";
-import { bindWorkbench, lockWorkbench } from "./recovery.mts";
-import { createWorkbenchRequestHandler } from "./http/router.mts";
-import { createTicketDrafts } from "./http/workflow.mts";
+import { bindWorkbench } from "./recovery.mts";
+import { createWorkbenchRequestHandler, readWorkbenchAssets } from "./http/router.mts";
+import { createTicketDrafts } from "./ticket-drafts/service.mts";
 import { createWorkbenchSnapshot } from "./snapshot/page.mts";
 import { createDispatchStatus } from "./snapshot/dispatch.mts";
 import { createPlanRevision } from "./plan-revision.mts";
@@ -54,7 +53,7 @@ import { createGitHubIssues } from "../connections/github/tracker.mts";
 import type { AutoMergeDispatchOptions } from "./issue/auto-merge.mts";
 import { createRepositoryWorkbench, type RepositoryWorkbenchContext } from "./issue/repositories.mts";
 import type { ReviewIssueDelivery } from "./issue/contracts.mts";
-import type { BusinessEvent } from "./business-events.mts";
+import { openWorkbenchStores } from "./workbench-stores.mts";
 
 const address = "127.0.0.1";
 const defaultLimits = workbenchLimits({});
@@ -97,63 +96,31 @@ function createSingleWorkbenchServer(receiptDelay?: number, live?: LiveOptions, 
     || issueTracker?.repo.toLowerCase() !== autoMerge.policy.repo.toLowerCase())) {
     throw Error("自动合并需要持久化的 GitHub 对话工单交付，且配置仓库须与交付仓库一致。");
   }
-  const release = database ? lockWorkbench(database) : undefined;
-  const closeAutomation: (() => void)[] = [];
-  let backfillAudit: ReturnType<typeof openActivityStore<BusinessEvent>> | undefined;
-  let mergeAudit: ReturnType<typeof openActivityStore<BusinessEvent>> | undefined;
-  function openAutomationAudit(path: string) {
-    const unlock = lockWorkbench(path);
+  // 静态资源无法读取时，队列和轮询还未启动，也没有资源锁需要清理。
+  const assets = readWorkbenchAssets();
+  const { audit, backfillAudit, mergeAudit, close: closeStore } = openWorkbenchStores({
+    database, auditThresholds, backfillRepo: stageBackfill?.approval.repo, mergeRepo: autoMerge?.policy.repo,
+  });
+  function initialize<T>(assemble: () => T): T {
     try {
-      const store = openActivityStore<BusinessEvent>(path, Date.now, auditThresholds);
-      closeAutomation.push(() => { try { store.close(); } finally { unlock(); } });
-      return store;
+      return assemble();
     } catch (error) {
-      unlock();
+      try {
+        closeStore();
+      } catch (cleanupError) {
+        throw new AggregateError([error, cleanupError], "工作台装配失败，清理存储时也出错。");
+      }
       throw error;
     }
   }
-  function closeAutomationStores() {
-    for (const close of closeAutomation) close();
-  }
-  const audit = (() => {
-    try {
-      if (stageBackfill) {
-        const key = sha256Hex(stageBackfill.approval.repo);
-        // 补单水位属于仓库。不同阶段共用控制器锁和在途请求的存储。
-        const statePath = join(homedir(), ".souflow", "stage-backfill", `${key}.sqlite`);
-        backfillAudit = openAutomationAudit(statePath);
-      }
-      if (autoMerge) {
-        const { repo } = autoMerge.policy;
-        const key = sha256Hex(repo.toLowerCase());
-        mergeAudit = openAutomationAudit(join(homedir(), ".souflow", "auto-merge", `${key}.sqlite`));
-      }
-      return openActivityStore<BusinessEvent>(database, Date.now, auditThresholds);
-    } catch (error) {
-      try { closeAutomationStores(); } finally { release?.(); }
-      throw error;
-    }
-  })();
-  const closeStore = () => {
-    try { audit.close(); } finally {
-      try { closeAutomationStores(); } finally { release?.(); }
-    }
-  };
   const { answerMaxLength } = inputLimits;
-  const demo = createDecisionDemo(receiptDelay, audit.record, answerMaxLength);
+  const demo = initialize(() => createDecisionDemo(receiptDelay, audit.record, answerMaxLength));
   const recovery = !!(live && database);
-  const monitor = (() => {
-    if (!live) return;
-    try {
-      return createDispatchMonitor(hostName, Date.now, recovery ? audit.checkpoint("dispatch-monitor") : undefined);
-    } catch (error) {
-      closeStore();
-      throw error;
-    }
-  })();
-  const remoteLink = (() => {
-    if (!remoteLan) return undefined;
-    try {
+  const monitor = live ? initialize(() => createDispatchMonitor(
+    hostName, Date.now, recovery ? audit.checkpoint("dispatch-monitor") : undefined,
+  )) : undefined;
+  const remoteLink = remoteLan
+    ? initialize(() => {
       if (!recovery) throw Error("局域网设备接入需要持久化的 Codex 工作台。");
       const handoff = createRemoteHandoff(audit.checkpoint<RemoteDevice>("remote-devices"),
         audit.checkpoint<RemoteJob>("remote-jobs"), remoteLan.offlineMs, Date.now, audit.record);
@@ -172,14 +139,11 @@ function createSingleWorkbenchServer(receiptDelay?: number, live?: LiveOptions, 
         requestTimeoutMs: runtimeInteger("SOULFLOW_WORKER_REQUEST_TIMEOUT_MS", 1, 60_000),
       };
       return { handoff, code, timing, ingress: createRemoteWorkerIngress(handoff, remoteLan, code), cert: new X509Certificate(remoteLan.cert).toString() };
-    } catch (error) {
-      closeStore();
-      throw error;
-    }
-  })();
+    })
+    : undefined;
   let draftUsageKeys: ReturnType<typeof createConversationDelivery>["draftUsageKeys"] | undefined;
-  const { offlineWorkerHistory, issueUsage } = (() => {
-    try {
+  const { offlineWorkerHistory, issueUsage } = initialize(
+    () => {
       const offlineWorkerHistory = recovery && issueTracker && !remoteLink?.code
         ? audit.checkpoint<WorkerAttempt>("remote-code").load() : undefined;
       const issueUsage = recovery && issueTracker ? createIssueUsage(
@@ -188,16 +152,13 @@ function createSingleWorkbenchServer(receiptDelay?: number, live?: LiveOptions, 
           row.repo.toLowerCase() === issueTracker.repo.toLowerCase() && row.issue === issue) ?? [],
         (flowId, requestId, issue) => draftUsageKeys?.(flowId, requestId, issue)) : undefined;
       return { offlineWorkerHistory, issueUsage };
-    } catch (error) {
-      closeStore();
-      throw error;
-    }
-  })();
-  const localCodex = createLocalCodexRuntime(dispatchConcurrency, issueUsage, repository?.codex);
+    },
+  );
+  const localCodex = initialize(() => createLocalCodexRuntime(dispatchConcurrency, issueUsage, repository?.codex));
   let queueFlows: ReturnType<typeof createConversationFlows> | undefined;
   let ticketDrafts: ReturnType<typeof createTicketDrafts> | undefined;
-  const { codex, inbox, flows, dispatch, acceptance, github, issuePlanning, issueAmendments } = (() => {
-    try {
+  const { codex, inbox, flows, dispatch, acceptance, github, issuePlanning, issueAmendments } = initialize(
+    () => {
       const readOnly = localCodex.readOnly();
       const deliveryWorkers = githubExecutionMode === "auto" && codeDevices?.size ? remoteLink?.code : undefined;
       if (database) bindWorkbench(audit, live ? resolve(live[0]) : "", !!memberFor);
@@ -398,36 +359,38 @@ function createSingleWorkbenchServer(receiptDelay?: number, live?: LiveOptions, 
       flows.reopenReady();
       if (codex && recovery) flows.openQueue(codex.canBegin);
       return { codex, inbox, flows, dispatch, acceptance, github, issuePlanning, issueAmendments };
-    } catch (error) {
-      closeStore();
-      throw error;
-    }
-  })();
-  const planRevision = createPlanRevision({ flows, dispatch, acceptance, issuePlanning,
-    replanEnabled: !!(loadProject && codex), record: audit.record });
-  const snapshot = createWorkbenchSnapshot({ flows, dispatch, inbox, acceptance, github, issuePlanning, issueAmendments,
-    replanFeedback: planRevision.replanFeedback, inputLimits, acceptanceNoteMaxLength: maxAcceptanceNote });
-  const dispatchStatus = createDispatchStatus({ flows, dispatch, monitor, localCodex, remoteLink });
-  const server: Server = createServer(createWorkbenchRequestHandler({
-    address, getAddress: repository?.getAddress ?? (() => server.address()), memberFor, workspace: live?.[0], audit, codexLimit: limits.codex,
-    inputLimits, demo, codex, inbox, flows, dispatch, acceptance, github,
-    issuePlanning, issueAmendments, remoteLink, snapshot, dispatchStatus, replanFeedback: planRevision.replanFeedback, planRevision, ticketDrafts,
-  }, issueTracker?.repo, !!repository));
-  if (remoteLink) server.once("listening", remoteLink.ingress.start);
-  server.on("close", () => {
-    flows.closeQueue();
-    remoteLink?.code?.close();
-    remoteLink?.ingress.close();
-    const attempts = inbox.close();
-    localCodex.close();
-    // 结束尝试时仍会产生最终状态，先让编排写完这些事件再关闭存储。
-    void Promise.allSettled([attempts, flows.settled(), dispatch?.close(), issuePlanning?.close(), github?.close()]).then(() => {
-      issueUsage?.close();
-      closeStore();
-      server.emit("workbenchClosed");
+    },
+  );
+  return initialize(() => {
+    const planRevision = createPlanRevision({ flows, dispatch, acceptance, issuePlanning,
+      replanEnabled: !!(loadProject && codex), record: audit.record });
+    const snapshot = createWorkbenchSnapshot({ flows, dispatch, inbox, acceptance, github, issuePlanning, issueAmendments,
+      replanFeedback: planRevision.replanFeedback, inputLimits, acceptanceNoteMaxLength: maxAcceptanceNote });
+    const dispatchStatus = createDispatchStatus({ flows, dispatch, monitor, localCodex, remoteLink });
+    const server: Server = createServer(createWorkbenchRequestHandler({
+      address, getAddress: repository?.getAddress ?? (() => server.address()), memberFor, workspace: live?.[0], audit, codexLimit: limits.codex,
+      inputLimits, demo, codex, inbox, flows, dispatch, acceptance, github,
+      issuePlanning, issueAmendments, remoteLink, snapshot, dispatchStatus, replanFeedback: planRevision.replanFeedback, planRevision, ticketDrafts,
+    }, issueTracker?.repo, !!repository, assets));
+    if (remoteLink) server.once("listening", remoteLink.ingress.start);
+    server.on("close", () => {
+      flows.closeQueue();
+      remoteLink?.code?.close();
+      remoteLink?.ingress.close();
+      const attempts = inbox.close();
+      localCodex.close();
+      // 结束尝试时仍会产生最终状态，先让编排写完这些事件再关闭存储。
+      void Promise.allSettled([attempts, flows.settled(), dispatch?.close(), issuePlanning?.close(), github?.close()]).then(() => {
+        try {
+          issueUsage?.close();
+        } finally {
+          closeStore();
+        }
+        server.emit("workbenchClosed");
+      });
     });
+    return server;
   });
-  return server;
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

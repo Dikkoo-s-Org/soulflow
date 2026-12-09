@@ -1,3 +1,4 @@
+import { narrowClaim } from "../../delivery/issue/phase-narrow.mts";
 import { isDeepStrictEqual } from "node:util";
 import type { Checkpoint } from "../../audit/contracts.mts";
 import { issuePublisher, issueRevision, type IssuePull, type IssueTracker } from "../../connections/issue-tracker.mts";
@@ -136,8 +137,11 @@ export function createIssueAutoMerge({ policy, connection, store }: AutoMergeDis
   }
 
   async function consider(claim: Claim) {
-    const { approval, target, pull } = claim;
-    if (claim.phase !== "submitted" || !approval || !claim.delivery?.baseRevision || !target || !pull
+    const submission = narrowClaim(claim);
+    if (submission?.phase !== "submitted") return;
+    const { target, pull } = submission;
+    const { approval } = claim;
+    if (!approval || !claim.delivery?.baseRevision
       || claim.state !== "OPEN" || !new RegExp(`^feat/${claim.number}-[a-f0-9]{12}$`).test(target.branch)) return;
     const pause = (reason: string) => outcome(claim.number, pull.number, pull.head, approval.flowId, reason);
     const head = pull.head;

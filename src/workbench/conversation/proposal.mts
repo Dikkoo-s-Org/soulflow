@@ -1,23 +1,8 @@
 import { isListOf, isPositiveInteger, isRecord, isText } from "../../audit/checkpoint-validation.mts";
 import type { CheckpointRow } from "../../audit/contracts.mts";
-import type { BatchAcceptance, QualityReceipt, QualityTicket, TicketSourceFinding } from "../../planning/tickets/quality.mts";
-import type { Selection } from "../../planning/github-selection.mts";
+import type { IssueProposal } from "../../planning/conversation/delivery-loop.mts";
 
-export type IssueProposal = {
-  id: string; flowId: string; actor: string; planId: string; version: number; base: string;
-  items: Selection[]; status: "selecting" | "reviewing" | "blocked" | "pending" | "authorizing" | "submitted" | "declined" | "empty" | "uncertain";
-  createdAt: number; approvedAt?: number;
-  drafts?: QualityTicket[];
-  batchAcceptance?: BatchAcceptance[];
-  sourceReviewRequired?: boolean;
-  sourceHandoff?: boolean;
-  sourceFindings?: TicketSourceFinding[];
-  sourceError?: string;
-  corrected?: boolean;
-  published?: number[];
-  quality?: QualityReceipt; error?: string;
-  failureReason?: "missing-batch-sources" | "other";
-};
+export type { IssueProposal } from "../../planning/conversation/delivery-loop.mts";
 
 const proposalStatuses = new Set<IssueProposal["status"]>([
   "selecting", "reviewing", "blocked", "pending", "authorizing", "submitted", "declined", "empty", "uncertain",

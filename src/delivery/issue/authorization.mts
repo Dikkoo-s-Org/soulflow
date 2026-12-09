@@ -1,5 +1,6 @@
-import type { QualityBinding, QualityTicket } from "../../planning/tickets/quality.mts";
+import type { QualityTicket } from "../../planning/tickets/quality.mts";
 import type { DeliverySpec } from "../plan.mts";
+import type { QualityBinding } from "../quality-receipt.mts";
 
 export type PrePrAmendment = {
   id: string; flowId: string; actor: string; requestId: string; issue: number; version: number;

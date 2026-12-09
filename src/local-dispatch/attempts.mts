@@ -1,7 +1,7 @@
-import { codexTaskTimeoutMs } from "../../config/runtime.mts";
-import { codexDeadline } from "../codex/admission.mts";
-import type { startCodexReadOnlyTask } from "../codex/attempt.mts";
-import type { DispatchMonitor } from "../dispatch-monitor.mts";
+import { codexTaskTimeoutMs } from "../config/runtime.mts";
+import { codexDeadline } from "../execution/codex/admission.mts";
+import type { startCodexReadOnlyTask } from "../execution/codex/attempt.mts";
+import type { DispatchMonitor } from "../execution/dispatch-monitor.mts";
 
 type Start = typeof startCodexReadOnlyTask;
 

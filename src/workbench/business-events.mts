@@ -1,5 +1,5 @@
 import type { GitHubIssueEvent } from "../delivery/issue/events.mts";
-import type { LocalDispatchEvent } from "../execution/local-dispatch/events.mts";
+import type { LocalDispatchEvent } from "../local-dispatch/events.mts";
 import type { RemoteWorkerEvent } from "../execution/remote/events.mts";
 import type { ConversationEvent } from "../planning/conversation/events.mts";
 import type { ConversationDeliveryEvent } from "./conversation/events.mts";

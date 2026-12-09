@@ -1,3 +1,4 @@
+import { isGitFileMode } from "../connections/git/file-mode.mts";
 import { isRecord, isText } from "../audit/checkpoint-validation.mts";
 import type { ReadBusinessDetails } from "../audit/contracts.mts";
 import { type DeliveryFailure, deliveryFailureReasons, deliveryFailureStages } from "./execution-contracts.mts";
@@ -21,7 +22,7 @@ const matches = (value: unknown, pattern: RegExp): value is string => isText(val
 
 function validCandidateFile(value: unknown): value is Snapshot["files"][number] {
   return isRecord(value) && isText(value.path) && value.path.trim().length > 0 && matches(value.before, digest)
-    && matches(value.after, digest) && value.before !== value.after && (value.mode === 0o100644 || value.mode === 0o100755);
+    && matches(value.after, digest) && value.before !== value.after && isGitFileMode(value.mode);
 }
 
 function readCandidateSnapshot(value: unknown, head: string): Snapshot | undefined {

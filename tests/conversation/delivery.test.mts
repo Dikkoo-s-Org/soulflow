@@ -7,7 +7,7 @@ import { dirname, join } from "node:path";
 import test from "node:test";
 import { setImmediate } from "node:timers/promises";
 import { issueRevision, } from "../../src/connections/issue-tracker.mts";
-import { createCodexTicketSourceReviewer } from "../../src/execution/codex/review/quality.mts";
+import { createCodexTicketSourceReviewer } from "../../src/workbench/review-adapters/quality.mts";
 import { currentDevelopmentPlan, } from "../../src/planning/conversation/flow.mts";
 import { createPlanningFileCatalog } from "../../src/connections/git/sources.mts";
 import { createGitHubSelector, readGitHubSelection } from "../../src/planning/github-selection.mts";

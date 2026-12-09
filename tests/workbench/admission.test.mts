@@ -12,10 +12,10 @@ import { execFileSync } from "node:child_process";
 import { mkdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { request } from "node:http";
 import { openActivityStore } from "../../src/audit/store.mts";
-import type { Run } from "../../src/execution/local-dispatch/state.mts";
+import type { Run } from "../../src/local-dispatch/state.mts";
 import type { StoredFlow } from "../../src/planning/conversation/state.mts";
 import { qualitySourceFileBytes } from "../../src/config/runtime.mts";
-import type { IntakeBatch } from "../../src/execution/local-dispatch/intake.mts";
+import type { IntakeBatch } from "../../src/local-dispatch/intake.mts";
 
 const draftRoute = "/api/ticket-drafts";
 const draftFile = "src/example.mts";

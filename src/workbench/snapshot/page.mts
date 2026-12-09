@@ -1,4 +1,4 @@
-import { codeReviewOptions } from "../../execution/local-dispatch/state.mts";
+import { codeReviewOptions } from "../../local-dispatch/state.mts";
 import { maxArtifactTextLength, phases } from "../../planning/conversation/phases.mts";
 import type { DecisionCard } from "../decisions/demo.mts";
 import type { WorkbenchHttpOptions, WorkbenchSnapshot } from "../http/options.mts";

@@ -1,6 +1,6 @@
 import type { EventOf } from "../audit/contracts.mts";
 import type { CodexOutcome } from "../execution/codex/attempt.mts";
-import type { Run } from "../execution/local-dispatch/batch.mts";
+import type { Run } from "../local-dispatch/batch.mts";
 import type { ClarificationOrigin } from "../planning/conversation/flow.mts";
 import type { ConversationDetails } from "../planning/conversation/events.mts";
 import type { Status } from "../decisions/decision-card.mts";

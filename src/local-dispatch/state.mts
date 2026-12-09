@@ -1,10 +1,10 @@
-import type { QualityReceipt } from "../../planning/tickets/quality.mts";
-import type { DispatchKind, Ticket } from "../../planning/tickets/draft.mts";
-import type { AccountAssignment } from "../codex/accounts/dispatch.mts";
-import type { CodexTokenUsage } from "../codex/attempt.mts";
-import type { LocalCodePatch } from "../local-code-changes.mts";
+import type { QualityReceipt } from "../planning/tickets/quality.mts";
+import type { DispatchKind, Ticket } from "../planning/tickets/draft.mts";
+import type { AccountAssignment } from "../execution/codex/accounts/dispatch.mts";
+import type { CodexTokenUsage } from "../execution/codex/attempt.mts";
+import type { LocalCodePatch } from "../execution/local-code-changes.mts";
 import type { LocalJobState } from "./schedule.mts";
-import type { TicketSourceFinding } from "../../planning/tickets/quality/packet.mts";
+import type { TicketSourceFinding } from "../planning/tickets/quality/packet.mts";
 
 export type PatchRef = { ticketId: string; artifactId: string; patchSha256: string };
 export type CodeArtifact = LocalCodePatch & { id: string; upstream: PatchRef[]; review?: "accepted" | "rejected" | "invalid" };

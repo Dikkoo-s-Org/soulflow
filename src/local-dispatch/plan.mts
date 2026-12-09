@@ -1,15 +1,15 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { qualitySources } from "../../connections/git/sources.mts";
-import { currentDevelopmentPlan } from "../../planning/conversation/flow.mts";
-import type { Flow } from "../../planning/conversation/state.mts";
+import { qualitySources } from "../connections/git/sources.mts";
+import { currentDevelopmentPlan } from "../planning/conversation/flow.mts";
+import type { Flow } from "../planning/conversation/state.mts";
 import { acceptanceCriteria, planningDigest, prepareVerifiedDraft, qualityPacket, readBatchAcceptance, reviewQuality,
-  type DraftCorrection, type PlannedTicketBatch, type QualityReviewer } from "../../planning/tickets/quality.mts";
+  type DraftCorrection, type PlannedTicketBatch, type QualityReviewer } from "../planning/tickets/quality.mts";
 import { assertTicketOutputSize, maxEditPaths, minEditPaths, planFor, qualityTickets, readDispatchTickets,
-  RetryableTicketDraftError, ticketSchema, type ModelRouting } from "../../planning/tickets/draft.mts";
-import { readTicketDelivery } from "../../planning/tickets/delivery.mts";
-import type { startCodexQuestionAttempt } from "../codex/attempt.mts";
-import type { DispatchMonitor } from "../dispatch-monitor.mts";
+  RetryableTicketDraftError, ticketSchema, type ModelRouting } from "../planning/tickets/draft.mts";
+import { readTicketDelivery } from "../planning/tickets/delivery.mts";
+import type { startCodexQuestionAttempt } from "../execution/codex/attempt.mts";
+import type { DispatchMonitor } from "../execution/dispatch-monitor.mts";
 import { readDispatchReply, type RunDispatchAttempt } from "./attempts.mts";
 import { evidenceCatalog } from "./sources.mts";
 import type { Run } from "./state.mts";

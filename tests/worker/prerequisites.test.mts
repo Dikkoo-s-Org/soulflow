@@ -7,7 +7,7 @@ import test from "node:test";
 import { setImmediate } from "node:timers/promises";
 import type { IssuePull } from "../../src/connections/issue-tracker.mts";
 import { checkoutReviewedIssueBase, } from "../../src/execution/issue/deliver.mts";
-import { codeReviewOptions, createLocalDispatch, type Run } from "../../src/execution/local-dispatch/batch.mts";
+import { codeReviewOptions, createLocalDispatch, type Run } from "../../src/local-dispatch/batch.mts";
 import { contentDigest, } from "../../src/execution/code-worker/protocol.mts";
 import { currentDevelopmentPlan } from "../../src/planning/conversation/flow.mts";
 import { id, base, revision, memory, queueRepo, queueOwner, workerTimeout, fileFor, fileText, type QueuePrepare, queueDevice, nextOffer, acceptOffer, finishOffer, queueFixture } from "./fixtures.mts";

@@ -1,9 +1,18 @@
-export type CandidateFile = { path: string; before: string; after: string; mode: 0o100644 | 0o100755 };
+import type { GitFileMode } from "../connections/git/file-mode.mts";
+
+export type CandidateFile = { path: string; before: string; after: string; mode: GitFileMode };
 
 export type CandidateSnapshot = { version: 1; artifact: string; head: string; sha256: string; files: CandidateFile[]; digest: string };
 export type FailedReviewDraft = { artifact: string; sha256: string };
 export type FailedReviewDraftEvidence = { files: CandidateFile[]; patch: string; sha256: string; digest: string };
 export type LocalCandidate = { revision: string; sha256: string; patchFile: string };
+
+export function isCandidateArtifactId(issue: number, artifact: unknown): boolean {
+  const prefix = `issue-${issue}-`;
+  if (typeof artifact !== "string" || !artifact.startsWith(prefix)) return false;
+  const suffix = artifact.slice(prefix.length);
+  return suffix.length > 0 && !/[^A-Za-z0-9]/.test(suffix);
+}
 
 export type PatchIssue = {
   code: "output-missing" | "output-too-large" | "json" | "envelope" | "edit-count" | "edit-fields"

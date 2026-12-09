@@ -4,7 +4,7 @@ import type { GitHubIssueEvent } from "../../delivery/issue/events.mts";
 import type { IssueDetail, IssueTracker } from "../../connections/issue-tracker.mts";
 import type { DeliveryFailure, VerifyIssue } from "../../delivery/execution-contracts.mts";
 import { restoreIssueClaim } from "../../delivery/issue/recovery.mts";
-import { observeRemoteIssue, type Claim, type RemoteIssueState } from "../../delivery/issue/state.mts";
+import { observeRemoteIssue, type Claim, type RemoteIssueState, type StoredClaim } from "../../delivery/issue/state.mts";
 import type { PatchIssue } from "../../execution/local-code-changes.mts";
 import { qualityBindingCurrent } from "../../planning/tickets/quality/policy.mts";
 import { activePrePrAmendment } from "./amendment/record.mts";
@@ -31,13 +31,13 @@ function retryable(failure: DeliveryFailure | undefined) {
   return failure?.stage === "tests" && failure.reason === "check-failed"
     || failure?.stage === "patch" && !failure.patchIssue && ["format", "match", "size", "empty"].includes(failure.reason);
 }
-export function createIssueDispatch(tracker: IssueTracker, store: Checkpoint<Claim, GitHubIssueEvent>, verify: VerifyIssue,
+export function createIssueDispatch(tracker: IssueTracker, store: Checkpoint<StoredClaim, GitHubIssueEvent>, verify: VerifyIssue,
   log: (event: GitHubIssueEvent) => boolean, maxActive: number, memberTrackers: ReadonlyMap<string, IssueTracker> = new Map(),
   delivery?: IssueDeliveryOptions, candidateDiscovery = false,
   hasAvailableDevice?: (repo: string, issue: number, flowId: string, requiredFileBytes?: number) => boolean, usage?: IssueUsage,
   mergeOptions?: AutoMergeDispatchOptions) {
   // 持久化工作台独占数据库，已启动工单按仓库与编号去重。
-  const claims = new Map<number, Claim>();
+  const claims = new Map<number, StoredClaim>();
   const abort = new AbortController();
   // 常规开发和 PR 续修共用配额，关闭时等待两条流程写完最后的记录。
   const jobs = new Set<Promise<void>>();
@@ -51,7 +51,7 @@ export function createIssueDispatch(tracker: IssueTracker, store: Checkpoint<Cla
   const allowedIssues = delivery && new Set(delivery.specs.keys());
   const connectionFor = (actor: string) => memberTrackers.get(actor) ?? tracker;
   const subject = (number: number) => `${tracker.repo}#${number}`;
-  function save(c: Claim, event?: string, patchCheck?: PatchIssue) {
+  function save(c: StoredClaim, event?: string, patchCheck?: PatchIssue) {
     let failure: Omit<DeliveryFailure, "candidatePatch"> | undefined;
     if (c.failure) {
       const { candidatePatch: _candidatePatch, ...safeFailure } = c.failure;

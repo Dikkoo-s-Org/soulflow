@@ -12,7 +12,7 @@ import type { PrepareIssue } from "../../../src/delivery/execution-contracts.mts
 import { createCodeWorkerPool, type WorkerAttempt } from "../../../src/execution/code-worker/pool.mts";
 import { contentDigest } from "../../../src/execution/code-worker/protocol.mts";
 import { applyLocalCodeChanges, readEditableFile } from "../../../src/execution/local-code-changes.mts";
-import { codeReviewOptions, createLocalDispatch, type Run } from "../../../src/execution/local-dispatch/batch.mts";
+import { codeReviewOptions, createLocalDispatch, type Run } from "../../../src/local-dispatch/batch.mts";
 import { createRemoteHandoff, type RemoteDevice, type RemoteJob } from "../../../src/execution/remote/handoff.mts";
 import { currentDevelopmentPlan, type Flow } from "../../../src/planning/conversation/flow.mts";
 import { readGitHubSelection } from "../../../src/planning/github-selection.mts";

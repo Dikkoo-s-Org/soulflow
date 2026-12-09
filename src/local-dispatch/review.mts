@@ -1,6 +1,6 @@
-import type { Flow } from "../../planning/conversation/state.mts";
-import { planFor } from "../../planning/tickets/draft.mts";
-import { readLocalCodePatch } from "../local-code-changes.mts";
+import type { Flow } from "../planning/conversation/state.mts";
+import { planFor } from "../planning/tickets/draft.mts";
+import { readLocalCodePatch } from "../execution/local-code-changes.mts";
 import type { LocalDispatchEvent } from "./events.mts";
 import { codeReviewOptions, isLocalRunActive, type CodeArtifact, type Run } from "./state.mts";
 

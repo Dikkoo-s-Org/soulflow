@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { setImmediate, setTimeout as delay } from "node:timers/promises";
 import test, { type TestContext } from "node:test";
 import { codeEditFileBytes, dispatchTicketOutputBytes, qualitySourceFileBytes, qualitySourceInputBytes } from "../../src/config/runtime.mts";
-import { createLocalDispatch, readDispatchTickets, runLocalJobs } from "../../src/execution/local-dispatch/batch.mts";
+import { createLocalDispatch, readDispatchTickets, runLocalJobs } from "../../src/local-dispatch/batch.mts";
 import { parseDeliveryPlan } from "../../src/delivery/plan.mts";
 import { qualitySources } from "../../src/connections/git/sources.mts";
 import { passingQualityReview, readyQualityFlow, validation } from "../fixtures/planning-quality.mts";

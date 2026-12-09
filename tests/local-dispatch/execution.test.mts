@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setImmediate, setTimeout as delay } from "node:timers/promises";
 import test from "node:test";
-import { createLocalDispatch, runLocalJobs } from "../../src/execution/local-dispatch/batch.mts";
+import { createLocalDispatch, runLocalJobs } from "../../src/local-dispatch/batch.mts";
 import type { Flow } from "../../src/planning/conversation/flow.mts";
 import { createDispatchMonitor } from "../../src/execution/dispatch-monitor.mts";
 import { exec, guide, draft } from "./fixtures.mts";

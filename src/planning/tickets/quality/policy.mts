@@ -1,4 +1,5 @@
-export const qualityPolicyVersion = 1;
+export { type QualityBinding, qualityBindingCurrent, qualityPolicyVersion } from "../../../delivery/quality-receipt.mts";
+
 export const dimensions = ["scope", "evidence", "verification"] as const;
 
 export const qualityReviewLimits = {
@@ -8,10 +9,3 @@ export const qualityReviewLimits = {
   references: { scope: 6, evidence: 6, verification: 24 },
   breakdownReferences: 3,
 } as const;
-
-export type QualityBinding = { policy: number; flowDigest: string; batchDigest: string };
-
-export function qualityBindingCurrent(binding: QualityBinding | undefined) {
-  return !!binding && binding.policy === qualityPolicyVersion && /^[a-f0-9]{64}$/.test(binding.flowDigest)
-    && /^[a-f0-9]{64}$/.test(binding.batchDigest);
-}

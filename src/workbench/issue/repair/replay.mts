@@ -1,3 +1,4 @@
+import { isGitFileMode } from "../../../connections/git/file-mode.mts";
 import { contentDigest, workerDigest } from "../../../execution/code-worker/protocol.mts";
 import type { FailedReviewDraftEvidence } from "../../../execution/candidate/failed-draft.mts";
 import { readIsolationEvidence } from "../../../execution/isolation-evidence.mts";
@@ -30,7 +31,7 @@ export function selectApprovedRepairReplay(claim: Claim, fix: ApprovedReviewFix,
     || new Set(files.map(file => file.path)).size !== files.length
     || files.some(file => !deliveryPath.test(file.path) || !scope.includes(file.path)
       || !workerDigest.test(file.before) || !workerDigest.test(file.after) || file.before === file.after
-      || ![0o100644, 0o100755].includes(file.mode))) return;
+      || !isGitFileMode(file.mode))) return;
   // 两种补丁格式各自保留摘要；执行器再以原提交和完整 before/after 清单证明是同一候选。
   const candidate: FailedReviewDraftEvidence = structuredClone({ files, patch, sha256, digest });
   return { repair, issue: record.issue, candidate };

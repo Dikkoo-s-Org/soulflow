@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { createCodexTicketSourceReviewer } from "../../src/execution/codex/review/quality.mts";
+import { createCodexTicketSourceReviewer } from "../../src/workbench/review-adapters/quality.mts";
 import { currentDevelopmentPlan } from "../../src/planning/conversation/flow.mts";
 import {
   type BatchAcceptance, qualityBlock, qualityCurrent, qualityPacket, qualityReviewLimits, type QualityTicket,

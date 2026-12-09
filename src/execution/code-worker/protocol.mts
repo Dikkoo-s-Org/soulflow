@@ -1,3 +1,4 @@
+import { isGitFileMode } from "../../connections/git/file-mode.mts";
 import { sha256Hex as contentDigest, sha256HexPattern as workerDigest } from "../../integrity/sha256.mts";
 import { codeEditFileHardLimit, type CodeWorkerConfig, readCodeWorkerConfig } from "../../config/runtime.mts";
 import { deliveryPath } from "../../delivery/plan.mts";
@@ -139,7 +140,7 @@ export function readCodeReceipt(input: unknown, config = readCodeWorkerConfig())
         const previousPath = parsedCandidateFiles[index - 1]?.path;
         if (!file || Object.keys(file).length !== 4 || Object.keys(file).some(key => !["path", "before", "after", "mode"].includes(key))
           || !matches(file.path, deliveryPath) || !matches(file.before, workerDigest) || !matches(file.after, workerDigest)
-          || file.before === file.after || (file.mode !== 0o100644 && file.mode !== 0o100755)
+          || file.before === file.after || !isGitFileMode(file.mode)
           || (index > 0 && (!previousPath || previousPath >= file.path))) return;
         parsedCandidateFiles.push({ path: file.path, before: file.before, after: file.after, mode: file.mode });
       }

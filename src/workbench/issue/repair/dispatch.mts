@@ -1,3 +1,4 @@
+import { narrowClaim } from "../../../delivery/issue/phase-narrow.mts";
 import { isDeepStrictEqual } from "node:util";
 import { scrubAuditText } from "../../../audit/redaction.mts";
 import { issuePublisher, type DeliveryTracker, type IssueDetail, type IssuePull, type IssueTracker } from "../../../connections/issue-tracker.mts";
@@ -120,13 +121,15 @@ export function createIssueReviewRepairs({ delivery, claims, jobs, maxActive, si
     if (!delivery) return;
     const c = claims.get(fix.issue);
     if (c && !automatic && !integration && continuations.owns(c)) return;
-    const target = c?.target;
-    const approved = c?.delivery;
-    const scope = c && approvedRepairFiles(c);
-    if (c?.phase !== "submitted" || !target || target.head !== fix.head || c.pull?.number !== fix.pull
+    const submission = c && narrowClaim(c);
+    if (!c || submission?.phase !== "submitted") return;
+    const { target, pull } = submission;
+    const approved = c.delivery;
+    const scope = approvedRepairFiles(c);
+    if (target.head !== fix.head || pull.number !== fix.pull
       || (target.base && target.base !== fix.base)
       || !approved?.baseRevision || !qualityBindingCurrent(c.approval?.quality)
-      || !scope || !fix.files.every(path => scope.includes(path)) || !permits(c.claimedBy)) return;
+      || !fix.files.every(path => scope.includes(path)) || !permits(c.claimedBy)) return;
     const replay = automatic ?? (fix.repairId ? selectApprovedRepairReplay(c, fix, currentRepair(c)) : undefined);
     if ((fix.repairId && !replay) || ((replay || integration) && replayPreflights.has(c.number))) return;
     const supplemental = !authorized && !replay && fix.testFiles?.length ? repairFromApproval(repo, c, fix) : undefined;

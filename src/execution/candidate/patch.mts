@@ -1,3 +1,4 @@
+import { gitFileMode } from "../../connections/git/file-mode.mts";
 import { execFileSync } from "node:child_process";
 import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -29,7 +30,7 @@ export function verifyCandidatePatch(sources: ReadonlyMap<string, Source>, files
     for (const file of files) {
       const source = sources.get(file.path);
       if (!source || contentDigest(source.content) !== file.before
-        || (source.mode & 0o111 ? 0o100755 : 0o100644) !== file.mode) return false;
+        || gitFileMode(source.mode, "any") !== file.mode) return false;
       const target = join(directory, file.path);
       mkdirSync(dirname(target), { recursive: true, mode: 0o700 });
       writeFileSync(target, source.content, { flag: "wx", mode: source.mode });
@@ -49,7 +50,7 @@ export function verifyCandidatePatch(sources: ReadonlyMap<string, Source>, files
         if (!info.isFile() || info.isSymbolicLink()) return false;
         const contents = readFileSync(target);
         const text = contents.toString("utf8");
-        const mode = info.mode & 0o111 ? 0o100755 : 0o100644;
+        const mode = gitFileMode(info.mode, "any");
         return !text.includes("\0") && contents.equals(Buffer.from(text))
           && contentDigest(text) === file.after && mode === file.mode;
       } catch { return false; }

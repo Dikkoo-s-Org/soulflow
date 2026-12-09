@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import test from "node:test";
-import { createLocalDispatch, } from "../../src/execution/local-dispatch/batch.mts";
+import { createLocalDispatch, } from "../../src/local-dispatch/batch.mts";
 import { createLocalCodexRuntime } from "../../src/workbench/local-codex-runtime.mts";
 import { readyQualityFlow, } from "../fixtures/planning-quality.mts";
 import { exec, guide, draft } from "./fixtures.mts";
