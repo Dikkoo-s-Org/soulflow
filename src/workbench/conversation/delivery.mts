@@ -1,14 +1,13 @@
 import { randomUUID } from "node:crypto";
-import { sha256Hex } from "../../integrity/sha256.mts";
 import type { Checkpoint } from "../../audit/contracts.mts";
 import type { ConversationDeliveryEvent } from "./events.mts";
-import { issueRevision } from "../../connections/issue-tracker.mts";
 import { IssueDeliverySourcesChanged, type SourceHandoff } from "../../execution/issue/source-handoff.mts";
 import { currentDevelopmentPlan, type Flow } from "../../planning/conversation/flow.mts";
 import type { DeliveryReviewScope } from "../../planning/delivery-review.mts";
-import { acceptanceCriteria, planningDigest, qualityBlock, qualityCurrent, qualityPacket, reviewQuality, reviewTicketSources, withTicketSourceEvidence,
-  type BatchAcceptance, type DraftCorrection, type PlannedTicketBatch, type QualityReviewer, type QualityTicket,
-  type TicketSourceFinding, type TicketSourceReviewer } from "../../planning/tickets/quality.mts";
+import { acceptanceCriteria, qualityCurrent, qualityPacket, reviewTicketSources,
+  type BatchAcceptance, type QualityReviewer } from "../../planning/tickets/quality.mts";
+import { draftUsageKey, MissingBatchSources, planConversationDelivery, reviewError, reviewedSelection, ticketPaths,
+  type ConversationDeliveryPlanner } from "../../planning/conversation/delivery-loop.mts";
 import { IssueCoverageGap, type SelectGitHubIssues } from "../../planning/github-selection.mts";
 import { approve, approveCreation, createConversationPublication, decline, draftText, publicationBatch, publicationCheckMessage,
   sourceProducers, type PlannedPublication } from "./publication.mts";
@@ -21,16 +20,10 @@ import { type IssueProposal, storedProposalField } from "./proposal.mts";
 
 export type { IssueProposal } from "./proposal.mts";
 
-const draftUsageKey = (batchId: string, ticket: QualityTicket) => sha256Hex(JSON.stringify([batchId, ticket]));
-
 const valid = (p: IssueProposal, flow: Flow | undefined) => {
   const plan = flow && currentDevelopmentPlan(flow);
   return plan?.id === p.planId && plan.version === p.version;
 };
-const reviewedSelection = (p: IssueProposal) => ({ id: p.id, base: p.base, items: p.drafts ?? p.items,
-  ...(p.sourceHandoff ? { sourceHandoff: true } : {}),
-  ...(p.batchAcceptance?.length ? { batchAcceptance: p.batchAcceptance } : {}) });
-const ticketPaths = (ticket: QualityTicket) => [...new Set([...ticket.paths, ...(ticket.sources ?? [])])];
 const validated = (p: IssueProposal, flow: Flow | undefined) => valid(p, flow)
   && qualityCurrent(p.quality, flow, reviewedSelection(p))
   && (!p.drafts?.some(ticket => ticket.delivery)
@@ -39,21 +32,10 @@ const validated = (p: IssueProposal, flow: Flow | undefined) => valid(p, flow)
     finding.ticket === ticket.id && finding.status === "pass" && finding.revision === p.base
     && JSON.stringify(finding.paths) === JSON.stringify(ticketPaths(ticket)))));
 
-class MissingBatchSources extends Error {
-  constructor() {
-    super("工单校验未通过：部分源码无法装入复核资料，请缩小范围后重新选单。");
-  }
-}
-const reviewError = (error: unknown, fallback: string) => error instanceof Error && /^(工单校验|质量复核|独立质量复核)/.test(error.message)
-  ? error.message : fallback;
-
 export function createConversationDelivery(github: Pick<ReturnType<typeof createIssueDispatch>, "permits" | "suggest" | "claimApproved">, store: Checkpoint<IssueProposal, ConversationDeliveryEvent>,
   select: SelectGitHubIssues, review: QualityReviewer,
   readSources: (revision: string, paths: string[], signal: AbortSignal) => Promise<Record<string, string>>,
-  planned?: PlannedPublication & {
-    draft: (flow: Flow, id: string, correction?: DraftCorrection) => Promise<PlannedTicketBatch>;
-    sourceReview?: { concurrency: number; reviewer: TicketSourceReviewer };
-  }) {
+  planned?: PlannedPublication & ConversationDeliveryPlanner) {
   const proposals = new Map<string, IssueProposal>();
   const abort = new AbortController();
   const active = new Set<Promise<unknown>>();
@@ -115,43 +97,6 @@ export function createConversationDelivery(github: Pick<ReturnType<typeof create
       proposals.set(p.id, { ...p, failureReason: "missing-batch-sources" });
     } else proposals.set(p.id, p);
   }
-  async function reviewProposal(draft: IssueProposal, flow: Flow, planText: string,
-    keepFindings: (findings: TicketSourceFinding[], error?: string) => void) {
-    const { base, items, drafts } = draft;
-    const sourceReview = drafts && planned?.sourceReview;
-    const sourcePaths = sourceReview ? [] : drafts ? drafts.flatMap(ticketPaths)
-      : items.flatMap(item => [...item.files, ...(item.sourcePaths ?? [])]);
-    const evidence = sourcePaths.length ? await readSources(base, sourcePaths, abort.signal) : {};
-    if (sourcePaths.some(path => !Object.hasOwn(evidence, path))) throw new MissingBatchSources();
-    const publishedPath = flow.project?.plan.path;
-    if (publishedPath && flow.project?.plan.status === "read") evidence[publishedPath] = planText;
-    const packet = qualityPacket(flow, base, draft.id, drafts ?? items.map(item => ({
-      id: String(item.number), title: item.title, instructions: item.instructions, criteria: item.criteria,
-      ...(item.sourcePaths ? { sources: item.sourcePaths } : {}),
-      dependsOn: item.dependsOn.map(String), paths: item.files, validation: item.validation,
-      issue: { revision: item.revision, text: item.issueText },
-    })), evidence, draft.batchAcceptance);
-    const sourceChecks: TicketSourceFinding[] = [];
-    let sourceFailure: PromiseRejectedResult | undefined;
-    if (sourceReview) {
-      const { concurrency, reviewer } = sourceReview;
-      if (!Number.isSafeInteger(concurrency) || concurrency < 1) throw Error("工单校验未通过：源码复核并发配置无效。");
-      for (let offset = 0; offset < packet.tickets.length; offset += concurrency) {
-        abort.signal.throwIfAborted();
-        const findings = await Promise.allSettled(packet.tickets.slice(offset, offset + concurrency).map(async ticket =>
-          reviewTicketSources(packet, ticket, await readSources(base, ticketPaths(ticket), abort.signal), reviewer, abort.signal, undefined, flow.id,
-            { draftKey: draftUsageKey(draft.id, ticket) })));
-        sourceChecks.push(...findings.flatMap(finding => finding.status === "fulfilled" ? [finding.value] : []));
-        sourceFailure = findings.find(result => result.status === "rejected");
-        if (sourceFailure) break;
-      }
-      keepFindings(sourceChecks, sourceFailure ? reviewError(sourceFailure.reason, "逐单源码复核未完成，可以重试。") : undefined);
-    }
-    const quality = await reviewQuality(sourceReview ? withTicketSourceEvidence(packet, sourceChecks) : packet,
-      reviewedSelection(draft), review, abort.signal, flow.id);
-    return { quality: sourceReview ? { ...quality, sourceChecks } : quality, sourceFailure };
-  }
-
   function begin(flow: Flow, planText?: string, retry = false) {
     const plan = currentDevelopmentPlan(flow);
     const base = flow.project?.repository?.revision;
@@ -171,73 +116,15 @@ export function createConversationDelivery(github: Pick<ReturnType<typeof create
     const task = (async () => {
       let draft = p;
       try {
-        if (!planningDigest(snapshot)) throw Error("工单校验未通过：规划产物或上游版本不完整。");
-        const binding = snapshot.discoveredIssue;
-        if (binding && snapshot.project?.github.repo?.toLowerCase() !== binding.repo.toLowerCase()) {
-          throw Error("工单校验未通过：自动规划所绑定的 GitHub 仓库已变化。");
-        }
-        const eligible = reuse ? [] : (await github.suggest(binding?.number)).filter(issue => !binding || issue.number === binding.number);
-        const candidates = snapshot.project?.issueCandidates;
-        const frozen = candidates?.every(item => item.revision) ? new Map(candidates.map(item => [item.number, item.revision])) : undefined;
-        const issues = frozen ? eligible.filter(issue => frozen.get(issue.number) === issueRevision(issue)) : eligible;
-        if (binding && (!frozen?.has(binding.number) || !issues.length)) {
-          if (!save({ ...p, status: "blocked", error: "所绑定的 Issue 已变化或缺少冻结版本，请从原对话重新读取项目资料。" })) {
-            throw Error("无法保存自动规划的资料状态。");
-          }
-          return;
-        }
-        const selection = reuse?.drafts ? "new" : issues.length || (!binding && planned) ? await select(snapshot, planText, issues, abort.signal) : [];
-        if (binding && (selection === "new" || selection.some(item => item.number !== binding.number))) {
-          throw Error("工单校验未通过：自动规划只能选定发现时绑定的 Issue。");
-        }
-        const newBatch = !reuse && selection === "new" ? await planned?.draft(snapshot, p.id) : undefined;
-        const drafts = reuse?.drafts ?? newBatch?.tickets;
-        const batchAcceptance = reuse?.batchAcceptance ?? newBatch?.batchAcceptance;
-        const items = selection === "new" ? [] : selection;
-        if (!drafts && frozen && !issues.length && eligible.length) {
-          throw Error("工单校验未通过：候选 Issue 已变化，请按最新资料开启新一轮规划。");
-        }
-        abort.signal.throwIfAborted();
-        if (!(drafts?.length || items.length)) {
-          if (!save({ ...p, status: "empty" })) throw Error("无法保存选单结果。");
-          return;
-        }
-        const sourceReview = drafts && planned?.sourceReview;
-        draft = { ...p, items, ...(drafts ? { drafts } : {}), ...(sourceReview ? { sourceReviewRequired: true, sourceHandoff: true } : {}),
-          ...(batchAcceptance?.length ? { batchAcceptance } : {}), status: "reviewing" };
-        if (drafts) {
-          const connection = planned?.connection(actor);
-          if (!connection?.creation) throw Error("工单校验未通过：当前 GitHub 连接不支持创建 Issue。");
-          preparePlannedIssues(publicationBatch(draft, drafts), connection.repo);
-        }
-        if (!save(draft)) throw Error("无法保存待复核工单。");
-        for (;;) {
-          const { quality, sourceFailure } = await reviewProposal(draft, snapshot, planText, (sourceFindings, sourceError) => {
-            draft = { ...draft, sourceFindings, ...(sourceError ? { sourceError } : {}) };
-            if (!save(draft)) throw Error("无法保存逐单源码复核意见。");
-          });
-          const { sourceFindings: _complete, ...reviewed } = draft;
-          draft = { ...reviewed, quality };
-          if (sourceFailure) throw sourceFailure.reason;
-          if (quality.flowDigest !== planningDigest(flow)) throw Error("工单校验未通过：规划版本已变化，请重新选单。");
-          const error = qualityBlock(quality);
-          if (!error || !draft.drafts || !sourceReview || !planned || draft.corrected || quality.checks.scope.status === "block") {
-            if (!save(error ? { ...draft, status: "blocked", error } : { ...draft, status: "pending" })) throw Error("无法保存质量复核结果。");
-            break;
-          }
-          // 只修正技术核对与验证缺项。产品范围变化要回到原对话，任何修正版都重新复核。
-          draft = { ...draft, corrected: true };
-          if (!save(draft)) throw Error("无法保存首轮复核结果。");
-          const corrected = await planned.draft(snapshot, draft.id, {
-            findings: error, tickets: draft.drafts ?? [], batchAcceptance: draft.batchAcceptance ?? [],
-          });
-          const connection = planned.connection(actor);
-          if (!connection?.creation) throw Error("工单校验未通过：当前 GitHub 连接不支持创建 Issue。");
-          const { quality: _prior, batchAcceptance: _priorAcceptance, sourceFindings: _priorFindings, sourceError: _priorError, ...proposal } = draft;
-          draft = { ...proposal, drafts: corrected.tickets, ...(corrected.batchAcceptance.length ? { batchAcceptance: corrected.batchAcceptance } : {}) };
-          preparePlannedIssues(publicationBatch(draft, corrected.tickets), connection.repo);
-          if (!save(draft)) throw Error("无法保存修订工单。");
-        }
+        await planConversationDelivery({ proposal: p, flow, snapshot, planText, reuse: !!reuse,
+          suggest: number => github.suggest(number), select, review, readSources, planned, signal: abort.signal, save,
+          track(next) { draft = next; },
+          publicationValidator(owner) {
+            const connection = planned?.connection(owner);
+            if (!connection?.creation) throw Error("工单校验未通过：当前 GitHub 连接不支持创建 Issue。");
+            return (proposal, tickets) => { preparePlannedIssues(publicationBatch(proposal, tickets), connection.repo); };
+          },
+        });
       } catch (error) {
         if (error instanceof IssueCoverageGap) {
           save({ ...draft, status: "blocked", error: error.message });
