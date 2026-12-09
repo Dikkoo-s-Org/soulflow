@@ -1,4 +1,4 @@
-import type { FailedReviewDraft, FailedReviewDraftEvidence, CandidateSnapshot } from "../../delivery/candidate-evidence.mts";
+import { isCandidateArtifactId, type FailedReviewDraft, type FailedReviewDraftEvidence, type CandidateSnapshot } from "../../delivery/candidate-evidence.mts";
 export type { FailedReviewDraft, FailedReviewDraftEvidence } from "../../delivery/candidate-evidence.mts";
 import { execFile } from "node:child_process";
 import { gitFileMode } from "../../connections/git/file-mode.mts";
@@ -15,7 +15,7 @@ export async function restoreFailedReviewDraft(root: string, target: string, wor
   draft: FailedReviewDraft, allowed: readonly string[], timeout: number, signal: AbortSignal,
   evidence?: FailedReviewDraftEvidence | CandidateSnapshot, integrationTree?: string) {
   if (!workerCommit.test(head) || !workerDigest.test(draft.sha256)
-    || !new RegExp(`^issue-${issue}-[A-Za-z0-9]+$`).test(draft.artifact)) throw Error("上一份续修产物标识无效。");
+    || !isCandidateArtifactId(issue, draft.artifact)) throw Error("上一份续修产物标识无效。");
   const source = join(await realpath(root), draft.artifact, "source");
   if (await realpath(source) !== source) throw Error("上一份续修产物不在原隔离目录内。");
   const git = async (directory: string, ...args: string[]) => (await exec("git", [

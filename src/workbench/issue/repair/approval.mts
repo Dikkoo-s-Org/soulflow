@@ -1,5 +1,5 @@
 import { deliveryPath } from "../../../delivery/plan.mts";
-import type { FailedReviewDraft } from "../../../execution/candidate/failed-draft.mts";
+import { isCandidateArtifactId, type FailedReviewDraft } from "../../../delivery/candidate-evidence.mts";
 import { workerDigest } from "../../../execution/code-worker/protocol.mts";
 
 export const approvedReviewFixInstructionLimit = 4000;
@@ -43,7 +43,7 @@ export function readApprovedReviewFix(raw: string): ApprovedReviewFix {
     || (value.repairId !== undefined && (typeof value.repairId !== "string" || !workerDigest.test(value.repairId) || !value.failedDraft))
     || (value.failedDraft !== undefined && (!value.testFailureNote || !value.failedDraft
       || typeof value.failedDraft !== "object" || Object.keys(value.failedDraft).length !== 2
-      || typeof value.failedDraft.artifact !== "string" || !new RegExp(`^issue-${value.issue}-[A-Za-z0-9]+$`).test(value.failedDraft.artifact)
+      || !isCandidateArtifactId(value.issue, value.failedDraft.artifact)
       || typeof value.failedDraft.sha256 !== "string" || !workerDigest.test(value.failedDraft.sha256)))) {
     throw Error("PR 续修需要指定 Issue、PR、提交、文件范围和维护者要求。");
   }
