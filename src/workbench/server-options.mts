@@ -13,6 +13,7 @@ import type { CandidatePlanningScope } from "./issue/discovery.mts";
 import type { StageBackfillConfig } from "./issue/stage-backfill.mts";
 import type { AutoMergePolicy } from "./issue/auto-merge.mts";
 import type { IssueDeliveryOptions } from "./issue/contracts.mts";
+import type { RepositoryJestCheck } from "../delivery/validation.mts";
 import type { MemberKeys } from "./members.mts";
 import type { RemoteLanConfig } from "./device/ingress.mts";
 import type { TrustedVerificationConfigs } from "./trusted-verification.mts";
@@ -23,6 +24,7 @@ export type RepositorySettings = Readonly<Record<string, {
   planPath?: string;
   members: Readonly<Record<string, string>>;
   verificationBundle?: TrustedVerificationConfigs;
+  repositoryJest?: Omit<RepositoryJestCheck, "repo">;
 }>>;
 export type WorkbenchOptions = {
   limits?: ReturnType<typeof workbenchLimits>;

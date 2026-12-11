@@ -84,7 +84,7 @@ test("恢复固定授权提交，拒绝旁支祖先，并从旧提交向当前�
     assert.ok(args.includes("repos/fixture/recovery/pulls"));
     assert.ok(args.includes("base=main"));
     assert.ok(args.includes(`head=${branch}`));
-    assert.ok(args.includes("body=Closes #2\n\n本机 Codex 在独立工作区生成改动，npm run check 通过。请核对工单验收条件、差异和 GitHub CI。"));
+    assert.ok(args.includes("body=Closes #2\n\n本机 Codex 在独立工作区生成改动，本仓配置的隔离检查已通过。请核对工单验收条件、差异和 GitHub CI。"));
     created = true;
     return JSON.stringify({ number: 11 });
   }, async () => ({ ...process.env, GIT_CONFIG_COUNT: "2", GIT_CONFIG_KEY_0: `url.${pathToFileURL(repository)}.insteadOf`,

@@ -14,7 +14,8 @@ import { restoreFailedReviewDraft } from "../candidate/failed-draft.mts";
 import { type CodexAccountDispatch, withCodexAccount } from "../codex/accounts/dispatch.mts";
 import { qualitySources } from "../../connections/git/sources.mts";
 import { checkoutApprovedRefresh, checkoutReviewedIssueBase, IssueDeliverySourcesChanged, proveRefreshedSources, type SourceHandoff } from "./source-handoff.mts";
-import { isolatedDeliveryCheck, isolatedIssueCheck, isolatedTestAssertionDiagnostics } from "./isolation.mts";
+import { isolatedDeliveryCheck, isolatedIssueCheck, isolatedRepositoryJestCheck, isolatedTestAssertionDiagnostics } from "./isolation.mts";
+import type { RepositoryJestCheck } from "../../delivery/validation.mts";
 import { verifyCandidatePatch } from "../candidate/patch.mts";
 import { readCandidateSnapshot } from "../candidate/snapshot.mts";
 import type { DispatchMonitor } from "../dispatch-monitor.mts";
@@ -51,16 +52,17 @@ const retryInstruction = {
 
 export function createIssueDeveloper(monitor: DispatchMonitor, options: {
   root: string; image: string; model?: string; timeoutMs: number; codexAccounts?: CodexAccountDispatch; workers?: CodeWorkerPool;
+  repositoryJest?: RepositoryJestCheck;
   startTask?: typeof startCodexReadOnlyTask;
   removeDeferredWorkspace?: (path: string) => Promise<void>;
 }): PrepareIssue {
-  const { root, image, model, timeoutMs, codexAccounts, workers, startTask = startCodexReadOnlyTask,
+  const { root, image, model, timeoutMs, codexAccounts, workers, repositoryJest, startTask = startCodexReadOnlyTask,
     removeDeferredWorkspace = path => rm(path, { recursive: true, force: true }) } = options;
   return async ({ number, flowId, planVersion, spec, branch, upstream, publisher, previousFailure, previousCandidate,
     reviewTarget, beforeIntegratedModel, repairing, workerProof, requireDevice, deferIfNoDevice, revalidateWorker, workerOffered, sourceHandoff,
     recoverCheckedHead, failedReviewDraft, localCandidate }, connected, signal, assigned) => {
     const runOnDevice = !!(workers && workerProof && !reviewTarget && !localCandidate);
-    if (requireDevice && !runOnDevice) throw new IssueDeliverySourcesChanged();
+    if (requireDevice && !runOnDevice || repositoryJest && runOnDevice) throw new IssueDeliverySourcesChanged();
     if (localCandidate && (upstream.length || reviewTarget || failedReviewDraft || recoverCheckedHead || sourceHandoff)) {
       throw new IssueDeliverySourcesChanged();
     }
@@ -113,6 +115,7 @@ export function createIssueDeveloper(monitor: DispatchMonitor, options: {
       }
       const revision = await git(["rev-parse", "HEAD"]);
       const validate = async (legacyHardcoding = false) => {
+        if (repositoryJest) return isolatedRepositoryJestCheck(workspace, image, timeoutMs, signal, revision, repositoryJest);
         // 续修同一个 PR 时，上一轮已提交的验收测试仍属于本工单改动。
         const files = await git(["--literal-pathspecs", "diff", "--name-only", "--diff-filter=AM", "-z",
           comparisonBase ?? revision, "--", ...spec.files]);
@@ -131,7 +134,7 @@ export function createIssueDeveloper(monitor: DispatchMonitor, options: {
         stage = "patch";
         const files = await applyLocalCandidate(target, workspace, revision, localCandidate, spec.files, git, signal);
         stage = "dependencies";
-        await isolatedIssueCheck(workspace, image, timeoutMs, signal, true);
+        if (!repositoryJest) await isolatedIssueCheck(workspace, image, timeoutMs, signal, true);
         stage = "tests";
         return await commitChecked(files, await validate(true));
       }
@@ -147,7 +150,7 @@ export function createIssueDeveloper(monitor: DispatchMonitor, options: {
         if (!receipt || receipt.revision !== revision || upstream.length || !revalidateWorker) throw new IssueDeliverySourcesChanged();
         await recoverCheckedWorkspace(root, workspace, number, recoverCheckedHead, revision, receipt.patch, spec.files, timeoutMs, signal);
         stage = "dependencies";
-        await isolatedIssueCheck(workspace, image, timeoutMs, signal, true);
+        if (!repositoryJest) await isolatedIssueCheck(workspace, image, timeoutMs, signal, true);
         stage = "tests";
         const validation = await validate();
         await revalidateWorker(signal);
@@ -239,7 +242,7 @@ export function createIssueDeveloper(monitor: DispatchMonitor, options: {
       }
       signal.throwIfAborted();
       stage = "dependencies";
-      await isolatedIssueCheck(workspace, image, timeoutMs, signal, true);
+      if (!repositoryJest) await isolatedIssueCheck(workspace, image, timeoutMs, signal, true);
       stage = "patch";
       const applied = await applyCheckedCodeChanges(target, workspace, editable, checked);
       const { files } = applied;

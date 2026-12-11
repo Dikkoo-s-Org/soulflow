@@ -235,6 +235,12 @@ export function createIssueDevelopment({ delivery, claims, abortSignal, connecti
         || !permits(c.claimedBy) || (c.approval && delivery.reviewScopeCurrent && !delivery.reviewScopeCurrent(latest))) {
         throw new IssueDeliverySourcesChanged();
       }
+      const profile = delivery.repositoryJest;
+      const result = prepared.checked?.validation?.repositoryJest;
+      if ((profile || result) && (!profile || !result || prepared.checked?.head !== prepared.head
+        || result.repo !== connection.repo.toLowerCase() || result.repo !== profile.repo
+        || result.packagePath !== profile.packagePath || result.testFile !== profile.testFile
+        || !Number.isSafeInteger(result.passed) || result.passed < 1)) throw new IssueDeliverySourcesChanged();
       abortSignal.throwIfAborted();
       const target = { branch, head: prepared.head, base: prepared.base };
       const { prepared: _prepared, ...local } = latest;

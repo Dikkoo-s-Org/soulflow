@@ -1,11 +1,15 @@
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { constants } from "node:fs";
+import { mkdtemp, open, realpath, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { scrubAuditText } from "../../audit/redaction.mts";
 import { runtimeTimeout } from "../../config/runtime.mts";
 import { IssueDeliveryFailed } from "../../delivery/execution-contracts.mts";
-import { deliveryTestPath, type DeliveryValidation } from "../../delivery/validation.mts";
+import { deliveryTestPath, type DeliveryValidation, type RepositoryJestCheck } from "../../delivery/validation.mts";
 import { diagnoseIsolationFailure, readAssertionDiagnostics } from "../isolation-evidence.mts";
 import { readEditableFile } from "../local-code-changes.mts";
 import { readFocusedTests, readSkippedTests } from "./validation-output.mts";
@@ -68,6 +72,71 @@ async function isolatedCheckOutput(workspace: string, image: string, timeoutMs: 
 export async function isolatedIssueCheck(workspace: string, image: string, timeoutMs: number, signal: AbortSignal, install: boolean, hardcoding = false) {
   const output = await isolatedCheckOutput(workspace, image, timeoutMs, signal, install, hardcoding);
   return install ? [] : passingAcceptanceTests(output);
+}
+
+function reportedJestTests(output: string, testFile: string) {
+  const result = JSON.parse(output) as {
+    success?: unknown; numPassedTests?: unknown; numFailedTests?: unknown;
+    testResults?: { name?: unknown; assertionResults?: { status?: unknown; fullName?: unknown }[] }[];
+  };
+  if (result.success !== true || result.numFailedTests !== 0 || result.testResults?.length !== 1
+    || result.testResults[0]?.name !== `/workspace/${testFile}`) throw Error("缺少指定 Jest 专项的通过结果。");
+  const assertions = result.testResults[0]?.assertionResults ?? [];
+  const rows = assertions.filter(row => row.status === "passed");
+  const names = rows.flatMap(row => typeof row.fullName === "string" && row.fullName.trim()
+    ? [scrubAuditText(row.fullName)] : []);
+  if (!names.length || names.length !== result.numPassedTests) throw Error("Jest 专项未执行或没有通过用例。");
+  return { names, skippedTotal: assertions.length - names.length };
+}
+
+export async function isolatedRepositoryJestCheck(workspace: string, image: string, timeoutMs: number,
+  signal: AbortSignal, revision: string, profile: RepositoryJestCheck): Promise<{ passingTests: string[]; validation: DeliveryValidation }> {
+  const deadline = AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]);
+  const dependencyWorkspace = await mkdtemp(join(tmpdir(), "souflow-jest-dependencies-"));
+  let installing = true;
+  try {
+    if (!/^[a-f0-9]{40}$/.test(revision)) throw Error("缺少固定检查提交。");
+    const root = await realpath(workspace);
+    // 安装只挂载两份已经从固定提交核对过的材料，仓库源码不给安装进程写权限。
+    for (const name of ["package.json", "package-lock.json"]) {
+      const path = `${profile.packagePath}/${name}`;
+      const options = { signal: deadline, maxBuffer: 2 * 1024 * 1024, env: { ...process.env, GIT_NO_REPLACE_OBJECTS: "1" } };
+      const { stdout: entry } = await exec("git", ["-C", workspace, "ls-tree", revision, "--", path], { ...options, encoding: "utf8" });
+      const blob = /^100(?:644|755) blob ([a-f0-9]{40})\t/.exec(entry)?.[1];
+      if (!blob) throw Error("固定提交缺少普通的专项包文件。");
+      const { stdout } = await exec("git", ["-C", workspace, "cat-file", "blob", blob], { ...options, encoding: "buffer" });
+      const localPath = join(root, path);
+      if (await realpath(localPath) !== localPath) throw Error("专项验证的包文件不能是链接。");
+      const file = await open(localPath, constants.O_RDONLY | constants.O_NOFOLLOW);
+      try {
+        const info = await file.stat();
+        if (!info.isFile() || info.size !== stdout.length || !stdout.equals(await file.readFile())) {
+          throw Error("专项验证的包文件与固定提交不同。");
+        }
+      } finally { await file.close(); }
+      await writeFile(join(dependencyWorkspace, name), stdout, { mode: 0o600 });
+    }
+    const path = `${profile.packagePath}/${profile.testFile}`;
+    await readEditableFile(workspace, path);
+    await runIssueContainer(dependencyWorkspace, image, deadline, true, ["npm", "ci", "--ignore-scripts"]);
+    installing = false;
+    const { stdout } = await runIssueContainer(join(workspace, profile.packagePath), image, deadline, false,
+      ["node", "/node_modules/jest/bin/jest.js", "--config", '{"transform":{}}', "--no-cache", "--ci", "--json",
+        "--runInBand", "--runTestsByPath", profile.testFile],
+      ["--mount", `type=bind,source=${join(dependencyWorkspace, "node_modules")},target=/node_modules,readonly`]);
+    const { names, skippedTotal } = reportedJestTests(stdout, profile.testFile);
+    return { passingTests: [], validation: {
+      commands: [{ step: "install", exitCode: 0 }, { step: "jest", exitCode: 0 }], testFiles: [path],
+      passed: names.map(name => ({ path, name })), skipped: [], skippedTotal,
+      repositoryJest: { ...profile, passed: names.length },
+    } };
+  } catch (error) {
+    const isolation = diagnoseIsolationFailure(error, installing, deadline);
+    throw new IssueDeliveryFailed({ stage: installing ? "dependencies" : "tests",
+      reason: !installing && isolation.outcome === "exit" ? "check-failed" : "unavailable", isolation });
+  } finally {
+    await rm(dependencyWorkspace, { recursive: true, force: true });
+  }
 }
 
 async function standardIssueTest(workspace: string, revision: string, signal: AbortSignal) {
