@@ -13,7 +13,7 @@ type Options = {
   connectionFor: (actor: string) => IssueTracker;
   confirmReviewFix: (claim: Claim, pull: IssuePull, target: DeliveryTarget) => void;
   save: (claim: Claim, event?: string) => void;
-  queueReview: (claim: Claim, connection: IssueTracker, remote: NonNullable<ReturnType<typeof issuePublisher>>, retry: boolean) => void;
+  queueReview: (claim: Claim, connection: IssueTracker, remote: NonNullable<ReturnType<typeof issuePublisher>>, retry: boolean) => boolean;
   markRepairClosed: (claim: Claim, number: number) => void;
   dispatchReady: (retry: boolean) => void;
 };
@@ -31,6 +31,7 @@ export function createIssueDeliveryPoll({ claims, delivery, signal, connectionFo
 }: PollOperations = {}) {
   let polling: Promise<void> | undefined;
   let historyCursor = 0;
+  const reviewRetries = new Map<number, DeliveryTarget>();
   async function pollDelivery(retryReviews = false) {
     if (signal.aborted) return;
     let unavailable = false;
@@ -54,6 +55,15 @@ export function createIssueDeliveryPoll({ claims, delivery, signal, connectionFo
       if (historical && !checkIssue) return [];
       return [{ prior, target, connection, remote, checkIssue, pendingRepairClosure, historical }];
     });
+    for (const [number, target] of reviewRetries) {
+      if (claims.get(number)?.target !== target) reviewRetries.delete(number);
+    }
+    if (retryReviews) {
+      // 显式重试覆盖可复核工单。保留本轮配额或复核执行位没轮到的请求。
+      for (const { prior, target, checkIssue } of items) {
+        if (checkIssue) reviewRetries.set(prior.number, target);
+      }
+    }
 
     async function syncClaim({ prior, target, connection, remote, checkIssue, pendingRepairClosure }: (typeof items)[number]) {
       if (signal.aborted || claims.get(prior.number)?.target !== target) return;
@@ -81,7 +91,9 @@ export function createIssueDeliveryPoll({ claims, delivery, signal, connectionFo
       }
       const latest = claims.get(c.number);
       if (latest?.phase === "submitted" && issue) {
-        queueReview(latest, connection, remote, retryReviews);
+        const pendingRetry = reviewRetries.get(c.number) === target;
+        const admitted = queueReview(latest, connection, remote, retryReviews || pendingRetry);
+        if (pendingRetry && admitted) reviewRetries.delete(c.number);
         await closeRepairs(latest, pull, connection, signal, number => markRepairClosed(latest, number))
           .catch(() => { unavailable = true; });
       }
@@ -90,6 +102,7 @@ export function createIssueDeliveryPoll({ claims, delivery, signal, connectionFo
     for (const item of items) {
       if (!item.historical) await syncClaim(item);
     }
+    if (signal.aborted) return;
     dispatchReady(retryReviews);
 
     const history = items.filter(item => item.historical).sort((a, b) => a.prior.number - b.prior.number);

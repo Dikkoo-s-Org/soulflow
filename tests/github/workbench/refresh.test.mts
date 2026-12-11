@@ -42,6 +42,7 @@ function deliveryPollFixture(makePoll = createIssueDeliveryPoll,
   const hooks: {
     beforeFind?: (number: number) => Promise<void>;
     beforeRead?: (number: number) => Promise<void>;
+    beforeReview?: (number: number) => void;
     closeRepairs?: typeof closeAcceptedRepairIssues;
   } = {};
   const tracker: IssueTracker = {
@@ -73,7 +74,8 @@ function deliveryPollFixture(makePoll = createIssueDeliveryPoll,
     if (event !== "delivery-review-pass") calls.push(`save:${claim.number}`);
   };
   const delivery: PollOptions["delivery"] = reviewEnabled ? {
-    review: async ({ approval, pull }) => {
+    review: async ({ number, approval, pull }) => {
+      hooks.beforeReview?.(number);
       assert.ok(approval?.quality && pull?.head);
       return { packetId: `review-${pull.number}`, status: "pass", key: {
         repo: tracker.repo, issue: pull.number - 100, issueRevision: approval.issueRevision, pull: pull.number,
@@ -333,6 +335,47 @@ test("AC-2 已批准但尚无完成回执的续修在派发前优先回读", asy
   assert.deepEqual(fixture.calls.filter(call => /^(dispatch|pr|issue):/.test(call)), [
     "pr:2", "issue:2", "dispatch:false", "pr:1", "issue:1",
   ]);
+});
+
+test("AC-2 显式复核重试在后续历史批次继续执行", async () => {
+  const fixture = deliveryPollFixture();
+  for (let number = 1; number <= 6; number++) fixture.seed(number, true);
+  const attempts: number[] = [];
+  let fail = true;
+  fixture.hooks.beforeReview = number => {
+    attempts.push(number);
+    if (fail) throw Error("复核连接暂时不可用");
+  };
+
+  await fixture.poll.sync();
+  await Promise.all(fixture.pendingReviews());
+  assert.deepEqual(attempts, [1, 2, 3]);
+  fail = false;
+  await fixture.poll.sync(true);
+  await Promise.all(fixture.pendingReviews());
+  assert.deepEqual(attempts, [1, 2, 3, 4, 5, 6]);
+  await fixture.poll.sync();
+  await Promise.all(fixture.pendingReviews());
+  assert.deepEqual(attempts, [1, 2, 3, 4, 5, 6, 1, 2, 3]);
+  assert.ok([...fixture.claims.values()].every(claim => claim.deliveryReviews?.[0]?.receipt.status === "pass"));
+});
+
+test("AC-2 活跃 PR 回读期间取消时不保存或派发", async () => {
+  const fixture = deliveryPollFixture();
+  const active = fixture.seed(1, false);
+  fixture.pulls.set(1, { ...active.pull, state: "CLOSED" });
+  const started = scanGate();
+  const blocked = scanGate();
+  fixture.hooks.beforeFind = () => { started.release(); return blocked.ready; };
+  const round = fixture.poll.sync();
+  await started.ready;
+  fixture.controller.abort();
+  blocked.release();
+  await round;
+
+  assert.deepEqual(fixture.calls, ["pr:1"]);
+  assert.equal(fixture.claims.get(1), active.claim);
+  assert.deepEqual(fixture.audit, []);
 });
 
 test("AC-2 关闭复核后仍回读待关单工单，账号匹配时关闭修复工单并保存回执", async () => {
