@@ -144,6 +144,8 @@ test("AC-1 既有 Issue 声明的尾部源码和测试可选，背景目录仍�
 
   issue.body = `修改源码：\`${targets[0]}\`。\n- ${targets[1]}`;
   await select(targets, targets);
+  issue.body = `Update ${targets[0]}.\n- ${targets[1]}`;
+  await select(targets, targets);
   await rm(join(repo, targets[0]));
   await writeFile(join(repo, "src/aaa-working-tree-only.mts"), "export {};\n");
   await select(targets, targets);
@@ -185,7 +187,7 @@ test("AC-2 只有实际候选的有效声明优先，读取和编辑边界仍生
   issue.body = [
     `\`${readOnly}\``, wrongExtension, source, `\`${source}\``, tooLarge, link, outside, "tests/missing.test.mts",
     `/${tailTest}`, `../${tailTest}`, `./${tailTest}`, `tests/../${tailTest}`, `vendor/${tailTest}`,
-    `prefix-${tailTest}`, `C:\\workspace\\${tailTest}`, `${tailTest}.bak`,
+    `prefix-${tailTest}`, `C:\\workspace\\${tailTest}`, `${tailTest}.bak`, `Update ${tailTest}.bak.`,
     `https://example.invalid/${tailTest}`, `\`https://example.invalid/${tailTest}\``,
     `https://example.invalid/?path=\`${tailTest}\``,
     `https://example.invalid/\`x\`/\`${tailTest}\``,

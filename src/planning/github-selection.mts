@@ -59,7 +59,7 @@ function declaredSourcePaths(issues: readonly IssueDetail[]) {
       const code = mention.groups?.code;
       if (code !== undefined && (!surroundingProse.test(mention.groups?.prefix ?? "")
         || !surroundingProse.test(mention.groups?.suffix ?? ""))) continue;
-      const path = code?.trim() ?? mention[0].replace(/[、，。；！？,;]+$/u, "");
+      const path = code?.trim() ?? mention[0].replace(/[、，。；！？,.;]+$/u, "");
       if (deliveryPath.test(path) && !path.split("/").some(part => !part || part === "." || part === "..")) {
         paths.add(path);
       }
