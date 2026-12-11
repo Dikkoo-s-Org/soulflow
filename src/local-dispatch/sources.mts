@@ -18,7 +18,8 @@ export async function evidenceCatalog(workspace: string, revision: string, githu
     const [, blob, size, path] = match;
     const bytes = Number(size);
     const localPath = /^(?:src|docs|tests)\/[a-zA-Z0-9._/-]+\.(?:md|mts|mjs|html|css)$/.test(path);
-    if (fileLimit === undefined ? localPath : qualitySourcePath(path) && bytes <= fileLimit) {
+    const acceptanceJson = /^docs\/acceptance\/[a-zA-Z0-9._/-]+\.json$/.test(path);
+    if (fileLimit === undefined ? localPath || acceptanceJson : qualitySourcePath(path) && bytes <= fileLimit) {
       // 复核可以读项目文档和较大的源码，编辑仍限于原有 GitHub 可交付文件。
       catalog.set(path, { blob, bytes, editable: localPath && (!github || (deliveryPath.test(path) && bytes <= editLimit)) });
     }
