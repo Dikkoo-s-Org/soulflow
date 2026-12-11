@@ -40,6 +40,8 @@ type Options = AccountOptions & {
   localLoginOnly?: boolean;
 };
 
+type DisconnectReason = "startup_timeout" | "invalid_response" | "transport_closed" | "consumer_error";
+
 function startAttempt(options: Options, mode: "commands" | "questions" | "local-task") {
   const workspace = realpathSync(options.workspace);
   const modelSetting = mode === "questions" ? "SOULFLOW_CODEX_PLANNING_MODEL" : "SOULFLOW_CODEX_EXECUTION_MODEL";
@@ -67,7 +69,7 @@ function startAttempt(options: Options, mode: "commands" | "questions" | "local-
   let complete!: (outcome: CodexOutcome) => void;
   const finished = new Promise<CodexOutcome>(resolve => { complete = resolve; });
   const decisions = createAppServerDecisions({ workspace, mode, answerMaxLength: options.answerMaxLength, send, publish, connectionLost });
-  const startupDeadline = setTimeout(connectionLost, startupTimeoutMs);
+  const startupDeadline = setTimeout(() => connectionLost("startup_timeout"), startupTimeoutMs);
 
   function call(
     method: string,
@@ -79,9 +81,17 @@ function startAttempt(options: Options, mode: "commands" | "questions" | "local-
     send({ id, method, params });
   }
 
-  function finish(outcome: CodexOutcome) {
+  function finish(outcome: CodexOutcome, reason?: DisconnectReason) {
     if (closed) return;
     closed = true;
+    if (reason) {
+      try {
+        // 全局 Console 默认忽略写入错误，stderr 断管时也能完成收尾。
+        console.warn(JSON.stringify({ event: "codex.app_server.disconnected", reason }));
+      } catch {
+        // 日志调用同步抛错时仍须结算会话。
+      }
+    }
     clearTimeout(startupDeadline);
     pendingCall = undefined;
     earlyMessages.length = 0;
@@ -90,8 +100,8 @@ function startAttempt(options: Options, mode: "commands" | "questions" | "local-
     complete(outcome);
   }
 
-  function connectionLost() {
-    finish(startingTurn ? "needs-reconciliation" : "failed");
+  function connectionLost(reason?: DisconnectReason) {
+    finish(startingTurn ? "needs-reconciliation" : "failed", reason);
   }
 
   function observeLimit(error: unknown) {
@@ -107,7 +117,7 @@ function startAttempt(options: Options, mode: "commands" | "questions" | "local-
       options.onEvent(event);
     } catch {
       // 消费方无法记录决策时关停连接，已发出的答复仍需核对。
-      connectionLost();
+      connectionLost("consumer_error");
     }
   }
 
@@ -167,13 +177,9 @@ function startAttempt(options: Options, mode: "commands" | "questions" | "local-
     try {
       message = record(JSON.parse(line));
     } catch {
-      connectionLost();
-      return;
+      return connectionLost("invalid_response");
     }
-    if (!message) {
-      connectionLost();
-      return;
-    }
+    if (!message) return connectionLost("invalid_response");
     if (typeof message.method === "string") {
       const params = record(message.params) ?? {};
       if (message.id === undefined || isRequestId(message.id)) {
@@ -199,7 +205,7 @@ function startAttempt(options: Options, mode: "commands" | "questions" | "local-
     }
   }
 
-  subscribe(handleLine, connectionLost);
+  subscribe(handleLine, () => connectionLost("transport_closed"));
 
   function openThread(config?: Record<string, unknown>) {
     call("thread/start", {
@@ -307,7 +313,7 @@ function startAttempt(options: Options, mode: "commands" | "questions" | "local-
   return {
     finished,
     output: () => output,
-    close: connectionLost,
+    close: () => connectionLost(),
     answer: (id: string, decision: CommandDecision) => !closed && decisions.answer(id, decision),
     answerQuestions: (id: string, answers: unknown) => !closed && decisions.answerQuestions(id, answers),
   };
