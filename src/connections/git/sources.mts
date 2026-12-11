@@ -5,6 +5,7 @@ import { qualitySourceFileBytes, qualitySourceGitTimeoutMs, qualitySourceInputBy
 import { deliveryPath } from "../../delivery/plan.mts";
 
 const exec = promisify(execFile);
+const planningCatalogLimit = 240;
 const regularPath = /^(?:(?:docs|src|tests)\/[a-zA-Z0-9._/-]+\.(?:md|mts|mjs|html|css)|AGENTS\.md)$/;
 
 export function qualitySourcePath(path: string) {
@@ -12,16 +13,34 @@ export function qualitySourcePath(path: string) {
 }
 
 export function createPlanningFileCatalog(workspace: string) {
-  return async (revision: string, signal: AbortSignal) => {
+  return async (revision: string, signal: AbortSignal, priorityPaths: readonly string[] = []) => {
     if (!/^[a-f0-9]{40}$/.test(revision)) throw Error("缺少冻结的仓库和计划版本。");
     const { stdout } = await exec("git", ["-C", workspace, "ls-tree", "-r", "-z", "-l", revision, "--", "src", "tests"],
       { maxBuffer: 512 * 1024, timeout: qualitySourceGitTimeoutMs(), signal });
     const fileLimit = qualitySourceFileBytes();
-    return stdout.split("\0").flatMap(entry => {
+    const catalog = new Map<string, { path: string; size: number }>();
+    for (const entry of stdout.split("\0")) {
       const match = /^100(?:644|755) blob [a-f0-9]+ +([0-9]+)\t(.+)$/.exec(entry);
       const path = match?.[2];
-      return path && Number(match?.[1]) <= fileLimit && deliveryPath.test(path) ? [{ path, size: Number(match?.[1]) }] : [];
-    }).slice(0, 240);
+      const size = Number(match?.[1]);
+      if (path && size <= fileLimit && deliveryPath.test(path)) catalog.set(path, { path, size });
+    }
+
+    const selected: { path: string; size: number }[] = [];
+    for (const path of priorityPaths) {
+      const entry = catalog.get(path);
+      if (!entry) continue;
+      selected.push(entry);
+      catalog.delete(path);
+    }
+    if (selected.length > planningCatalogLimit) {
+      throw Error(`工单校验未通过：正文声明了 ${selected.length} 个合规文件，选单目录上限为 ${planningCatalogLimit} 个。`);
+    }
+    for (const entry of catalog.values()) {
+      if (selected.length === planningCatalogLimit) break;
+      selected.push(entry);
+    }
+    return selected;
   };
 }
 
