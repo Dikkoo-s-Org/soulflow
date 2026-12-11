@@ -144,6 +144,8 @@ test("AC-1 既有 Issue 声明的尾部源码和测试可选，背景目录仍�
 
   issue.body = `修改源码：\`${targets[0]}\`。\n- ${targets[1]}`;
   await select(targets, targets);
+  issue.body = `修改源码：**\`${targets[0]}\`**。\n- _\`${targets[1]}\`_`;
+  await select(targets, targets);
   issue.body = `Update ${targets[0]}.\n- ${targets[1]}`;
   await select(targets, targets);
   await rm(join(repo, targets[0]));
@@ -192,6 +194,8 @@ test("AC-2 只有实际候选的有效声明优先，读取和编辑边界仍生
     `https://example.invalid/?path=\`${tailTest}\``,
     `https://example.invalid/\`x\`/\`${tailTest}\``,
     `https://example.invalid/\`x\`.\`${tailTest}\``,
+    `**https://example.invalid/?path=\`${tailTest}\`**`,
+    `prefix**\`${tailTest}\`**`, `**\`${tailTest}\`_`,
   ].map(path => `- ${path}`).join("\n");
   const other = makeIssue(2, `- ${tailTest}`);
   const signal = new AbortController().signal;

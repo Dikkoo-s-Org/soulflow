@@ -57,8 +57,14 @@ function declaredSourcePaths(issues: readonly IssueDetail[]) {
     for (const mention of issue.body.matchAll(mentions)) {
       if (mention.groups?.url) continue;
       const code = mention.groups?.code;
-      if (code !== undefined && (!surroundingProse.test(mention.groups?.prefix ?? "")
-        || !surroundingProse.test(mention.groups?.suffix ?? ""))) continue;
+      if (code !== undefined) {
+        const prefix = mention.groups?.prefix ?? "";
+        const suffix = mention.groups?.suffix ?? "";
+        const emphasis = /^[^*_]*(\*+|_+)$/.exec(prefix)?.[1];
+        const emphasisLength = emphasis && suffix.startsWith(emphasis) ? emphasis.length : 0;
+        if (!surroundingProse.test(prefix.slice(0, prefix.length - emphasisLength))
+          || !surroundingProse.test(suffix.slice(emphasisLength))) continue;
+      }
       const path = code?.trim() ?? mention[0].replace(/[、，。；！？,.;]+$/u, "");
       if (deliveryPath.test(path) && !path.split("/").some(part => !part || part === "." || part === "..")) {
         paths.add(path);
