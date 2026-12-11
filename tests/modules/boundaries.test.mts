@@ -20,7 +20,7 @@ test("审计模块不导入上层业务实现或类型", async () => {
   }
 });
 
-test("生产源码无循环，交付模块不依赖执行，执行模块不依赖规划", async () => {
+test("生产源码无循环，Git、交付和执行模块遵守依赖方向", async () => {
   const root = new URL("../../src/", import.meta.url);
   const files = (await readdir(root, { recursive: true })).filter(name => /\.[cm]?[jt]sx?$/.test(name));
   const sources = new Map(files.map(name => [new URL(name, root).href, name]));
@@ -46,6 +46,11 @@ test("生产源码无循环，交付模块不依赖执行，执行模块不依�
         }
         if (name.startsWith("execution/")) {
           assert.ok(!href.startsWith(new URL("planning/", root).href), `${name} 引入了 ${specifier.text}`);
+        }
+        if (name.startsWith("connections/git/") && href.startsWith(new URL("delivery/", root).href)) {
+          // #348 的旧边尚在交付中，保留唯一现有入口；其他反向依赖会失败。
+          const edge = `${name} → ${sources.get(href) ?? href}`;
+          assert.equal(edge, "connections/git/sources.mts → delivery/plan.mts", `Git 适配层反向依赖交付层：${edge}`);
         }
         if (sources.has(href)) targets.add(href);
       }

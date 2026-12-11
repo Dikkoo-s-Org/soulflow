@@ -1,0 +1,34 @@
+import { execFileSync } from "node:child_process";
+import { readFileSync, readdirSync } from "node:fs";
+import { join, relative } from "node:path";
+import { fileURLToPath } from "node:url";
+import { inspectSources, regressions } from "./quality/regressions.mjs";
+
+const root = fileURLToPath(new URL("../", import.meta.url));
+const baselinePath = "scripts/quality/baseline.json";
+const baseline = JSON.parse(readFileSync(join(root, baselinePath), "utf8"));
+const base = process.env.SOULFLOW_QUALITY_BASE_REVISION;
+const git = args => execFileSync("git", args, { cwd: root, encoding: "utf8" }).trim();
+
+// PR 的合并结果以目标分支为第一父提交。首次引入清单后，普通 PR 只能减少已登记点位。
+if (base && git(["ls-tree", base, "--", baselinePath])) {
+  const prior = JSON.parse(git(["show", `${base}:${baselinePath}`]));
+  const added = regressions(baseline.map(key => ({ key })), prior);
+  for (const { key } of added) process.stderr.write(`历史清单新增点位：${key}\n`);
+  if (added.length) process.exitCode = 1;
+}
+
+const folder = join(root, "src");
+const files = readdirSync(folder, { recursive: true, withFileTypes: true })
+  .filter(entry => entry.isFile() && /\.[cm]?[jt]sx?$/i.test(entry.name))
+  .map(entry => {
+    const absolute = join(entry.parentPath, entry.name);
+    return { path: relative(root, absolute).replaceAll("\\", "/"), content: readFileSync(absolute, "utf8") };
+  }).sort((a, b) => a.path.localeCompare(b.path));
+const findings = inspectSources(files);
+const fresh = regressions(findings, baseline);
+const obsolete = regressions(baseline.map(key => ({ key })), findings.map(({ key }) => key));
+for (const { site, message } of fresh) process.stderr.write(`${site} ${message}\n`);
+for (const { key } of obsolete) process.stderr.write(`已消除的点位，请从历史清单移除：${key}\n`);
+if (fresh.length || obsolete.length) process.exitCode = 1;
+process.stdout.write(`代码质量检查：${fresh.length} 处新增违规，${findings.length - fresh.length} 处已登记历史点位。\n`);
