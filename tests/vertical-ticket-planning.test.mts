@@ -161,7 +161,7 @@ function mismatchDiagnostic(index: number) {
   return `质量复核引用无法在本轮资料找到。evidence[${index}].quote 必须逐字出现在 ref 对应的正文。`;
 }
 
-test("AC-1 GitHub 整单适配器带原诊断在同一批次纠正一次", async () => {
+test("AC-1 GitHub 整单适配器用同一冻结包和取消信号纠正引文一次", async () => {
   const { packet, flow, tickets, output, wrongBreakdown } = await batchQuoteFixture();
   const frozen = JSON.stringify(packet);
   const signal = new AbortController().signal;
@@ -225,7 +225,7 @@ test("AC-2 纠正输出须重新通过完整批次校验并绑定原摘要", asy
   }
 });
 
-test("AC-3 第二次引错时返回第二处诊断并保留包内逐单结论", async () => {
+test("AC-3 整单复核两次引错时返回第二处诊断，输入包中的逐单结论文本保持原样", async () => {
   const { packet, tickets, wrongBreakdown, wrongScope, sourceRefs } = await batchQuoteFixture();
   const saved = sourceRefs.map(ref => packet.references[ref]);
   const corrections: (string | undefined)[] = [];
