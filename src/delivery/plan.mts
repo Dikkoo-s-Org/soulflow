@@ -1,4 +1,6 @@
-export const deliveryPath = /^(src|tests)\/(?:[a-z\d_-]+\/)*[a-z\d_.-]+\.(?:mjs|mts|ts|js|css|html)$/i;
+import { deliveryPath } from "../connections/git/ticket-files.mts";
+
+export { deliveryPath };
 
 export const deliveryPlanMaxFiles = 16;
 
