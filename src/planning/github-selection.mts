@@ -49,7 +49,7 @@ function declaredDependencies(issue: IssueDetail) {
   ]);
 }
 
-const markdownLinks = new MarkdownIt().helpers;
+const issueMarkdown = new MarkdownIt();
 
 function skipLinkSpacing(body: string, start: number) {
   return start + (body.slice(start).match(/^[ \t]*(?:\r?\n[ \t]*)?/u)?.[0].length ?? 0);
@@ -57,7 +57,7 @@ function skipLinkSpacing(body: string, start: number) {
 
 function markdownLinkEnd(body: string, start: number) {
   if (body.charAt(start) === ")") return start + 1;
-  const destination = markdownLinks.parseLinkDestination(body, start, body.length);
+  const destination = issueMarkdown.helpers.parseLinkDestination(body, start, body.length);
   if (!destination.ok) {
     // 链接不完整时仍跳过疑似 URL，防止其中的反引号被识别为独立声明。
     return start + (body.slice(start).match(/^\S*/u)?.[0].length ?? 0);
@@ -65,7 +65,7 @@ function markdownLinkEnd(body: string, start: number) {
   const afterDestination = skipLinkSpacing(body, destination.pos);
   if (body.charAt(afterDestination) === ")") return afterDestination + 1;
   if (afterDestination > destination.pos) {
-    const title = markdownLinks.parseLinkTitle(body, afterDestination, body.length);
+    const title = issueMarkdown.helpers.parseLinkTitle(body, afterDestination, body.length);
     if (title.ok) {
       const end = skipLinkSpacing(body, title.pos);
       if (body.charAt(end) === ")") return end + 1;
@@ -76,9 +76,9 @@ function markdownLinkEnd(body: string, start: number) {
 
 function declaredSourcePaths(issues: readonly IssueDetail[]) {
   const paths = new Set<string>();
-  const markdownLink = /\[(?<label>[^\]\r\n]*)\]\(/;
+  const markdownLink = /\[(?<label>[^\[\]\r\n]*)\](?:(?<destination>\()|\[[^\[\]\r\n]*\])?/;
   const autoLink = /<[a-zA-Z][a-zA-Z\d+.-]*:\/\/[^\s<>]*>/;
-  const bareUrl = /[^\s`\[<>|、，。；！？,;]*:\/\/\S*/;
+  const bareUrl = /[^\s`\[<>|、，。；！？,;]*:\/\/[^\s<>、，。；！？]*/;
   const separators = "\\s`\\[<>|、，。；：！？（）【】,;:!?()";
   const nonSeparator = `[^${separators}]`;
   const inlineCode = /(?<ticks>`+)(?!`)(?<code>[^`\r\n]+)\k<ticks>(?!`)/;
@@ -94,9 +94,10 @@ function declaredSourcePaths(issues: readonly IssueDetail[]) {
       if (label !== undefined) {
         // 标签是工单正文。只跳过地址和标题，标签本身仍可声明路径。
         collect(label);
-        const start = mentions.lastIndex;
-        const destination = skipLinkSpacing(body, start);
-        mentions.lastIndex = Math.max(start, markdownLinkEnd(body, destination));
+        if (mention.groups?.destination) {
+          const start = mentions.lastIndex;
+          mentions.lastIndex = Math.max(start, markdownLinkEnd(body, skipLinkSpacing(body, start)));
+        }
         continue;
       }
       if (mention.groups?.url) continue;
@@ -114,7 +115,12 @@ function declaredSourcePaths(issues: readonly IssueDetail[]) {
       if (deliveryPath.test(path) && !path.split("/").some(part => !part || part === "." || part === "..")) paths.add(path);
     }
   }
-  for (const issue of issues) collect(issue.body);
+  for (const issue of issues) {
+    // Markdown 块解析已去掉引用式链接的定义，保留原始行内文本及文件清单代码块。
+    for (const token of issueMarkdown.parse(issue.body, {})) {
+      if (token.type === "inline" || token.type === "fence" || token.type === "code_block") collect(token.content);
+    }
+  }
   return [...paths];
 }
 

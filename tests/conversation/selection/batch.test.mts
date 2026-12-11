@@ -201,6 +201,9 @@ test("AC-1 中文正文紧接 Markdown 链接时仍可选择独立声明的尾�
     `修改[${source}](../参考 "参见 \`${urlPath}\` 示例")。`,
     `[参考](https://example.invalid\n "参见 \`${urlPath}\` 示例")请修改\`${source}\`。`,
     `<https://example.invalid/${urlPath}>请修改\`${source}\`。`,
+    `参考 https://example.invalid。请修改\`${source}\`。`,
+    `修改 [\`${source}\`][设计]\n\n[设计]: https://example.invalid/${urlPath}\n "参见 \`${urlPath}\` 示例"`,
+    `修改 [${source}][]\n\n[${source}]: ../sample "参见 \`${urlPath}\` 示例"`,
   ];
   for (const body of bodies) {
     issue.body = body;
