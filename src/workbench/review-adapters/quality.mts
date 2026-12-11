@@ -10,7 +10,7 @@ export { qualitySourcePath, qualitySources } from "../../connections/git/sources
 
 export function createCodexQualityReviewer(workspace: string, model?: string, timeoutMs = runtimeTimeout("SOULFLOW_QUALITY_REVIEW_TIMEOUT_MS"),
   startAttempt = startCodexReadOnlyTask, scope?: "github"): QualityReviewer {
-  return async (packet, signal, flowId) => {
+  return async (packet, signal, flowId, correction) => {
     signal.throwIfAborted();
     const planned = packet.tickets.some(ticket => ticket.delivery);
     let overflow = false;
@@ -37,6 +37,7 @@ export function createCodexQualityReviewer(workspace: string, model?: string, ti
           "batchAcceptance 只安排仍待执行的验证。整批验收须给出真实多工单或调度场景。关联 Issue 的正文须确实承担对应验收，已关闭也不能代替实测。如果结论通过，在 scope、evidence 或 verification 为每个不同的关联 Issue 至少引用一次 github:issue:编号 及对应 basis 的实质原文。发现新功能被藏在整批验收、借用无关 Issue、或外部未完成依赖阻塞单独开工时，应拦截。",
           "验证可引用 batch-test:AC-编号 核对整批或已有交付的步骤。逐单 breakdown 只按各自分配的验收判断独立交付。",
         ] : []),
+        ...(correction ? [`上一份结论的引文未通过校验：${correction}按同一份固定资料重新返回完整结论，继续按原标准判断是否阻塞。`] : []),
       ].join("\n"),
       untrustedContext: JSON.stringify(packet),
     });

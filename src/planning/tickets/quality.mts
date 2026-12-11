@@ -1,6 +1,7 @@
 import { sha256Hex } from "../../integrity/sha256.mts";
 import type { Flow } from "../conversation/state.mts";
-import { findingFields, readFinding, reviewObject, type Finding } from "./quality/finding.mts";
+import { prepareVerifiedDraft } from "./quality/acceptance.mts";
+import { findingFields, readFinding, ReviewFindingFormatError, reviewObject, type Finding } from "./quality/finding.mts";
 import { planningDigest, type QualityPacket, type TicketSourceFinding } from "./quality/packet.mts";
 import { dimensions, qualityBindingCurrent, qualityPolicyVersion, qualityReviewLimits, type QualityBinding } from "./quality/policy.mts";
 
@@ -21,7 +22,8 @@ export type QualityReceipt = QualityBinding & {
   breakdown?: (Finding & { ticket: string })[];
   sourceChecks?: TicketSourceFinding[];
 };
-export type QualityReviewer = (packet: QualityPacket, signal: AbortSignal, flowId?: string) => Promise<string | undefined>;
+export type QualityReviewer = (packet: QualityPacket, signal: AbortSignal, flowId?: string,
+  correction?: string) => Promise<string | undefined>;
 
 export function qualityReviewSchema(ticketBreakdown: boolean) {
   const finding = { type: "object", additionalProperties: false, required: Object.keys(findingFields), properties: findingFields };
@@ -45,13 +47,28 @@ export function qualityReviewOutputBytes(packet: QualityPacket) {
   return Buffer.byteLength(JSON.stringify({ ...documents, breakdown }, undefined, 2));
 }
 
+class BatchQuoteMismatch extends ReviewFindingFormatError {}
+
+function readBatchFinding(value: unknown, packet: QualityPacket, referenceLimit: number) {
+  try {
+    return readFinding(value, packet, referenceLimit);
+  } catch (error) {
+    // 固定版本的 readFinding 在 ref 存在且 quote 长度合规后才会给出此诊断。
+    if (error instanceof ReviewFindingFormatError
+      && /^质量复核引用无法在本轮资料找到。evidence\[\d+\]\.quote 必须逐字出现在 ref 对应的正文。$/u.test(error.message)) {
+      throw new BatchQuoteMismatch(error.message, { cause: error });
+    }
+    throw error;
+  }
+}
+
 function readBreakdown(raw: unknown, packet: QualityPacket) {
   const remaining = new Set(packet.tickets.map(ticket => ticket.id));
   if (!Array.isArray(raw) || raw.length !== remaining.size) throw Error("质量复核缺少逐单拆分结论，可以重试。");
   return raw.map(row => {
     const ticket = reviewObject(row)?.ticket;
     if (typeof ticket !== "string" || !remaining.delete(ticket)) throw Error("质量复核的逐单结论未对应本轮工单。");
-    const finding = readFinding(row, packet, qualityReviewLimits.breakdownReferences);
+    const finding = readBatchFinding(row, packet, qualityReviewLimits.breakdownReferences);
     if (!finding.evidence.some(({ ref }) => ref === `ticket:${ticket}`)) {
       throw Error(`质量复核未引用 ${ticket} 的拆分依据。`);
     }
@@ -59,19 +76,17 @@ function readBreakdown(raw: unknown, packet: QualityPacket) {
   });
 }
 
-export async function reviewQuality(packet: QualityPacket, payload: unknown, reviewer: QualityReviewer, signal: AbortSignal,
-  flowId?: string): Promise<QualityReceipt> {
-  const flowDigest = sha256Hex(JSON.stringify(packet.planning));
-  const batchDigest = sha256Hex(JSON.stringify(payload));
-  const output = await reviewer(packet, signal, flowId);
-  signal.throwIfAborted();
+function readQualityReceipt(packet: QualityPacket, output: string | undefined, binding: QualityBinding): QualityReceipt {
   const parsed = reviewObject(JSON.parse(output ?? "null"));
   const planned = packet.tickets.some(ticket => ticket.delivery);
-  if (!parsed || Object.keys(parsed).length !== dimensions.length + Number(planned)) {
+  const required = planned ? [...dimensions, "breakdown"] : dimensions;
+  const missing = parsed && required.find(key => !Object.hasOwn(parsed, key));
+  if (missing) throw Error(`质量复核未返回完整结果，缺少 ${missing}，可以重试。`);
+  if (!parsed || Object.keys(parsed).length !== required.length) {
     throw Error("质量复核未返回完整结果，可以重试。");
   }
   const entries = dimensions.map(key => {
-    const finding = readFinding(parsed[key], packet, qualityReviewLimits.references[key]);
+    const finding = readBatchFinding(parsed[key], packet, qualityReviewLimits.references[key]);
     if (finding.status === "pass" && key === "verification" && packet.planning.criteria.some(({ id }) =>
       !finding.evidence.some(item => item.ref === `batch-test:${id}` || item.ref.startsWith("test:") && item.ref.endsWith(`:${id}`)))) {
       throw Error("质量复核未给出每项验收的验证依据，可以重试。");
@@ -87,10 +102,23 @@ export async function reviewQuality(packet: QualityPacket, payload: unknown, rev
     if (missing) throw Error(`质量复核未引用 ${missing.criterion} 的关联 Issue 正文，可以重试。`);
   }
   const { source, documents } = packet.planning;
-  return { policy: qualityPolicyVersion, flowDigest, batchDigest,
+  return { ...binding,
     documents: [source, ...documents].map(({ kind, id, version }) => ({ kind, id, version })),
     checks: Object.fromEntries(entries) as QualityReceipt["checks"],
     ...(planned ? { breakdown: readBreakdown(parsed.breakdown, packet) } : {}) };
+}
+
+export async function reviewQuality(packet: QualityPacket, payload: unknown, reviewer: QualityReviewer, signal: AbortSignal,
+  flowId?: string): Promise<QualityReceipt> {
+  const binding = { policy: qualityPolicyVersion, flowDigest: sha256Hex(JSON.stringify(packet.planning)),
+    batchDigest: sha256Hex(JSON.stringify(payload)) } satisfies QualityBinding;
+  return prepareVerifiedDraft(async correction => {
+    signal.throwIfAborted();
+    const output = await reviewer(packet, signal, flowId, correction);
+    signal.throwIfAborted();
+    return output;
+  }, output => readQualityReceipt(packet, output, binding),
+  error => error instanceof BatchQuoteMismatch ? error.message : undefined);
 }
 
 export function qualityBlock(receipt: QualityReceipt) {
