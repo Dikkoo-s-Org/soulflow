@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { once, EventEmitter } from "node:events";
-import { mkdtemp, mkdir, rm } from "node:fs/promises";
+import { existsSync, readFileSync } from "node:fs";
+import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
+import { setInterval } from "node:timers/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
@@ -22,7 +24,7 @@ async function workspace(t: TestContext) {
 function run(
   t: TestContext,
   directory: string,
-  scenario: string,
+  scenario: string | readonly [executable: string, ...args: string[]],
   notify?: (event: CodexAttemptEvent) => void,
   model?: string,
   onTokenUsage?: (usage: CodexTokenUsage) => void,
@@ -32,7 +34,9 @@ function run(
   const attempt = startCodexCommandAttempt({
     workspace: directory,
     prompt: "验证本地命令审批",
-    command: [process.execPath, fixture, scenario, ...(model ? [model] : [])],
+    command: typeof scenario === "string"
+      ? [process.execPath, fixture, scenario, ...(model ? [model] : [])]
+      : scenario,
     ...(model ? { model } : {}),
     ...(onTokenUsage ? { onTokenUsage } : {}),
     onEvent(event) {
@@ -96,13 +100,15 @@ test("expires a request when Codex clears it before a decision", { timeout: 5_00
   assert.equal(attempt.answer(approval.id, "accept"), false);
 });
 
-test("requires reconciliation when the connection drops after sending an answer", { timeout: 5_000 }, async t => {
+test("AC-2 / AC-3 reports a transport failure and requires reconciliation after an answer", { timeout: 5_000 }, async t => {
+  const diagnostics = captureDiagnostics(t);
   const { attempt, events, waitFor } = run(t, await workspace(t), "lost-after-answer");
   const { approval } = await waitFor("approval-requested");
   assert.equal(attempt.answer(approval.id, "accept"), true);
   assert.equal(await attempt.finished, "needs-reconciliation");
   assert.equal(attempt.answer(approval.id, "accept"), false);
   assert.deepEqual(events.map(event => event.kind), ["approval-requested", "approval-submitted", "approval-uncertain"]);
+  assert.deepEqual(diagnostics, [disconnectWarning("transport-failure")]);
 });
 
 test("expires pending approvals when a connection closes and rejects them on the next attempt", { timeout: 5_000 }, async t => {
@@ -172,10 +178,12 @@ test("closes the connection on conflicting reuse of a pending request ID", { tim
   assert.deepEqual(events.map(event => event.kind), ["approval-requested", "approval-expired"]);
 });
 
-test("settles after a malformed handshake", { timeout: 5_000 }, async t => {
+test("AC-1 / AC-3 reports one invalid response for a malformed handshake", { timeout: 5_000 }, async t => {
+  const diagnostics = captureDiagnostics(t);
   const { attempt, events } = run(t, await workspace(t), "malformed");
   assert.equal(await attempt.finished, "failed");
   assert.deepEqual(events, []);
+  assert.deepEqual(diagnostics, [disconnectWarning("invalid-response")]);
 });
 
 const firstTokenUsage: CodexTokenUsage = {
@@ -219,8 +227,157 @@ test("preserves the turn outcome when the token usage consumer throws", { timeou
   assert.deepEqual(events.map(event => event.kind), ["approval-requested", "approval-submitted", "approval-cleared"]);
 });
 
-test("settles even if the event consumer throws during delivery and cleanup", { timeout: 5_000 }, async t => {
+test("AC-2 / AC-3 reports one internal failure when the approval consumer throws", { timeout: 5_000 }, async t => {
+  const diagnostics = captureDiagnostics(t);
   const { attempt, events } = run(t, await workspace(t), "accept", () => { throw new Error("synthetic consumer failure"); });
   assert.equal(await attempt.finished, "needs-reconciliation");
   assert.deepEqual(events.map(event => event.kind), ["approval-requested", "approval-expired"]);
+  assert.deepEqual(diagnostics, [disconnectWarning("internal-failure")]);
+});
+
+function captureDiagnostics(t: TestContext, onWrite?: () => void) {
+  const lines: string[] = [];
+  t.mock.method(process.stderr, "write", (line: string | Uint8Array) => {
+    lines.push(String(line));
+    onWrite?.();
+    return true;
+  });
+  return lines;
+}
+
+function disconnectWarning(reason: string) {
+  return `{"event":"codex.app_server.disconnected","reason":"${reason}"}\n`;
+}
+
+const controlledServer = String.raw`
+  const { closeSync, existsSync, writeFileSync } = require("node:fs");
+  const { createInterface } = require("node:readline");
+  const [scenario, pidFile, approvalReceived] = process.argv.slice(1);
+  const threadId = "fixture-thread";
+  const turnId = "fixture-turn";
+  const input = createInterface({ input: process.stdin });
+
+  function send(message) {
+    process.stdout.write(JSON.stringify(message) + "\n");
+  }
+
+  input.on("line", line => {
+    const { id, method } = JSON.parse(line);
+    if (method === "initialize") {
+      if (pidFile) writeFileSync(pidFile, String(process.pid));
+      if (scenario !== "silent-handshake") send({ id, result: {} });
+      return;
+    }
+    if (method === "thread/start") {
+      send({ id, result: { thread: { id: threadId }, model: "fixture-executor" } });
+      return;
+    }
+    if (method !== "turn/start") return;
+    if (scenario === "drop-before-turn-reply") process.exit(0);
+
+    send({ id, result: { turn: { id: turnId } } });
+    send({
+      id: 1, method: "item/commandExecution/requestApproval",
+      params: { threadId, turnId, itemId: "fixture-command", command: "echo fixture", cwd: process.cwd() },
+    });
+    // 客户端确认收到审批后才关闭输出，定时器让进程在输入关闭后仍保持存活。
+    let stdoutClosed = false;
+    setInterval(() => {
+      if (stdoutClosed || !existsSync(approvalReceived)) return;
+      closeSync(1);
+      stdoutClosed = true;
+    }, 10);
+  });
+`;
+
+async function waitUntil(t: TestContext, condition: () => boolean) {
+  if (condition()) return;
+  for await (const check of setInterval(10, condition, { signal: t.signal })) {
+    if (check()) return;
+  }
+}
+
+function fixturePid(path: string) {
+  const pid = Number(readFileSync(path, "utf8"));
+  assert.ok(Number.isSafeInteger(pid) && pid > 0);
+  return pid;
+}
+
+function signalFixture(pid: number, signal: 0 | "SIGKILL") {
+  try {
+    return process.kill(pid, signal);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
+    return false;
+  }
+}
+
+test("AC-1 / AC-3 reports one startup timeout while the handshake is silent", { timeout: 5_000 }, async t => {
+  const directory = await workspace(t);
+  const pidFile = join(directory, "server.pid");
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  // 测试计时器自身的实验性告警可能异步输出，等下一次事件循环再采集尝试的告警。
+  await new Promise<void>(resolve => setImmediate(() => resolve()));
+  const diagnostics = captureDiagnostics(t);
+  const { attempt } = run(t, directory, [process.execPath, "-e", controlledServer, "silent-handshake", pidFile]);
+  await waitUntil(t, () => existsSync(pidFile) && readFileSync(pidFile, "utf8").length > 0);
+  assert.equal(signalFixture(fixturePid(pidFile), 0), true);
+  t.mock.timers.tick(2 ** 31);
+  assert.equal(await attempt.finished, "failed");
+  assert.deepEqual(diagnostics, [disconnectWarning("startup-timeout")]);
+});
+
+test("AC-2 / AC-3 reports one transport failure before the turn reply even after repeated close", { timeout: 5_000 }, async t => {
+  const diagnostics = captureDiagnostics(t);
+  const { attempt, events } = run(t, await workspace(t), [
+    process.execPath, "-e", controlledServer, "drop-before-turn-reply",
+  ], undefined, "fixture-executor");
+  assert.equal(await attempt.finished, "needs-reconciliation");
+  attempt.close();
+  attempt.close();
+  assert.deepEqual(events, []);
+  assert.deepEqual(diagnostics, [disconnectWarning("transport-failure")]);
+});
+
+test("AC-3 keeps protocol completion and explicit closes silent", { timeout: 5_000 }, async t => {
+  const diagnostics = captureDiagnostics(t);
+  const directory = await workspace(t);
+  const completed = run(t, directory, "accept");
+  const { approval } = await completed.waitFor("approval-requested");
+  assert.equal(completed.attempt.answer(approval.id, "accept"), true);
+  assert.equal(await completed.attempt.finished, "completed");
+
+  const beforeTurn = run(t, directory, [process.execPath, "-e", controlledServer, "silent-handshake"]);
+  beforeTurn.attempt.close();
+  assert.equal(await beforeTurn.attempt.finished, "failed");
+
+  const afterTurn = run(t, directory, "accept");
+  await afterTurn.waitFor("approval-requested");
+  afterTurn.attempt.close();
+  assert.equal(await afterTurn.attempt.finished, "needs-reconciliation");
+  assert.deepEqual(diagnostics, []);
+});
+
+test("AC-3 terminates the child and expires approval when writing the disconnect warning throws", { timeout: 5_000 }, async t => {
+  const directory = await workspace(t);
+  const pidFile = join(directory, "server.pid");
+  const approvalReceived = join(directory, "approval-received");
+  const diagnostics = captureDiagnostics(t, () => { throw new Error("synthetic diagnostic write failure"); });
+  const { attempt, events, waitFor } = run(t, directory, [
+    process.execPath, "-e", controlledServer, "close-output-with-approval", pidFile, approvalReceived,
+  ], undefined, "fixture-executor");
+  const { approval } = await waitFor("approval-requested");
+  const pid = fixturePid(pidFile);
+  let exited = false;
+  t.after(() => {
+    if (!exited) signalFixture(pid, "SIGKILL");
+  });
+  assert.equal(signalFixture(pid, 0), true);
+  await writeFile(approvalReceived, "");
+  await waitUntil(t, () => !signalFixture(pid, 0));
+  exited = true;
+  assert.deepEqual(diagnostics, [disconnectWarning("transport-failure")]);
+  assert.deepEqual(events.map(event => event.kind), ["approval-requested", "approval-expired"]);
+  assert.equal(attempt.answer(approval.id, "accept"), false);
+  assert.equal(await attempt.finished, "needs-reconciliation");
 });

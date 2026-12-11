@@ -66,8 +66,11 @@ function startAttempt(options: Options, mode: "commands" | "questions" | "local-
   const earlyMessages: { method: string; id: RequestId | undefined; params: Record<string, unknown> }[] = [];
   let complete!: (outcome: CodexOutcome) => void;
   const finished = new Promise<CodexOutcome>(resolve => { complete = resolve; });
-  const decisions = createAppServerDecisions({ workspace, mode, answerMaxLength: options.answerMaxLength, send, publish, connectionLost });
-  const startupDeadline = setTimeout(connectionLost, startupTimeoutMs);
+  const decisions = createAppServerDecisions({
+    workspace, mode, answerMaxLength: options.answerMaxLength, send, publish,
+    connectionLost: () => disconnect("invalid-response"),
+  });
+  const startupDeadline = setTimeout(() => disconnect("startup-timeout"), startupTimeoutMs);
 
   function call(
     method: string,
@@ -79,9 +82,18 @@ function startAttempt(options: Options, mode: "commands" | "questions" | "local-
     send({ id, method, params });
   }
 
-  function finish(outcome: CodexOutcome) {
+  type DisconnectReason = "startup-timeout" | "transport-failure" | "invalid-response" | "internal-failure";
+
+  function finish(outcome: CodexOutcome, reason?: DisconnectReason) {
     if (closed) return;
     closed = true;
+    if (reason) {
+      try {
+        process.stderr.write(`${JSON.stringify({ event: "codex.app_server.disconnected", reason })}\n`);
+      } catch {
+        // 诊断写入失败时仍需关闭连接并清理待答请求。
+      }
+    }
     clearTimeout(startupDeadline);
     pendingCall = undefined;
     earlyMessages.length = 0;
@@ -90,8 +102,8 @@ function startAttempt(options: Options, mode: "commands" | "questions" | "local-
     complete(outcome);
   }
 
-  function connectionLost() {
-    finish(startingTurn ? "needs-reconciliation" : "failed");
+  function disconnect(reason?: DisconnectReason) {
+    finish(startingTurn ? "needs-reconciliation" : "failed", reason);
   }
 
   function observeLimit(error: unknown) {
@@ -107,7 +119,7 @@ function startAttempt(options: Options, mode: "commands" | "questions" | "local-
       options.onEvent(event);
     } catch {
       // 消费方无法记录决策时关停连接，已发出的答复仍需核对。
-      connectionLost();
+      disconnect("internal-failure");
     }
   }
 
@@ -135,7 +147,7 @@ function startAttempt(options: Options, mode: "commands" | "questions" | "local-
       const status = turn.status;
       observeLimit(turn.error);
       if (status !== "completed" && status !== "failed" && status !== "interrupted") {
-        connectionLost();
+        disconnect("invalid-response");
         return;
       }
       finish(status);
@@ -153,7 +165,7 @@ function startAttempt(options: Options, mode: "commands" | "questions" | "local-
     if (closed) return;
     // 轮次归属由匹配的 turn/start 回执确认。先到的通知不能建立审批路由。
     if (startingTurn && !turnId) {
-      if (earlyMessages.length === 64) return connectionLost();
+      if (earlyMessages.length === 64) return disconnect("internal-failure");
       earlyMessages.push({ method, id, params });
       return;
     }
@@ -167,11 +179,11 @@ function startAttempt(options: Options, mode: "commands" | "questions" | "local-
     try {
       message = record(JSON.parse(line));
     } catch {
-      connectionLost();
+      disconnect("invalid-response");
       return;
     }
     if (!message) {
-      connectionLost();
+      disconnect("invalid-response");
       return;
     }
     if (typeof message.method === "string") {
@@ -194,12 +206,12 @@ function startAttempt(options: Options, mode: "commands" | "questions" | "local-
       if (result && message.error === undefined) receive(result);
       else {
         observeLimit(record(message.error)?.data);
-        connectionLost();
+        disconnect("invalid-response");
       }
     }
   }
 
-  subscribe(handleLine, connectionLost);
+  subscribe(handleLine, () => disconnect("transport-failure"));
 
   function openThread(config?: Record<string, unknown>) {
     call("thread/start", {
@@ -215,9 +227,9 @@ function startAttempt(options: Options, mode: "commands" | "questions" | "local-
     }, result => {
       const thread = record(result.thread);
       const model = result.model;
-      if (typeof thread?.id !== "string" || !thread.id) return connectionLost();
-      if (requestedModel && model !== requestedModel) return connectionLost();
-      if (mode === "questions" && typeof model !== "string") return connectionLost();
+      if (typeof thread?.id !== "string" || !thread.id) return disconnect("invalid-response");
+      if (mode === "questions" && typeof model !== "string") return disconnect("invalid-response");
+      if (requestedModel && model !== requestedModel) return disconnect("internal-failure");
       const startedThreadId = thread.id;
       threadId = startedThreadId;
       startingTurn = true;
@@ -235,14 +247,14 @@ function startAttempt(options: Options, mode: "commands" | "questions" | "local-
       }, result => {
         const turn = record(result.turn);
         if (typeof turn?.id !== "string" || !turn.id) {
-          return connectionLost();
+          return disconnect("invalid-response");
         }
         turnId = turn.id;
         try {
           options.onThread?.(startedThreadId);
           if (typeof model === "string") options.onModel?.(model);
         } catch {
-          return connectionLost();
+          return disconnect("internal-failure");
         }
         clearTimeout(startupDeadline);
         for (const message of earlyMessages.splice(0)) handleMethod(message.method, message.id, message.params);
@@ -257,9 +269,9 @@ function startAttempt(options: Options, mode: "commands" | "questions" | "local-
     }
     call("config/read", { includeLayers: false, cwd: workspace }, result => {
       const config = record(result.config);
-      if (!config) return connectionLost();
+      if (!config) return disconnect("invalid-response");
       const inherited = record(config.mcp_servers);
-      if (config.mcp_servers != null && !inherited) return connectionLost();
+      if (config.mcp_servers != null && !inherited) return disconnect("invalid-response");
       // App Server 可能合并用户配置，也可能用启动参数提供的条目重建会话。
       // 禁用项仍必须带同类传输，否则 URL 与 stdio 混合，或新配置缺少传输。
       const mcp = Object.fromEntries(Object.entries(inherited ?? {}).map(([name, server]) => {
@@ -290,7 +302,7 @@ function startAttempt(options: Options, mode: "commands" | "questions" | "local-
     if (options.account) {
       call("account/read", { refreshToken: false }, result => {
         const identity = codexIdentity(result);
-        if (!identity || identity.ref !== options.account?.expectedRef) return connectionLost();
+        if (!identity || identity.ref !== options.account?.expectedRef) return disconnect("internal-failure");
         options.onAccount?.(identity.ref.slice(0, 12));
         openWork();
       });
@@ -307,7 +319,7 @@ function startAttempt(options: Options, mode: "commands" | "questions" | "local-
   return {
     finished,
     output: () => output,
-    close: connectionLost,
+    close: () => disconnect(),
     answer: (id: string, decision: CommandDecision) => !closed && decisions.answer(id, decision),
     answerQuestions: (id: string, answers: unknown) => !closed && decisions.answerQuestions(id, answers),
   };
