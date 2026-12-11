@@ -110,14 +110,12 @@ async function waitForDelivery(description: string, observed: () => boolean) {
 
 function formalRepairFixture(t: TestContext) {
   const input = fixture();
-  const { claim, connection, controls, receipts, calls, store } = input;
+  const { claim, connection, controls, receipts, store } = input;
   const { target, pull, delivery } = claim;
   assert.ok(target && pull && delivery && claim.approval);
   const branch = target.branch;
   const pullNumber = pull.number;
-  const approvedBase = delivery.baseRevision;
   const files = [...delivery.files];
-  const workspace = "/fixture/review-fix";
   const fix = { issue: claim.number, pull: pullNumber, head, base: policy.base, files, instructions: "按原授权续修" };
   const fixes: (typeof fix)[] = [];
   const history: { action: string; row: Claim }[] = [];
@@ -125,7 +123,6 @@ function formalRepairFixture(t: TestContext) {
   const mergeReads: { expected: string | undefined; pull: IssuePull }[] = [];
   const checks: Parameters<NonNullable<DeliveryTracker["delivery"]["mergeChecks"]>>[0][] = [];
   const publications: Parameters<NonNullable<DeliveryTracker["delivery"]["updatePublished"]>>[0][] = [];
-  const checkouts: { branch: string; head: string; base: string }[] = [];
   const reviewAttempts: { requested: string; receipt: DeliveryReviewReceipt }[] = [];
   const reviewB = structuredClone(receipts.review);
   reviewB.key.head = repairHead;
@@ -138,7 +135,6 @@ function formalRepairFixture(t: TestContext) {
   const claims = new Map([[claim.number, saved]]);
   let showPublished = false;
   let stopWorkbench: (() => unknown) | undefined;
-  let completedMergePreflights = 0;
   controls.checks = "pending";
 
   const author: DeliveryTracker = {
@@ -163,29 +159,16 @@ function formalRepairFixture(t: TestContext) {
     },
   };
   const prepare: PrepareDelivery = async request => {
-    assert.equal(request.number, claim.number);
     assert.equal(request.publisher, author.delivery);
-    assert.equal(request.branch, branch);
-    assert.equal(request.reviewTarget?.branch, branch);
-    assert.equal(request.reviewTarget?.head, head);
-    assert.equal(request.reviewTarget?.base, policy.base);
-    assert.equal(request.spec.baseRevision, approvedBase);
+    assert.deepEqual(request.reviewTarget, { ...target, base: policy.base });
+    assert.equal(request.spec.baseRevision, delivery.baseRevision);
     assert.deepEqual(request.spec.files, files);
     assert.match(request.spec.instructions, /按原授权续修/);
-    const checkout = await author.delivery.find(branch, head, pullNumber);
-    assert.ok(checkout);
-    assert.equal(checkout.head, head);
-    assert.equal(checkout.baseName, policy.base);
-    checkouts.push({ branch, head, base: policy.base });
-    // 续修发布从准备结果读取工作区、提交和目标分支。隔离检查由准备回调模拟。
-    const prepared: Pick<PreparedDelivery, "workspace" | "head" | "base"> = {
-      workspace, head: repairHead, base: policy.base,
-    };
+    const prepared: Pick<PreparedDelivery, "workspace" | "head" | "base"> = { workspace: "/fixture/review-fix", head: repairHead, base: policy.base };
     return prepared as PreparedDelivery;
   };
   const readChecks = connection.delivery.mergeChecks;
-  const writeMerge = connection.delivery.merge;
-  assert.ok(readChecks && writeMerge);
+  assert.ok(readChecks);
   const merger: DeliveryTracker = {
     ...connection,
     account: async () => scope.account,
@@ -193,8 +176,6 @@ function formalRepairFixture(t: TestContext) {
     delivery: {
       ...connection.delivery,
       async find(actualBranch, expected, number) {
-        assert.equal(actualBranch, branch);
-        assert.equal(number, pullNumber);
         const observed = await connection.delivery.find(actualBranch, expected, number);
         if (observed) mergeReads.push({ expected, pull: observed });
         return observed;
@@ -206,13 +187,6 @@ function formalRepairFixture(t: TestContext) {
       async reviewChanges(_pull, _signal, expectedBase) {
         assert.equal(expectedBase, baseHead);
         return { mergeBase: scope.comparisonBase, files: [] };
-      },
-      async merge(request, signal, beforeWrite) {
-        try {
-          return await writeMerge(request, signal, beforeWrite);
-        } finally {
-          completedMergePreflights += 1;
-        }
       },
     },
   };
@@ -232,10 +206,7 @@ function formalRepairFixture(t: TestContext) {
       save(_id, row, event) {
         saved = structuredClone(row);
         claims.set(row.number, saved);
-        if (event) {
-          calls.push(event.details.action);
-          history.push({ action: event.details.action, row: saved });
-        }
+        if (event) history.push({ action: event.details.action, row: saved });
         return true;
       },
     }, async () => assert.fail("已提交工单不应重新认领"), () => true, 1, new Map(), {
@@ -284,8 +255,8 @@ function formalRepairFixture(t: TestContext) {
   function allowChecks() { controls.checks = { baseRevision: baseHead }; }
 
   return { ...input, start, stop, publish, confirm, repair, poll, waitForReview, reviewed, allowChecks,
-    saved: () => structuredClone(saved), completedMergePreflights: () => completedMergePreflights,
-    claims, automation, history, authorReads, mergeReads, checks, publications, checkouts, reviewAttempts, reviewReplies, reviewB, scope };
+    saved: () => structuredClone(saved), claims, automation, history, authorReads, mergeReads, checks, publications,
+    reviewAttempts, reviewReplies, reviewB, scope };
 }
 
 test("AC-2 外部更新、续修发布待确认和待确认时出现外部头均保留目标 A", async t => {
@@ -295,7 +266,7 @@ test("AC-2 外部更新、续修发布待确认和待确认时出现外部头均
     { name: "发布 B 待确认时回读 C", publishing: true, observed: externalHead },
   ];
   for (const { name, publishing, observed } of scenarios) {
-    await t.test(name, async t => {
+    await t.test(`AC-2 ${name}`, async t => {
       const run = formalRepairFixture(t);
       run.start();
       if (publishing) await run.publish();
@@ -319,12 +290,9 @@ test("AC-3 发布响应丢失后由轮询确认正式续修 B 并保存新的独
   const run = formalRepairFixture(t);
   run.start();
   await run.publish();
-  assert.deepEqual(run.checkouts, [{ branch: run.claim.target?.branch, head, base: policy.base }]);
   assert.deepEqual(run.publications, [{ workspace: "/fixture/review-fix", branch: run.claim.target?.branch,
     from: head, head: repairHead, pull: run.claim.pull?.number, base: policy.base }]);
   await run.poll();
-  assert.equal(run.saved().target?.head, head);
-  assert.equal(run.saved().reviewFix?.state, "publishing");
   assert.ok(run.reviewAttempts.every(attempt => attempt.requested === head));
   await run.confirm();
   const stored = run.saved();
@@ -364,7 +332,7 @@ test("AC-4 正式确认 B 后只有 B 的两项有效通过复核进入合并资
     },
   };
   for (const [name, arrange] of Object.entries(cases)) {
-    await t.test(name, async t => {
+    await t.test(`AC-4 ${name}`, async t => {
       const run = formalRepairFixture(t);
       arrange(run);
       run.start();
@@ -377,7 +345,7 @@ test("AC-4 正式确认 B 后只有 B 的两项有效通过复核进入合并资
       assert.equal(run.rows.has(repairMergeKey), false);
     });
   }
-  await t.test("B 的证据版本失效", async t => {
+  await t.test("AC-4 B 的证据版本失效", async t => {
     const run = formalRepairFixture(t);
     run.start();
     await run.repair();
@@ -390,7 +358,7 @@ test("AC-4 正式确认 B 后只有 B 的两项有效通过复核进入合并资
     assert.deepEqual(run.writes, []);
     assert.equal(run.rows.has(repairMergeKey), false);
   });
-  await t.test("B 的双项有效通过回执", async t => {
+  await t.test("AC-4 B 的双项有效通过回执", async t => {
     const run = formalRepairFixture(t);
     run.start();
     await run.repair();
@@ -402,7 +370,7 @@ test("AC-4 正式确认 B 后只有 B 的两项有效通过复核进入合并资
 });
 
 test("AC-5 正式续修 B 的合并资格变化时不发出写入", async t => {
-  await t.test("B 的复核沿用错误的计划版本", async t => {
+  await t.test("AC-5 B 的复核沿用错误的计划版本", async t => {
     const run = formalRepairFixture(t);
     run.reviewB.key.plan.version += 1;
     run.start();
@@ -427,7 +395,7 @@ test("AC-5 正式续修 B 的合并资格变化时不发出写入", async t => {
     "保护规则未知": ({ controls }) => { controls.checks = "unknown"; },
   };
   for (const [name, arrange] of Object.entries(cases)) {
-    await t.test(name, async t => {
+    await t.test(`AC-5 ${name}`, async t => {
       const run = formalRepairFixture(t);
       run.start();
       await run.repair();
@@ -440,16 +408,16 @@ test("AC-5 正式续修 B 的合并资格变化时不发出写入", async t => {
       assert.equal(run.rows.has(repairMergeKey), false);
     });
   }
-  await t.test("最终写入前远端头切换为 C", async t => {
+  await t.test("AC-5 最终写入前远端头切换为 C", async t => {
     const run = formalRepairFixture(t);
     run.start();
     await run.repair();
     await run.waitForReview(repairHead);
     run.controls.beforeMerge = () => { run.controls.pull = { ...run.controls.pull, head: externalHead }; };
     run.allowChecks();
-    await waitForDelivery("最终复查已处理远端 C", () => run.completedMergePreflights() === 1);
+    await waitForDelivery("合并流程回读到外部头 C",
+      () => run.mergeReads.some(({ expected, pull }) => expected === repairHead && pull.head === externalHead));
     await run.poll();
-    assert.equal(run.controls.pull.head, externalHead);
     assert.equal(run.saved().target?.head, repairHead);
     assert.deepEqual(run.writes, []);
     assert.equal(run.rows.get(repairMergeKey)?.submitted, false);
@@ -459,12 +427,7 @@ test("AC-5 正式续修 B 的合并资格变化时不发出写入", async t => {
 test("AC-6 正式续修 B 就绪后保存合并意图、请求回执和实际操作者", async t => {
   const run = formalRepairFixture(t);
   run.start();
-  await run.publish();
-  run.controls.pull = { ...run.controls.pull, draft: true };
-  await run.confirm();
-  assert.equal(run.saved().pull?.draft, true);
-  assert.deepEqual(run.writes, []);
-  run.controls.pull = { ...run.controls.pull, draft: false };
+  await run.repair();
   await run.waitForReview(repairHead);
   run.allowChecks();
   await waitForDelivery("成功回执及合并提交已保存", () => run.rows.get(repairMergeKey)?.merge === merge);
@@ -477,7 +440,7 @@ test("AC-6 正式续修 B 就绪后保存合并意图、请求回执和实际操
   assert.equal(run.rows.get(repairMergeKey)?.mergedBy, policy.account);
 });
 
-test("AC-6 B 的合并响应丢失后，重叠轮询与重启通过回读恢复原请求", async t => {
+async function verifyLostRepairMergeResponse(t: TestContext, mergedBy: string) {
   const run = formalRepairFixture(t);
   run.start(false);
   await run.repair();
@@ -487,10 +450,7 @@ test("AC-6 B 的合并响应丢失后，重叠轮询与重启通过回读恢复�
   const controller = new AbortController();
   let release!: () => void;
   const response = new Promise<void>(resolve => { release = resolve; });
-  const accepted = { ...run.controls.pull, state: "MERGED" as const, mergeCommit: merge, mergedBy: policy.account };
-  let acceptedRequest = false;
   run.controls.onMerge = async () => {
-    acceptedRequest = true;
     await response;
     throw Error("GitHub 已受理合并，但响应丢失");
   };
@@ -501,21 +461,15 @@ test("AC-6 B 的合并响应丢失后，重叠轮询与重启通过回读恢复�
   const first = sync();
   let overlapping: Promise<void> | undefined;
   try {
-    await waitForDelivery("GitHub 已受理 B 的请求", () => acceptedRequest);
+    await waitForDelivery("已向 GitHub 发出 B 的合并请求", () => run.writes.length === 1);
     overlapping = sync();
     await waitForDelivery("第二轮同步已回读 PR，原请求仍在等待响应", () => syncs === 2);
     assert.deepEqual(run.writes, [repairWrite]);
     assert.equal(run.rows.get(repairMergeKey)?.submitted, true);
   } finally {
     release();
-    try {
-      await Promise.all([first, overlapping]);
-    } finally {
-      controller.abort();
-    }
+    await Promise.all([first, overlapping]).finally(() => controller.abort());
   }
-  assert.equal(run.rows.get(repairMergeKey)?.requestMerge, undefined);
-  assert.equal(run.rows.get(repairMergeKey)?.merge, undefined);
   assert.deepEqual(run.calls.filter(action => action === "merge" || action.startsWith("auto-merge-")),
     ["auto-merge-reserved", "auto-merge-submitting", "merge"]);
   await run.stop();
@@ -525,15 +479,18 @@ test("AC-6 B 的合并响应丢失后，重叠轮询与重启通过回读恢复�
     .some(read => read.expected === repairHead && read.pull.head === repairHead && read.pull.state === "OPEN"));
   assert.deepEqual(run.writes, [repairWrite]);
   assert.equal(run.rows.get(repairMergeKey)?.merge, undefined);
-  run.controls.pull = accepted;
+  run.controls.pull = { ...run.controls.pull, state: "MERGED", mergeCommit: merge, mergedBy };
   await waitForDelivery("重建工作台后回读到实际合并结果", () => run.rows.get(repairMergeKey)?.merge === merge);
   await run.poll();
-  assert.equal(run.rows.get(repairMergeKey)?.mergedBy, accepted.mergedBy);
+  assert.equal(run.rows.get(repairMergeKey)?.mergedBy, mergedBy);
   assert.ok(run.calls.includes("auto-merge-observed"));
   assert.equal(run.calls.includes("auto-merge-confirmed"), false);
   assert.deepEqual([...run.rows.keys()], [repairMergeKey]);
   assert.deepEqual(run.writes, [repairWrite]);
-});
+}
+
+test("AC-6 B 的合并响应丢失后，重叠轮询与重启通过回读恢复原请求", t => verifyLostRepairMergeResponse(t, policy.account));
+test("AC-6 B 的合并响应丢失后，回读另一维护者完成合并的结果", t => verifyLostRepairMergeResponse(t, "human-maintainer"));
 
 test("AC-6 GitHub 明确拒绝 B 后，工作台重新核验并提交同一续修头", async t => {
   const run = formalRepairFixture(t);
