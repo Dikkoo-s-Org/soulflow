@@ -1,6 +1,6 @@
 import { scrubAuditText } from "../audit/redaction.mts";
 import { issueRevision, type IssueDetail } from "../connections/issue-tracker.mts";
-import { parseDeliveryPlan } from "../delivery/plan.mts";
+import { deliveryPath, parseDeliveryPlan } from "../delivery/plan.mts";
 import { codeEditFileBytes } from "../config/runtime.mts";
 import { currentDevelopmentPlan, type Flow } from "./conversation/flow.mts";
 import { acceptanceCriteria, prepareVerifiedDraft, readVerification, verificationSchema, type Verification } from "./tickets/quality.mts";
@@ -46,6 +46,25 @@ function declaredDependencies(issue: IssueDetail) {
       return match ? [Number(match[0])] : [];
     }),
   ]);
+}
+
+function declaredSourcePaths(issues: readonly IssueDetail[]) {
+  const paths = new Set<string>();
+  // 保留行内代码两侧相连的文字，以识别嵌在 URL 或其他路径中的代码片段。
+  const mentions = /(?<prefix>[^\s`]*)(?<ticks>`+)(?!`)(?<code>[^`\r\n]+)\k<ticks>(?!`)(?<suffix>[^\s`]*)|\S+/gu;
+  const surroundingProse = /^[\p{Script=Han}、，。；：！？（）【】,.;()]*$/u;
+  for (const issue of issues) {
+    for (const mention of issue.body.matchAll(mentions)) {
+      const code = mention.groups?.code;
+      if (code !== undefined && (!surroundingProse.test(mention.groups?.prefix ?? "")
+        || !surroundingProse.test(mention.groups?.suffix ?? ""))) continue;
+      const path = code?.trim() ?? mention[0].replace(/[、，。；！？,;]+$/u, "");
+      if (deliveryPath.test(path) && !path.split("/").some(part => !part || part === "." || part === "..")) {
+        paths.add(path);
+      }
+    }
+  }
+  return [...paths];
 }
 
 export function readGitHubSelection(output: string | undefined, issues: readonly IssueDetail[],
@@ -100,19 +119,20 @@ type SelectionRequest = {
 type RunSelection = (request: SelectionRequest, signal: AbortSignal, timeoutMs: number) => Promise<string | undefined>;
 
 export function createGitHubSelector(workspace: string, options: { model?: string; timeoutMs: number; newIssues?: boolean },
-  readCatalog: (revision: string, signal: AbortSignal) => Promise<{ path: string; size: number }[]>, runSelection: RunSelection) {
+  readCatalog: (revision: string, signal: AbortSignal, priorityPaths?: readonly string[]) => Promise<{ path: string; size: number }[]>,
+  runSelection: RunSelection) {
   return async (flow: Flow, planText: string, issues: readonly IssueDetail[], signal: AbortSignal) => {
     const revision = flow.project?.repository?.revision;
     const plan = currentDevelopmentPlan(flow);
     if (!revision || !/^[a-f0-9]{40}$/.test(revision) || !plan) throw Error("缺少冻结的仓库和计划版本。");
-    const catalog = await readCatalog(revision, signal);
+    const discoveredIssue = flow.discoveredIssue;
+    const candidates = discoveredIssue ? issues.filter(issue => issue.number === discoveredIssue.number) : issues;
+    const catalog = await readCatalog(revision, signal, declaredSourcePaths(candidates));
     const editLimit = codeEditFileBytes();
     const files = new Set(catalog.filter(entry => entry.size <= editLimit).map(entry => entry.path));
     const readable = new Set(catalog.map(entry => entry.path));
     const criteria = acceptanceCriteria(flow);
     if (!criteria.length || criteria.length > 24) throw Error("工单校验未通过：缺少本轮验收项，或验收范围过大。");
-    const discoveredIssue = flow.discoveredIssue;
-    const candidates = discoveredIssue ? issues.filter(issue => issue.number === discoveredIssue.number) : issues;
     const candidateNumbers = [...new Set(candidates.map(issue => issue.number))];
     const allowNew = options.newIssues && !discoveredIssue;
     const outputSchema = allowNew ? { ...schema, required: [...schema.required, "intent"],
