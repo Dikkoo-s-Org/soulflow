@@ -146,6 +146,11 @@ test("AC-1 既有 Issue 声明的尾部源码和测试可选，背景目录仍�
   await select(targets, targets);
   issue.body = `修改源码：**\`${targets[0]}\`**。\n- _\`${targets[1]}\`_`;
   await select(targets, targets);
+  issue.body = `修改文件：**\`${targets[0]}\`**、**\`${targets[1]}\`**。`;
+  await select(targets, targets);
+  const reversed = [targets[1], targets[0]];
+  issue.body = `修改文件：**\`${targets[1]}\`**、**\`${targets[0]}\`**。`;
+  await select(reversed, reversed);
   issue.body = `Update ${targets[0]}.\n- ${targets[1]}`;
   await select(targets, targets);
   await rm(join(repo, targets[0]));
