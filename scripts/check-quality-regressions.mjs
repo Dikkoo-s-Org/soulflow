@@ -2,6 +2,7 @@ import { execFileSync } from "node:child_process";
 import { readFileSync, readdirSync } from "node:fs";
 import { join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
+import { runJscpd } from "jscpd";
 import { inspectSources, regressions } from "./quality/regressions.mjs";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
@@ -32,3 +33,9 @@ for (const { site, message } of fresh) process.stderr.write(`${site} ${message}\
 for (const { key } of obsolete) process.stderr.write(`已消除的点位，请从历史清单移除：${key}\n`);
 if (fresh.length || obsolete.length) process.exitCode = 1;
 process.stdout.write(`代码质量检查：${fresh.length} 处新增违规，${findings.length - fresh.length} 处已登记历史点位。\n`);
+
+// 基于目标提交生成既有复制记录。源码修正一经合入，后续 PR 即使用收窄后的基准。
+const copies = runJscpd(["src", "--config", "scripts/quality/jscpd.json",
+  "--baseline-from-ref", base || "HEAD", "--fail-on-new-clones", "0"], { cwd: root, stdio: "inherit" });
+if (copies.error) throw copies.error;
+if (copies.status !== 0) process.exitCode = 1;

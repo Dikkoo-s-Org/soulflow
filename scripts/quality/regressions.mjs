@@ -1,9 +1,7 @@
 import ts from "typescript";
 import { sha256Hex } from "../../src/integrity/sha256.mts";
 
-const minimumBodyTokens = 20;
 const rules = {
-  duplicate: "复用已有函数或抽出共同职责",
   sha256: "复用 src/integrity/sha256.mts 的 sha256Hex",
   fieldSet: "直接校验必需和可选字段，避免排序后以逗号拼成字段表",
 };
@@ -86,7 +84,6 @@ function functionScope(node) {
 
 export function inspectSources(files) {
   const findings = [];
-  const bodies = new Map();
   const comparisons = new Set([
     ts.SyntaxKind.EqualsEqualsEqualsToken, ts.SyntaxKind.ExclamationEqualsEqualsToken,
     ts.SyntaxKind.EqualsEqualsToken, ts.SyntaxKind.ExclamationEqualsToken,
@@ -109,15 +106,6 @@ export function inspectSources(files) {
       } else if (sortedFieldList(node)) add("fieldSet", node);
     }
     function inspect(node) {
-      if (ts.isFunctionLike(node) && node.body && ts.isBlock(node.body)) {
-        const body = tokens(node.body, source);
-        if (body.length >= minimumBodyTokens) {
-          const hash = fingerprint(body);
-          const group = bodies.get(hash) ?? [];
-          group.push({ key: `duplicate ${path} ${hash}`, site: site(node), message: rules.duplicate });
-          bodies.set(hash, group);
-        }
-      }
       if (ts.isCallExpression(node)) {
         if (path !== "src/integrity/sha256.mts" && directHexDigest(node, bindings)) add("sha256", node);
         if (sortedFieldList(node)) fieldLists.push(node);
@@ -141,12 +129,6 @@ export function inspectSources(files) {
       const declaration = parent.parent;
       if (ts.isVariableDeclaration(declaration) && ts.isIdentifier(declaration.name)
         && comparedNames.get(functionScope(declaration))?.has(declaration.name.text)) add("fieldSet", list);
-    }
-  }
-  for (const group of bodies.values()) {
-    if (group.length < 2) continue;
-    for (const item of group) {
-      findings.push({ ...item, message: `${item.message}（相同函数体：${group.filter(other => other !== item).map(other => other.site).join("、")}）` });
     }
   }
   return findings;

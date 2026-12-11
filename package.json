@@ -19,6 +19,7 @@
   "devDependencies": {
     "@biomejs/biome": "2.6.8",
     "@types/node": "22.17.1",
+    "jscpd": "5.4.3",
     "typescript": "5.9.3"
   },
   "dependencies": {

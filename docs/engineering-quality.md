@@ -79,12 +79,14 @@ npm run check
 
 `npm run check:quality-regressions` 是 `npm run check` 的一部分。它扫描 `src/` 下的 JavaScript 和 TypeScript，发现新增点位时按文件和行号报告并令 GitHub 的必需检查失败。
 
-- 同一个至少包含 20 个语法词元的完整函数体在两处出现时，检查会列出对照位置。注释、排版、字符串引号和分号不影响比较结果。
+- 通用查重由 `jscpd` 执行。JavaScript 和 TypeScript 中至少覆盖 6 行和 45 个词元的复制片段可以匹配，支持标识符一致改名和跨语言匹配。报告给出两处代码位置。 [jscpd 检测方式](https://jscpd.dev/concepts/how-detection-works)
 - 常规的 SHA-256 十六进制摘要使用 `sha256Hex`。二进制摘要和显式编码走各自的协议。
 - 校验必需和可选字段时直接检查字段集合。检查识别把排序后的字段名拼接为逗号分隔字符串，再与准许字段对比的写法。
-- 模块边界测试检查 Git 适配层到交付层的反向导入。当前历史边指向 #348，其他点位必须通过正确方向共享契约。
+- 模块边界测试检查 Git 适配层到交付层的反向导入，复用 #356 补入的边界规则。
 
-历史点位按规则、文件、代码指纹和次数登记在 `scripts/quality/baseline.json`。合并结果的清单只能比目标分支少。修复已有问题时一并删去已失效的记录。改变了算法写法的语义重复、模块职责以及前后端状态的含义仍由评审和行为测试核对。
+GitHub CI 用合并结果的第一父提交建立查重基准，新增匹配会令检查失败。本地默认用 `HEAD` 比较工作树。检查已经提交的分支时，可以先获取目标提交，再运行 `SOULFLOW_QUALITY_BASE_REVISION=<目标提交> npm run check:quality-regressions`。修复复制并合入主干后，后续 PR 自动基于已清理的版本检查。 [jscpd 基准说明](https://jscpd.dev/guides/baseline)
+
+摘要和字段校验的历史点位按规则、文件、代码指纹和次数登记在 `scripts/quality/baseline.json`。PR 的清单只允许减少，修复后同时删去失效的记录。短逻辑、不同写法的语义重复、模块职责以及前后端状态的含义仍由评审和行为测试核对。
 
 ## 撰写技术文档
 

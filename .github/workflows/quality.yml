@@ -26,5 +26,5 @@ jobs:
         run: npm run check:hardcoding
       - run: npm run check
         env:
-          SOULFLOW_QUALITY_BASE_REVISION: ${{ github.event_name == 'pull_request' && 'HEAD^1' || '' }}
+          SOULFLOW_QUALITY_BASE_REVISION: HEAD^1
       - run: python3 -B -m unittest discover -s scripts -p 'test_*.py'
