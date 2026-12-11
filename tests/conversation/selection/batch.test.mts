@@ -160,6 +160,32 @@ test("AC-1 既有 Issue 声明的尾部源码和测试可选，背景目录仍�
   await select([], row.files);
 });
 
+test("AC-1 中文正文紧接 Markdown 链接时仍可选择独立声明的尾部文件", { timeout: 10_000 }, async t => {
+  const { repo, flow, issue, row, targets: [source, urlPath], revision } = await planningCatalogFixture(t);
+  const signal = new AbortController().signal;
+  const readCatalog = createPlanningFileCatalog(repo);
+  const background = (await readCatalog(revision, signal)).map(entry => entry.path);
+  assert.equal(background.includes(source), false);
+  assert.equal(background.includes(urlPath), false);
+
+  const select = createGitHubSelector(repo, { timeoutMs: 2000 }, readCatalog, async request => {
+    const context = JSON.parse(request.untrustedContext);
+    assert.deepEqual(context.availablePaths, [source, ...background.slice(0, -1)]);
+    assert.equal(context.readOnlyPaths.includes(urlPath), false);
+    return JSON.stringify({ issues: [{ ...row, files: [source] }] });
+  });
+  const bodies = [
+    `[参考](https://example.invalid)。请修改\`${source}\`。`,
+    `[参考](https://example.invalid/version(v1)/\`${urlPath}\`)请修改\`${source}\`。`,
+  ];
+  for (const body of bodies) {
+    issue.body = body;
+    const selected = await select(flow, "首版", [issue], signal);
+    assert.ok(Array.isArray(selected));
+    assert.deepEqual(selected.map(item => item.files), [[source]]);
+  }
+});
+
 test("AC-2 只有实际候选的有效声明优先，读取和编辑边界仍生效", { timeout: 10_000 }, async t => {
   const { repo, flow, issue, row, targets: [source, tailTest], freeze } = await planningCatalogFixture(t);
   const editLimit = 48;
@@ -281,7 +307,8 @@ test("AC-2 240 个有效声明保留原声明顺序，241 个在选单和开工�
     assert.deepEqual(run.service.cards([flow], "member"), []);
     assert.equal(modelCalls, 0);
     assert.deepEqual(run.counts(), { claims: 0, assignments: 0, starts: 0, reviews: 0 });
-    t.diagnostic(JSON.stringify({ revision, accepted: priority.length, rejected: priority.length + 1, modelCalls, ...run.counts() }));
+    t.diagnostic(JSON.stringify({ revision, accepted: priority.length, rejected: priority.length + 1,
+      error: proposal.error, modelCalls, ...run.counts() }));
   } finally { await run.close(); }
 });
 

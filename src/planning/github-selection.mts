@@ -50,8 +50,11 @@ function declaredDependencies(issue: IssueDetail) {
 
 function declaredSourcePaths(issues: readonly IssueDetail[]) {
   const paths = new Set<string>();
-  // 先匹配整个 URL，避免其中后续的反引号片段被误认成独立声明。
-  const mentions = /(?<url>[^\s`]*:\/\/\S*)|(?<prefix>[^\s`]*)(?<ticks>`+)(?!`)(?<code>[^`\r\n]+)\k<ticks>(?!`)(?<suffix>[^\s`]*?)(?=[、，,](?:\*+|_+)?`|[\s`]|$)|\S+/gu;
+  // Markdown 链接在右括号处结束，紧接的正文仍可能声明文件。URL 内的反引号随链接一起跳过。
+  const markdownLink = /[^\s`]*\]\([a-zA-Z][a-zA-Z\d+.-]*:\/\/(?:[^\s()]|\([^\s()]*\))*\)/;
+  const bareUrl = /[^\s`]*:\/\/\S*/;
+  const pathMention = /(?<prefix>[^\s`]*)(?<ticks>`+)(?!`)(?<code>[^`\r\n]+)\k<ticks>(?!`)(?<suffix>[^\s`]*?)(?=[、，,](?:\*+|_+)?`|[\s`]|$)|\S+/;
+  const mentions = new RegExp(`(?<url>${markdownLink.source}|${bareUrl.source})|${pathMention.source}`, "gu");
   const surroundingProse = /^[\p{Script=Han}、，。；：！？（）【】,.;()]*$/u;
   for (const issue of issues) {
     for (const mention of issue.body.matchAll(mentions)) {
