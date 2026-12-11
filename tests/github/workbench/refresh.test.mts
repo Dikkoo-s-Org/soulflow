@@ -2,10 +2,11 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import test from "node:test";
 import { openActivityStore } from "../../../src/audit/store.mts";
 import { issueRevision, type IssueDetail, type IssuePull, type IssueTracker } from "../../../src/connections/issue-tracker.mts";
@@ -28,7 +29,8 @@ function scanGate() {
 type PollOptions = Parameters<typeof createIssueDeliveryPoll>[0];
 type PollPublisher = Parameters<PollOptions["queueReview"]>[2];
 
-function deliveryPollFixture() {
+function deliveryPollFixture(makePoll = createIssueDeliveryPoll,
+  trackerOptions: Partial<Pick<IssueTracker, "repo" | "account" | "repairIssues">> = {}) {
   const claims = new Map<number, Claim>();
   const issues = new Map<number, IssueDetail>();
   const pulls = new Map<number, IssuePull>();
@@ -52,6 +54,7 @@ function deliveryPollFixture() {
       return issue;
     },
     assign: async () => assert.fail("轮询不认领工单"),
+    ...trackerOptions,
   };
   const publisher: Pick<PollPublisher, "find" | "reviewChanges"> = {
     async find(branch) {
@@ -78,7 +81,8 @@ function deliveryPollFixture() {
         evidence: [{ ref: "criterion:AC-1", quote: "需求依据" }] }] } };
     },
   };
-  const connectionFor = () => tracker;
+  const pollTracker = Object.assign(tracker, { fixturePublisher: publisher });
+  const connectionFor = () => pollTracker;
   const permits = () => true;
   const { signal } = controller;
   const reviews = createIssueDeliveryReviews({ claims, delivery, repo: tracker.repo, signal, maxActive: 1,
@@ -86,7 +90,7 @@ function deliveryPollFixture() {
   const repairs = createIssueReviewRepairs({ claims, delivery: undefined, jobs: new Set(), maxActive: 1, signal,
     repo: tracker.repo, connectionFor, save, permits, subject: number => `${tracker.repo}#${number}`, stillAssignee: () => true,
     activeReviewScope: reviews.activeReviewScope, currentRepair: reviews.currentRepair });
-  const poll = createIssueDeliveryPoll({ claims, delivery, signal, connectionFor, save,
+  const poll = makePoll({ claims, delivery, signal, connectionFor, save,
     confirmReviewFix: repairs.confirmReviewFix, queueReview: reviews.queueReview, markRepairClosed: reviews.markRepairClosed,
     dispatchReady: retry => calls.push(`dispatch:${retry}`),
   }, {
@@ -113,11 +117,50 @@ function deliveryPollFixture() {
   return { claims, issues, pulls, controller, calls, audit, hooks, poll, seed, pendingReviews: reviews.pending };
 }
 
-test("AC-1 后台先同步活跃工单并派发，十轮按编号读完三十张历史工单", async () => {
-  const fixture = deliveryPollFixture();
+function activeAndHistoricalPollFixture(makePoll = createIssueDeliveryPoll) {
+  const fixture = deliveryPollFixture(makePoll);
   for (let number = 30; number > 0; number--) fixture.seed(number, true);
   const active = fixture.seed(31, false);
   fixture.pulls.set(31, { ...active.pull, state: "CLOSED" });
+  return fixture;
+}
+
+test("AC-1 基线 fc9915bb 在活跃工单前各读取三十次历史 PR 和 Issue", {
+  skip: process.env.SOULFLOW_TEST_POLL_BASELINE === "1" ? false : "需要包含 fc9915bb 的 Git 历史",
+}, async t => {
+  const root = new URL("../../../", import.meta.url);
+  const pollUrl = new URL("src/workbench/issue/poll.mts", root);
+  const trackerUrl = new URL("src/connections/issue-tracker.mts", root).href;
+  const baseline = spawnSync("git", ["show", "fc9915bb:src/workbench/issue/poll.mts"], {
+    cwd: fileURLToPath(root), encoding: "utf8", timeout: 10_000,
+  });
+  assert.equal(baseline.status, 0, baseline.error?.message ?? baseline.stderr);
+
+  // 基线从连接取得发布器，两版轮询共用同一个 GitHub 读取夹具。
+  const trackerModule = `export * from ${JSON.stringify(trackerUrl)}; export const issuePublisher = tracker => tracker.fixturePublisher;`;
+  const trackerShim = `data:text/javascript,${encodeURIComponent(trackerModule)}`;
+  const source = baseline.stdout.replace(/\bfrom "(\.{1,2}\/[^"\n]+)"/g, (_match, specifier: string) => {
+    const dependency = new URL(specifier, pollUrl).href;
+    return `from ${JSON.stringify(dependency === trackerUrl ? trackerShim : dependency)}`;
+  });
+  const workspace = await mkdtemp(join(tmpdir(), "souflow-poll-baseline-"));
+  t.after(() => rm(workspace, { recursive: true, force: true }));
+  const sourcePath = join(workspace, "poll.mts");
+  await writeFile(sourcePath, source);
+  const { createIssueDeliveryPoll: baselinePoll } = await import(pathToFileURL(sourcePath).href) as typeof import("../../../src/workbench/issue/poll.mts");
+  const fixture = activeAndHistoricalPollFixture(baselinePoll);
+  await fixture.poll.sync();
+  const active = fixture.calls.indexOf("pr:31");
+  assert.ok(active >= 0);
+  const preceding = fixture.calls.slice(0, active);
+  const numbers = Array.from({ length: 30 }, (_, index) => 30 - index);
+  assert.deepEqual(preceding.filter(call => call.startsWith("pr:")), numbers.map(number => `pr:${number}`));
+  assert.deepEqual(preceding.filter(call => call.startsWith("issue:")), numbers.map(number => `issue:${number}`));
+  assert.equal(fixture.claims.get(31)?.pull?.state, "CLOSED");
+});
+
+test("AC-1 后台先同步活跃工单并派发，十轮按编号读完三十张历史工单", async () => {
+  const fixture = activeAndHistoricalPollFixture();
   const visited: string[] = [];
   for (let round = 0; round < 10; round++) {
     fixture.calls.length = 0;
@@ -211,7 +254,7 @@ test("AC-2 历史读取挂起时已保存活跃状态并派发，普通同步共
   assert.equal(fixture.claims.get(2)?.state, "OPEN");
 });
 
-test("AC-2 续修发布确认和验收关单优先，关单失败后仍派发并为已合并工单复核", async () => {
+test("AC-1 / AC-2 续修与验收关单优先，关单失败后仍派发，关单成功后的下一轮按历史配额回读", async () => {
   const fixture = deliveryPollFixture();
   fixture.seed(1, true);
   const publishing = fixture.seed(2, true);
@@ -223,9 +266,21 @@ test("AC-2 续修发布确认和验收关单优先，关单失败后仍派发并
   });
   fixture.pulls.set(2, { ...publishing.pull, head: pendingHead });
   assert.ok(accepted.pull.mergeCommit);
-  fixture.claims.set(3, { ...accepted.claim, repairAcceptance: { pull: accepted.pull.number, head: accepted.target.head,
-    mergeCommit: accepted.pull.mergeCommit, packetId: "accepted-review", actor: "reviewer", at: 1, closedIssues: [] } });
   const repairIssue = 42;
+  const repairId = "accepted-repair";
+  type RepairRound = NonNullable<Claim["reviewRepairs"]>[number];
+  const publication: NonNullable<RepairRound["publication"]> = {
+    root: repairId,
+    pull: accepted.pull.number,
+    files: [],
+    get batch(): never {
+      return assert.fail("注入关单故障的轮询用例无需读取发布批次");
+    },
+  };
+  fixture.claims.set(3, { ...accepted.claim, repairAcceptance: { pull: accepted.pull.number, head: accepted.target.head,
+    mergeCommit: accepted.pull.mergeCommit, packetId: "accepted-review", actor: "reviewer", at: 1, closedIssues: [] },
+  reviewRepairs: [{ id: repairId, head: accepted.target.head, decision: "approved", at: 1, issue: repairIssue,
+    completedHead: accepted.target.head, publication }] });
   let failClose = true;
   fixture.hooks.closeRepairs = async (claim, pull, _tracker, _signal, markClosed) => {
     const acceptance = claim.repairAcceptance;
@@ -253,6 +308,73 @@ test("AC-2 续修发布确认和验收关单优先，关单失败后仍派发并
   assert.deepEqual(fixture.calls.slice(0, 5), ["pr:3", "issue:3", "close:3", "save:3", "dispatch:false"]);
   assert.deepEqual(fixture.claims.get(3)?.repairAcceptance?.closedIssues, [repairIssue]);
   assert.ok(fixture.audit.includes("repair-acceptance-closed-issue:3"));
+
+  for (const number of [4, 5, 6]) fixture.seed(number, true);
+  fixture.calls.length = 0;
+  await fixture.poll.sync();
+  assert.deepEqual(fixture.calls.filter(call => /^(dispatch|pr|issue|close):/.test(call)), [
+    "dispatch:false", "pr:2", "issue:2", "pr:3", "issue:3", "pr:4", "issue:4",
+  ]);
+  assert.deepEqual(fixture.claims.get(3)?.repairAcceptance?.closedIssues, [repairIssue]);
+});
+
+const repairClosureFixturePath = process.env.SOULFLOW_TEST_REPAIR_CLOSURE_FIXTURE;
+
+test("AC-2 已验收修复通过原关单逻辑核对账号和已发布工单，并保存关闭回执", {
+  skip: repairClosureFixturePath ? false : "需要已验收的单轮修复与对应发布工单快照",
+}, async () => {
+  assert.ok(repairClosureFixturePath);
+  const { claim, issue, repair } = JSON.parse(await readFile(repairClosureFixturePath, "utf8")) as {
+    claim: Claim; issue: IssueDetail; repair: IssueDetail;
+  };
+  const { target, pull, repairAcceptance: acceptance } = claim;
+  assert.ok(target && pull && acceptance);
+  assert.equal(claim.phase, "submitted");
+  assert.equal(issue.number, claim.number);
+  assert.equal(repair.state, "OPEN");
+  assert.ok(!acceptance.closedIssues.includes(repair.number));
+  const rounds = claim.reviewRepairs?.filter(round => round.decision === "approved" && round.publication?.pull === pull.number);
+  assert.equal(rounds?.length, 1);
+  const round = rounds?.[0];
+  assert.ok(round);
+  assert.equal(round.publication?.root, round.id);
+  assert.equal(round.issue, repair.number);
+  assert.equal(round.completedHead, acceptance.head);
+
+  let account = `${claim.account}-other`;
+  const closeCalls: number[] = [];
+  const repairIssues: Pick<NonNullable<IssueTracker["repairIssues"]>, "close" | "containsCommit"> = {
+    containsCommit: async () => assert.fail("单轮修复的完成提交与验收提交相同"),
+    async close(number, expectedAccount) {
+      assert.equal(number, repair.number);
+      assert.equal(expectedAccount, claim.account);
+      assert.ok(fixture.calls.includes(`issue:${repair.number}`));
+      closeCalls.push(number);
+      fixture.issues.set(number, { ...repair, state: "CLOSED" });
+    },
+  };
+  const fixture = deliveryPollFixture(createIssueDeliveryPoll, {
+    repo: new URL(issue.url).pathname.split("/").slice(1, 3).join("/"),
+    account: async () => account,
+    repairIssues: repairIssues as NonNullable<IssueTracker["repairIssues"]>,
+  });
+  fixture.claims.set(claim.number, { ...claim, target: { ...target, branch: `issue-${claim.number}` } });
+  fixture.issues.set(issue.number, issue);
+  fixture.issues.set(repair.number, repair);
+  fixture.pulls.set(claim.number, pull);
+
+  await fixture.poll.sync();
+  assert.deepEqual(closeCalls, []);
+  assert.equal(fixture.issues.get(repair.number)?.state, "OPEN");
+  assert.deepEqual(fixture.claims.get(claim.number)?.repairAcceptance?.closedIssues, acceptance.closedIssues);
+
+  account = claim.account;
+  fixture.calls.length = 0;
+  await fixture.poll.sync();
+  assert.deepEqual(closeCalls, [repair.number]);
+  assert.equal(fixture.calls.filter(call => call === `issue:${repair.number}`).length, 2);
+  assert.deepEqual(fixture.claims.get(claim.number)?.repairAcceptance?.closedIssues, [...acceptance.closedIssues, repair.number]);
+  assert.ok(fixture.audit.includes(`repair-acceptance-closed-issue:${claim.number}`));
 });
 
 test("AC-2 取消轮询或替换交付目标后，丢弃迟到的历史 PR 响应", { timeout: 15_000 }, async () => {
