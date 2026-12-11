@@ -46,7 +46,7 @@ function fixture() {
     },
   };
   const controls: { pull: IssuePull; checks: IssueMergeChecks; issueState: string; rejectMerge: boolean;
-    beforeMerge: () => void; onMerge: () => Promise<void> } = {
+    beforeMerge: () => void; onReject?: () => void; onMerge: () => Promise<void> } = {
     pull: { ...pull }, checks: { baseRevision: baseHead }, issueState: "OPEN", rejectMerge: false, beforeMerge() {}, async onMerge() {
       controls.pull = { ...controls.pull, state: "MERGED", mergeCommit: merge, mergedBy: policy.account };
     },
@@ -69,7 +69,10 @@ function fixture() {
         assert.equal(rows.get(`pull:${pull.number}:${value.head}`)?.submitted, true);
         calls.push("merge");
         writes.push({ ...value });
-        if (controls.rejectMerge) return null;
+        if (controls.rejectMerge) {
+          controls.onReject?.();
+          return null;
+        }
         await controls.onMerge();
         return merge;
       },
@@ -498,16 +501,21 @@ test("AC-6 GitHub 明确拒绝 B 后，工作台重新核验并提交同一续�
   await run.repair();
   await run.waitForReview(repairHead);
   run.controls.rejectMerge = true;
-  run.controls.beforeMerge = () => { run.controls.checks = "pending"; };
+  run.controls.onReject = () => { run.controls.checks = "pending"; };
   run.allowChecks();
   await waitForDelivery("明确拒绝后意图恢复为待提交", () => run.writes.length === 1
     && run.rows.get(repairMergeKey)?.submitted === false);
+  await run.poll();
+  assert.equal(run.writes.length, 1);
   const checksBeforeRetry = run.checks.length;
+  const callsBeforeRetry = run.calls.length;
   run.controls.rejectMerge = false;
-  run.controls.beforeMerge = () => {};
   run.allowChecks();
   await waitForDelivery("重新核验后保存合并提交", () => run.rows.get(repairMergeKey)?.merge === merge);
-  assert.ok(run.checks.slice(checksBeforeRetry).some(request => request.head === repairHead));
+  assert.equal(run.checks[checksBeforeRetry]?.head, repairHead);
+  const retryCalls = run.calls.slice(callsBeforeRetry);
+  const checkIndex = retryCalls.indexOf("checks");
+  assert.ok(checkIndex >= 0 && checkIndex < retryCalls.indexOf("merge"));
   assert.deepEqual(run.writes, [repairWrite, repairWrite]);
   assert.deepEqual([...run.rows.keys()], [repairMergeKey]);
 });
