@@ -4,6 +4,20 @@ import { readFile } from "node:fs/promises";
 import { setImmediate } from "node:timers/promises";
 import { runInNewContext } from "node:vm";
 import test from "node:test";
+import { discoveryWorkbench } from "../fixtures/github/workbench.mts";
+
+test("AC-2 单仓入口用同仓参数读回工单，并拒绝其他仓库", async t => {
+  const workbench = await discoveryWorkbench(t);
+  const endpoint = `${workbench.url}/api/github/issues`;
+  const selected = encodeURIComponent(workbench.repo.toUpperCase());
+  const response = await fetch(`${endpoint}?repo=${selected}`);
+  assert.equal(response.status, 200);
+  const snapshot = await response.json();
+  assert.equal(snapshot.repo, workbench.repo);
+  assert.deepEqual(snapshot.items.map((item: { number: number }) => item.number), [1]);
+  assert.equal((await fetch(`${endpoint}?repo=example%2Fother`)).status, 403);
+  assert.equal((await fetch(`${endpoint}?repo=${selected}&repo=${selected}`)).status, 422);
+});
 
 class Element extends EventTarget {
   open = false;
