@@ -4,7 +4,7 @@ import { setImmediate } from "node:timers/promises";
 import { issueRevision, type DeliveryTracker, } from "../../../src/connections/issue-tracker.mts";
 import { currentDevelopmentPlan, } from "../../../src/planning/conversation/flow.mts";
 import { readGitHubSelection } from "../../../src/planning/github-selection.mts";
-import { type PlannedTicket, qualityPacket, reviewQuality } from "../../../src/planning/tickets/quality.mts";
+import { type PlannedTicket, qualityPacket, qualityReviewLimits, reviewQuality } from "../../../src/planning/tickets/quality.mts";
 import { snapshotIssueCandidates } from "../../../src/planning/project-context.mts";
 import { createConversationDelivery, type IssueProposal } from "../../../src/workbench/conversation/delivery.mts";
 import { type Claim, createIssueDispatch } from "../../../src/workbench/issue/dispatch.mts";
@@ -82,24 +82,43 @@ const legacyMissingBatchSources = "工单校验未通过：部分源码无法装
 test("GitHub 整单纠正沿用原批次和源码复核，只有通过才向原成员出授权卡", async t => {
   const wrongQuote = "这段合规长度的引文没有出现在对应的固定资料正文中。";
   const scenarios = [
+    { name: "首轮直接通过", result: "pending", rounds: 1 },
     { name: "修正后通过", result: "pending", rounds: 2 },
     { name: "修正后另一个引文无效", result: "uncertain", rounds: 2, diagnostic: /evidence\.evidence\[1\]\.quote/ },
     { name: "修正后缺少验收依据", result: "uncertain", rounds: 2, diagnostic: /每项验收/ },
+    { name: "修正后缺少关联 Issue 引文", result: "uncertain", rounds: 2, diagnostic: /关联 Issue 正文/ },
     { name: "修正后缺少逐单结论", result: "uncertain", rounds: 2, diagnostic: /缺少逐单拆分/ },
+    { name: "修正后逐单没有自身引用", result: "uncertain", rounds: 2, diagnostic: /未引用 T1/ },
     { name: "首轮业务阻塞", result: "blocked", rounds: 1, diagnostic: /范围已变更/ },
     { name: "首轮引用不存在", result: "uncertain", rounds: 1, diagnostic: /必须是 references/ },
+    { name: "首轮 JSON 无效", result: "uncertain", rounds: 1, diagnostic: /质量复核，可以重试/ },
+    { name: "首轮引文类型错误", result: "uncertain", rounds: 1, diagnostic: /长度须为/ },
+    { name: "首轮引文过短", result: "uncertain", rounds: 1, diagnostic: /长度须为/ },
+    { name: "首轮引文过长", result: "uncertain", rounds: 1, diagnostic: /长度须为/ },
+    { name: "复核开工后取消", result: "uncertain", rounds: 1, diagnostic: /质量复核，可以重试/ },
+    { name: "本地适配器仍只复核一次", result: "uncertain", rounds: 1, diagnostic: /scope\.evidence\[0\]\.quote/ },
   ] as const;
   for (const scenario of scenarios) await t.test(scenario.name, async () => {
     const { name, result, rounds } = scenario;
     const flow = await readyQualityFlow();
     const base = "a".repeat(40);
-    flow.project = { repository: { revision: base, commits: [] }, plan: { status: "read" }, github: { status: "read" } };
+    const existing = { ...makeIssue(70, "成员可以回读已交付的待办历史。"), state: "CLOSED" as const };
+    const [source] = snapshotIssueCandidates([existing]);
+    const acceptance = flow.outputs.flatMap(output => output.artifacts).find(artifact => artifact.kind === "requirements")
+      ?.sections.find(section => section.title === "验收条件");
+    assert.ok(source && acceptance);
+    acceptance.text += "\n成员可以回读已交付的待办历史。";
+    flow.project = { repository: { revision: base, commits: [] }, plan: { status: "read" }, github: { status: "read" },
+      relatedIssues: [{ number: existing.number, url: existing.url, status: "read", state: existing.state, assigned: false, source }] };
+    const batchAcceptance = [{ criterion: "AC-2", owner: "related-issue" as const, issue: existing.number, basis: existing.body,
+      procedure: "在待办历史查看原回执", expected: "原回执可读" }];
     const draft: PlannedTicket = { id: "T1", title: "确认一次发送", instructions: "核对发送调用", criteria: ["AC-1"], validation,
       paths: ["src/main.mts"], dependsOn: [], delivery: { outcome: "成员重复确认后只收到一条待办",
         priorityReason: "先验证核心结果", prerequisites: [] } };
     const rows = new Map<string, IssueProposal>();
     const calls: { prompt: string; packet?: string; envelope: unknown }[] = [];
     const opening: string[] = [];
+    let cancelReview: (() => void) | undefined;
     let sourceCalls = 0;
     const tracker: DeliveryTracker = { repo: "a/b", candidates: async () => [], account: async () => "member",
       read: async () => assert.fail("未授权"), assign: async () => { opening.push("assign"); },
@@ -113,25 +132,45 @@ test("GitHub 整单纠正沿用原批次和源码复核，只有通过才向原�
       assert.equal(packet.revision, base);
       assert.equal(packet.sourceChecks?.[0]?.revision, base);
       calls.push({ prompt, packet: untrustedContext, envelope: { admissionGroup, outputSchema, outputMaxBytes } });
-      if (calls.length === 1 && rounds === 2) output.scope.evidence[0] = { ref: "request", quote: wrongQuote };
+      if (calls.length === 1 && (rounds === 2 || name === "本地适配器仍只复核一次" || name === "复核开工后取消")) {
+        output.scope.evidence[0] = { ref: "request", quote: wrongQuote };
+      }
       if (name === "首轮业务阻塞") output.scope = { ...output.scope, status: "block", summary: "范围已变更" };
       if (name === "首轮引用不存在") output.scope.evidence[0] = { ref: "unknown", quote: wrongQuote };
-      if (calls.length === 2 && name === "修正后另一个引文无效") output.evidence.evidence.push({ ref: "prd", quote: wrongQuote });
+      if (name === "首轮引文类型错误") return { finished: Promise.resolve("completed"), close() {},
+        output: () => JSON.stringify({ ...output, scope: { ...output.scope, evidence: [{ ref: "request", quote: 1 }] } }) };
+      if (name === "首轮引文过短") output.scope.evidence[0] = { ref: "request", quote: "短" };
+      if (name === "首轮引文过长") output.scope.evidence[0] = {
+        ref: "request", quote: "字".repeat(qualityReviewLimits.quoteCharacters + 1),
+      };
+      if (calls.length === 2 && name === "修正后另一个引文无效") {
+        output.evidence.evidence[1] = { ref: `github:issue:${existing.number}`, quote: wrongQuote };
+      }
       if (calls.length === 2 && name === "修正后缺少验收依据") output.verification.evidence = output.scope.evidence;
+      if (calls.length === 2 && name === "修正后缺少关联 Issue 引文") {
+        output.evidence.evidence = output.evidence.evidence.filter(({ ref }) => ref !== `github:issue:${existing.number}`);
+      }
       if (calls.length === 2 && name === "修正后缺少逐单结论") output.breakdown = [];
-      return { finished: Promise.resolve("completed"), close() {}, output: () => JSON.stringify(output) };
-    }, "github");
+      if (calls.length === 2 && name === "修正后逐单没有自身引用" && output.breakdown?.[0]) {
+        output.breakdown[0].evidence = output.scope.evidence;
+      }
+      return { finished: Promise.resolve("completed"), close() {}, output() {
+        if (name === "复核开工后取消") cancelReview?.();
+        return name === "首轮 JSON 无效" ? "{" : JSON.stringify(output);
+      } };
+    }, name === "本地适配器仍只复核一次" ? undefined : "github");
     const service = createConversationDelivery({
       permits: () => true, suggest: async () => [],
       claimApproved: async () => { opening.push("claim"); },
     }, { load: () => [...rows.values()], save(id, row) { rows.set(id, structuredClone(row)); return true; } },
     async () => "new", review, async () => ({ "src/main.mts": "固定源码展示原服务只发送一次。" }),
-    { draft: async () => ({ tickets: [draft], batchAcceptance: [] }), publish: async () => assert.fail("未授权不得建单"),
+    { draft: async () => ({ tickets: [draft], batchAcceptance }), publish: async () => assert.fail("未授权不得建单"),
       connection: () => tracker, sourceReview: { concurrency: 1, async reviewer(packet) {
         sourceCalls++;
         const ref = `repo:${draft.paths[0]}`;
         return JSON.stringify({ status: "pass", summary: "固定源码可支撑验收", evidence: [{ ref, quote: packet.references[ref] }] });
       } } });
+    cancelReview = () => { void service.close(); };
     try {
       assert.equal(service.begin(flow, "首版"), true);
       while (["selecting", "reviewing"].includes(service.statuses([flow], "member")[0]?.status ?? "")) await setImmediate();
