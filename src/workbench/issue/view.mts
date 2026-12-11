@@ -10,7 +10,8 @@ const stageNames = { preflight: "工单状态核对", checkout: "工作区准备
 const reasonNames = { unavailable: "暂无更细的失败记录", format: "替换格式无效", scope: "涉及未授权文件", redacted: "涉及已脱敏字段",
   apply: "补丁应用失败",
   match: "替换原文无法唯一定位", size: "文件大小超出边界", empty: "没有实际代码差异", "check-failed": "质量命令退出失败",
-  "device-failed": "执行设备已确认失败", "receipt-too-large": "设备本机检查已通过，但回执超过大小限制" };
+  "device-failed": "执行设备已确认失败", "device-interrupted": "执行设备已确认中断",
+  "receipt-too-large": "设备本机检查已通过，但回执超过大小限制" };
 
 function failureEvidence(failure: NonNullable<Claim["failure"]>) {
   const patchSummary = failure.patchDiagnostics

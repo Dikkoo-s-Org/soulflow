@@ -260,7 +260,8 @@ function createSingleWorkbenchServer(receiptDelay?: number, live?: LiveOptions, 
           ...(publishIssues ? { publishRepair: publishIssues } : {}),
           isStageBackfillIssue: (key, number) => readStageBackfillIssue(issueTracker.repo, key, number)
             || (!!issueTracker.remoteRepo && readStageBackfillIssue(issueTracker.remoteRepo, key, number)),
-          ...(remoteLink?.code ? { failedWorkerAttempt: remoteLink.code.failedAttempt } : {}),
+          ...(remoteLink?.code ? { failedWorkerAttempt: remoteLink.code.failedAttempt,
+            confirmedWorkerInterruption: remoteLink.code.confirmedInterruption } : {}),
           inspectRepairCandidate: createRepairCandidateInspector({ ...issueDelivery, root: `${database}.artifacts/github` }),
           async reviewSourceHandoff(claim, proof, sources, signal) {
             if (!reviewSourceHandoff) throw Error("无法复核上游源码交接。");

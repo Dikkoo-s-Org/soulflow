@@ -42,6 +42,7 @@ const retryInstruction = {
   empty: "上一次没有实际差异。为每项替换提供明确的行为改动或相关测试。",
   "check-failed": "上一次改动未通过隔离检查。核对类型、静态规则以及受影响的成功与失败路径。",
   "device-failed": "",
+  "device-interrupted": "",
   "receipt-too-large": "",
   unavailable: "恢复旧工单时，优先用较短且唯一的原文锚点；逐字复制 before，按顺序考虑每次替换后的内容，并核对既有测试契约。",
   scope: "",
