@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import type { Checkpoint } from "../../../src/audit/contracts.mts";
 import { createGitHubDelivery } from "../../../src/connections/github/delivery.mts";
@@ -36,6 +36,7 @@ function fixture() {
   };
   const rows = new Map<string, AutoMergeRecord>();
   const calls: string[] = [];
+  const writes: Parameters<NonNullable<DeliveryTracker["delivery"]["merge"]>>[0][] = [];
   const store: Checkpoint<AutoMergeRecord, GitHubIssueEvent> = {
     load: () => [...rows.values()].map(row => structuredClone(row)),
     save(id, row, event) {
@@ -45,7 +46,7 @@ function fixture() {
     },
   };
   const controls: { pull: IssuePull; checks: IssueMergeChecks; issueState: string; rejectMerge: boolean;
-    beforeMerge: () => void; onMerge: () => Promise<void> } = {
+    beforeMerge: () => void; onReject?: () => void; onMerge: () => Promise<void> } = {
     pull: { ...pull }, checks: { baseRevision: baseHead }, issueState: "OPEN", rejectMerge: false, beforeMerge() {}, async onMerge() {
       controls.pull = { ...controls.pull, state: "MERGED", mergeCommit: merge, mergedBy: policy.account };
     },
@@ -65,9 +66,13 @@ function fixture() {
         assert.deepEqual(value, { number: pull.number, head: controls.pull.head, base: policy.base, baseRevision: baseHead });
         controls.beforeMerge();
         await beforeWrite();
-        assert.equal(rows.get(`pull:${pull.number}:${value.head}`)?.kind, "intent");
+        assert.equal(rows.get(`pull:${pull.number}:${value.head}`)?.submitted, true);
         calls.push("merge");
-        if (controls.rejectMerge) return null;
+        writes.push({ ...value });
+        if (controls.rejectMerge) {
+          controls.onReject?.();
+          return null;
+        }
         await controls.onMerge();
         return merge;
       },
@@ -89,8 +94,431 @@ function fixture() {
       recordReview: () => { persisted = structuredClone(receipts); },
     };
   }
-  return { start, calls, controls, receipts, rows, claim, connection, store };
+  return { start, calls, controls, receipts, rows, claim, connection, store, writes };
 }
+
+const repairHead = "1".repeat(40);
+const externalHead = "2".repeat(40);
+const repairMergeKey = `pull:19:${repairHead}`;
+const repairWrite = { number: 19, head: repairHead, base: policy.base, baseRevision: baseHead };
+
+type PrepareDelivery = NonNullable<Parameters<typeof createIssueDispatch>[6]>["prepare"];
+type PreparedDelivery = Awaited<ReturnType<PrepareDelivery>>;
+
+async function waitForDelivery(description: string, observed: () => boolean) {
+  const deadline = Date.now() + 3000;
+  while (!observed() && Date.now() < deadline) await delay(10);
+  assert.ok(observed(), description);
+}
+
+function formalRepairFixture(t: TestContext) {
+  const input = fixture();
+  const { claim, connection, controls, receipts, store } = input;
+  const { target, pull, delivery } = claim;
+  assert.ok(target && pull && delivery && claim.approval);
+  const branch = target.branch;
+  const pullNumber = pull.number;
+  const files = [...delivery.files];
+  const fix = { issue: claim.number, pull: pullNumber, head, base: policy.base, files, instructions: "按原授权续修" };
+  const fixes: (typeof fix)[] = [];
+  const history: { action: string; row: Claim }[] = [];
+  const authorReads: { expected: string | undefined; observed: string | undefined }[] = [];
+  const mergeReads: { expected: string | undefined; pull: IssuePull }[] = [];
+  const checks: Parameters<NonNullable<DeliveryTracker["delivery"]["mergeChecks"]>>[0][] = [];
+  const publications: Parameters<NonNullable<DeliveryTracker["delivery"]["updatePublished"]>>[0][] = [];
+  const reviewAttempts: { requested: string; receipt: DeliveryReviewReceipt }[] = [];
+  const reviewB = structuredClone(receipts.review);
+  reviewB.key.head = repairHead;
+  reviewB.packetId = "3".repeat(64);
+  const reviewReplies = new Map([[head, receipts.review], [repairHead, reviewB]]);
+  const scope: { issueTitle: string; account: string; comparisonBase: string; evidenceVersion: string } = {
+    issueTitle: claim.title, account: policy.account, comparisonBase: baseHead, evidenceVersion: receipts.version,
+  };
+  let saved = structuredClone(claim);
+  const claims = new Map([[claim.number, saved]]);
+  let showPublished = false;
+  let stopWorkbench: (() => unknown) | undefined;
+  controls.checks = "pending";
+
+  const author: DeliveryTracker = {
+    ...connection,
+    account: async () => claim.account,
+    async read(number) { return { ...await connection.read(number), title: scope.issueTitle }; },
+    delivery: {
+      ...connection.delivery,
+      async checkoutPublished() { assert.fail("本用例的准备回调负责模拟检出"); },
+      async find(actualBranch, expected, number) {
+        assert.equal(actualBranch, branch);
+        assert.equal(number, pullNumber);
+        const observed = controls.pull.head === repairHead && !showPublished ? undefined : { ...controls.pull };
+        authorReads.push({ expected, observed: observed?.head });
+        return observed;
+      },
+      async updatePublished(publication) {
+        publications.push({ ...publication });
+        controls.pull = { ...controls.pull, head: publication.head };
+        throw Error("GitHub 已接收续修，但发布响应丢失");
+      },
+    },
+  };
+  const prepare: PrepareDelivery = async request => {
+    assert.equal(request.publisher, author.delivery);
+    assert.deepEqual(request.reviewTarget, { ...target, base: policy.base });
+    assert.equal(request.spec.baseRevision, delivery.baseRevision);
+    assert.deepEqual(request.spec.files, files);
+    assert.match(request.spec.instructions, /按原授权续修/);
+    const prepared: Pick<PreparedDelivery, "workspace" | "head" | "base"> = { workspace: "/fixture/review-fix", head: repairHead, base: policy.base };
+    return prepared as PreparedDelivery;
+  };
+  const readChecks = connection.delivery.mergeChecks;
+  assert.ok(readChecks);
+  const merger: DeliveryTracker = {
+    ...connection,
+    account: async () => scope.account,
+    read: author.read,
+    delivery: {
+      ...connection.delivery,
+      async find(actualBranch, expected, number) {
+        const observed = await connection.delivery.find(actualBranch, expected, number);
+        if (observed) mergeReads.push({ expected, pull: observed });
+        return observed;
+      },
+      async mergeChecks(request, signal) {
+        checks.push({ ...request });
+        return readChecks(request, signal);
+      },
+      async reviewChanges(_pull, _signal, expectedBase) {
+        assert.equal(expectedBase, baseHead);
+        return { mergeBase: scope.comparisonBase, files: [] };
+      },
+    },
+  };
+  const automation = { policy, connection: merger, store };
+
+  async function stop() {
+    const close = stopWorkbench;
+    stopWorkbench = undefined;
+    await close?.();
+  }
+  t.after(stop);
+
+  function start(automatic = true) {
+    assert.equal(stopWorkbench, undefined);
+    const dispatch = createIssueDispatch(author, {
+      load: () => [structuredClone(saved)],
+      save(_id, row, event) {
+        saved = structuredClone(row);
+        claims.set(row.number, saved);
+        if (event) history.push({ action: event.details.action, row: saved });
+        return true;
+      },
+    }, async () => assert.fail("已提交工单不应重新认领"), () => true, 1, new Map(), {
+      specs: new Map(), pollMs: 10, conversation: true, requireQuality: true, reviewFixes: fixes, prepare,
+      async review(reviewedClaim) {
+        const requested = reviewedClaim.pull?.head;
+        assert.ok(requested && reviewedClaim.pull?.number === pullNumber, `送审 PR 应为 #${pullNumber} 且包含头提交`);
+        const reply = reviewReplies.get(requested);
+        assert.ok(reply, `缺少 ${requested} 的复核回执`);
+        const receipt = structuredClone(reply);
+        reviewAttempts.push({ requested, receipt });
+        return receipt;
+      },
+      reviewScopeCurrent: () => scope.evidenceVersion === receipts.version,
+    }, false, undefined, undefined, automatic ? automation : undefined);
+    stopWorkbench = () => dispatch.close();
+  }
+
+  function reviewed(reviewHead: string) {
+    return history.some(({ action, row }) => action === "delivery-review-pass" && row.pull?.head === reviewHead);
+  }
+  function waitForReview(reviewHead: string) {
+    return waitForDelivery(`工作台保存 ${reviewHead} 的通过回执`, () => reviewed(reviewHead));
+  }
+  async function poll() {
+    const before = authorReads.length;
+    await waitForDelivery("后续交付轮询回读 PR", () => authorReads.length >= before + 2);
+  }
+  async function publish() {
+    await waitForReview(head);
+    fixes.push(fix);
+    await waitForDelivery("正式续修调用发布接口", () => publications.length === 1);
+    assert.equal(saved.reviewFix?.state, "publishing");
+    assert.equal(saved.reviewFix?.pendingHead, repairHead);
+    assert.equal(saved.target?.head, head);
+  }
+  async function confirm() {
+    showPublished = true;
+    await waitForDelivery("交付轮询确认正式续修头 B", () => saved.reviewFix?.state === "complete");
+    assert.equal(saved.target?.head, repairHead);
+  }
+  async function repair() {
+    await publish();
+    await confirm();
+  }
+  function allowChecks() { controls.checks = { baseRevision: baseHead }; }
+
+  return { ...input, start, stop, publish, confirm, repair, poll, waitForReview, reviewed, allowChecks,
+    saved: () => structuredClone(saved), claims, automation, history, authorReads, mergeReads, checks, publications,
+    reviewAttempts, reviewReplies, reviewB, scope };
+}
+
+test("AC-2 外部更新、续修发布待确认和待确认时出现外部头均保留目标 A", async t => {
+  const scenarios = [
+    { name: "远端直接更新 C", publishing: false, observed: externalHead },
+    { name: "发布 B 后暂扣回读", publishing: true, observed: undefined },
+    { name: "发布 B 待确认时回读 C", publishing: true, observed: externalHead },
+  ];
+  for (const { name, publishing, observed } of scenarios) {
+    await t.test(`AC-2 ${name}`, async t => {
+      const run = formalRepairFixture(t);
+      run.start();
+      if (publishing) await run.publish();
+      else await run.waitForReview(head);
+      if (observed) run.controls.pull = { ...run.controls.pull, head: observed };
+      const firstRead = run.authorReads.length;
+      run.allowChecks();
+      await run.poll();
+      assert.ok(run.authorReads.slice(firstRead).some(read => read.expected === head && read.observed === observed));
+      const stored = run.saved();
+      assert.equal(stored.target?.head, head);
+      assert.equal(stored.reviewFix?.pendingHead, publishing ? repairHead : undefined);
+      assert.equal(stored.reviewFix?.state, publishing ? "publishing" : undefined);
+      assert.deepEqual(run.writes, []);
+      assert.equal(run.rows.size, 0);
+    });
+  }
+});
+
+test("AC-3 发布响应丢失后由轮询确认正式续修 B 并保存新的独立复核", async t => {
+  const run = formalRepairFixture(t);
+  run.start();
+  await run.publish();
+  assert.deepEqual(run.publications, [{ workspace: "/fixture/review-fix", branch: run.claim.target?.branch,
+    from: head, head: repairHead, pull: run.claim.pull?.number, base: policy.base }]);
+  await run.poll();
+  assert.ok(run.reviewAttempts.every(({ requested, receipt }) => requested === head && receipt.key.head === head));
+  await run.confirm();
+  const stored = run.saved();
+  assert.equal(stored.pull?.number, run.claim.pull?.number);
+  assert.equal(stored.pull?.head, repairHead);
+  assert.equal(stored.target?.branch, run.claim.target?.branch);
+  assert.deepEqual(stored.approval, run.claim.approval);
+  assert.deepEqual(stored.delivery, run.claim.delivery);
+  const originalReview = run.history.findIndex(({ action, row }) => action === "delivery-review-pass" && row.target?.head === head);
+  const confirmation = run.history.findIndex(({ action, row }) => action === "review-fix-published" && row.target?.head === repairHead);
+  assert.ok(originalReview >= 0 && confirmation > originalReview);
+  assert.ok(run.authorReads.some(read => read.expected === head && read.observed === repairHead));
+  await run.waitForReview(repairHead);
+  assert.ok(run.history.findIndex(({ action, row }) => action === "delivery-review-pass" && row.target?.head === repairHead) > confirmation);
+  assert.ok(run.reviewAttempts.some(({ requested, receipt }) => requested === repairHead
+    && receipt.key.head === repairHead && receipt.packetId !== run.receipts.review.packetId));
+  assert.deepEqual(run.writes, []);
+});
+
+test("AC-4 正式确认 B 后只有 B 的两项有效通过复核进入合并资格检查", async t => {
+  const cases: Record<string, (run: ReturnType<typeof formalRepairFixture>) => void> = {
+    "A 的双项通过回执": run => { run.reviewReplies.set(repairHead, run.receipts.review); },
+    "B 仅质量通过": ({ reviewB }) => { delete reviewB.requirements; },
+    "B 仅需求通过": ({ reviewB }) => { Reflect.deleteProperty(reviewB, "implementation"); },
+    "B 的质量复核阻塞": ({ reviewB }) => {
+      assert.ok(reviewB.implementation);
+      Object.assign(reviewB.implementation, { status: "block" });
+    },
+    "B 的需求复核阻塞": ({ reviewB }) => {
+      const criterion = reviewB.requirements?.criteria[0];
+      assert.ok(criterion);
+      Object.assign(criterion, { status: "block" });
+    },
+    "B 的回执过期": ({ reviewB }) => {
+      reviewB.key.verification = { digest: "f".repeat(64), integration: baseHead,
+        observedAt: new Date(0).toISOString(), expiresAt: new Date(1).toISOString() };
+    },
+  };
+  for (const [name, arrange] of Object.entries(cases)) {
+    await t.test(`AC-4 ${name}`, async t => {
+      const run = formalRepairFixture(t);
+      arrange(run);
+      run.start();
+      await run.repair();
+      run.allowChecks();
+      await waitForDelivery("工作台尝试复核 B", () => run.reviewAttempts.some(attempt => attempt.requested === repairHead));
+      await run.poll();
+      assert.equal(run.checks.some(request => request.head === repairHead), false);
+      assert.deepEqual(run.writes, []);
+      assert.equal(run.rows.has(repairMergeKey), false);
+    });
+  }
+  await t.test("AC-4 B 的证据版本失效", async t => {
+    const run = formalRepairFixture(t);
+    run.start();
+    await run.repair();
+    await run.waitForReview(repairHead);
+    const firstCheck = run.checks.length;
+    run.scope.evidenceVersion = "replaced-verification";
+    run.allowChecks();
+    await run.poll();
+    assert.equal(run.checks.slice(firstCheck).some(request => request.head === repairHead), false);
+    assert.deepEqual(run.writes, []);
+    assert.equal(run.rows.has(repairMergeKey), false);
+  });
+  await t.test("AC-4 B 的双项有效通过回执", async t => {
+    const run = formalRepairFixture(t);
+    run.start();
+    await run.repair();
+    await waitForDelivery("B 进入必需检查", () => run.checks.some(request => request.head === repairHead));
+    assert.ok(run.reviewed(repairHead));
+    assert.deepEqual(run.checks.find(request => request.head === repairHead), { number: 19, base: policy.base, head: repairHead });
+    assert.deepEqual(run.writes, []);
+  });
+});
+
+test("AC-5 正式续修 B 的合并资格变化时不发出写入", async t => {
+  await t.test("AC-5 B 的复核沿用错误的计划版本", async t => {
+    const run = formalRepairFixture(t);
+    run.reviewB.key.plan.version += 1;
+    run.start();
+    await run.repair();
+    run.allowChecks();
+    await waitForDelivery("工作台收到计划版本不匹配的复核", () => run.reviewAttempts.some(attempt => attempt.requested === repairHead));
+    await run.poll();
+    assert.equal(run.saved().target?.head, repairHead);
+    assert.deepEqual(run.writes, []);
+    assert.equal(run.rows.has(repairMergeKey), false);
+  });
+  const cases: Record<string, (run: ReturnType<typeof formalRepairFixture>) => void> = {
+    "Issue 修订变化": ({ scope }) => { scope.issueTitle = "Issue 已更新"; },
+    "复核比较起点变化": ({ scope }) => { scope.comparisonBase = externalHead; },
+    "目标分支变化": ({ controls }) => { controls.pull = { ...controls.pull, baseName: "release" }; },
+    "合并账号变化": ({ scope }) => { scope.account = "other-account"; },
+    "PR 为草稿": ({ controls }) => { controls.pull = { ...controls.pull, draft: true }; },
+    "当前 CI 失败": ({ controls }) => { controls.pull = { ...controls.pull, ci: "FAILURE" }; },
+    "当前 CI 等待": ({ controls }) => { controls.pull = { ...controls.pull, ci: "PENDING" }; },
+    "必需检查失败": ({ controls }) => { controls.checks = "failed"; },
+    "必需检查等待": ({ controls }) => { controls.checks = "pending"; },
+    "保护规则未知": ({ controls }) => { controls.checks = "unknown"; },
+  };
+  for (const [name, arrange] of Object.entries(cases)) {
+    await t.test(`AC-5 ${name}`, async t => {
+      const run = formalRepairFixture(t);
+      run.start();
+      await run.repair();
+      await run.waitForReview(repairHead);
+      run.allowChecks();
+      arrange(run);
+      await run.poll();
+      assert.equal(run.saved().target?.head, repairHead);
+      assert.deepEqual(run.writes, []);
+      assert.equal(run.rows.has(repairMergeKey), false);
+    });
+  }
+  await t.test("AC-5 最终写入前远端头切换为 C", async t => {
+    const run = formalRepairFixture(t);
+    run.start();
+    await run.repair();
+    await run.waitForReview(repairHead);
+    run.controls.beforeMerge = () => { run.controls.pull = { ...run.controls.pull, head: externalHead }; };
+    run.allowChecks();
+    await waitForDelivery("合并流程回读到外部头 C",
+      () => run.mergeReads.some(({ expected, pull }) => expected === repairHead && pull.head === externalHead));
+    await run.poll();
+    assert.equal(run.saved().target?.head, repairHead);
+    assert.deepEqual(run.writes, []);
+    assert.equal(run.rows.get(repairMergeKey)?.submitted, false);
+  });
+});
+
+test("AC-6 正式续修 B 就绪后保存合并意图、请求回执和实际操作者", async t => {
+  const run = formalRepairFixture(t);
+  run.start();
+  await run.repair();
+  await run.waitForReview(repairHead);
+  run.allowChecks();
+  await waitForDelivery("成功回执及合并提交已保存", () => run.rows.get(repairMergeKey)?.merge === merge);
+  await run.poll();
+  assert.deepEqual(run.writes, [repairWrite]);
+  assert.deepEqual([...run.rows.keys()], [repairMergeKey]);
+  assert.deepEqual(run.calls.filter(action => action === "merge" || action.startsWith("auto-merge-")),
+    ["auto-merge-reserved", "auto-merge-submitting", "merge", "auto-merge-acknowledged", "auto-merge-confirmed"]);
+  assert.equal(run.rows.get(repairMergeKey)?.requestMerge, merge);
+  assert.equal(run.rows.get(repairMergeKey)?.mergedBy, policy.account);
+});
+
+async function verifyLostRepairMergeResponse(t: TestContext, mergedBy: string) {
+  const run = formalRepairFixture(t);
+  run.start(false);
+  await run.repair();
+  await run.waitForReview(repairHead);
+  const reviewed = run.reviewAttempts.find(attempt => attempt.requested === repairHead)?.receipt;
+  assert.ok(reviewed);
+  const controller = new AbortController();
+  let release!: () => void;
+  const response = new Promise<void>(resolve => { release = resolve; });
+  run.controls.onMerge = async () => {
+    await response;
+    throw Error("GitHub 已受理合并，但响应丢失");
+  };
+  let syncs = 0;
+  const automation = createIssueAutoMerge(run.automation, repo, run.claims, () => reviewed, controller.signal, () => true);
+  const sync = automation.afterSync(async () => { await run.poll(); syncs += 1; });
+  run.allowChecks();
+  const first = sync();
+  let overlapping: Promise<void> | undefined;
+  try {
+    await waitForDelivery("已向 GitHub 发出 B 的合并请求", () => run.writes.length === 1);
+    overlapping = sync();
+    await waitForDelivery("第二轮同步已回读 PR，原请求仍在等待响应", () => syncs === 2);
+    assert.deepEqual(run.writes, [repairWrite]);
+    assert.equal(run.rows.get(repairMergeKey)?.submitted, true);
+  } finally {
+    release();
+    await Promise.all([first, overlapping]).finally(() => controller.abort());
+  }
+  assert.deepEqual(run.calls.filter(action => action === "merge" || action.startsWith("auto-merge-")),
+    ["auto-merge-reserved", "auto-merge-submitting", "merge"]);
+  await run.stop();
+  const beforeRestart = run.mergeReads.length;
+  run.start();
+  await waitForDelivery("重建工作台后仍回读到开放的 B", () => run.mergeReads.slice(beforeRestart)
+    .some(read => read.expected === repairHead && read.pull.head === repairHead && read.pull.state === "OPEN"));
+  assert.deepEqual(run.writes, [repairWrite]);
+  assert.equal(run.rows.get(repairMergeKey)?.merge, undefined);
+  run.controls.pull = { ...run.controls.pull, state: "MERGED", mergeCommit: merge, mergedBy };
+  await waitForDelivery("重建工作台后回读到实际合并结果", () => run.rows.get(repairMergeKey)?.merge === merge);
+  await run.poll();
+  assert.equal(run.rows.get(repairMergeKey)?.mergedBy, mergedBy);
+  assert.ok(run.calls.includes("auto-merge-observed"));
+  assert.equal(run.calls.includes("auto-merge-confirmed"), false);
+  assert.deepEqual([...run.rows.keys()], [repairMergeKey]);
+  assert.deepEqual(run.writes, [repairWrite]);
+}
+
+test("AC-6 B 的合并响应丢失后，重叠轮询与重启通过回读恢复原请求", t => verifyLostRepairMergeResponse(t, policy.account));
+test("AC-6 B 的合并响应丢失后，回读另一维护者完成合并的结果", t => verifyLostRepairMergeResponse(t, "human-maintainer"));
+
+test("AC-6 GitHub 明确拒绝 B 后，工作台重新核验并提交同一续修头", async t => {
+  const run = formalRepairFixture(t);
+  run.start();
+  await run.repair();
+  await run.waitForReview(repairHead);
+  run.controls.rejectMerge = true;
+  run.controls.onReject = () => { run.controls.checks = "pending"; };
+  run.allowChecks();
+  await waitForDelivery("明确拒绝后意图恢复为待提交", () => run.writes.length === 1
+    && run.rows.get(repairMergeKey)?.submitted === false);
+  await run.poll();
+  assert.equal(run.writes.length, 1);
+  const checksBeforeRetry = run.checks.length;
+  const callsBeforeRetry = run.calls.length;
+  run.controls.rejectMerge = false;
+  run.allowChecks();
+  await waitForDelivery("重新核验后保存合并提交", () => run.rows.get(repairMergeKey)?.merge === merge);
+  assert.equal(run.checks[checksBeforeRetry]?.head, repairHead);
+  const retryCalls = run.calls.slice(callsBeforeRetry);
+  const checkIndex = retryCalls.indexOf("checks");
+  assert.ok(checkIndex >= 0 && checkIndex < retryCalls.indexOf("merge"));
+  assert.deepEqual(run.writes, [repairWrite, repairWrite]);
+  assert.deepEqual([...run.rows.keys()], [repairMergeKey]);
+});
 
 test("AC-1 正常 GitHub 交付轮询复用已保存的双项评审，无人工操作完成合并", async t => {
   const { claim, receipts, connection, store, rows, calls } = fixture();
