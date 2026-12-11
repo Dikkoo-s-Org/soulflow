@@ -50,11 +50,12 @@ function declaredDependencies(issue: IssueDetail) {
 
 function declaredSourcePaths(issues: readonly IssueDetail[]) {
   const paths = new Set<string>();
-  // 保留行内代码两侧相连的文字，以识别嵌在 URL 或其他路径中的代码片段。
-  const mentions = /(?<prefix>[^\s`]*)(?<ticks>`+)(?!`)(?<code>[^`\r\n]+)\k<ticks>(?!`)(?<suffix>[^\s`]*)|\S+/gu;
+  // 先匹配整个 URL，避免其中后续的反引号片段被误认成独立声明。
+  const mentions = /(?<url>[^\s`]*:\/\/\S*)|(?<prefix>[^\s`]*)(?<ticks>`+)(?!`)(?<code>[^`\r\n]+)\k<ticks>(?!`)(?<suffix>[^\s`]*)|\S+/gu;
   const surroundingProse = /^[\p{Script=Han}、，。；：！？（）【】,.;()]*$/u;
   for (const issue of issues) {
     for (const mention of issue.body.matchAll(mentions)) {
+      if (mention.groups?.url) continue;
       const code = mention.groups?.code;
       if (code !== undefined && (!surroundingProse.test(mention.groups?.prefix ?? "")
         || !surroundingProse.test(mention.groups?.suffix ?? ""))) continue;

@@ -188,6 +188,8 @@ test("AC-2 只有实际候选的有效声明优先，读取和编辑边界仍生
     `prefix-${tailTest}`, `C:\\workspace\\${tailTest}`, `${tailTest}.bak`,
     `https://example.invalid/${tailTest}`, `\`https://example.invalid/${tailTest}\``,
     `https://example.invalid/?path=\`${tailTest}\``,
+    `https://example.invalid/\`x\`/\`${tailTest}\``,
+    `https://example.invalid/\`x\`.\`${tailTest}\``,
   ].map(path => `- ${path}`).join("\n");
   const other = makeIssue(2, `- ${tailTest}`);
   const signal = new AbortController().signal;
@@ -211,6 +213,10 @@ test("AC-2 只有实际候选的有效声明优先，读取和编辑边界仍生
   };
 
   await select([issue], [issue.number], [readOnly, source], [source]);
+  const bodyWithoutStandalonePath = issue.body;
+  issue.body += `\n- \`${tailTest}\``;
+  await select([issue], [issue.number], [readOnly, source, tailTest], [tailTest]);
+  issue.body = bodyWithoutStandalonePath;
   await select([other, issue], [other.number, issue.number], [tailTest, readOnly, source], [source]);
   flow.discoveredIssue = { repo: "a/b", number: issue.number };
   await select([other, issue], [issue.number], [readOnly, source], [source]);
