@@ -68,7 +68,10 @@ function startAttempt(options: Options, mode: "commands" | "questions" | "local-
   const earlyMessages: { method: string; id: RequestId | undefined; params: Record<string, unknown> }[] = [];
   let complete!: (outcome: CodexOutcome) => void;
   const finished = new Promise<CodexOutcome>(resolve => { complete = resolve; });
-  const decisions = createAppServerDecisions({ workspace, mode, answerMaxLength: options.answerMaxLength, send, publish, connectionLost });
+  const decisions = createAppServerDecisions({
+    workspace, mode, answerMaxLength: options.answerMaxLength, send, publish,
+    connectionLost: () => connectionLost("invalid_response"),
+  });
   const startupDeadline = setTimeout(() => connectionLost("startup_timeout"), startupTimeoutMs);
 
   function call(
@@ -100,8 +103,12 @@ function startAttempt(options: Options, mode: "commands" | "questions" | "local-
     complete(outcome);
   }
 
-  function connectionLost(reason?: DisconnectReason) {
-    finish(startingTurn ? "needs-reconciliation" : "failed", reason);
+  function disconnectOutcome(): CodexOutcome {
+    return startingTurn ? "needs-reconciliation" : "failed";
+  }
+
+  function connectionLost(reason: DisconnectReason) {
+    finish(disconnectOutcome(), reason);
   }
 
   function observeLimit(error: unknown) {
@@ -145,7 +152,7 @@ function startAttempt(options: Options, mode: "commands" | "questions" | "local-
       const status = turn.status;
       observeLimit(turn.error);
       if (status !== "completed" && status !== "failed" && status !== "interrupted") {
-        connectionLost();
+        connectionLost("invalid_response");
         return;
       }
       finish(status);
@@ -163,7 +170,7 @@ function startAttempt(options: Options, mode: "commands" | "questions" | "local-
     if (closed) return;
     // 轮次归属由匹配的 turn/start 回执确认。先到的通知不能建立审批路由。
     if (startingTurn && !turnId) {
-      if (earlyMessages.length === 64) return connectionLost();
+      if (earlyMessages.length === 64) return connectionLost("invalid_response");
       earlyMessages.push({ method, id, params });
       return;
     }
@@ -200,7 +207,7 @@ function startAttempt(options: Options, mode: "commands" | "questions" | "local-
       if (result && message.error === undefined) receive(result);
       else {
         observeLimit(record(message.error)?.data);
-        connectionLost();
+        connectionLost("invalid_response");
       }
     }
   }
@@ -221,9 +228,9 @@ function startAttempt(options: Options, mode: "commands" | "questions" | "local-
     }, result => {
       const thread = record(result.thread);
       const model = result.model;
-      if (typeof thread?.id !== "string" || !thread.id) return connectionLost();
-      if (requestedModel && model !== requestedModel) return connectionLost();
-      if (mode === "questions" && typeof model !== "string") return connectionLost();
+      if (typeof thread?.id !== "string" || !thread.id) return connectionLost("invalid_response");
+      if (requestedModel && model !== requestedModel) return connectionLost("invalid_response");
+      if (mode === "questions" && typeof model !== "string") return connectionLost("invalid_response");
       const startedThreadId = thread.id;
       threadId = startedThreadId;
       startingTurn = true;
@@ -241,14 +248,14 @@ function startAttempt(options: Options, mode: "commands" | "questions" | "local-
       }, result => {
         const turn = record(result.turn);
         if (typeof turn?.id !== "string" || !turn.id) {
-          return connectionLost();
+          return connectionLost("invalid_response");
         }
         turnId = turn.id;
         try {
           options.onThread?.(startedThreadId);
           if (typeof model === "string") options.onModel?.(model);
         } catch {
-          return connectionLost();
+          return connectionLost("consumer_error");
         }
         clearTimeout(startupDeadline);
         for (const message of earlyMessages.splice(0)) handleMethod(message.method, message.id, message.params);
@@ -263,9 +270,9 @@ function startAttempt(options: Options, mode: "commands" | "questions" | "local-
     }
     call("config/read", { includeLayers: false, cwd: workspace }, result => {
       const config = record(result.config);
-      if (!config) return connectionLost();
+      if (!config) return connectionLost("invalid_response");
       const inherited = record(config.mcp_servers);
-      if (config.mcp_servers != null && !inherited) return connectionLost();
+      if (config.mcp_servers != null && !inherited) return connectionLost("invalid_response");
       // App Server 可能合并用户配置，也可能用启动参数提供的条目重建会话。
       // 禁用项仍必须带同类传输，否则 URL 与 stdio 混合，或新配置缺少传输。
       const mcp = Object.fromEntries(Object.entries(inherited ?? {}).map(([name, server]) => {
@@ -296,7 +303,7 @@ function startAttempt(options: Options, mode: "commands" | "questions" | "local-
     if (options.account) {
       call("account/read", { refreshToken: false }, result => {
         const identity = codexIdentity(result);
-        if (!identity || identity.ref !== options.account?.expectedRef) return connectionLost();
+        if (!identity || identity.ref !== options.account?.expectedRef) return connectionLost("invalid_response");
         options.onAccount?.(identity.ref.slice(0, 12));
         openWork();
       });
@@ -313,7 +320,7 @@ function startAttempt(options: Options, mode: "commands" | "questions" | "local-
   return {
     finished,
     output: () => output,
-    close: () => connectionLost(),
+    close: () => finish(disconnectOutcome()),
     answer: (id: string, decision: CommandDecision) => !closed && decisions.answer(id, decision),
     answerQuestions: (id: string, answers: unknown) => !closed && decisions.answerQuestions(id, answers),
   };

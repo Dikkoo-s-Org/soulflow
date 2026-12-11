@@ -248,12 +248,14 @@ test("ignores foreign notifications and preserves a string request ID", { timeou
   assert.deepEqual(events.map(event => event.kind), ["approval-requested", "approval-submitted", "approval-cleared"]);
 });
 
-test("closes the connection on conflicting reuse of a pending request ID", { timeout: 5_000 }, async t => {
+test("AC-1 AC-2 warns and closes on conflicting reuse of a pending request ID", { timeout: 5_000 }, async t => {
+  const readWarnings = captureWarnings(t);
   const { attempt, events, waitFor } = run(t, await workspace(t), "conflicting-id");
   const { approval } = await waitFor("approval-requested");
   assert.equal(await attempt.finished, "needs-reconciliation");
   assert.equal(attempt.answer(approval.id, "accept"), false);
   assert.deepEqual(events.map(event => event.kind), ["approval-requested", "approval-expired"]);
+  assert.deepEqual(readWarnings(), [disconnectWarning("invalid_response")]);
 });
 
 test("AC-1 warns once when the startup handshake times out", { timeout: 5_000 }, async t => {
@@ -272,6 +274,18 @@ test("AC-1 warns once on the first invalid JSON response", { timeout: 5_000 }, a
   const attempt = await startScriptedAttempt(t, scriptedServer(`
     if (method === "initialize") {
       process.stdout.write("not JSON\\nstill not JSON\\n");
+      continue;
+    }
+  `));
+  assert.equal(await attempt.finished, "failed");
+  assert.deepEqual(readWarnings(), [disconnectWarning("invalid_response")]);
+});
+
+test("AC-1 warns once when thread/start omits the thread ID", { timeout: 5_000 }, async t => {
+  const readWarnings = captureWarnings(t);
+  const attempt = await startScriptedAttempt(t, scriptedServer(`
+    if (method === "thread/start") {
+      send({ id, result: { thread: {}, model: ${JSON.stringify(scriptedModel)} } });
       continue;
     }
   `));
