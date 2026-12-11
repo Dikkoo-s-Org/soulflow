@@ -1,0 +1,9 @@
+{
+  "pattern": "**/*.{mts,mjs,ts,js,tsx,jsx,cts,cjs}",
+  "crossFormats": "js-ts",
+  "mode": "weak",
+  "minTokens": 45,
+  "minLines": 6,
+  "ignoreIdentifiers": "consistent",
+  "failOnEmpty": true
+}
