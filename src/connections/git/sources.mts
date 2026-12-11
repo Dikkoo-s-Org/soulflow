@@ -2,7 +2,7 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { scrubAuditText } from "../../audit/redaction.mts";
 import { qualitySourceFileBytes, qualitySourceGitTimeoutMs, qualitySourceInputBytes, qualitySourceMaxFiles } from "../../config/runtime.mts";
-import { deliveryPath } from "../../delivery/plan.mts";
+import { deliveryPath } from "./ticket-files.mts";
 
 const exec = promisify(execFile);
 const planningCatalogLimit = 240;
