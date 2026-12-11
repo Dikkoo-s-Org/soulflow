@@ -159,6 +159,10 @@ test("AC-1 既有 Issue 声明的尾部源码和测试可选，背景目录仍�
   await select(targets, targets);
   issue.body = `修改\`${targets[0]}\`，并补充AC-1。\n|\`${targets[1]}\`|测试|`;
   await select(targets, targets);
+  issue.body = `修改 ${targets[0]}、\`${targets[1]}\`。`;
+  await select(targets, targets);
+  issue.body = `修改 ${targets[0]}、[设计说明](https://example.invalid)\n- \`${targets[1]}\``;
+  await select(targets, targets);
   await rm(join(repo, targets[0]));
   await writeFile(join(repo, "src/aaa-working-tree-only.mts"), "export {};\n");
   await select(targets, targets);

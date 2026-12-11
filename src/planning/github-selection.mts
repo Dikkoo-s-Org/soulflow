@@ -71,16 +71,21 @@ function markdownLinkEnd(body: string, start: number) {
 
 function declaredSourcePaths(issues: readonly IssueDetail[]) {
   const paths = new Set<string>();
-  const markdownLink = /[^\s`]*?\]\(<?[a-zA-Z][a-zA-Z\d+.-]*:\/\//;
-  const bareUrl = /[^\s`]*:\/\/\S*/;
-  const pathMention = /(?<prefix>[^\s`]*)(?<ticks>`+)(?!`)(?<code>[^`\r\n]+)\k<ticks>(?!`)(?<suffix>[^\s`\[|、，。；：！？,;:!?]*)(?=[\s`\[|、，。；：！？,;:!?]|$)|\S+/;
-  const mentions = new RegExp(`(?<link>${markdownLink.source})|(?<url>${bareUrl.source})|${pathMention.source}`, "gu");
+  const markdownLink = /\[[^\]\r\n]*\]\([ \t]*<?[a-zA-Z][a-zA-Z\d+.-]*:\/\//;
+  const bareUrl = /[^\s`\[|、，。；！？,;]*:\/\/\S*/;
+  const separators = "\\s`\\[|、，。；：！？,;:!?";
+  const nonSeparator = `[^${separators}]`;
+  const inlineCode = /(?<ticks>`+)(?!`)(?<code>[^`\r\n]+)\k<ticks>(?!`)/;
+  // 边界同时截断路径两边的文字与普通文本，避免前一条声明吞掉后一条。
+  const pathMention = `(?<prefix>${nonSeparator}*)${inlineCode.source}(?<suffix>${nonSeparator}*)(?=[${separators}]|$)|${nonSeparator}+|\\S`;
+  const mentions = new RegExp(`(?<link>${markdownLink.source})|(?<url>${bareUrl.source})|${pathMention}`, "gu");
   const surroundingProse = /^[\p{Script=Han}、，。；：！？（）【】,.;:!?()|]*$/u;
   for (const issue of issues) {
     for (let mention = mentions.exec(issue.body); mention; mention = mentions.exec(issue.body)) {
       if (mention.groups?.link) {
         const start = mention.index + mention[0].indexOf("](") + 2;
-        mentions.lastIndex = Math.max(mentions.lastIndex, markdownLinkEnd(issue.body, start));
+        const destination = start + (issue.body.slice(start).match(/^[ \t]*/u)?.[0].length ?? 0);
+        mentions.lastIndex = Math.max(mentions.lastIndex, markdownLinkEnd(issue.body, destination));
         continue;
       }
       if (mention.groups?.url) continue;
@@ -93,11 +98,8 @@ function declaredSourcePaths(issues: readonly IssueDetail[]) {
         if (!surroundingProse.test(prefix.slice(0, prefix.length - emphasisLength))
           || !surroundingProse.test(suffix.slice(emphasisLength))) continue;
       }
-      const candidates = code === undefined ? mention[0].split(/[|、，。；！？,;]+/u) : [code.trim()];
-      for (const candidate of candidates) {
-        const path = code === undefined ? candidate.replace(/[.:!?]+$/u, "") : candidate;
-        if (deliveryPath.test(path) && !path.split("/").some(part => !part || part === "." || part === "..")) paths.add(path);
-      }
+      const path = code?.trim() ?? mention[0].replace(/[.:!?]+$/u, "");
+      if (deliveryPath.test(path) && !path.split("/").some(part => !part || part === "." || part === "..")) paths.add(path);
     }
   }
   return [...paths];
