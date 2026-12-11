@@ -52,6 +52,7 @@ function declaredDependencies(issue: IssueDetail) {
 const markdownLinks = new MarkdownIt().helpers;
 
 function markdownLinkEnd(body: string, start: number) {
+  if (body.charAt(start) === ")") return start + 1;
   const destination = markdownLinks.parseLinkDestination(body, start, body.length);
   if (!destination.ok) {
     // 链接不完整时仍跳过疑似 URL，防止其中的反引号被识别为独立声明。
@@ -71,21 +72,25 @@ function markdownLinkEnd(body: string, start: number) {
 
 function declaredSourcePaths(issues: readonly IssueDetail[]) {
   const paths = new Set<string>();
-  const markdownLink = /\[[^\]\r\n]*\]\([ \t]*<?[a-zA-Z][a-zA-Z\d+.-]*:\/\//;
+  const markdownLink = /\[(?<label>[^\]\r\n]*)\]\(/;
   const bareUrl = /[^\s`\[|、，。；！？,;]*:\/\/\S*/;
-  const separators = "\\s`\\[|、，。；：！？,;:!?";
+  const separators = "\\s`\\[|、，。；：！？（）【】,;:!?()";
   const nonSeparator = `[^${separators}]`;
   const inlineCode = /(?<ticks>`+)(?!`)(?<code>[^`\r\n]+)\k<ticks>(?!`)/;
   // 边界同时截断路径两边的文字与普通文本，避免前一条声明吞掉后一条。
   const pathMention = `(?<prefix>${nonSeparator}*)${inlineCode.source}(?<suffix>${nonSeparator}*)(?=[${separators}]|$)|${nonSeparator}+|\\S`;
-  const mentions = new RegExp(`(?<link>${markdownLink.source})|(?<url>${bareUrl.source})|${pathMention}`, "gu");
+  const pattern = `${markdownLink.source}|(?<url>${bareUrl.source})|${pathMention}`;
   const surroundingProse = /^[\p{Script=Han}、，。；：！？（）【】,.;:!?()|]*$/u;
-  for (const issue of issues) {
-    for (let mention = mentions.exec(issue.body); mention; mention = mentions.exec(issue.body)) {
-      if (mention.groups?.link) {
-        const start = mention.index + mention[0].indexOf("](") + 2;
-        const destination = start + (issue.body.slice(start).match(/^[ \t]*/u)?.[0].length ?? 0);
-        mentions.lastIndex = Math.max(mentions.lastIndex, markdownLinkEnd(issue.body, destination));
+  function collect(body: string) {
+    const mentions = new RegExp(pattern, "gu");
+    for (let mention = mentions.exec(body); mention; mention = mentions.exec(body)) {
+      const label = mention.groups?.label;
+      if (label !== undefined) {
+        // 标签是工单正文。只跳过地址和标题，标签本身仍可声明路径。
+        collect(label);
+        const start = mentions.lastIndex;
+        const destination = start + (body.slice(start).match(/^[ \t]*/u)?.[0].length ?? 0);
+        mentions.lastIndex = Math.max(start, markdownLinkEnd(body, destination));
         continue;
       }
       if (mention.groups?.url) continue;
@@ -102,6 +107,7 @@ function declaredSourcePaths(issues: readonly IssueDetail[]) {
       if (deliveryPath.test(path) && !path.split("/").some(part => !part || part === "." || part === "..")) paths.add(path);
     }
   }
+  for (const issue of issues) collect(issue.body);
   return [...paths];
 }
 

@@ -163,6 +163,8 @@ test("AC-1 既有 Issue 声明的尾部源码和测试可选，背景目录仍�
   await select(targets, targets);
   issue.body = `修改 ${targets[0]}、[设计说明](https://example.invalid)\n- \`${targets[1]}\``;
   await select(targets, targets);
+  issue.body = `修改（${targets[0]}）。另见 ${targets[1]}`;
+  await select(targets, targets);
   await rm(join(repo, targets[0]));
   await writeFile(join(repo, "src/aaa-working-tree-only.mts"), "export {};\n");
   await select(targets, targets);
@@ -193,6 +195,8 @@ test("AC-1 中文正文紧接 Markdown 链接时仍可选择独立声明的尾�
     `[参考](https://example.invalid "参见 \`${urlPath}\` 示例")请修改\`${source}\`。`,
     `[参考](<https://example.invalid> '参见 \`${urlPath}\` 示例')请修改\`${source}\`。`,
     `修改\`${source}\`。[参考](https://example.invalid "参见 \`${urlPath}\` 示例")`,
+    `修改[\`${source}\`](https://example.invalid/${urlPath})。`,
+    `修改[${source}](../参考 "参见 \`${urlPath}\` 示例")。`,
   ];
   for (const body of bodies) {
     issue.body = body;
