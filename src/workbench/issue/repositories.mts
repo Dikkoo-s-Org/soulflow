@@ -1,11 +1,12 @@
 import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { createServer, type Server, type ServerResponse } from "node:http";
-import { isAbsolute, relative, resolve, sep } from "node:path";
+import { isAbsolute, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { runtimeTimeout } from "../../config/runtime.mts";
 import { dispatchConcurrency } from "../../config/workbench.mts";
 import { createGitHubIssues, validateGitHubRepo } from "../../connections/github/tracker.mts";
+import { assertRelativeMarkdownPlanPath } from "../../connections/git/planning.mts";
 import type { IssueTracker } from "../../connections/issue-tracker.mts";
 import { createCodexAdmission } from "../../execution/codex/admission.mts";
 import { createMembers } from "../members.mts";
@@ -108,12 +109,14 @@ function repositoryPaths(repo: string, setting: RepositorySettings[string], need
     if (realpathSync(git("rev-parse", "--show-toplevel")) !== workspace
       || !git("remote", "get-url", "--all", "origin").split("\n").every(matches)
       || !git("remote", "get-url", "--push", "--all", "origin").split("\n").every(matches)) throw Error();
-    const planPath = setting.planPath && realpathSync(resolve(workspace, setting.planPath));
-    if (planPath) {
-      const local = relative(workspace, planPath);
-      if (isAbsolute(local) || local === ".." || local.startsWith(`..${sep}`) || !statSync(planPath).isFile()) throw Error();
+    const { planPath } = setting;
+    if (planPath !== undefined) {
+      assertRelativeMarkdownPlanPath(planPath);
+      const absolute = resolve(workspace, planPath);
+      // 不把当前工作区的链接目标当成固定提交中获准读取的路径。
+      if (realpathSync(absolute) !== absolute || !statSync(absolute).isFile()) throw Error();
     } else if (needsPlan) throw Error();
-    return { workspace, planPath: planPath ? relative(workspace, planPath).split(sep).join("/") : undefined };
+    return { workspace, planPath };
   } catch {
     throw Error(`仓库 ${repo} 的工作区、origin 或仓内计划路径不匹配。`);
   }

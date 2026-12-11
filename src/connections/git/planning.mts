@@ -5,11 +5,18 @@ import { runtimeTimeout } from "../../config/runtime.mts";
 
 const exec = promisify(execFile);
 const sha = /^[a-f0-9]{40,64}$/;
-const planFile = /^docs\/(?:[a-z\d_-]+\/)*[a-z\d_-]+\.md$/i;
+const invalidPlanPathCharacters = /[\\:*?[\]\p{Cc}]/u;
 const budget = { bytes: 64 * 1024, planChars: 16000 };
 
+export function assertRelativeMarkdownPlanPath(planPath: string) {
+  if (!planPath.toLowerCase().endsWith(".md") || invalidPlanPathCharacters.test(planPath)
+    || planPath.split("/").some(segment => segment === "" || segment.startsWith("."))) {
+    throw Error("SOULFLOW_PROJECT_PLAN 必须是仓库内的相对 Markdown 路径。");
+  }
+}
+
 export function createPlanningRepositorySources(workspace: string, planPath?: string) {
-  if (planPath && !planFile.test(planPath)) throw Error("SOULFLOW_PROJECT_PLAN 必须是 docs/ 下的相对 Markdown 路径。");
+  if (planPath !== undefined) assertRelativeMarkdownPlanPath(planPath);
   const limits = { timeout: runtimeTimeout("SOULFLOW_PROJECT_GIT_TIMEOUT_MS"), maxBuffer: budget.bytes };
 
   async function git(...args: string[]) {
