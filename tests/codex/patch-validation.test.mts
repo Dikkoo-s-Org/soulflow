@@ -420,7 +420,9 @@ test("AC-3 AC-4 普通本地任务发送共享结构且 17 项直接拒绝", { t
   } finally { await dispatch.close(); }
 });
 
-for (const secondCount of [1, 17]) test(`AC-3 AC-4 设备 CLI 真实领单与 17→${secondCount} 的回执`, { timeout: 25_000 }, async t => {
+for (const scenario of ["tested", "patch-failed", "rejected-evidence", "rejected-failure-evidence", "rejected-terminal"] as const) test(
+  `AC-3 AC-4 设备 CLI 真实领单和回执 · ${scenario}`, { timeout: 25_000 }, async t => {
+  const secondCount = scenario === "patch-failed" || scenario === "rejected-failure-evidence" ? 17 : 1;
   const fixture = await ingressFixture(t, secondCount);
   execFileSync("openssl", ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", "key.pem", "-out", "cert.pem",
     "-days", "1", "-subj", "/CN=souflow-test", "-addext", "subjectAltName=IP:127.0.0.1"],
@@ -432,7 +434,8 @@ for (const secondCount of [1, 17]) test(`AC-3 AC-4 设备 CLI 真实领单与 17
     files: [{ path, sha256: contentDigest(fixture.original), bytes: Buffer.byteLength(fixture.original) }], context: "{}", instructions: "验证结构" };
   const offer = { version: workerProtocolVersion, id: randomUUID(), work, digest: contentDigest(JSON.stringify(work)) };
   const receipts: CodeReceipt[] = [];
-  let offered = false, finish!: (receipt: CodeReceipt) => void, fail!: (error: unknown) => void;
+  let offered = false, terminalReceipt: CodeReceipt | undefined;
+  let finish!: (receipt: CodeReceipt) => void, fail!: (error: unknown) => void;
   const completion = new Promise<CodeReceipt>((resolve, reject) => { finish = resolve; fail = reject; });
   const server = createServer({ cert: certificate, key: await readFile(join(fixture.root, "key.pem")) }, async (req, res) => {
     try {
@@ -443,6 +446,7 @@ for (const secondCount of [1, 17]) test(`AC-3 AC-4 设备 CLI 真实领单与 17
       res.setHeader("Content-Type", "application/json");
       if (req.url === `/v1/code-workers/${device}/wait`) {
         const ready = !offered && message.ready;
+        if (offered && message.ready && terminalReceipt) finish(terminalReceipt);
         if (ready) offered = true; else await delay(30);
         res.end(JSON.stringify({ offer: ready ? offer : null }));
       } else {
@@ -452,8 +456,15 @@ for (const secondCount of [1, 17]) test(`AC-3 AC-4 设备 CLI 真实领单与 17
         assert.equal(receipt.id, offer.id);
         assert.equal(receipt.digest, offer.digest);
         receipts.push(receipt);
+        if ((receipt.phase === "tested" && (scenario === "rejected-terminal"
+          || scenario === "rejected-evidence" && receipt.patchDiagnostics))
+          || (receipt.phase === "failed" && scenario === "rejected-failure-evidence" && receipt.patchDiagnostics)) {
+          res.statusCode = 422;
+          res.end("{}");
+          return;
+        }
+        if (receipt.phase === "tested" || receipt.phase === "failed" || receipt.phase === "interrupted") terminalReceipt = receipt;
         res.end("{}");
-        if (receipt.phase === "tested" || receipt.phase === "failed") finish(receipt);
       }
     } catch (error) { res.statusCode = 400; res.end("{}"); fail(error); }
   });
@@ -480,12 +491,31 @@ for (const secondCount of [1, 17]) test(`AC-3 AC-4 设备 CLI 真实领单与 17
     const terminal = await Promise.race([completion,
       exited.then(() => { throw Error(`设备提前退出：${stderr}`); }),
       delay(15_000, undefined, { ref: false }).then(() => { throw Error(`设备未回执：${stderr}`); })]);
-    assert.deepEqual(receipts.map(receipt => receipt.phase), ["accepted", "started", secondCount === 1 ? "tested" : "failed"]);
-    assert.ok(terminal.phase === "tested" || terminal.phase === "failed");
-    assert.deepEqual(terminal.patchDiagnostics, secondCount === 1 ? [{ code: "edit-count", count: 17, attempt: 1 }]
-      : [{ code: "edit-count", count: 17, attempt: 1 }, { code: "edit-count", count: 17, attempt: 2 }]);
+    const terminalPhases = scenario === "rejected-terminal" ? ["tested", "tested", "interrupted"]
+      : scenario === "rejected-evidence" ? ["tested", "tested"]
+      : scenario === "rejected-failure-evidence" ? ["failed", "failed"] : [secondCount === 1 ? "tested" : "failed"];
+    assert.deepEqual(receipts.map(receipt => receipt.phase), ["accepted", "started", ...terminalPhases]);
+    if (scenario.startsWith("rejected-")) {
+      const original = receipts[2];
+      const simplified = receipts[3];
+      assert.ok((original?.phase === "tested" || original?.phase === "failed") && simplified?.phase === original.phase);
+      if (original.phase === "tested" && simplified.phase === "tested") {
+        assert.equal(simplified.output, original.output);
+        assert.equal(simplified.patch, original.patch);
+      }
+      if (original.phase === "failed" && simplified.phase === "failed") assert.equal(simplified.failureStage, original.failureStage);
+      assert.equal(simplified.at, original.at);
+      assert.deepEqual(simplified.tokenTurns, original.tokenTurns);
+      assert.equal(simplified.patchDiagnostics, undefined);
+      assert.match(stderr, /HTTP 422/);
+      if (terminal.phase === "interrupted") assert.deepEqual(terminal.tokenTurns, original.tokenTurns);
+    } else {
+      assert.ok(terminal.phase === "tested" || terminal.phase === "failed");
+      assert.deepEqual(terminal.patchDiagnostics, secondCount === 1 ? [{ code: "edit-count", count: 17, attempt: 1 }]
+        : [{ code: "edit-count", count: 17, attempt: 1 }, { code: "edit-count", count: 17, attempt: 2 }]);
+    }
     if (terminal.phase === "tested") assert.ok(terminal.patch);
-    else assert.equal(terminal.failureStage, "patch");
+    if (terminal.phase === "failed") assert.equal(terminal.failureStage, "patch");
     assert.equal(await readFile(fixture.dockerLog, "utf8"), secondCount === 1 ? "install\ncheck\n" : "");
     assert.equal((await readdir(workerRoot)).some(name => name.startsWith("issue-")), false);
     assert.equal(await readFile(join(fixture.repo, path), "utf8"), fixture.original);

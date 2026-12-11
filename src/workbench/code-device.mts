@@ -7,12 +7,30 @@ import { codeEditFileBytes, type CodeWorkerConfig, loadLocalEnv, readCodeWorkerC
 import { probeCodeDeviceLogin } from "../execution/code-worker/login.mts";
 import { compactCodeFailure, readCodeOffer, readWorkerCapacity, workerDigest, workerId,
   workerProtocolVersion, type CodeOffer, type CodeReceipt, type WorkerFailureStage } from "../execution/code-worker/protocol.mts";
+import { readWorkerTokenTurns } from "../execution/code-worker/usage.mts";
 import { IssueDeliveryFailed } from "../delivery/execution-contracts.mts";
 import { lockWorkbench } from "./recovery.mts";
 import { patchFailureDiagnostic, type PatchDiagnostic } from "../execution/patch-diagnostics.mts";
 import { connector } from "./device/connector.mts";
 import { doWork, type ReceiptContent } from "./device/execute.mts";
 import { openDeviceJournal, type Pending } from "./device/journal.mts";
+
+function retryRejectedTerminal(receipt: Extract<CodeReceipt, { phase: "tested" | "failed" }>): CodeReceipt {
+  const { id, digest, at, phase } = receipt;
+  const tokenTurns = readWorkerTokenTurns(receipt.tokenTurns);
+  const base = { id, digest, at, ...(tokenTurns ? { tokenTurns } : {}) };
+  const droppedInvalidUsage = receipt.tokenTurns !== undefined && !tokenTurns;
+  // 主机只在未受理回执时返回 422。保留同次派发和业务结果，先省略附加证据。
+  if (phase === "tested" && (receipt.codexTiming || receipt.codexInterval || receipt.patchDiagnostics || droppedInvalidUsage)) {
+    return { ...base, phase, output: receipt.output, patch: receipt.patch };
+  }
+  if (phase === "failed" && (receipt.patchDiagnostics || receipt.isolation || receipt.candidateDigest || receipt.candidateFiles
+    || receipt.candidatePatch || receipt.candidatePatchDigest || droppedInvalidUsage)) {
+    return { ...base, phase, ...(receipt.failureStage ? { failureStage: receipt.failureStage } : {}),
+      ...(receipt.failureReason ? { failureReason: receipt.failureReason } : {}) };
+  }
+  return { ...base, phase: "interrupted" };
+}
 
 async function readEnrollment(configPath: string | undefined) {
   if (!configPath) throw Error("请通过 SOULFLOW_CODE_WORKER_ENROLLMENT_FILE 指定设备接入文件。");
@@ -114,7 +132,14 @@ async function main() {
           const result = await send("receipt", { instance, receipt }, stop.signal).catch(() => undefined);
           if (result?.status === 200) return receipt.phase;
           if (result?.status === 410) throw Error("设备工单已中断。");
-          if (result && result.status < 500) throw Error("工作台拒绝设备回执。");
+          if (result && result.status < 500) {
+            process.stderr.write(`设备回执未受理（HTTP ${result.status}，阶段 ${receipt.phase}，派发 ${receipt.id}）。\n`);
+            if (result.status === 422 && (receipt.phase === "failed" || receipt.phase === "tested")) {
+              receipt = retryRejectedTerminal(receipt);
+              continue;
+            }
+            throw Error("工作台拒绝设备回执。");
+          }
           await sleep(limits.retryMs, undefined, { signal: stop.signal });
         }
         stop.signal.throwIfAborted();
