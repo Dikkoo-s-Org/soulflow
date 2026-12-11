@@ -1,8 +1,6 @@
-import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { qualitySourceGitTimeoutMs } from "../../config/runtime.mts";
 
-const execGit = promisify(execFile);
+export const deliveryPath = /^(src|tests)\/(?:[a-z\d_-]+\/)*[a-z\d_.-]+\.(?:mjs|mts|ts|js|css|html)$/i;
 
 type TicketFilesResult =
   | { kind: "invalid-revision" }
@@ -14,6 +12,12 @@ export async function readTicketFiles(
   revision: string,
   paths: readonly string[],
 ): Promise<TicketFilesResult> {
+  // 规划模块也会加载路径规则，只有查询提交时才需要加载 Git 执行依赖。
+  const [{ execFile }, { qualitySourceGitTimeoutMs }] = await Promise.all([
+    import("node:child_process"),
+    import("../../config/runtime.mts"),
+  ]);
+  const execGit = promisify(execFile);
   const git = (args: string[]) => execGit("git", ["-C", repository, "--literal-pathspecs", ...args], {
     timeout: qualitySourceGitTimeoutMs(), env: { ...process.env, GIT_NO_REPLACE_OBJECTS: "1" },
   });
