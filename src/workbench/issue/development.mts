@@ -10,7 +10,7 @@ import type { SourceHandoff, SourceProducer } from "../../execution/issue/source
 import type { IssueDeliveryOptions, SaveIssueClaim } from "./contracts.mts";
 import { amendmentRecoveryBound } from "./amendment/record.mts";
 import { retriesApprovedDeviceBase } from "./recovery/source-refresh.mts";
-import { workerScope } from "./recovery/worker.mts";
+import { workerRecoveryAttemptId, workerScope } from "./recovery/worker.mts";
 
 type IssueDevelopmentOptions = {
   delivery: IssueDeliveryOptions | undefined;
@@ -139,7 +139,7 @@ export function createIssueDevelopment({ delivery, claims, abortSignal, connecti
             }
             if (recoveringAttempt && pendingAttempt) {
               const scope = workerScope(connection.repo, latest);
-              if (!scope || delivery.failedWorkerAttempt?.(scope)?.id !== pendingAttempt
+              if (!scope || workerRecoveryAttemptId(delivery, scope, latest) !== pendingAttempt
                 || !delivery.recoverDeviceTestAttempts?.has(pendingAttempt)) throw new IssueDeliverySourcesChanged();
             }
             const { handoffReleaseNotRequired: _priorReleaseRequirement, ...ready } = latest;
@@ -180,7 +180,7 @@ export function createIssueDevelopment({ delivery, claims, abortSignal, connecti
                 && claim.sourceHandoff?.finding.status === "pass"
                 || (claim.phase === "developing" || claim.phase === "waitingDevice" && !!claim.deviceWait)
                   && recoveryReady(claim);
-              if (!recoveryScope || delivery.failedWorkerAttempt?.(recoveryScope)?.id !== claim.pendingWorkerAttempt
+              if (!recoveryScope || workerRecoveryAttemptId(delivery, recoveryScope, claim) !== claim.pendingWorkerAttempt
                 || !delivery.recoverDeviceTestAttempts?.has(claim.pendingWorkerAttempt)
                 || claim.deviceWait && claim.deviceWait.offered !== claim.pendingWorkerAttempt
                 || !sourceReady) throw new IssueDeliverySourcesChanged();

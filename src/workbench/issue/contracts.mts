@@ -45,6 +45,7 @@ export type IssueDeliveryOptions = DeviceWaitPolicy & { specs: ReadonlyMap<numbe
     isolation?: IsolationEvidence; candidateDigest?: string;
     candidateFiles?: CandidateFile[]; candidatePatch?: string;
     candidatePatchDigest?: string } | undefined;
+  confirmedWorkerInterruption?: (scope: WorkerFailureScope) => { id: string; revision: string } | undefined;
   recoverDeviceTestAttempts?: ReadonlySet<string>;
   recoverCheckedHeads?: Readonly<Record<string, string>>;
   localCandidates?: ReadonlyMap<number, ApprovedLocalCandidate>;
@@ -56,8 +57,9 @@ export type IssueDeliveryOptions = DeviceWaitPolicy & { specs: ReadonlyMap<numbe
 export type IssueClaimCapabilities = Pick<IssueDeliveryOptions, "conversation" | "requireQuality" | "specs">;
 
 export type WorkerRecoveryCapabilities = Pick<IssueDeliveryOptions,
-  "conversation" | "executionMode" | "sourceRefresh" | "reviewScopeCurrent" | "failedWorkerAttempt" | "recoverDeviceTestAttempts">;
+  "conversation" | "executionMode" | "sourceRefresh" | "reviewScopeCurrent" | "failedWorkerAttempt"
+  | "confirmedWorkerInterruption" | "recoverDeviceTestAttempts">;
 
 export type IssueReadyQueueCapabilities = IssueClaimCapabilities & DeviceWaitPolicy
   & Pick<IssueDeliveryOptions, "sourceRefresh" | "reviewScopeCurrent" | "reviewSourceHandoff" | "hasWorkerAttempt"
-    | "failedWorkerAttempt" | "recoverCheckedHeads" | "localCandidates">;
+    | "failedWorkerAttempt" | "confirmedWorkerInterruption" | "recoverCheckedHeads" | "localCandidates">;

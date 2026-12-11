@@ -5,8 +5,43 @@ import type { Checkpoint } from "../../src/audit/contracts.mts";
 import type { BusinessEvent } from "../../src/workbench/business-events.mts";
 import { readCodeWorkerConfig } from "../../src/config/runtime.mts";
 import { createCodeWorkerPool, type WorkerAttempt } from "../../src/execution/code-worker/pool.mts";
-import { contentDigest, } from "../../src/execution/code-worker/protocol.mts";
+import { contentDigest } from "../../src/execution/code-worker/protocol.mts";
 import { repo, first, digest, revalidate, work, database } from "./fixtures.mts";
+
+test("仅把设备确认的最新中断回执用于恢复，重启后仍可核验", async t => {
+  const { checkpoint } = database();
+  const pool = createCodeWorkerPool(checkpoint, new Set([first.id]));
+  t.after(() => pool.close());
+  async function start(signal: AbortSignal) {
+    const polling = pool.poll(first, signal);
+    const stopped = assert.rejects(pool.execute(work, signal, 2000, () => {}, revalidate));
+    const result = await polling;
+    assert.ok(result.status === 200 && result.offer);
+    const receipt = { id: result.offer.id, digest: result.offer.digest, at: Date.now() };
+    assert.equal(pool.receipt(first, { ...receipt, phase: "accepted" }), 200);
+    assert.equal(pool.receipt(first, { ...receipt, phase: "started", thread: "thread" }), 200);
+    return { receipt, stopped };
+  }
+
+  const confirmed = await start(new AbortController().signal);
+  const interruption = { ...confirmed.receipt, phase: "interrupted" as const };
+  assert.equal(pool.receipt({ ...first, instance: "other-instance" }, interruption), 409);
+  assert.equal(pool.confirmedInterruption(work), undefined);
+  assert.equal(pool.receipt(first, interruption), 200);
+  await confirmed.stopped;
+  assert.equal(pool.failedAttempt(work), undefined);
+  assert.equal(pool.confirmedInterruption({ ...work, issueRevision: contentDigest("another revision") }), undefined);
+  const restored = createCodeWorkerPool(checkpoint, new Set([first.id]));
+  assert.deepEqual(restored.confirmedInterruption(work), { id: confirmed.receipt.id, revision: work.revision });
+  restored.close();
+
+  const controller = new AbortController();
+  const unconfirmed = await start(controller.signal);
+  controller.abort();
+  await unconfirmed.stopped;
+  assert.equal(checkpoint.load().find(attempt => attempt.id === unconfirmed.receipt.id)?.state, "interrupted");
+  assert.equal(pool.confirmedInterruption(work), undefined);
+});
 
 test("设备恢复次数只在派发记录落库后确认", async t => {
   const { checkpoint } = database();

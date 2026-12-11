@@ -4,7 +4,7 @@ import type { Claim } from "../../delivery/issue/state.mts";
 import type { createIssueDevelopment } from "./development.mts";
 import type { IssueReadyQueueCapabilities } from "./contracts.mts";
 import { isLegacyWorkerWait } from "../../delivery/issue/recovery.mts";
-import { type queueWorkerRecovery, workerScope } from "./recovery/worker.mts";
+import { type queueWorkerRecovery, workerRecoveryAttemptId, workerScope } from "./recovery/worker.mts";
 import { canWaitForDevice, deviceWaitBinding, restoreDeviceWait } from "../../delivery/device-wait.mts";
 import { qualityBindingCurrent } from "../../planning/tickets/quality/policy.mts";
 import { matchesSourceRefresh, retriesApprovedDeviceBase } from "./recovery/source-refresh.mts";
@@ -133,7 +133,7 @@ export function createIssueReadyQueue({ tracker, delivery, claims, signal, maxAc
         const pending = claims.get(c.number)?.pendingWorkerAttempt;
         const scope = workerScope(tracker.repo, c);
         if (refresh?.attemptId && pending === refresh.attemptId && scope
-          && delivery.failedWorkerAttempt?.(scope)?.id === refresh.attemptId) startedSourceRefresh = false;
+          && workerRecoveryAttemptId(delivery, scope, c) === refresh.attemptId) startedSourceRefresh = false;
       });
     }
   };

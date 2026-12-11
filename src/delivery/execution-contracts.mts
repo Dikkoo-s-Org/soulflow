@@ -43,7 +43,7 @@ export type CheckedIssue = { head: string; passingTests: string[]; validation?: 
 export type PreparedDelivery = DeliveryTarget & { workspace: string; base: string; executionRevision?: string; checked?: CheckedIssue };
 export const deliveryFailureStages = ["preflight", "checkout", "codex", "dependencies", "patch", "tests", "commit", "publish", "legacy", "device"] as const;
 export const deliveryFailureReasons = ["unavailable", "format", "scope", "redacted", "match", "size", "empty", "apply", "check-failed",
-  "device-failed", "receipt-too-large"] as const;
+  "device-failed", "device-interrupted", "receipt-too-large"] as const;
 export type DeliveryFailure = {
   stage: (typeof deliveryFailureStages)[number];
   reason: (typeof deliveryFailureReasons)[number];
