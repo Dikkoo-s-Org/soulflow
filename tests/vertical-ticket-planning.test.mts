@@ -4,9 +4,70 @@ import { fileURLToPath } from "node:url";
 import { startCodexReadOnlyTask } from "../src/execution/codex/attempt.mts";
 import { createCodexQualityReviewer } from "../src/workbench/review-adapters/quality.mts";
 import { readDispatchTickets } from "../src/local-dispatch/batch.mts";
-import { prepareVerifiedDraft, qualityBlock, qualityCurrent, reviewQuality } from "../src/planning/tickets/quality.mts";
+import { prepareVerifiedDraft, qualityBlock, qualityCurrent, qualityReviewLimits, reviewQuality } from "../src/planning/tickets/quality.mts";
 import { deviceTicketPlan } from "./fixtures/device-ticket-plan.mts";
 import { qualityReviewOutput } from "./fixtures/planning-quality.mts";
+
+test("整单引文纠正仅在 GitHub 启用，第二轮仍校验所有验收与逐单证据", async t => {
+  const fixture = await deviceTicketPlan();
+  const basis = "依照已登记的设备操作核对权限和回执。";
+  const frozen = fixture.packet(fixture.tickets);
+  const packet = { ...frozen, references: { ...frozen.references, "github:issue:70": basis }, batchAcceptance: [{
+    criterion: "AC-1", procedure: "按历史工单核对设备登记回执", expected: "看到设备记录",
+    owner: "related-issue" as const, issue: 70, basis,
+  }] };
+  const valid = qualityReviewOutput(packet);
+  const badQuote = "这个引用没有逐字出现在对应的固定资料正文中。";
+  const mismatch = { ...valid, scope: { ...valid.scope, evidence: [{ ref: "request", quote: badQuote }] } };
+  const missingOwnTicket = valid.breakdown?.map((finding, index) => index === 0
+    ? { ...finding, evidence: valid.scope.evidence } : finding);
+  assert.ok(missingOwnTicket);
+  const cases = [
+    { name: "首轮通过", responses: [valid] },
+    { name: "首轮业务阻塞", responses: [{ ...valid, scope: { ...valid.scope, status: "block", summary: "实际业务阻塞" } }], block: /实际业务阻塞/ },
+    { name: "未知引用", responses: [{ ...valid, scope: { ...valid.scope, evidence: [{ ref: "unknown", quote: badQuote }] } }], error: /必须是 references/ },
+    { name: "无效 JSON", responses: ["{"], error: SyntaxError },
+    { name: "引文类型错误", responses: [{ ...valid, scope: { ...valid.scope, evidence: [{ ref: "request", quote: 1 }] } }], error: /长度须为/ },
+    { name: "引文长度不足", responses: [{ ...valid, scope: { ...valid.scope, evidence: [{ ref: "request", quote: "短" }] } }], error: /长度须为/ },
+    { name: "引文超长", responses: [{ ...valid, scope: { ...valid.scope,
+      evidence: [{ ref: "request", quote: "字".repeat(qualityReviewLimits.quoteCharacters + 1) }] } }], error: /长度须为/ },
+    { name: "本地单轮", local: true, responses: [mismatch], error: /scope\.evidence\[0\]\.quote/ },
+    { name: "开工后取消", cancel: true, responses: [mismatch], error: /复核已取消/ },
+    { name: "修正后全量通过", responses: [mismatch, valid] },
+    { name: "修正后仍有引文错误", responses: [mismatch, { ...valid, evidence: { ...valid.evidence,
+      evidence: [{ ref: "prd", quote: badQuote }] } }], error: /evidence\.evidence\[0\]\.quote/ },
+    { name: "修正后缺少验收依据", responses: [mismatch, { ...valid, verification: { ...valid.verification,
+      evidence: valid.verification.evidence.slice(0, 1) } }], error: /每项验收/ },
+    { name: "修正后缺少关联 Issue 引文", responses: [mismatch, { ...valid, evidence: { ...valid.evidence,
+      evidence: valid.evidence.evidence.filter(quote => quote.ref !== "github:issue:70") } }], error: /关联 Issue 正文/ },
+    { name: "修正后缺少逐单结论", responses: [mismatch, { ...valid, breakdown: valid.breakdown?.slice(0, 1) }], error: /缺少逐单拆分/ },
+    { name: "修正后缺少逐单自身引文", responses: [mismatch, { ...valid, breakdown: missingOwnTicket }], error: /未引用 T1/ },
+  ] as const;
+  for (const scenario of cases) await t.test(scenario.name, async () => {
+    const stop = new AbortController();
+    const prompts: string[] = [];
+    const contexts: (string | undefined)[] = [];
+    const reviewer = createCodexQualityReviewer(process.cwd(), undefined, 5000, ({ prompt, untrustedContext }) => {
+      const response = scenario.responses[prompts.length];
+      assert.notEqual(response, undefined, "额外复核越过本轮次数");
+      prompts.push(prompt);
+      contexts.push(untrustedContext);
+      return { finished: Promise.resolve("completed"), close() {}, output() {
+        if ("cancel" in scenario) stop.abort(Error("复核已取消"));
+        return typeof response === "string" ? response : JSON.stringify(response);
+      } };
+    }, "local" in scenario ? undefined : "github");
+    const result = reviewQuality(packet, fixture.tickets, reviewer, stop.signal, fixture.flow.id);
+    if ("error" in scenario) await assert.rejects(result, scenario.error);
+    else if ("block" in scenario) assert.match(qualityBlock(await result), scenario.block);
+    else assert.equal(qualityCurrent(await result, fixture.flow, fixture.tickets), true);
+    assert.equal(prompts.length, scenario.responses.length);
+    if (prompts.length === 2) {
+      assert.match(prompts[1] ?? "", /scope\.evidence\[0\]\.quote/);
+      assert.equal(contexts[0], contexts[1]);
+    }
+  });
+});
 
 test("GitHub 新工单要求可演示结果、优先顺序和每项真实前置的理由", async () => {
   const { tickets } = await deviceTicketPlan();
