@@ -73,9 +73,9 @@ function declaredSourcePaths(issues: readonly IssueDetail[]) {
   const paths = new Set<string>();
   const markdownLink = /[^\s`]*?\]\(<?[a-zA-Z][a-zA-Z\d+.-]*:\/\//;
   const bareUrl = /[^\s`]*:\/\/\S*/;
-  const pathMention = /(?<prefix>[^\s`]*)(?<ticks>`+)(?!`)(?<code>[^`\r\n]+)\k<ticks>(?!`)(?<suffix>[^\s`]*?)(?=[、，,](?:\*+|_+)?`|[\s`\[]|$)|\S+/;
+  const pathMention = /(?<prefix>[^\s`]*)(?<ticks>`+)(?!`)(?<code>[^`\r\n]+)\k<ticks>(?!`)(?<suffix>[^\s`\[|、，。；：！？,;:!?]*)(?=[\s`\[|、，。；：！？,;:!?]|$)|\S+/;
   const mentions = new RegExp(`(?<link>${markdownLink.source})|(?<url>${bareUrl.source})|${pathMention.source}`, "gu");
-  const surroundingProse = /^[\p{Script=Han}、，。；：！？（）【】,.;:!?()]*$/u;
+  const surroundingProse = /^[\p{Script=Han}、，。；：！？（）【】,.;:!?()|]*$/u;
   for (const issue of issues) {
     for (let mention = mentions.exec(issue.body); mention; mention = mentions.exec(issue.body)) {
       if (mention.groups?.link) {
@@ -93,7 +93,7 @@ function declaredSourcePaths(issues: readonly IssueDetail[]) {
         if (!surroundingProse.test(prefix.slice(0, prefix.length - emphasisLength))
           || !surroundingProse.test(suffix.slice(emphasisLength))) continue;
       }
-      const candidates = code === undefined ? mention[0].split(/[、，。；！？,;]+/u) : [code.trim()];
+      const candidates = code === undefined ? mention[0].split(/[|、，。；！？,;]+/u) : [code.trim()];
       for (const candidate of candidates) {
         const path = code === undefined ? candidate.replace(/[.:!?]+$/u, "") : candidate;
         if (deliveryPath.test(path) && !path.split("/").some(part => !part || part === "." || part === "..")) paths.add(path);
