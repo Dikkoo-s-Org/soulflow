@@ -1,3 +1,4 @@
+import MarkdownIt from "markdown-it";
 import { scrubAuditText } from "../audit/redaction.mts";
 import { issueRevision, type IssueDetail } from "../connections/issue-tracker.mts";
 import { deliveryPath, parseDeliveryPlan } from "../delivery/plan.mts";
@@ -48,35 +49,38 @@ function declaredDependencies(issue: IssueDetail) {
   ]);
 }
 
+const markdownLinks = new MarkdownIt().helpers;
+
 function markdownLinkEnd(body: string, start: number) {
-  let depth = 1;
-  for (let index = start; index < body.length; index++) {
-    const character = body.charAt(index);
-    // 链接未闭合时仍跳过这段 URL，避免把其中的反引号识别为文件声明。
-    if (/\s/u.test(character)) return index;
-    if (character === "\\" && /[()\\]/.test(body[index + 1] ?? "")) {
-      index++;
-    } else if (character === "(") {
-      depth++;
-    } else if (character === ")") {
-      depth--;
-      if (depth === 0) return index + 1;
+  const destination = markdownLinks.parseLinkDestination(body, start, body.length);
+  if (!destination.ok) {
+    // 链接不完整时仍跳过疑似 URL，防止其中的反引号被识别为独立声明。
+    return start + (body.slice(start).match(/^\S*/u)?.[0].length ?? 0);
+  }
+  const afterDestination = destination.pos + (body.slice(destination.pos).match(/^[ \t]*/u)?.[0].length ?? 0);
+  if (body.charAt(afterDestination) === ")") return afterDestination + 1;
+  if (afterDestination > destination.pos) {
+    const title = markdownLinks.parseLinkTitle(body, afterDestination, body.length);
+    if (title.ok) {
+      const end = title.pos + (body.slice(title.pos).match(/^[ \t]*/u)?.[0].length ?? 0);
+      if (body.charAt(end) === ")") return end + 1;
     }
   }
-  return body.length;
+  return destination.pos;
 }
 
 function declaredSourcePaths(issues: readonly IssueDetail[]) {
   const paths = new Set<string>();
-  const markdownLink = /[^\s`]*?\]\([a-zA-Z][a-zA-Z\d+.-]*:\/\//;
+  const markdownLink = /[^\s`]*?\]\(<?[a-zA-Z][a-zA-Z\d+.-]*:\/\//;
   const bareUrl = /[^\s`]*:\/\/\S*/;
-  const pathMention = /(?<prefix>[^\s`]*)(?<ticks>`+)(?!`)(?<code>[^`\r\n]+)\k<ticks>(?!`)(?<suffix>[^\s`]*?)(?=[、，,](?:\*+|_+)?`|[\s`]|$)|\S+/;
+  const pathMention = /(?<prefix>[^\s`]*)(?<ticks>`+)(?!`)(?<code>[^`\r\n]+)\k<ticks>(?!`)(?<suffix>[^\s`]*?)(?=[、，,](?:\*+|_+)?`|[\s`\[]|$)|\S+/;
   const mentions = new RegExp(`(?<link>${markdownLink.source})|(?<url>${bareUrl.source})|${pathMention.source}`, "gu");
-  const surroundingProse = /^[\p{Script=Han}、，。；：！？（）【】,.;()]*$/u;
+  const surroundingProse = /^[\p{Script=Han}、，。；：！？（）【】,.;:!?()]*$/u;
   for (const issue of issues) {
     for (let mention = mentions.exec(issue.body); mention; mention = mentions.exec(issue.body)) {
       if (mention.groups?.link) {
-        mentions.lastIndex = markdownLinkEnd(issue.body, mentions.lastIndex);
+        const start = mention.index + mention[0].indexOf("](") + 2;
+        mentions.lastIndex = Math.max(mentions.lastIndex, markdownLinkEnd(issue.body, start));
         continue;
       }
       if (mention.groups?.url) continue;
@@ -89,9 +93,10 @@ function declaredSourcePaths(issues: readonly IssueDetail[]) {
         if (!surroundingProse.test(prefix.slice(0, prefix.length - emphasisLength))
           || !surroundingProse.test(suffix.slice(emphasisLength))) continue;
       }
-      const path = code?.trim() ?? mention[0].replace(/[、，。；！？,.;]+$/u, "");
-      if (deliveryPath.test(path) && !path.split("/").some(part => !part || part === "." || part === "..")) {
-        paths.add(path);
+      const candidates = code === undefined ? mention[0].split(/[、，。；！？,;]+/u) : [code.trim()];
+      for (const candidate of candidates) {
+        const path = code === undefined ? candidate.replace(/[.:!?]+$/u, "") : candidate;
+        if (deliveryPath.test(path) && !path.split("/").some(part => !part || part === "." || part === "..")) paths.add(path);
       }
     }
   }
