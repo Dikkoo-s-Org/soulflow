@@ -177,6 +177,9 @@ test("AC-1 中文正文紧接 Markdown 链接时仍可选择独立声明的尾�
   const bodies = [
     `[参考](https://example.invalid)。请修改\`${source}\`。`,
     `[参考](https://example.invalid/version(v1)/\`${urlPath}\`)请修改\`${source}\`。`,
+    `[参考](https://example.invalid/a(b(c)))请修改\`${source}\`。`,
+    `[参考](https://example.invalid/a(b(c)/\`${urlPath}\`))请修改\`${source}\`。`,
+    `[参考](https://example.invalid/a(b\\)c))请修改\`${source}\`。`,
   ];
   for (const body of bodies) {
     issue.body = body;

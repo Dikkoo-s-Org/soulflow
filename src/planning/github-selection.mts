@@ -48,16 +48,37 @@ function declaredDependencies(issue: IssueDetail) {
   ]);
 }
 
+function markdownLinkEnd(body: string, start: number) {
+  let depth = 1;
+  for (let index = start; index < body.length; index++) {
+    const character = body.charAt(index);
+    // 链接未闭合时仍跳过这段 URL，避免把其中的反引号识别为文件声明。
+    if (/\s/u.test(character)) return index;
+    if (character === "\\" && /[()\\]/.test(body[index + 1] ?? "")) {
+      index++;
+    } else if (character === "(") {
+      depth++;
+    } else if (character === ")") {
+      depth--;
+      if (depth === 0) return index + 1;
+    }
+  }
+  return body.length;
+}
+
 function declaredSourcePaths(issues: readonly IssueDetail[]) {
   const paths = new Set<string>();
-  // Markdown 链接在右括号处结束，紧接的正文仍可能声明文件。URL 内的反引号随链接一起跳过。
-  const markdownLink = /[^\s`]*\]\([a-zA-Z][a-zA-Z\d+.-]*:\/\/(?:[^\s()]|\([^\s()]*\))*\)/;
+  const markdownLink = /[^\s`]*?\]\([a-zA-Z][a-zA-Z\d+.-]*:\/\//;
   const bareUrl = /[^\s`]*:\/\/\S*/;
   const pathMention = /(?<prefix>[^\s`]*)(?<ticks>`+)(?!`)(?<code>[^`\r\n]+)\k<ticks>(?!`)(?<suffix>[^\s`]*?)(?=[、，,](?:\*+|_+)?`|[\s`]|$)|\S+/;
-  const mentions = new RegExp(`(?<url>${markdownLink.source}|${bareUrl.source})|${pathMention.source}`, "gu");
+  const mentions = new RegExp(`(?<link>${markdownLink.source})|(?<url>${bareUrl.source})|${pathMention.source}`, "gu");
   const surroundingProse = /^[\p{Script=Han}、，。；：！？（）【】,.;()]*$/u;
   for (const issue of issues) {
-    for (const mention of issue.body.matchAll(mentions)) {
+    for (let mention = mentions.exec(issue.body); mention; mention = mentions.exec(issue.body)) {
+      if (mention.groups?.link) {
+        mentions.lastIndex = markdownLinkEnd(issue.body, mentions.lastIndex);
+        continue;
+      }
       if (mention.groups?.url) continue;
       const code = mention.groups?.code;
       if (code !== undefined) {
