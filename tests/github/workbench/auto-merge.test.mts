@@ -211,9 +211,9 @@ function formalRepairFixture(t: TestContext) {
       },
     }, async () => assert.fail("已提交工单不应重新认领"), () => true, 1, new Map(), {
       specs: new Map(), pollMs: 10, conversation: true, requireQuality: true, reviewFixes: fixes, prepare,
-      async review() {
-        const requested = saved.pull?.head;
-        assert.ok(requested);
+      async review(reviewedClaim) {
+        const requested = reviewedClaim.pull?.head;
+        assert.ok(requested && reviewedClaim.pull?.number === pullNumber, `送审 PR 应为 #${pullNumber} 且包含头提交`);
         const reply = reviewReplies.get(requested);
         assert.ok(reply, `缺少 ${requested} 的复核回执`);
         const receipt = structuredClone(reply);
@@ -293,7 +293,7 @@ test("AC-3 发布响应丢失后由轮询确认正式续修 B 并保存新的独
   assert.deepEqual(run.publications, [{ workspace: "/fixture/review-fix", branch: run.claim.target?.branch,
     from: head, head: repairHead, pull: run.claim.pull?.number, base: policy.base }]);
   await run.poll();
-  assert.ok(run.reviewAttempts.every(attempt => attempt.requested === head));
+  assert.ok(run.reviewAttempts.every(({ requested, receipt }) => requested === head && receipt.key.head === head));
   await run.confirm();
   const stored = run.saved();
   assert.equal(stored.pull?.number, run.claim.pull?.number);
