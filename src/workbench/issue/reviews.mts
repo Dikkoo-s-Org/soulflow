@@ -71,12 +71,13 @@ export function createIssueDeliveryReviews({ claims, delivery, repo, signal, max
   }
   function queueReview(c: Claim, connection: IssueTracker, remote: NonNullable<ReturnType<typeof issuePublisher>>, retry: boolean) {
     const review = delivery?.review;
-    if (!review || !remote.reviewChanges || !c.approval?.quality || !c.pull?.head || reviewJobs.size >= maxActive || reviewJobs.has(c.number)) return;
-    if (!activeReviewScope(c)) return;
+    if (!review || !remote.reviewChanges || !c.approval?.quality || !c.pull?.head) return true;
+    if (!activeReviewScope(c)) return true;
     const observed = reviewVersion(c);
     const prior = lastReview(c, observed)?.receipt;
-    if (prior && (!retry || prior.implementation && prior.requirements)) return;
-    if (reviewUnavailable.get(c.number) === observed && !retry) return;
+    if (prior && (!retry || prior.implementation && prior.requirements)) return true;
+    if (reviewUnavailable.get(c.number) === observed && !retry) return true;
+    if (reviewJobs.size >= maxActive || reviewJobs.has(c.number)) return false;
     reviewUnavailable.delete(c.number);
     const unavailable = () => {
       const latest = claims.get(c.number);
@@ -94,6 +95,7 @@ export function createIssueDeliveryReviews({ claims, delivery, repo, signal, max
         `delivery-review-${receipt.status}`);
     }).catch(unavailable).finally(() => { reviewJobs.delete(c.number); });
     reviewJobs.set(c.number, job);
+    return true;
   }
 
   function repairCards(actor: string) {
