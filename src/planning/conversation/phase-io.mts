@@ -40,14 +40,35 @@ export function makePhasePrompt(flow: Flow, phase: Phase, targets: readonly Phas
   ].join("\n\n");
 }
 
-export function readPhaseOutput(phase: Phase, text: string | undefined) {
-  if (!text) return;
-  try {
-    const result: unknown = JSON.parse(text.trim().replace(/^```(?:json)?\s+|\s+```$/g, ""));
-    if (!result || typeof result !== "object" || Array.isArray(result)) return;
-    const values = phase.fields.map(key => Object.hasOwn(result, key) ? (result as Record<string, unknown>)[key] : undefined);
-    if (values.every(value => typeof value === "string" && value.trim() && value.length <= maxArtifactTextLength)) return values as string[];
-  } catch {
-    return;
+export type PhaseOutputFailureReason =
+  | "missing-output" | "invalid-json" | "missing-field" | "invalid-structure" | "output-too-long";
+
+export function validatePhaseValues(phase: Phase, values: readonly unknown[]): string[] | PhaseOutputFailureReason {
+  const texts = Array.from(values);
+  if (texts.length !== phase.fields.length || !texts.every((value): value is string => typeof value === "string")) {
+    return "invalid-structure";
   }
+  if (texts.some(value => value.length > maxArtifactTextLength)) return "output-too-long";
+  if (texts.some(value => !value.trim())) return "invalid-structure";
+  return texts;
+}
+
+export function parsePhaseOutput(phase: Phase, text: string | undefined): string[] | PhaseOutputFailureReason {
+  const input = text?.trim();
+  if (!input) return "missing-output";
+  let result: unknown;
+  try {
+    result = JSON.parse(input.replace(/^```(?:json)?\s+|\s+```$/g, ""));
+  } catch {
+    return "invalid-json";
+  }
+  if (!result || typeof result !== "object" || Array.isArray(result)) return "invalid-structure";
+  const fields = result as Record<string, unknown>;
+  if (phase.fields.some(key => !Object.hasOwn(fields, key))) return "missing-field";
+  return validatePhaseValues(phase, phase.fields.map(key => fields[key]));
+}
+
+export function readPhaseOutput(phase: Phase, text: string | undefined): string[] | undefined {
+  const result = parsePhaseOutput(phase, text);
+  if (typeof result !== "string") return result;
 }

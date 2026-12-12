@@ -1,7 +1,187 @@
 import assert from "node:assert/strict";
 import { setImmediate } from "node:timers/promises";
 import test from "node:test";
-import { createConversationFlows, makePhasePrompt, phases, readPhaseOutput, type StoredFlow } from "../../src/planning/conversation/flow.mts";
+import type { Checkpoint } from "../../src/audit/contracts.mts";
+import { createAppServerDecisions } from "../../src/execution/codex/app-server/decisions.mts";
+import type { ConversationEvent } from "../../src/planning/conversation/events.mts";
+import { createConversationFlows, makePhasePrompt, maxArtifactTextLength, phases, readPhaseOutput, type StoredFlow } from "../../src/planning/conversation/flow.mts";
+import type { PhaseOutputFailureReason } from "../../src/planning/conversation/phase-io.mts";
+import { createCodexInbox } from "../../src/workbench/decisions/inbox.mts";
+
+function captureConversation() {
+  const saved = new Map<string, StoredFlow>();
+  const events: ConversationEvent[] = [];
+  const store: Checkpoint<StoredFlow, ConversationEvent> = {
+    load: () => [...saved.values()].map(value => structuredClone(value)),
+    save(id, value, event) {
+      saved.set(id, structuredClone(value));
+      if (event !== undefined) events.push(structuredClone(event));
+      return true;
+    },
+  };
+  return { store, saved, events };
+}
+
+function phaseJson(fields: readonly string[], text = "有效产物") {
+  return JSON.stringify(Object.fromEntries(fields.map(field => [field, text])));
+}
+
+function completedAttempt(output: string | undefined) {
+  return { finished: Promise.resolve("completed" as const), close() {}, answerQuestions: () => false, output: () => output };
+}
+
+test("AC-1 按最终候选消息记录阶段失败原因并阻止无效产物进入后续阶段", async t => {
+  const targetOrdinal = 1;
+  const target = phases[targetOrdinal];
+  assert.ok(target);
+  const candidateText = "候选正文不可进入审计";
+  const overflow = { bytes: Buffer.byteLength(candidateText.repeat(maxArtifactTextLength)) };
+  const valid = { text: phaseJson([...target.fields].reverse(), "x".repeat(maxArtifactTextLength)) };
+  const cases: {
+    name: string;
+    candidates: ({ text: string } | { bytes: number })[];
+    reason?: PhaseOutputFailureReason;
+  }[] = [
+    { name: "无产物", candidates: [], reason: "missing-output" },
+    { name: "非法 JSON", candidates: [{ text: candidateText }], reason: "invalid-json" },
+    { name: "缺字段", candidates: [{ text: phaseJson(target.fields.slice(1), candidateText) }], reason: "missing-field" },
+    { name: "错误结构", candidates: [{ text: JSON.stringify([candidateText]) }], reason: "invalid-structure" },
+    { name: "字段类型错误", candidates: [{ text: phaseJson(target.fields).replaceAll('"有效产物"', "1") }], reason: "invalid-structure" },
+    { name: "空白字段", candidates: [{ text: phaseJson(target.fields, " \t") }], reason: "invalid-structure" },
+    { name: "字段超过长度上限", candidates: [{ text: phaseJson(target.fields, candidateText.padEnd(maxArtifactTextLength + 1, "x")) }],
+      reason: "output-too-long" },
+    { name: "执行层丢弃超长消息", candidates: [overflow], reason: "output-too-long" },
+    { name: "正常消息后收到超长消息", candidates: [valid, overflow], reason: "output-too-long" },
+    { name: "超长消息后收到恰好达到字段长度上限的正常消息", candidates: [overflow, valid] },
+  ];
+
+  for (const sample of cases) {
+    await t.test(sample.name, async () => {
+      const { store, saved, events } = captureConversation();
+      let started = 0;
+      const inbox = createCodexInbox(process.cwd(), {
+        limit: 1, answerMaxLength: 100,
+        startAttempt({ onOutputOverflow }) {
+          const ordinal = started++;
+          const phase = phases[ordinal];
+          assert.ok(phase);
+          const candidates = ordinal === targetOrdinal ? sample.candidates : [{ text: phaseJson(phase.fields) }];
+          let output: string | undefined;
+          for (const candidate of candidates) {
+            output = "text" in candidate ? candidate.text : undefined;
+            onOutputOverflow?.("bytes" in candidate ? candidate.bytes : undefined);
+          }
+          return completedAttempt(output);
+        },
+      });
+      const manager = createConversationFlows(inbox.runPhase, 1, undefined, undefined, store);
+      const flow = manager.begin("规划回归");
+      assert.ok(flow);
+      await manager.settled();
+      await inbox.close();
+
+      const expectedStatus = sample.reason ? "failed" : "ready";
+      const completedPhases = sample.reason ? targetOrdinal : phases.length;
+      assert.equal(started, sample.reason ? targetOrdinal + 1 : phases.length);
+      assert.equal(flow.status, expectedStatus);
+      assert.equal(flow.outputs.length, completedPhases);
+      const persisted = saved.get(flow.id);
+      assert.ok(persisted);
+      assert.equal(persisted.flow.status, expectedStatus);
+      assert.deepEqual(persisted.flow.outputs, flow.outputs);
+      assert.equal(events.filter(event => event.kind === "phase.completed").length, completedPhases);
+      const finished = events.filter(event => event.kind === "flow.finished");
+      assert.equal(finished.length, 1);
+      assert.equal(finished[0]?.flowId, flow.id);
+      assert.deepEqual(finished[0]?.details, {
+        status: expectedStatus,
+        phase: sample.reason ? target.title : phases.at(-1)?.title,
+        ...(sample.reason ? { reason: sample.reason } : {}),
+      });
+      assert.equal(JSON.stringify(events).includes(candidateText), false);
+      assert.equal(JSON.stringify(persisted).includes(candidateText), false);
+      if (!sample.reason) {
+        const sections = flow.outputs[targetOrdinal]?.artifacts[0]?.sections;
+        assert.deepEqual(sections?.map(section => section.title), target.fields);
+        assert.deepEqual(sections?.map(section => section.text.length), target.fields.map(() => maxArtifactTextLength));
+      }
+    });
+  }
+});
+
+test("AC-1 待答时暂停推进，取消后保留中断状态并可恢复", async () => {
+  const { store, events } = captureConversation();
+  const parking: boolean[] = [];
+  const inbox = createCodexInbox(process.cwd(), {
+    limit: 1, answerMaxLength: 100,
+    onParkingChange: (_flowId, parked) => { parking.push(parked); },
+    startAttempt({ workspace, onEvent, onOutputOverflow }) {
+      let cancel!: () => void;
+      const finished = new Promise<"needs-reconciliation">(resolve => {
+        cancel = () => resolve("needs-reconciliation");
+      });
+      const decisions = createAppServerDecisions({
+        workspace, mode: "questions", answerMaxLength: 100, send: () => true, publish: onEvent,
+        connectionLost: () => assert.fail("规划提问夹具应保持连接"),
+      });
+      queueMicrotask(() => {
+        onOutputOverflow?.(Buffer.byteLength("超长消息".repeat(maxArtifactTextLength)));
+        const threadId = "planning-thread";
+        const turnId = "planning-turn";
+        decisions.handleRequest("pause-card", "item/tool/requestUserInput", {
+          threadId, turnId, itemId: "scope-input",
+          questions: [{
+            id: "scope", header: "范围", question: "是否继续规划？", isOther: false, isSecret: false,
+            options: [{ label: "继续", description: "进入下一阶段" }, { label: "暂停", description: "待补齐资料后再继续" }],
+          }],
+        }, threadId, turnId);
+      });
+      return {
+        finished, close: cancel, output: () => undefined, answerQuestions: () => false,
+        slot: { yield: () => true, resume: () => false, cancelResume() {} },
+      };
+    },
+  });
+  const manager = createConversationFlows(inbox.runPhase, 1, undefined, undefined, store);
+  const flow = manager.begin("暂停后恢复规划");
+  assert.ok(flow);
+  await setImmediate();
+  assert.deepEqual(parking, [true]);
+  assert.equal(inbox.snapshot().requests[0]?.status, "pending");
+  assert.equal(inbox.snapshot().requests[0]?.questions[0]?.id, "scope");
+  assert.equal(flow.status, "running");
+  assert.deepEqual(flow.outputs, []);
+  assert.equal(events.filter(event => event.kind === "phase.started").length, 1);
+
+  await inbox.close();
+  await manager.settled();
+  assert.deepEqual(parking, [true, false]);
+  assert.equal(inbox.snapshot().requests[0]?.status, "expired");
+  assert.equal(flow.status, "interrupted");
+  assert.deepEqual(flow.outputs, []);
+  const interrupted = events.find(event => event.kind === "flow.finished");
+  assert.deepEqual(interrupted?.details, { status: "interrupted", phase: phases[0]?.title });
+
+  let restarted = 0;
+  const reopenedInbox = createCodexInbox(process.cwd(), {
+    limit: 1, answerMaxLength: 100,
+    startAttempt() {
+      const phase = phases[restarted++];
+      assert.ok(phase);
+      return completedAttempt(phaseJson(phase.fields));
+    },
+  });
+  const reopened = createConversationFlows(reopenedInbox.runPhase, 1, undefined, undefined, store);
+  const resumed = reopened.list()[0];
+  assert.ok(resumed);
+  assert.equal(resumed.id, flow.id);
+  assert.equal(reopened.resume(resumed), 200);
+  await reopened.settled();
+  await reopenedInbox.close();
+  assert.equal(resumed.status, "ready");
+  assert.equal(restarted, phases.length);
+  assert.equal(resumed.outputs.length, phases.length);
+});
 
 test("runs phases in order and hands later phases the collected outputs", async () => {
   const manager = createConversationFlows(async (flow, phase) => {
