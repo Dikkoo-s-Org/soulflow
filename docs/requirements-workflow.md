@@ -171,6 +171,8 @@ PR 合并且最终提交的 CI 和两类复核均通过后，验收成员可在�
 
 复盘时先核对质量和预算，再看人工介入、返工、交付耗时和模型用量。把实际省下的步骤、增加的工作和适用条件写回项目知识库。缺少可比样本时保留观察，继续收集证据。下一轮规划用这些结果决定继续复用、调整接口，还是把精力转向更迫切的需求。
 
+**A/B 回放可比性检查。** 在仓库根目录运行 `node --experimental-strip-types src/workbench/demo-server.mts --check-replay < pair.json`，命令离线核对输入并退出。输入为 JSON `{a,b,candidate}`。`a` 和 `b` 均须包含 `repository`、`repoCommit`（40 或 64 位小写十六进制完整提交哈希）、`acceptanceVersion`、`inputDigest`（64 位小写十六进制 SHA-256 摘要）、`model` 和 `budget`（正数或非空对象）。`candidate` 指定双方共有的一个字段名，其余字段必须相同，六个固定字段始终参与核对。命令向标准输出写入 JSON `{comparable,reasons}`，自动化读取 `comparable` 判定是否可比。真实回放的运行证据随实验记录归档。
+
 ## 同一条需求经过各阶段的样子
 
 | 产物 | 示例内容 |
