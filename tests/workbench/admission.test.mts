@@ -65,9 +65,9 @@ async function replayRunner(t: TestContext) {
   const cli = new URL("../../src/workbench/cli.mts", import.meta.url).href;
   const args = ["--experimental-strip-types", "--disable-warning=ExperimentalWarning",
     "--input-type=module", "--eval", replayProbe, "--", cli];
-  function run(input?: string) {
+  function run(input?: string, options: string[] = []) {
     const checking = input !== undefined;
-    const flags = checking ? ["--check-replay"] : [];
+    const flags = checking ? ["--check-replay", ...options] : [];
     const child = spawnSync(process.execPath, [...args, ...flags], {
       cwd, input: input ?? "", encoding: "utf8", timeout: 10_000, killSignal: "SIGKILL",
       env: { SOULFLOW_AUDIT_DB: ":memory:", SOULFLOW_DEMO_PORT: checking ? "invalid" : "0" },
@@ -80,8 +80,8 @@ async function replayRunner(t: TestContext) {
     assert.equal(child.stderr, "");
     return child.stdout;
   }
-  function check(input: unknown, expected: { code: string; path: string }[] = []) {
-    const stdout = run(typeof input === "string" ? input : JSON.stringify(input));
+  function check(input: unknown, expected: { code: string; path: string }[] = [], options?: string[]) {
+    const stdout = run(typeof input === "string" ? input : JSON.stringify(input), options);
     assert.deepEqual(JSON.parse(stdout), { comparable: expected.length === 0, reasons: expected });
   }
   return { run, check };
@@ -106,6 +106,23 @@ test("AC-2 回放清单相同、对象换序或仅候选值变化时可比", asy
   for (const b of [a, reordered, { ...a, strategy: "candidate" }]) {
     check({ a, b, candidate: "strategy" });
   }
+});
+
+test("要求候选变化时拒绝相同值和只换对象顺序，仍核对固定条件", async t => {
+  const { check } = await replayRunner(t);
+  const options = ["--require-candidate-change"];
+  const a = { ...replayManifest, strategy: { checklist: ["first", "second"], retries: 1 } };
+  const equal = { ...a, strategy: { retries: 1, checklist: ["first", "second"] } };
+  const changed = { ...a, strategy: { ...a.strategy, retries: 2 } };
+  const checkPair = (b: typeof a, expected: { code: string; path: string }[] = []) =>
+    check({ a, b, candidate: "strategy" }, expected, options);
+  checkPair(a, [{ code: "unchanged-candidate", path: "/strategy" }]);
+  checkPair(equal, [{ code: "unchanged-candidate", path: "/strategy" }]);
+  checkPair(changed);
+  checkPair({ ...changed, budget: a.budget + 1 }, [{ code: "different", path: "/budget" }]);
+  check({ a, b: changed, candidate: "budget" }, [
+    { code: "invalid-candidate", path: "/candidate" }, { code: "out-of-scope", path: "/strategy/retries" },
+  ], options);
 });
 
 test("AC-3 回放固定条件的实际差异不可豁免，预算保留原始类型和结构", async t => {

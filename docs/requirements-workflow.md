@@ -177,6 +177,8 @@ PR 合并且最终提交的 CI 和两类复核均通过后，验收成员可在�
 
 **A/B 回放可比性检查。** 在仓库根目录运行 `node --experimental-strip-types src/workbench/demo-server.mts --check-replay < pair.json`，命令离线核对输入并退出。输入为 JSON `{a,b,candidate}`。`a` 和 `b` 均须包含 `repository`、`repoCommit`（40 或 64 位小写十六进制完整提交哈希）、`acceptanceVersion`、`inputDigest`（64 位小写十六进制 SHA-256 摘要）、`model` 和 `budget`（正数或非空对象）。`candidate` 指定双方共有的一个字段名，其余字段必须相同，六个固定字段始终参与核对。命令向标准输出写入 JSON `{comparable,reasons}`，自动化读取 `comparable` 判定是否可比。真实回放的运行证据随实验记录归档。
 
+准备试用一种改进方法时，在 `--check-replay` 后加 `--require-candidate-change`。两侧候选值相同或只调整对象键顺序时，返回 `unchanged-candidate`。默认模式仍允许同配置校准。判断能否采用候选方法需要实际回放结果和独立复验。
+
 ## 同一条需求经过各阶段的样子
 
 | 产物 | 示例内容 |
