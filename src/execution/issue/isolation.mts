@@ -12,7 +12,7 @@ import { IssueDeliveryFailed } from "../../delivery/execution-contracts.mts";
 import { deliveryTestPath, type DeliveryValidation, type RepositoryJestCheck } from "../../delivery/validation.mts";
 import { diagnoseIsolationFailure, readAssertionDiagnostics } from "../isolation-evidence.mts";
 import { readEditableFile } from "../local-code-changes.mts";
-import { readFocusedTests, readSkippedTests } from "./validation-output.mts";
+import { readFocusedTests, readJestTests, readSkippedTests } from "./validation-output.mts";
 
 const exec = promisify(execFile);
 const runnerPath = "/souflow-issue-check.sh";
@@ -54,6 +54,15 @@ async function runIssueContainer(workspace: string, image: string, signal: Abort
   } finally { await exec("docker", ["rm", "-f", name], { timeout: cleanupTimeout }).catch(() => undefined); }
 }
 
+function issueCheckFailure(error: unknown, install: boolean, deadline: AbortSignal) {
+  const isolation = diagnoseIsolationFailure(error, install, deadline);
+  return new IssueDeliveryFailed({
+    stage: install ? "dependencies" : "tests",
+    reason: !install && isolation.outcome === "exit" ? "check-failed" : "unavailable",
+    isolation,
+  });
+}
+
 async function isolatedCheckOutput(workspace: string, image: string, timeoutMs: number, signal: AbortSignal, install: boolean, hardcoding: boolean) {
   const deadline = AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]);
   const runner = fileURLToPath(new URL("../isolated-issue-check.sh", import.meta.url));
@@ -63,9 +72,7 @@ async function isolatedCheckOutput(workspace: string, image: string, timeoutMs: 
       ["--mount", `type=bind,source=${runner},target=${runnerPath},readonly`]);
     return stdout;
   } catch (error) {
-    const isolation = diagnoseIsolationFailure(error, install, deadline);
-    throw new IssueDeliveryFailed({ stage: install ? "dependencies" : "tests",
-      reason: !install && isolation.outcome === "exit" ? "check-failed" : "unavailable", isolation });
+    throw issueCheckFailure(error, install, deadline);
   }
 }
 
@@ -74,23 +81,10 @@ export async function isolatedIssueCheck(workspace: string, image: string, timeo
   return install ? [] : passingAcceptanceTests(output);
 }
 
-function reportedJestTests(output: string, testFile: string) {
-  const result = JSON.parse(output) as {
-    success?: unknown; numPassedTests?: unknown; numFailedTests?: unknown;
-    testResults?: { name?: unknown; assertionResults?: { status?: unknown; fullName?: unknown }[] }[];
-  };
-  if (result.success !== true || result.numFailedTests !== 0 || result.testResults?.length !== 1
-    || result.testResults[0]?.name !== `/workspace/${testFile}`) throw Error("缺少指定 Jest 专项的通过结果。");
-  const assertions = result.testResults[0]?.assertionResults ?? [];
-  const rows = assertions.filter(row => row.status === "passed");
-  const names = rows.flatMap(row => typeof row.fullName === "string" && row.fullName.trim()
-    ? [scrubAuditText(row.fullName)] : []);
-  if (!names.length || names.length !== result.numPassedTests) throw Error("Jest 专项未执行或没有通过用例。");
-  return { names, skippedTotal: assertions.length - names.length };
-}
-
-export async function isolatedRepositoryJestCheck(workspace: string, image: string, timeoutMs: number,
-  signal: AbortSignal, revision: string, profile: RepositoryJestCheck): Promise<{ passingTests: string[]; validation: DeliveryValidation }> {
+export async function isolatedRepositoryJestCheck(workspace: string, options: {
+  image: string; timeoutMs: number; signal: AbortSignal; revision: string; profile: RepositoryJestCheck;
+}): Promise<{ passingTests: string[]; validation: DeliveryValidation }> {
+  const { image, timeoutMs, signal, revision, profile } = options;
   const deadline = AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]);
   const dependencyWorkspace = await mkdtemp(join(tmpdir(), "souflow-jest-dependencies-"));
   let installing = true;
@@ -124,16 +118,14 @@ export async function isolatedRepositoryJestCheck(workspace: string, image: stri
       ["node", "/node_modules/jest/bin/jest.js", "--config", '{"transform":{}}', "--no-cache", "--ci", "--json",
         "--runInBand", "--runTestsByPath", profile.testFile],
       ["--mount", `type=bind,source=${join(dependencyWorkspace, "node_modules")},target=/node_modules,readonly`]);
-    const { names, skippedTotal } = reportedJestTests(stdout, profile.testFile);
+    const { names, skippedTotal } = readJestTests(stdout, profile.testFile);
     return { passingTests: [], validation: {
       commands: [{ step: "install", exitCode: 0 }, { step: "jest", exitCode: 0 }], testFiles: [path],
       passed: names.map(name => ({ path, name })), skipped: [], skippedTotal,
       repositoryJest: { ...profile, passed: names.length },
     } };
   } catch (error) {
-    const isolation = diagnoseIsolationFailure(error, installing, deadline);
-    throw new IssueDeliveryFailed({ stage: installing ? "dependencies" : "tests",
-      reason: !installing && isolation.outcome === "exit" ? "check-failed" : "unavailable", isolation });
+    throw issueCheckFailure(error, installing, deadline);
   } finally {
     await rm(dependencyWorkspace, { recursive: true, force: true });
   }

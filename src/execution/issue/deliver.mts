@@ -69,7 +69,7 @@ export function createIssueDeveloper(monitor: DispatchMonitor, options: {
     const runOnDevice = !!(workers && workerProof && !reviewTarget && !localCandidate);
     const creation = new Set(validateCreateFiles({ createFiles: spec.createFiles, files: spec.files,
       sourcePaths: spec.sourcePaths ?? [], maxFiles: createFilesAllowed.length, isAllowed: path => createFilesAllowed.includes(path) }));
-    if (creation.size && (!spec.baseRevision || workers || requireDevice || reviewTarget || localCandidate || recoverCheckedHead
+    if (creation.size && (!spec.baseRevision || repositoryJest || workers || requireDevice || reviewTarget || localCandidate || recoverCheckedHead
       || failedReviewDraft)) throw new IssueDeliverySourcesChanged();
     if ((requireDevice && !runOnDevice) || (repositoryJest && runOnDevice)) throw new IssueDeliverySourcesChanged();
     if (localCandidate && (upstream.length || reviewTarget || failedReviewDraft || recoverCheckedHead || sourceHandoff)) {
@@ -131,7 +131,7 @@ export function createIssueDeveloper(monitor: DispatchMonitor, options: {
       };
       await verifyCreation();
       const validate = async (legacyHardcoding = false) => {
-        if (repositoryJest) return isolatedRepositoryJestCheck(workspace, image, timeoutMs, signal, revision, repositoryJest);
+        if (repositoryJest) return isolatedRepositoryJestCheck(workspace, { image, timeoutMs, signal, revision, profile: repositoryJest });
         // 续修同一个 PR 时，上一轮已提交的验收测试仍属于本工单改动。
         const files = await git(["--literal-pathspecs", "diff", "--name-only", "--diff-filter=AM", "-z",
           comparisonBase ?? revision, "--", ...spec.files, ...creation]);

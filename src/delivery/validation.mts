@@ -6,7 +6,8 @@ const packagePathPattern = /^(?:[a-z\d_][a-z\d_.-]*\/)*[a-z\d_][a-z\d_.-]*$/i;
 const jestFilePattern = /^(?:[a-z\d_][a-z\d_.-]*\/)*[a-z\d_][a-z\d_.-]*\.test\.(?:cjs|mjs|js)$/i;
 
 export function readRepositoryJestCheck(repo: string, raw: unknown): RepositoryJestCheck {
-  if (!raw || typeof raw !== "object" || Object.keys(raw).sort().join() !== "packagePath,testFile"
+  if (!raw || typeof raw !== "object" || Object.keys(raw).length !== 2
+    || Object.keys(raw).some(key => key !== "packagePath" && key !== "testFile")
     || !("packagePath" in raw) || typeof raw.packagePath !== "string" || raw.packagePath.trim() !== raw.packagePath
     || !packagePathPattern.test(raw.packagePath)
     || !("testFile" in raw) || typeof raw.testFile !== "string" || raw.testFile.trim() !== raw.testFile || !jestFilePattern.test(raw.testFile)) {

@@ -9,6 +9,8 @@ import type { DeliveryTracker, IssueDetail } from "../../../src/connections/issu
 import type { CheckedIssue } from "../../../src/delivery/execution-contracts.mts";
 import type { Claim } from "../../../src/delivery/issue/state.mts";
 import { readRepositoryJestCheck } from "../../../src/delivery/validation.mts";
+import { createDispatchMonitor } from "../../../src/execution/dispatch-monitor.mts";
+import { createIssueDeveloper, IssueDeliverySourcesChanged } from "../../../src/execution/issue/deliver.mts";
 import { readFocusedTests, readSkippedTests } from "../../../src/execution/issue/validation-output.mts";
 import { deliveryValidationEvidence } from "../../../src/workbench/issue/validation-evidence.mts";
 import { createIssueDevelopment } from "../../../src/workbench/issue/development.mts";
@@ -140,4 +142,23 @@ test("恢复待发布提交会重新核对仓库、头和仍在生效的 Jest �
     assert.equal(publications, Number(item.published));
     assert.equal(claims.get(issue.number)?.phase, item.published ? "submitted" : "uncertain");
   });
+});
+
+test("配置仓库 Jest 专项时，在检出之前拒绝新建文件", async () => {
+  const path = "docs/new-report.md";
+  const repositoryJest = readRepositoryJestCheck("fixture/reports", {
+    packagePath: "tests/e2e", testFile: "reports.test.js",
+  });
+  const prepare = createIssueDeveloper(createDispatchMonitor("fixture"), {
+    root: tmpdir(), image: "unused", timeoutMs: 5000, createFilesAllowed: [path], repositoryJest,
+  });
+  await assert.rejects(prepare({
+    number: 3, branch: "feat/3-aabbccddeeff", upstream: [],
+    spec: { files: ["src/main.mts"], createFiles: [path], baseRevision: "a".repeat(40), instructions: "生成报告", dependsOn: [] },
+    publisher: {
+      checkout: async () => assert.fail("禁止检出"),
+      find: async () => assert.fail("禁止读取 PR"),
+      publish: async () => assert.fail("禁止发布"),
+    },
+  }, () => assert.fail("禁止启动会话"), new AbortController().signal), IssueDeliverySourcesChanged);
 });
