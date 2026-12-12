@@ -11,13 +11,15 @@
     "typecheck": "tsc --noEmit",
     "lint": "biome lint --error-on-warnings src tests",
     "check:hardcoding": "node scripts/check-hardcoding.mjs",
+    "check:quality-regressions": "node --experimental-strip-types scripts/check-quality-regressions.mjs",
     "check:module-size": "node --experimental-strip-types --test tests/modules/size.test.mts",
     "test": "node --experimental-strip-types --test \"tests/**/*.test.mts\"",
-    "check": "npm run typecheck && npm run lint && npm test"
+    "check": "npm run typecheck && npm run lint && npm run check:quality-regressions && npm test"
   },
   "devDependencies": {
     "@biomejs/biome": "2.6.8",
     "@types/node": "22.17.1",
+    "jscpd": "5.4.3",
     "typescript": "5.9.3"
   },
   "dependencies": {

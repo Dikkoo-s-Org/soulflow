@@ -8,7 +8,7 @@ import { createDeliveryRecoveryHistory } from "../delivery/recovery-history.mts"
 import { createRepairCandidateInspector } from "../execution/candidate/repair-inspection.mts";
 import { createCodexDeliveryReviewer } from "./review-adapters/delivery.mts";
 import { createCodexQualityReviewer, createCodexTicketSourceReviewer } from "./review-adapters/quality.mts";
-import { createPlanningFileCatalog, qualitySources } from "../connections/git/sources.mts";
+import { assertGitPathMissing, createPlanningFileCatalog, qualitySources } from "../connections/git/sources.mts";
 import type { DeliveryReviewScope } from "../planning/delivery-review.mts";
 import { createIssueVerifier, } from "../execution/issue/verify.mts";
 import { createIssueDispatch, type Claim, type IssueDeliveryOptions } from "./issue/dispatch.mts";
@@ -70,8 +70,10 @@ function createSingleWorkbenchServer(receiptDelay?: number, live?: LiveOptions, 
   dispatchConcurrency = readDispatchConcurrency({}), githubExecutionMode = readGitHubExecutionMode({}),
   dispatchAdapters, project, members, issueTracker, verifyIssue, issueDelivery, candidateDiscovery, autoPlanIssues,
   memberTrackers, hostName = hostname(), codexAccounts, remoteLan, codeDevices, qualityReviewer, ticketSourceReviewer, qualityModel,
-  createWorkers = createCodeWorkerPool, stageBackfill, autoMerge, candidateProjects,
+  createWorkers = createCodeWorkerPool, stageBackfill, autoMerge, candidateProjects, githubCreateFiles,
 }: WorkbenchOptions = {}, repository?: RepositoryWorkbenchContext) {
+  const createFilesAllowed = (!repository && githubExecutionMode === "local" && issueDelivery?.conversation)
+    ? githubCreateFiles : undefined;
   if (codeDevices?.size && (!remoteLan || !issueDelivery || !issueTracker)) {
     throw Error("代码设备需要开启设备接入和 GitHub 对话工单交付。");
   }
@@ -230,6 +232,7 @@ function createSingleWorkbenchServer(receiptDelay?: number, live?: LiveOptions, 
         ...(codexAccounts ? { codexAccounts } : {}) }));
       const prepare = monitor && issueDelivery && createIssueDeveloper(monitor, {
         ...issueDelivery, root: `${database}.artifacts/github`, startTask: readOnly,
+        ...(createFilesAllowed ? { createFilesAllowed } : {}),
         ...(codexAccounts ? { codexAccounts } : {}), ...(deliveryWorkers ? { workers: deliveryWorkers } : {}),
       });
       const review: ReviewIssueDelivery | undefined = live && issueDelivery && issueTracker
@@ -292,7 +295,9 @@ function createSingleWorkbenchServer(receiptDelay?: number, live?: LiveOptions, 
           }), qualityReviewer ?? createCodexQualityReviewer(live[0], qualityModel ?? issueDelivery.planningModel, undefined, readOnly, "github"),
           (revision, paths, signal) => qualitySources(live[0], revision, paths, signal),
           dispatch && publishIssues ? {
-            draft: dispatch.planGitHub,
+            draft: (flow, id, correction) => dispatch.planGitHub(flow, id, correction, createFilesAllowed),
+            ...(createFilesAllowed ? { createFilesAllowed } : {}),
+            verifyCreatePath: (revision, path, signal) => assertGitPathMissing(live[0], revision, path, signal),
             publish: publishIssues,
             connection: actor => github.permits(actor) ? memberTrackers?.get(actor) ?? issueTracker : undefined,
             ...(!qualityReviewer || ticketSourceReviewer ? { sourceReview: { concurrency: dispatchConcurrency,

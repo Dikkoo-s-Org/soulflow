@@ -45,7 +45,8 @@ export function createIssueDevelopment({ delivery, claims, abortSignal, connecti
         || !pull.mergeCommit || !upstream.includes(pull.mergeCommit) || pull.baseName !== baseName || pull.head !== target.head
         || sources.some(path => !parent.delivery?.files.includes(path))) throw new IssueDeliverySourcesChanged();
       const producer: SourceProducer = {
-        issue, pull: pull.number, head: target.head, merge: pull.mergeCommit, baseName, files: parent.delivery.files, sources,
+        issue, pull: pull.number, head: target.head, merge: pull.mergeCommit, baseName,
+        files: [...parent.delivery.files, ...(parent.delivery.createFiles ?? [])], sources,
       };
       return { target, pull, producer, issueRevision: parent.approval.issueRevision };
     };
@@ -80,6 +81,8 @@ export function createIssueDevelopment({ delivery, claims, abortSignal, connecti
     };
     try {
       if (!remote || !delivery || !permits(c.claimedBy)) throw new IssueDeliverySourcesChanged();
+      if (spec.createFiles?.length && (delivery.executionMode !== "local" || !c.approval?.quality
+        || !delivery.reviewScopeCurrent?.(current()))) throw new IssueDeliverySourcesChanged();
       if (!c.prepared) {
         if ((await connection.account()).toLowerCase() !== c.account.toLowerCase()) throw new IssueDeliverySourcesChanged();
         const issue = await connection.read(c.number);

@@ -117,9 +117,13 @@ export function qualityBlock(receipt: QualityReceipt) {
   return [...documents, ...tickets, ...sources].join("\n");
 }
 
+export function qualityBatchCurrent(receipt: QualityBinding | undefined, payload: unknown): receipt is QualityBinding {
+  return !!receipt && qualityBindingCurrent(receipt) && receipt.batchDigest === sha256Hex(JSON.stringify(payload));
+}
+
 export function qualityCurrent(receipt: QualityReceipt | undefined, flow: Flow | undefined, payload: unknown) {
-  return !!receipt && qualityBindingCurrent(receipt) && !!flow && receipt.flowDigest === planningDigest(flow)
-    && receipt.batchDigest === sha256Hex(JSON.stringify(payload)) && dimensions.every(key => receipt.checks?.[key]?.status === "pass")
+  return !!receipt && !!flow && receipt.flowDigest === planningDigest(flow) && qualityBatchCurrent(receipt, payload)
+    && dimensions.every(key => receipt.checks?.[key]?.status === "pass")
     && (receipt.breakdown?.every(finding => finding.status === "pass") ?? true)
     && (receipt.sourceChecks?.every(finding => finding.status === "pass") ?? true);
 }

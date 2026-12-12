@@ -24,8 +24,14 @@ function isStoredDraft(ticket: unknown) {
   return isRecord(ticket) && isText(ticket.id) && isText(ticket.title) && isText(ticket.instructions)
     && isListOf(ticket.paths, isText) && isListOf(ticket.dependsOn, isText)
     && isListOf(ticket.criteria, isText) && isListOf(ticket.validation, isStoredVerification)
+    && (ticket.createFiles === undefined || isListOf(ticket.createFiles, isText))
     && (ticket.sources === undefined || isListOf(ticket.sources, isText))
     && (ticket.delivery === undefined || (isRecord(ticket.delivery) && isListOf(ticket.delivery.prerequisites, isRecord)));
+}
+
+function isStoredCreationProof(proof: unknown) {
+  return isRecord(proof) && isText(proof.revision) && isListOf(proof.tickets, entry =>
+    isRecord(entry) && isText(entry.ticket) && isListOf(entry.paths, isText));
 }
 
 export function storedProposalField(value: unknown, { id }: CheckpointRow): string | undefined {
@@ -43,6 +49,7 @@ export function storedProposalField(value: unknown, { id }: CheckpointRow): stri
   }
   if (!isListOf(value.items, isStoredSelection)) return "items";
   if (value.drafts !== undefined && !isListOf(value.drafts, isStoredDraft)) return "drafts";
+  if (value.creationProof !== undefined && !isStoredCreationProof(value.creationProof)) return "creationProof";
   if (value.published !== undefined && !isListOf(value.published, isPositiveInteger)) return "published";
   for (const field of ["batchAcceptance", "sourceFindings"] as const) {
     if (value[field] !== undefined && !isListOf(value[field], isRecord)) return field;

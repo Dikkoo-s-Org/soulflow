@@ -8,7 +8,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import test, { type TestContext } from "node:test";
 import type { createWorkbenchServer } from "../../src/workbench/demo-server.mts";
 import { start } from "../fixtures/workbench/demo.mts";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { mkdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { request } from "node:http";
 import { openActivityStore } from "../../src/audit/store.mts";
@@ -16,6 +16,160 @@ import type { Run } from "../../src/local-dispatch/state.mts";
 import type { StoredFlow } from "../../src/planning/conversation/state.mts";
 import { qualitySourceFileBytes } from "../../src/config/runtime.mts";
 import type { IntakeBatch } from "../../src/local-dispatch/intake.mts";
+
+const replayManifest = {
+  repository: "example/souflow", repoCommit: "a".repeat(40), acceptanceVersion: "v1", inputDigest: "b".repeat(64),
+  model: "fixture-model", budget: 100, strategy: "baseline",
+  settings: { retries: 2, stages: [{ name: "review", enabled: true }] },
+};
+
+const replayChanges = {
+  repository: "example/fork", repoCommit: "c".repeat(40), acceptanceVersion: "v2", inputDigest: "d".repeat(64),
+  model: "other-model", budget: 101,
+};
+
+// 在导入 CLI 前安装探针，检查模式下任何启动、监听或外连尝试都使子进程失败。
+const replayProbe = `
+  import { createServer } from "node:http";
+  import { Server, Socket } from "node:net";
+  import dns from "node:dns";
+  import dgram from "node:dgram";
+  import { syncBuiltinESMExports } from "node:module";
+  const checking = process.argv.includes("--check-replay");
+  const forbidden = action => () => {
+    process.stderr.write("unexpected: " + action + "\\n");
+    process.exit(91);
+  };
+  if (checking) {
+    Server.prototype.listen = forbidden("listen");
+    Socket.prototype.connect = forbidden("connect");
+    globalThis.fetch = forbidden("fetch");
+    dns.lookup = forbidden("dns.lookup");
+    dns.promises.lookup = forbidden("dns.promises.lookup");
+    dgram.createSocket = forbidden("dgram.createSocket");
+    syncBuiltinESMExports();
+  }
+  const { runWorkbenchCli } = await import(process.argv[1]);
+  const start = checking ? forbidden("start") : (unused, roots, auditPath) => {
+    if (roots !== undefined || auditPath !== ":memory:") throw Error("unexpected demo configuration");
+    const server = createServer();
+    server.once("listening", () => setImmediate(() => process.emit("SIGTERM")));
+    return server;
+  };
+  await runWorkbenchCli(start, "127.0.0.1");
+`;
+
+async function replayRunner(t: TestContext) {
+  const cwd = await mkdtemp(join(tmpdir(), "souflow-replay-"));
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+  const cli = new URL("../../src/workbench/cli.mts", import.meta.url).href;
+  const args = ["--experimental-strip-types", "--disable-warning=ExperimentalWarning",
+    "--input-type=module", "--eval", replayProbe, "--", cli];
+  function run(input?: string) {
+    const checking = input !== undefined;
+    const flags = checking ? ["--check-replay"] : [];
+    const child = spawnSync(process.execPath, [...args, ...flags], {
+      cwd, input: input ?? "", encoding: "utf8", timeout: 10_000, killSignal: "SIGKILL",
+      env: { SOULFLOW_AUDIT_DB: ":memory:", SOULFLOW_DEMO_PORT: checking ? "invalid" : "0" },
+    });
+    t.diagnostic(JSON.stringify({ cli, flags, status: child.status, signal: child.signal,
+      stdout: child.stdout, stderr: child.stderr }));
+    assert.ifError(child.error);
+    assert.equal(child.signal, null);
+    assert.equal(child.status, 0, child.stderr);
+    assert.equal(child.stderr, "");
+    return child.stdout;
+  }
+  function check(input: unknown, expected: { code: string; path: string }[] = []) {
+    const stdout = run(typeof input === "string" ? input : JSON.stringify(input));
+    assert.deepEqual(JSON.parse(stdout), { comparable: expected.length === 0, reasons: expected });
+  }
+  return { run, check };
+}
+
+test("AC-1 回放检查读取标准输入后离线退出，默认入口仍启动本地演示并响应关闭信号", async t => {
+  const { run, check } = await replayRunner(t);
+  check({ a: replayManifest, b: replayManifest, candidate: "strategy" });
+  check("{", [{ code: "invalid-json", path: "" }]);
+  check(null, [{ code: "invalid-input", path: "" }]);
+  check({ a: [], b: null, candidate: "strategy" }, [
+    { code: "invalid-manifest", path: "/a" }, { code: "invalid-manifest", path: "/b" },
+  ]);
+  assert.match(run(), /^souflow 决策收件箱 http:\/\/127\.0\.0\.1:[1-9]\d*（本地演示）\n$/);
+});
+
+test("AC-2 回放清单相同、对象换序或仅候选值变化时可比", async t => {
+  const { check } = await replayRunner(t);
+  const a = replayManifest;
+  const reordered = Object.fromEntries(Object.entries(a).reverse());
+  reordered.settings = { stages: [{ enabled: true, name: "review" }], retries: 2 };
+  for (const b of [a, reordered, { ...a, strategy: "candidate" }]) {
+    check({ a, b, candidate: "strategy" });
+  }
+});
+
+test("AC-3 回放固定条件的实际差异不可豁免，预算保留原始类型和结构", async t => {
+  const { check } = await replayRunner(t);
+  const a = replayManifest;
+  for (const [field, value] of Object.entries(replayChanges)) {
+    const b = { ...a, [field]: value };
+    const difference = { code: "different", path: `/${field}` };
+    check({ a, b, candidate: "strategy" }, [difference]);
+    check({ a, b, candidate: field }, [{ code: "invalid-candidate", path: "/candidate" }, difference]);
+  }
+  check({ a, b: { ...a, budget: "100" }, candidate: "strategy" }, [
+    { code: "invalid-value", path: "/b/budget" }, { code: "different", path: "/budget" },
+  ]);
+  const movingBranch = { ...a, repoCommit: "main" };
+  check({ a: movingBranch, b: movingBranch, candidate: "strategy" }, [
+    { code: "invalid-value", path: "/a/repoCommit" }, { code: "invalid-value", path: "/b/repoCommit" },
+  ]);
+  const budgetA = { ...a, budget: { amount: 1, unit: "minute" } };
+  check({ a: budgetA, b: { ...a, budget: { unit: "minute", amount: 1 } }, candidate: "strategy" });
+  check({ a: budgetA, b: { ...a, budget: { amount: 60, unit: "second" } }, candidate: "strategy" }, [
+    { code: "different", path: "/budget/amount" }, { code: "different", path: "/budget/unit" },
+  ]);
+});
+
+test("AC-4 回放固定条件分别报告 A、B 和双方同时缺失", async t => {
+  const { check } = await replayRunner(t);
+  for (const field of Object.keys(replayChanges)) {
+    const incomplete: Record<string, unknown> = { ...replayManifest };
+    delete incomplete[field];
+    const missingA = { code: "missing", path: `/a/${field}` };
+    const missingB = { code: "missing", path: `/b/${field}` };
+    check({ a: incomplete, b: replayManifest, candidate: "strategy" }, [missingA]);
+    check({ a: replayManifest, b: incomplete, candidate: "strategy" }, [missingB]);
+    check({ a: incomplete, b: incomplete, candidate: "strategy" }, [missingA, missingB]);
+  }
+  check({ a: { ...replayManifest, model: " " }, b: { ...replayManifest, model: null }, candidate: "strategy" }, [
+    { code: "invalid-value", path: "/a/model" }, { code: "invalid-value", path: "/b/model" },
+    { code: "different", path: "/model" },
+  ]);
+});
+
+test("AC-5 回放逐项报告越界路径并拒绝多个、缺失或无效候选声明", async t => {
+  const { check } = await replayRunner(t);
+  const a = replayManifest;
+  const changed = { ...a, settings: { ...a.settings, retries: 3 } };
+  const retries = { code: "out-of-scope", path: "/settings/retries" };
+  check({ a, b: changed, candidate: "strategy" }, [retries]);
+  check({ a, b: { ...changed, strategy: "candidate" }, candidate: "strategy" }, [retries]);
+  const extra = { ...a, extra: null };
+  const outside = { code: "out-of-scope", path: "/extra" };
+  check({ a, b: extra, candidate: "strategy" }, [outside]);
+  check({ a: extra, b: a, candidate: "strategy" }, [outside]);
+  const b = { ...changed, settings: { retries: 3, stages: [{ name: "review", enabled: false }] }, "a/b~c": 1 };
+  check({ a, b, candidate: "strategy" }, [retries,
+    { code: "out-of-scope", path: "/settings/stages/0/enabled" },
+    { code: "out-of-scope", path: "/a~1b~0c" },
+  ]);
+  const invalid = { code: "invalid-candidate", path: "/candidate" };
+  for (const candidate of [["strategy", "settings"], "strategy,settings", "", null, undefined, "unknown", "model"]) {
+    check({ a, b: a, candidate }, [invalid]);
+  }
+  check({ a, b: changed, candidate: ["strategy", "settings"] }, [invalid, retries]);
+});
 
 const draftRoute = "/api/ticket-drafts";
 const draftFile = "src/example.mts";

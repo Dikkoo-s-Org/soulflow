@@ -1,8 +1,6 @@
-import { execFile } from "node:child_process";
-import { promisify } from "node:util";
 import { qualitySourceGitTimeoutMs } from "../../config/runtime.mts";
 
-const execGit = promisify(execFile);
+export const deliveryPath = /^(src|tests)\/(?:[a-z\d_-]+\/)*[a-z\d_.-]+\.(?:mjs|mts|ts|js|css|html)$/i;
 
 type TicketFilesResult =
   | { kind: "invalid-revision" }
@@ -14,6 +12,11 @@ export async function readTicketFiles(
   revision: string,
   paths: readonly string[],
 ): Promise<TicketFilesResult> {
+  const [{ execFile }, { promisify }] = await Promise.all([
+    import("node:child_process"),
+    import("node:util"),
+  ]);
+  const execGit = promisify(execFile);
   const git = (args: string[]) => execGit("git", ["-C", repository, "--literal-pathspecs", ...args], {
     timeout: qualitySourceGitTimeoutMs(), env: { ...process.env, GIT_NO_REPLACE_OBJECTS: "1" },
   });
