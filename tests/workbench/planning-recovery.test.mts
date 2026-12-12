@@ -18,7 +18,7 @@ import type { DecisionCard } from "../../src/workbench/decisions/demo.mts";
 
 function element() {
   return {
-    open: false, hidden: false, dataset: {}, children: [] as unknown[],
+    open: false, hidden: false, textContent: "", dataset: {}, children: [] as unknown[],
     append(...children: unknown[]) { this.children.push(...children); },
     replaceChildren(...children: unknown[]) { this.children = children; },
     showModal() { this.open = true; }, close() { this.open = false; },
@@ -133,6 +133,105 @@ test("AC-1 已派发既有工单和新建工单仅打开本仓本批可见列表
   assertEmpty();
   detached.click();
   assert.equal(opened.length, 2);
+});
+
+test("AC-2 按当前提交汇总整批双项复核，轮询保留展开且切换清空旧结果", async () => {
+  const [html, source] = await Promise.all([
+    readFile(new URL("../../src/workbench/public/index.html", import.meta.url), "utf8"),
+    readFile(new URL("../../src/workbench/public/conversation/view.mjs", import.meta.url), "utf8"),
+  ]);
+  assert.match(html, /<details id="conversation-delivery-summary"[^>]*>\s*<summary id="conversation-delivery-counts">/);
+  const elements = new Map<string, ReturnType<typeof element>>();
+  function select(selector: string) {
+    const existing = elements.get(selector);
+    if (existing) return existing;
+    const entry = element();
+    elements.set(selector, entry);
+    return entry;
+  }
+  const browser = createContext({ document: { querySelector: select } });
+  const createView = runInContext(source.replace(/^export /gm, "") + "\ncreateConversationView", browser);
+  const node = (_tag: string, _className = "", textContent = "") => ({ ...element(), textContent });
+  const unexpected = () => assert.fail("渲染复核汇总不应发起写请求");
+  const view = createView(node, node, unexpected, { available: false }, element(), element(), element(), () => {}, () => {});
+  const flow = (id: string) => ({
+    id, status: "ready", prompt: id, outputs: [],
+    project: { plan: { status: "unconfigured" }, github: { status: "read", repo: `team/${id}` } },
+  });
+  const first = flow("first");
+  const second = flow("second");
+  const batch = { flowId: first.id, status: "submitted", issues: [12, 13, 14, 15, 16, 17] };
+  const other = { flowId: second.id, status: "submitted", createsIssues: true, issues: [12, 21] };
+  const head = "a".repeat(40);
+  const oldHead = "b".repeat(40);
+  const liveProof = "2999-01-01T00:00:00.000Z";
+  const expiredProof = "2000-01-01T00:00:00.000Z";
+  const pass = (revision: string, expiresAt?: string) => ({
+    current: true, status: "pass",
+    key: { head: revision, ...(expiresAt ? { verification: { expiresAt } } : {}) },
+    implementation: { status: "pass" }, requirements: { status: "pass" },
+  });
+  const reviews = [
+    { number: 12, head, reviews: [pass(head, liveProof)] },
+    { number: 13, head, running: true, reviews: [
+      { ...pass(head), current: false }, pass(oldHead, liveProof),
+      { ...pass(head, liveProof), status: "incomplete", requirements: undefined },
+    ] },
+    { number: 14, head, reviews: [{ ...pass(head), status: "blocked", implementation: { status: "block" } }] },
+    { number: 16, head, unavailable: true, reviews: [pass(head, liveProof)] },
+    { number: 17, head, reviews: [pass(head, expiredProof)] },
+    { number: 99, head, reviews: [pass(head, liveProof)] },
+  ];
+  function render(current: ReturnType<typeof flow> | undefined, receipts: object[], issuePlans = [batch, other]) {
+    view.render(current, [], {
+      issuePlans, deliveryReviews: [{ flowId: first.id, reviews: receipts }], requests: [], live: true,
+    });
+  }
+  const details = select("#conversation-delivery-summary");
+  const counts = select("#conversation-delivery-counts");
+  const next = select("#conversation-delivery-next");
+  const list = select("#conversation-delivery-issues");
+  const proofs = select("#conversation-delivery-proofs");
+  const labels = () => list.children.map(child => (child as ReturnType<typeof node>).textContent);
+
+  render(first, reviews);
+  assert.equal(details.hidden, false);
+  assert.equal(counts.textContent, "整批交付复核 · 实现通过 2/6 · 需求通过 2/6 · 双项通过 1/6");
+  assert.equal(next.textContent, "先处理 #14 的复核阻塞。");
+  assert.deepEqual(labels(), ["#14 · 复核阻塞", "#13 · 复核中", "#15 · 等待复核回执",
+    "#16 · 复核回执不可用", "#17 · 等待复核回执", "#12 · 双项通过"]);
+  assert.equal(proofs.hidden, false);
+  assert.equal(proofs.textContent, "附加证明 · #13、#12");
+
+  details.open = true;
+  const originalRows = list.children;
+  render(first, reviews);
+  assert.equal(details.open, true);
+  assert.equal(list.children, originalRows);
+  const complete = batch.issues.map(number => ({ number, head, reviews: [pass(head)] }));
+  render(first, complete);
+  assert.equal(details.open, true);
+  assert.equal(counts.textContent, "整批交付复核 · 实现通过 6/6 · 需求通过 6/6 · 双项通过 6/6");
+  assert.equal(next.textContent, "全批双项复核通过，请核对验收记录。");
+  assert.equal(proofs.hidden, true);
+  assert.equal(proofs.textContent, "");
+
+  render(first, reviews);
+  render(second, reviews);
+  assert.equal(details.open, false);
+  assert.equal(counts.textContent, "整批交付复核 · 实现通过 0/2 · 需求通过 0/2 · 双项通过 0/2");
+  assert.equal(next.textContent, "核对 #12、#21 的当前提交双项复核。");
+  assert.deepEqual(labels(), ["#12 · 等待复核回执", "#21 · 等待复核回执"]);
+  assert.equal(proofs.hidden, true);
+  assert.equal(proofs.textContent, "");
+
+  details.open = true;
+  render(second, reviews, [batch, { ...other, status: "uncertain" }]);
+  assert.equal(details.hidden, true);
+  assert.equal(details.open, false);
+  assert.equal(counts.textContent, "整批交付复核");
+  assert.equal(next.textContent, "");
+  assert.deepEqual(labels(), []);
 });
 
 test("工作台从 SQLite 恢复固定计划摘要，兼容旧记录并拒绝不可信摘要", async t => {
