@@ -170,14 +170,30 @@ test("continuing a project binds every stage to the same committed plan, with un
   const git = async (...args: string[]) => (await exec("git", ["-C", repo, ...args])).stdout.trim();
   await git("init", "-q");
   await mkdir(join(repo, "docs"));
+  await mkdir(join(repo, "document"));
   const originalPlan = "\uFEFF已跟踪的首版计划\n";
-  await writeFile(join(repo, "docs/plan.md"), originalPlan);
+  const plans = [
+    ["docs/plan.md", originalPlan],
+    ["document/development_standards.md", "跨仓开发规范\n"],
+    ["README.md", "根目录的阶段计划\n"],
+    ["document/开发 规范.v2.MD", "补充开发规范\n"],
+  ] as const;
+  for (const [planPath, text] of plans) {
+    await writeFile(join(repo, planPath), text);
+  }
   await symlink("plan.md", join(repo, "docs/link.md"));
-  await git("add", "docs");
+  await git("add", "docs", "document", "README.md");
   await git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "--no-gpg-sign", "-m", "Track first-release plan");
   await git("remote", "add", "origin", "https://github.com/example/other.git");
   const revision = await git("rev-parse", "HEAD");
-  await writeFile(join(repo, "docs/plan.md"), "本机未提交的改动");
+  const digest = (text: string | Uint8Array) => createHash("sha256").update(text).digest("hex");
+  for (const [planPath, committedText] of plans) {
+    await writeFile(join(repo, planPath), "本机未提交的改动");
+    const { evidence, planText } = await createWorkbenchProjectContext(repo, { planPath })();
+    assert.equal(evidence.repository?.revision, revision, planPath);
+    assert.equal(planText, committedText, planPath);
+    assert.deepEqual(evidence.plan, { status: "read", path: planPath, sha256: digest(committedText) });
+  }
   const reader = createWorkbenchProjectContext(repo, { planPath: "docs/plan.md", githubRepo: "example/project" });
   let captures = 0;
   const prompts: string[] = [];
@@ -194,7 +210,6 @@ test("continuing a project binds every stage to the same committed plan, with un
   assert.equal(flow.status, "ready");
   assert.equal(captures, 1);
   const readPlan = async (commit: string) => (await exec("git", ["-C", repo, "show", `${commit}:docs/plan.md`], { encoding: "buffer" })).stdout;
-  const digest = (text: string | Uint8Array) => createHash("sha256").update(text).digest("hex");
   assert.deepEqual(await readPlan(revision), Buffer.from(originalPlan));
   assert.deepEqual(flow.project?.plan, {
     status: "read", path: "docs/plan.md", sha256: digest(await readPlan(revision)),
@@ -210,9 +225,17 @@ test("continuing a project binds every stage to the same committed plan, with un
     assert.doesNotMatch(prompt, /本机未提交的改动/);
   }
   assert.doesNotMatch(JSON.stringify(flow), /已跟踪的首版计划/);
-  assert.deepEqual((await createWorkbenchProjectContext(repo, { planPath: "docs/link.md" })()).evidence.plan,
-    { status: "unavailable", path: "docs/link.md" });
-  assert.throws(() => createWorkbenchProjectContext(repo, { planPath: "docs/../README.md" }), /相对 Markdown 路径/);
+  const linked = await createWorkbenchProjectContext(repo, { planPath: "docs/link.md" })();
+  assert.deepEqual(linked.evidence.plan, { status: "unavailable", path: "docs/link.md" });
+  assert.equal(linked.planText, undefined);
+  const invalidPaths = [
+    "", "/docs/plan.md", "C:/docs/plan.md", "docs\\plan.md", "docs//plan.md", "docs/plan.md/",
+    "docs/./plan.md", "docs/../README.md", ".hidden/plan.md", "document/.hidden/plan.md", "docs/.plan.md",
+    "docs/plan.txt", "docs/plan\0.md", "docs/*.md", ":(glob)docs/plan.md",
+  ];
+  for (const planPath of invalidPaths) {
+    assert.throws(() => createWorkbenchProjectContext(repo, { planPath }), /相对 Markdown 路径/, JSON.stringify(planPath));
+  }
 
   await t.test("只读取匹配 origin 的 PR，异常响应保留已冻结的本地计划", async () => {
     await git("remote", "set-url", "origin", "https://github.com/example/project.git");
@@ -259,10 +282,19 @@ process.stdout.write(readFileSync("fixture-pulls.json"));
   assert.doesNotMatch(second.planText ?? "", /example-password/);
   assert.notEqual(second.evidence.plan.sha256, digest(second.planText ?? ""));
 
-  await writeFile(join(repo, "docs/plan.md"), Buffer.from([0xff, 0x0a]));
-  await git("add", "docs/plan.md");
-  await git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "--no-gpg-sign", "-m", "Track invalid UTF-8 plan fixture");
-  const unreadable = await gitPlanReader();
-  assert.deepEqual(unreadable.evidence.plan, { status: "unavailable", path: "docs/plan.md" });
-  assert.equal(unreadable.planText, undefined);
+  const unreadablePlans = [
+    ["docs/plan.md", Buffer.from([0xff, 0x0a])],
+    ["document/nul.md", "计划\0正文"],
+    ["document/long.md", "长".repeat(16001)],
+  ] as const;
+  for (const [planPath, content] of unreadablePlans) {
+    await writeFile(join(repo, planPath), content);
+    await git("add", planPath);
+  }
+  await git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "--no-gpg-sign", "-m", "Track unreadable plan fixtures");
+  for (const [planPath] of unreadablePlans) {
+    const unreadable = await createWorkbenchProjectContext(repo, { planPath })();
+    assert.deepEqual(unreadable.evidence.plan, { status: "unavailable", path: planPath });
+    assert.equal(unreadable.planText, undefined, planPath);
+  }
 });

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -34,10 +34,25 @@ async function repository(root: string, repo: string) {
   return realpath(workspace);
 }
 
+test("多仓工作台拒绝解析后看似合法的仓内路径别名", async t => {
+  const root = await mkdtemp(join(tmpdir(), "souflow-repo-plan-alias-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const workspace = await repository(root, first);
+  await symlink("plan.md", join(workspace, "docs", "alias.md"));
+  await symlink("docs", join(workspace, "linked-docs"));
+  for (const planPath of [join(workspace, "docs", "plan.md"), "docs/../docs/plan.md", "docs/alias.md", "linked-docs/plan.md"]) {
+    assert.throws(() => createWorkbenchServer(0, [workspace], join(root, "audit.sqlite"), {
+      repositories: { [first]: { workspace, planPath, members: { personal: "fixture" } } },
+    }), /仓内计划路径不匹配/, planPath);
+  }
+});
+
 test("AC-1 AC-2 AC-3 工作台按仓库授权认领，同号工单进入各自的核验且可分别回读", async t => {
   const root = await mkdtemp(join(tmpdir(), "souflow-multi-repo-"));
   t.after(() => rm(root, { recursive: true, force: true }));
   const [workspaceA, workspaceB] = await Promise.all([repository(root, first), repository(root, second)]);
+  await mkdir(join(workspaceB, "document"));
+  await writeFile(join(workspaceB, "document", "plan.md"), "# 第二仓计划\n");
   const rows = new Map<string, IssueDetail>();
   const assignments: string[] = [];
   const opened: string[] = [];
@@ -70,7 +85,7 @@ test("AC-1 AC-2 AC-3 工作台按仓库授权认领，同号工单进入各自�
   };
   const repositories = {
     [first]: { workspace: workspaceA, planPath: "docs/plan.md", members: { implementer: "alpha", reviewer: "reviewer" } },
-    [second]: { workspace: workspaceB, planPath: "docs/plan.md", members: { implementer: "beta" } },
+    [second]: { workspace: workspaceB, planPath: "document/plan.md", members: { implementer: "beta" } },
   };
   const auditPath = join(root, "audit.sqlite");
   const old = openActivityStore(auditPath, Date.now, defaultAuditThresholds);
