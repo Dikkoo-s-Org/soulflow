@@ -6,7 +6,8 @@ import { readDecisionAnswers } from "../../decisions/questions.mts";
 import { startCodexQuestionAttempt, type CodexAttemptEvent } from "../../execution/codex/attempt.mts";
 import type { DispatchMonitor } from "../../execution/dispatch-monitor.mts";
 import { frozenPlanningInput } from "../frozen-planning-sources.mts";
-import { clarificationOrigin, type Flow, makePhasePrompt, type Phase, type PhaseTarget, readPhaseOutput } from "../../planning/conversation/flow.mts";
+import { clarificationOrigin, type Flow, makePhasePrompt, type Phase, type PhaseRunResult, type PhaseTarget } from "../../planning/conversation/flow.mts";
+import { parsePhaseOutput } from "../../planning/conversation/phase-io.mts";
 import type { DecisionCard } from "./demo.mts";
 
 type Attempt = ReturnType<typeof startCodexQuestionAttempt> & {
@@ -84,7 +85,7 @@ export function createCodexInbox(workspace: string, options: {
 
   function begin(prompt: string, step?: { flow: Flow; phase: Phase; targets: readonly PhaseTarget[];
     sourceInput?: string;
-    complete: (output: string | undefined, interrupted: boolean) => void }): 200 | 409 | 503 {
+    complete: (result: PhaseRunResult) => void }): 200 | 409 | 503 {
     if (!canBegin()) return 409;
     const attemptId = randomUUID();
     const flowId = step?.flow.id;
@@ -94,6 +95,7 @@ export function createCodexInbox(workspace: string, options: {
     const monitored = monitor?.begin({ title: step?.flow.title ?? title, task: step?.phase.title ?? "直接澄清", flowId });
     let asked = false;
     let unanswered = false;
+    let outputTooLong = false;
     let attempt: Attempt;
     let parked = false;
     const waiting = new Map<string, DecisionCard>();
@@ -202,10 +204,13 @@ export function createCodexInbox(workspace: string, options: {
           monitored?.model(model);
           record?.({ kind: "model.started", ...trace, details: { model, phase: step?.phase.title } });
         },
-        ...(fields ? { outputSchema: {
-        type: "object", additionalProperties: false, required: fields,
-        properties: Object.fromEntries(fields.map(key => [key, { type: "string" }])),
-      } } : {}) });
+        ...(fields ? {
+          outputSchema: {
+            type: "object", additionalProperties: false, required: fields,
+            properties: Object.fromEntries(fields.map(key => [key, { type: "string" }])),
+          },
+          onOutputOverflow: bytes => { outputTooLong = bytes !== undefined; },
+        } : {}) });
     } catch {
       monitored?.finish("failed");
       return 503;
@@ -227,9 +232,13 @@ export function createCodexInbox(workspace: string, options: {
       }
       monitored?.finish(outcome);
       record?.({ kind: "attempt.finished", ...trace, details: { outcome } });
-      if (step) step.complete(outcome === "completed" && !unanswered ? attempt.output() : undefined,
-        unanswered || outcome === "needs-reconciliation" || outcome === "interrupted" || closed);
-      else if (outcome !== "completed") lastMessage = `${session} 已结束，状态需核对。`;
+      if (step) {
+        const interrupted = unanswered || outcome === "needs-reconciliation" || outcome === "interrupted" || closed;
+        if (interrupted) step.complete("interrupted");
+        else if (outcome !== "completed") step.complete("execution-failed");
+        else if (outputTooLong) step.complete("output-too-long");
+        else step.complete(parsePhaseOutput(step.phase, attempt.output()));
+      } else if (outcome !== "completed") lastMessage = `${session} 已结束，状态需核对。`;
       else if (!asked) lastMessage = `${session} 本轮未发出结构化提问。`;
     });
     return 200;
@@ -246,12 +255,12 @@ export function createCodexInbox(workspace: string, options: {
     canBegin,
     async runPhase(flow: Flow, phase: Phase, targets: readonly PhaseTarget[], planText?: string) {
       const sourceInput = await frozenPlanningInput(workspace, flow.project);
-      return new Promise<string[] | "interrupted" | undefined>(resolve => {
+      return new Promise<PhaseRunResult>(resolve => {
         const status = begin(makePhasePrompt(flow, phase, targets, planText), {
           flow, phase, targets, ...(sourceInput ? { sourceInput } : {}),
-          complete: (output, interrupted) => resolve(interrupted ? "interrupted" : readPhaseOutput(phase, output)),
+          complete: resolve,
         });
-        if (status !== 200) resolve(status === 409 ? "interrupted" : undefined);
+        if (status !== 200) resolve(status === 409 ? "interrupted" : "execution-failed");
       });
     },
     submit(id: string, input: unknown): 200 | 404 | 409 | 422 | 503 {
