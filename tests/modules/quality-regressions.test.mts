@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { cpSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test, { type TestContext } from "node:test";
@@ -56,8 +56,21 @@ function fixture(t: TestContext) {
   write("src/original.mts", original);
   git("init", "-q", "--template=");
   const base = commit("source before regression");
-  return { baseline, run, write, commit, base };
+  return { baseline, run, write, commit, base, directory };
 }
+
+test("原 Git 目录不能创建 worktree 元数据时仍执行查重", t => {
+  const { run, write, directory, base } = fixture(t);
+  const marker = "原 Git 目录不可写入 worktree 元数据";
+  write(".git/worktrees", marker);
+  const clean = run(base);
+  assert.equal(clean.status, 0, clean.stdout + clean.stderr);
+  write("src/copy.mjs", renamedCopy);
+  const rejected = run(base);
+  assert.equal(rejected.status, 1, rejected.stdout + rejected.stderr);
+  assert.match(rejected.stderr, /1 new clones not in the baseline/);
+  assert.equal(readFileSync(join(directory, ".git/worktrees"), "utf8"), marker);
+});
 
 test("查重拦截跨 TS 和 JS 的改名片段及历史片段的新副本", t => {
   const { run, write, commit, base } = fixture(t);
