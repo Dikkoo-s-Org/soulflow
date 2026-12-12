@@ -235,7 +235,7 @@ export function createCodexInbox(workspace: string, options: {
       if (step) {
         const interrupted = unanswered || outcome === "needs-reconciliation" || outcome === "interrupted" || closed;
         if (interrupted) step.complete("interrupted");
-        else if (outcome !== "completed") step.complete(undefined);
+        else if (outcome !== "completed") step.complete("execution-failed");
         else if (outputTooLong) step.complete("output-too-long");
         else step.complete(parsePhaseOutput(step.phase, attempt.output()));
       } else if (outcome !== "completed") lastMessage = `${session} 已结束，状态需核对。`;
@@ -260,7 +260,7 @@ export function createCodexInbox(workspace: string, options: {
           flow, phase, targets, ...(sourceInput ? { sourceInput } : {}),
           complete: resolve,
         });
-        if (status !== 200) resolve(status === 409 ? "interrupted" : undefined);
+        if (status !== 200) resolve(status === 409 ? "interrupted" : "execution-failed");
       });
     },
     submit(id: string, input: unknown): 200 | 404 | 409 | 422 | 503 {

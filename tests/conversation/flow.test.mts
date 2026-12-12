@@ -3,9 +3,8 @@ import { setImmediate } from "node:timers/promises";
 import test from "node:test";
 import type { Checkpoint } from "../../src/audit/contracts.mts";
 import { createAppServerDecisions } from "../../src/execution/codex/app-server/decisions.mts";
-import type { ConversationEvent } from "../../src/planning/conversation/events.mts";
+import type { ConversationEvent, PhaseFailureReason } from "../../src/planning/conversation/events.mts";
 import { createConversationFlows, makePhasePrompt, maxArtifactTextLength, phases, readPhaseOutput, type StoredFlow } from "../../src/planning/conversation/flow.mts";
-import type { PhaseOutputFailureReason } from "../../src/planning/conversation/phase-io.mts";
 import { createCodexInbox } from "../../src/workbench/decisions/inbox.mts";
 
 function captureConversation() {
@@ -26,11 +25,11 @@ function phaseJson(fields: readonly string[], text = "有效产物") {
   return JSON.stringify(Object.fromEntries(fields.map(field => [field, text])));
 }
 
-function completedAttempt(output: string | undefined) {
-  return { finished: Promise.resolve("completed" as const), close() {}, answerQuestions: () => false, output: () => output };
+function settledAttempt(output: string | undefined, outcome: "completed" | "failed" = "completed") {
+  return { finished: Promise.resolve(outcome), close() {}, answerQuestions: () => false, output: () => output };
 }
 
-test("AC-1 按最终候选消息记录阶段失败原因并阻止无效产物进入后续阶段", async t => {
+test("AC-1 区分执行故障和产物校验失败，仅在阶段成功后保存产物并继续规划", async t => {
   const targetOrdinal = 1;
   const target = phases[targetOrdinal];
   assert.ok(target);
@@ -40,9 +39,13 @@ test("AC-1 按最终候选消息记录阶段失败原因并阻止无效产物进
   const cases: {
     name: string;
     candidates: ({ text: string } | { bytes: number })[];
-    reason?: PhaseOutputFailureReason;
+    failure?: "startup" | "execution";
+    reason?: PhaseFailureReason;
   }[] = [
-    { name: "无产物", candidates: [], reason: "missing-output" },
+    { name: "启动异常", candidates: [], failure: "startup", reason: "execution-failed" },
+    { name: "执行失败时丢弃已收到的有效候选消息", candidates: [{ text: phaseJson(target.fields, candidateText) }],
+      failure: "execution", reason: "execution-failed" },
+    { name: "正常完成但没有产物", candidates: [], reason: "missing-output" },
     { name: "非法 JSON", candidates: [{ text: candidateText }], reason: "invalid-json" },
     { name: "缺字段", candidates: [{ text: phaseJson(target.fields.slice(1), candidateText) }], reason: "missing-field" },
     { name: "错误结构", candidates: [{ text: JSON.stringify([candidateText]) }], reason: "invalid-structure" },
@@ -65,13 +68,15 @@ test("AC-1 按最终候选消息记录阶段失败原因并阻止无效产物进
           const ordinal = started++;
           const phase = phases[ordinal];
           assert.ok(phase);
+          const failure = ordinal === targetOrdinal ? sample.failure : undefined;
+          if (failure === "startup") throw new Error(candidateText);
           const candidates = ordinal === targetOrdinal ? sample.candidates : [{ text: phaseJson(phase.fields) }];
           let output: string | undefined;
           for (const candidate of candidates) {
             output = "text" in candidate ? candidate.text : undefined;
             onOutputOverflow?.("bytes" in candidate ? candidate.bytes : undefined);
           }
-          return completedAttempt(output);
+          return settledAttempt(output, failure === "execution" ? "failed" : "completed");
         },
       });
       const manager = createConversationFlows(inbox.runPhase, 1, undefined, undefined, store);
@@ -168,7 +173,7 @@ test("AC-1 待答时暂停推进，取消后保留中断状态并可恢复", asy
     startAttempt() {
       const phase = phases[restarted++];
       assert.ok(phase);
-      return completedAttempt(phaseJson(phase.fields));
+      return settledAttempt(phaseJson(phase.fields));
     },
   });
   const reopened = createConversationFlows(reopenedInbox.runPhase, 1, undefined, undefined, store);
@@ -260,11 +265,20 @@ test("stops on invalid output and discards work completed after reset", async ()
   assert.deepEqual(old.outputs, []);
 });
 
-test("accepts only nonempty bounded outputs for the selected phase", () => {
+test("AC-1 旧解析接口继续按字段顺序返回有效文本，对无效产物返回 undefined", () => {
   const [research] = phases;
   assert.ok(research);
-  assert.deepEqual(readPhaseOutput(research, '```json\n{"场景与已有依据":"场景","待核实事项":"来源"}\n```'), ["场景", "来源"]);
-  for (const output of ["no json", "[]", '{"场景与已有依据":"场景"}', '{"场景与已有依据":"场景","待核实事项":" "}']) {
+  assert.deepEqual(readPhaseOutput(research, '```json\n{"待核实事项":"来源","场景与已有依据":"场景"}\n```'), ["场景", "来源"]);
+  for (const output of [
+    undefined,
+    " \t",
+    "no json",
+    "[]",
+    '{"场景与已有依据":"场景"}',
+    '{"场景与已有依据":"场景","待核实事项":1}',
+    '{"场景与已有依据":"场景","待核实事项":" "}',
+    phaseJson(research.fields, "x".repeat(maxArtifactTextLength + 1)),
+  ]) {
     assert.equal(readPhaseOutput(research, output), undefined);
   }
 });

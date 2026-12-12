@@ -2,6 +2,8 @@ import type { EventOf } from "../../audit/contracts.mts";
 import type { ArtifactVersion, Flow, PhaseTarget } from "./state.mts";
 import type { PhaseOutputFailureReason } from "./phase-io.mts";
 
+export type PhaseFailureReason = PhaseOutputFailureReason | "execution-failed";
+
 type DocumentRevision = {
   previousVersion: number; version: number; upstream: readonly ArtifactVersion[]; archivedDrafts: ArtifactVersion[];
 };
@@ -14,7 +16,7 @@ export type ConversationDetails = {
   "flow.finished": {
     status: Flow["status"] | "reset";
     phase?: string | undefined;
-    reason?: "restart" | "before-claim-failed" | PhaseOutputFailureReason;
+    reason?: "restart" | "before-claim-failed" | PhaseFailureReason;
   };
   "flow.resumed": { completedPhases: number } | { action: "replan"; previousRevision?: string | undefined; retainedArtifacts?: number | undefined }
     | ({ action: "admission-claimed" } & AdmissionPhase);

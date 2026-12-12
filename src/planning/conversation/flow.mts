@@ -2,21 +2,21 @@ import type { Artifact, Flow, Phase, PhaseTarget, StoredFlow, ReplanFeedback, Wo
 export type { Artifact, ArtifactVersion, ClarificationOrigin, DiscoveredIssue, Flow, Phase, PhaseTarget, StoredFlow } from "./state.mts";
 import { createHash, randomUUID } from "node:crypto";
 import type { Checkpoint, RecordEvents } from "../../audit/contracts.mts";
-import type { ConversationEvent } from "./events.mts";
+import type { ConversationEvent, PhaseFailureReason } from "./events.mts";
 import { scrubAuditText } from "../../audit/redaction.mts";
 import type { ProjectContext } from "../project-context.mts";
 import { storedFlowField } from "./checkpoint.mts";
 import { buildPhaseOutput, nextTargets } from "./artifacts.mts";
 import { definitions, maxArtifactTextLength, phases } from "./phases.mts";
 import { createConversationQueue } from "./queue.mts";
-import { validatePhaseValues, type PhaseOutputFailureReason } from "./phase-io.mts";
+import { validatePhaseValues } from "./phase-io.mts";
 
 export { clarificationOrigin } from "./artifacts.mts";
 export { isWorkflowRequestId } from "./checkpoint.mts";
 export { maxArtifactTextLength, phases } from "./phases.mts";
 export { makePhasePrompt, readPhaseOutput } from "./phase-io.mts";
 
-export type PhaseRunResult = readonly string[] | PhaseOutputFailureReason | "interrupted" | undefined;
+export type PhaseRunResult = readonly string[] | PhaseFailureReason | "interrupted" | undefined;
 
 type RunPhase = (flow: Flow, phase: Phase, targets: readonly PhaseTarget[], planText?: string) => Promise<PhaseRunResult>;
 
@@ -114,7 +114,7 @@ export function createConversationFlows(runPhase: RunPhase, limit: number, recor
 
   async function run(flow: Flow, admitted = false) {
     let phaseTitle: string | undefined;
-    let failureReason: PhaseOutputFailureReason | undefined;
+    let failureReason: PhaseFailureReason | undefined;
     try {
       if (loadProject && !flow.project) {
         const context = await loadProject(flow);
