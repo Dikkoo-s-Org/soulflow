@@ -135,7 +135,7 @@ test("AC-1 已派发既有工单和新建工单仅打开本仓本批可见列表
   assert.equal(opened.length, 2);
 });
 
-test("AC-2 按当前提交汇总整批双项复核，轮询保留展开且切换清空旧结果", async () => {
+test("AC-2 按当前提交汇总整批双项复核，轮询保留展开且切换清空旧结果", async t => {
   const [html, source] = await Promise.all([
     readFile(new URL("../../src/workbench/public/index.html", import.meta.url), "utf8"),
     readFile(new URL("../../src/workbench/public/conversation/view.mjs", import.meta.url), "utf8"),
@@ -220,9 +220,9 @@ test("AC-2 按当前提交汇总整批双项复核，轮询保留展开且切换
   assert.equal(details.hidden, false);
   assert.equal(counts.textContent, "整批交付复核 · 实现通过 2/8 · 需求通过 1/8 · 双项通过 1/8");
   assert.equal(next.textContent, "先处理 #13 的复核阻塞。");
-  assert.deepEqual(labels(), ["#13 · 复核阻塞", "#14 · 等待复核回执", "#15 · 复核中",
-    "#16 · 复核回执不可用", "#17 · 附加证明待核对", "#18 · 等待复核回执",
-    "#19 · 等待复核回执", "#12 · 双项通过"]);
+  assert.deepEqual(labels(), ["#13 · 复核阻塞", "#14 · 尚未复核", "#15 · 复核中",
+    "#16 · 复核回执不可用", "#17 · 附加证明待核对", "#18 · 尚未复核",
+    "#19 · 尚未复核", "#12 · 双项通过"]);
   assert.equal(proofs.hidden, false);
   assert.equal(proofs.textContent, "附加证明 · #17");
 
@@ -241,7 +241,7 @@ test("AC-2 按当前提交汇总整批双项复核，轮询保留展开且切换
   const singleIssue = [{ ...batch, issues: [12] }];
   render(first, [entry(12, [ordinary, { ...ordinary }])], singleIssue);
   assert.equal(counts.textContent, "整批交付复核 · 实现通过 0/1 · 需求通过 0/1 · 双项通过 0/1");
-  assert.deepEqual(labels(), ["#12 · 等待复核回执"]);
+  assert.deepEqual(labels(), ["#12 · 尚未复核"]);
 
   render(first, [entry(12, [{ ...ordinary, status: "incomplete" }])], singleIssue);
   assert.equal(counts.textContent, "整批交付复核 · 实现通过 1/1 · 需求通过 1/1 · 双项通过 0/1");
@@ -257,7 +257,7 @@ test("AC-2 按当前提交汇总整批双项复核，轮询保留展开且切换
   assert.equal(details.open, false);
   assert.equal(counts.textContent, "整批交付复核 · 实现通过 0/2 · 需求通过 0/2 · 双项通过 0/2");
   assert.equal(next.textContent, "核对 #12、#21 的当前提交双项复核。");
-  assert.deepEqual(labels(), ["#12 · 等待复核回执", "#21 · 等待复核回执"]);
+  assert.deepEqual(labels(), ["#12 · 尚未复核", "#21 · 尚未复核"]);
   assert.equal(proofs.hidden, true);
   assert.equal(proofs.textContent, "");
 
@@ -268,6 +268,37 @@ test("AC-2 按当前提交汇总整批双项复核，轮询保留展开且切换
   assert.equal(counts.textContent, "整批交付复核");
   assert.equal(next.textContent, "");
   assert.deepEqual(labels(), []);
+
+  await t.test("AC-2 当前提交的附加证明回执保留阻塞且不增加通过数", () => {
+    const requirementsBlock = (number: number) => {
+      const review = withProof(number, "2000-01-01T00:00:00.000Z");
+      return { ...review, status: "block", requirements: { criteria: [
+        ...review.requirements.criteria.slice(0, 1),
+        { criterion: "AC-2", ...finding("第二项验收未通过", "block") },
+      ] } };
+    };
+    const implementationBlock = withProof(18, "2999-01-01T00:00:00.000Z");
+    const stale = requirementsBlock(14);
+    render(first, [entry(12)]);
+    const ordinaryCounts = counts.textContent;
+
+    render(first, [
+      entry(12),
+      entry(14, [{ ...stale, key: { ...stale.key, head: oldHead } }]),
+      { ...entry(15, [requirementsBlock(15)]), running: true },
+      { ...entry(16, [requirementsBlock(16)]), unavailable: true },
+      entry(17, [requirementsBlock(17)]),
+      entry(18, [{ ...implementationBlock, status: "block", implementation: finding("实现存在阻塞", "block") }]),
+    ]);
+    assert.equal(counts.textContent, ordinaryCounts);
+    assert.equal(counts.textContent, "整批交付复核 · 实现通过 1/8 · 需求通过 1/8 · 双项通过 1/8");
+    assert.equal(next.textContent, "先处理 #17、#18 的复核阻塞。");
+    assert.deepEqual(labels(), ["#17 · 复核阻塞 · 附加证明待核对", "#18 · 复核阻塞 · 附加证明待核对",
+      "#13 · 尚未复核", "#14 · 尚未复核", "#15 · 复核中", "#16 · 复核回执不可用",
+      "#19 · 尚未复核", "#12 · 双项通过"]);
+    assert.equal(proofs.hidden, false);
+    assert.equal(proofs.textContent, "附加证明 · #17、#18");
+  });
 });
 
 test("工作台从 SQLite 恢复固定计划摘要，兼容旧记录并拒绝不可信摘要", async t => {

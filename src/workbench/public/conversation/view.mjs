@@ -120,17 +120,18 @@ export function createConversationView(node, actionButton, post, github, promptB
         : [];
       const matched = matches.length === 1 ? matches[0] : undefined;
       const proof = matched?.key.verification !== undefined;
-      const receipt = proof ? undefined : matched;
-      const implementation = receipt?.implementation?.status;
-      const criteria = receipt?.requirements?.criteria;
+      const implementation = matched?.implementation?.status;
+      const criteria = matched?.requirements?.criteria;
       let requirements;
       if (criteria?.some(row => row.status === "block")) requirements = "block";
       else if (criteria?.length && criteria.every(row => row.status === "pass")) requirements = "pass";
-      const blocked = receipt?.status === "block" || implementation === "block" || requirements === "block";
-      const passed = receipt?.status === "pass" && implementation === "pass" && requirements === "pass";
-      const status = blocked ? "复核阻塞" : passed ? "双项通过" : proof ? "附加证明待核对"
-        : entry?.unavailable ? "复核回执不可用" : entry?.running ? "复核中" : "等待复核回执";
-      return { number, implementation, requirements, blocked, passed, status, proof };
+      const blocked = matched?.status === "block" || implementation === "block" || requirements === "block";
+      const passed = !proof && matched?.status === "pass" && implementation === "pass" && requirements === "pass";
+      const status = blocked ? (proof ? "复核阻塞 · 附加证明待核对" : "复核阻塞")
+        : passed ? "双项通过" : proof ? "附加证明待核对"
+          : entry?.unavailable ? "复核回执不可用" : entry?.running ? "复核中" : "尚未复核";
+      return { number, implementation: proof ? undefined : implementation, requirements: proof ? undefined : requirements,
+        blocked, passed, status, proof };
     });
     const priority = row => row.blocked ? 0 : row.passed ? 2 : 1;
     rows.sort((left, right) => priority(left) - priority(right));
