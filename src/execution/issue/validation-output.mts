@@ -1,12 +1,17 @@
 import { scrubAuditText } from "../../audit/redaction.mts";
-import type { DeliveryValidation } from "../../delivery/validation.mts";
+import { readFocusedCounts, type DeliveryValidation } from "../../delivery/validation.mts";
 
-export function readFocusedTests(output: string, testFiles: readonly string[]): Pick<DeliveryValidation, "passed" | "nodeVersion"> {
-  let report: { nodeVersion?: unknown; passed?: unknown } | null;
+export function readFocusedTests(output: string, testFiles: readonly string[]): Pick<DeliveryValidation, "passed" | "nodeVersion" | "focusedCounts"> {
+  let report: {
+    nodeVersion?: unknown;
+    passed?: unknown;
+    success?: unknown;
+    counts?: { tests?: unknown; cancelled?: unknown };
+  } | null;
   try { report = JSON.parse(output); } catch { return { passed: [] }; }
   const rows = report?.passed;
   const nodeVersion = report?.nodeVersion;
-  if (!Array.isArray(rows) || rows.length > 48 || typeof nodeVersion !== "string" || !/^v\d+\.\d+\.\d+$/.test(nodeVersion)) {
+  if (!report || !Array.isArray(rows) || rows.length > 48 || typeof nodeVersion !== "string" || !/^v\d+\.\d+\.\d+$/.test(nodeVersion)) {
     return { passed: [] };
   }
   const tests = new Map<string, DeliveryValidation["passed"][number]>();
@@ -17,7 +22,17 @@ export function readFocusedTests(output: string, testFiles: readonly string[]): 
     const safe = scrubAuditText(name);
     tests.set(JSON.stringify([path, safe]), { path, name: safe });
   }
-  return { passed: [...tests.values()], nodeVersion };
+  const passed = [...tests.values()];
+  const keys = Object.keys(report);
+  // 旧报告只有版本和逐条记录。新报告缺失任一汇总字段时不得退回旧格式。
+  if (keys.length === 2) return { passed, nodeVersion };
+  const counts = report.counts;
+  const focusedCounts = readFocusedCounts(counts, rows.length);
+  if (keys.length !== 4 || report.success !== true || !counts || counts.cancelled !== 0 || !focusedCounts
+    || counts.tests !== focusedCounts.passed + focusedCounts.failed + focusedCounts.skipped + focusedCounts.todo + counts.cancelled) {
+    return { passed: [] };
+  }
+  return { passed, nodeVersion, focusedCounts };
 }
 
 export function readSkippedTests(output: string): Pick<DeliveryValidation, "skipped" | "skippedTotal"> {

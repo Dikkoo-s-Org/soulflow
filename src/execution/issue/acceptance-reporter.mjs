@@ -4,7 +4,7 @@ import { relative } from "node:path";
 export default async function* acceptanceReporter(events) {
   const matches = new Map();
   const parents = new Set();
-  let success = false;
+  let summary;
   for await (const { type, data } of events) {
     const location = JSON.stringify([data.file, data.line, data.column, data.nesting]);
     if (type === "test:plan" && data.count > 0 && data.nesting > 0) {
@@ -17,8 +17,10 @@ export default async function* acceptanceReporter(events) {
       const path = relative(process.cwd(), data.file);
       matches.set(JSON.stringify([path, data.name]), { path, name: data.name });
     } else if (type === "test:summary" && data.file === undefined) {
-      success = data.success === true;
+      // 全局统计包含未标注编号及超过收录上限的测试，不能从叶子记录推算。
+      summary = summary === undefined ? { success: data.success, counts: data.counts } : null;
     }
   }
-  yield JSON.stringify(success ? { nodeVersion: process.version, passed: [...matches.values()] } : null);
+  yield JSON.stringify(summary?.success === true
+    ? { nodeVersion: process.version, passed: [...matches.values()], ...summary } : null);
 }
