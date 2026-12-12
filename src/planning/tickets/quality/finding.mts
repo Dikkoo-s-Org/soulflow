@@ -16,7 +16,17 @@ export function reviewObject(value: unknown): Record<string, unknown> | undefine
 
 export class ReviewFindingFormatError extends Error {}
 
-export function readFinding(value: unknown, packet: { references: Record<string, string> }, referenceLimit: number): Finding {
+export class ReviewQuoteMismatchError extends ReviewFindingFormatError {
+  readonly field: string;
+
+  constructor(field: string) {
+    super(`质量复核引用无法在本轮资料找到。${field} 必须逐字出现在 ref 对应的正文。`);
+    this.field = field;
+  }
+}
+
+export function readFinding(value: unknown, packet: { references: Record<string, string> }, referenceLimit: number,
+  location?: string): Finding {
   const row = reviewObject(value);
   if (!row) throw new ReviewFindingFormatError("质量复核需要返回 JSON 对象。");
   if (row.status !== "pass" && row.status !== "block") {
@@ -43,7 +53,8 @@ export function readFinding(value: unknown, packet: { references: Record<string,
         `质量复核 evidence[${index}].quote 长度须为 ${qualityReviewLimits.quoteMinCharacters} 至 ${qualityReviewLimits.quoteCharacters} 字符。`);
     }
     if (!packet.references[ref]?.includes(quote)) {
-      throw new ReviewFindingFormatError(`质量复核引用无法在本轮资料找到。evidence[${index}].quote 必须逐字出现在 ref 对应的正文。`);
+      const field = `evidence[${index}].quote`;
+      throw new ReviewQuoteMismatchError(location ? `${location}.${field}` : field);
     }
     return { ref, quote: scrubAuditText(quote) };
   });
