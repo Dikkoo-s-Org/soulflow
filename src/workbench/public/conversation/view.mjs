@@ -18,6 +18,11 @@ export function createConversationView(node, actionButton, post, github, promptB
   const conversationIssueList = document.querySelector("#conversation-issue-list");
   const conversationQuality = document.querySelector("#conversation-quality");
   const conversationDeliveryReviews = document.querySelector("#conversation-delivery-reviews");
+  const deliverySummary = document.querySelector("#conversation-delivery-summary");
+  const deliveryCounts = document.querySelector("#conversation-delivery-counts");
+  const deliveryNext = document.querySelector("#conversation-delivery-next");
+  const deliveryIssues = document.querySelector("#conversation-delivery-issues");
+  const deliveryProofs = document.querySelector("#conversation-delivery-proofs");
   const interruptedDecisions = document.querySelector("#interrupted-decisions");
   const interruptedDecisionList = document.querySelector("#interrupted-decision-list");
   const projectContext = document.querySelector("#project-context");
@@ -27,13 +32,21 @@ export function createConversationView(node, actionButton, post, github, promptB
     welcome.hidden = !!flow;
     conversation.hidden = !flow;
     promptBox.placeholder = flow ? "发起另一项需求…" : "描述你的需求…";
-    const proposal = issuePlans.find(item => item.flowId === flow?.id);
+    const proposal = flow && issuePlans.find(item => item.flowId === flow.id);
     renderQualityDetails(conversationQuality, node, flow?.status === "ready" ? proposal?.quality : undefined,
       proposal?.batchAcceptance, proposal?.sourceFindings);
-    renderDeliveryReviews(conversationDeliveryReviews, node, flow?.id,
-      deliveryReviews.find(entry => entry.flowId === flow?.id)?.reviews ?? [], (issue, target) =>
-        post(`/api/github/issues/${issue}/accept-repairs`, target));
-    if (!flow) return;
+    const reviews = deliveryReviews.find(entry => entry.flowId === flow?.id)?.reviews ?? [];
+    // 新建工单可能已部分发布，整批复核在派发完成后才有完整的工单范围。
+    const issues = flow?.project?.github?.repo && (proposal?.createsIssues || proposal?.status === "submitted")
+      ? proposal.issues ?? [] : [];
+    renderDeliverySummary(flow, proposal?.status === "submitted" ? [...new Set(issues)] : [], reviews);
+    renderDeliveryReviews(conversationDeliveryReviews, node, flow?.id, reviews, (issue, target) =>
+      post(`/api/github/issues/${issue}/accept-repairs`, target));
+    renderPublishedIssues(flow, issues);
+    if (!flow) {
+      conversationStatus.textContent = "";
+      return;
+    }
     const action = workflowAction(flow, proposal);
     resumeWorkflow.hidden = !live || member?.id === "reviewer" || !action;
     if (action) resumeWorkflow.textContent = action.label;
@@ -58,22 +71,21 @@ export function createConversationView(node, actionButton, post, github, promptB
         : flow.status === "failed" ? "这项需求暂未完成。"
           : waiting ? "有一个问题需要你决定。" : "正在推进你的需求…";
     if (conversationStatus.textContent !== note) conversationStatus.textContent = note;
-    renderPublishedIssues(flow, proposal);
     renderProjectSources(flow);
     openArchive.hidden = !flow.outputs.some(output => output.artifacts.length) && !flow.planHistory?.length;
     openArchive.dataset.subject = flow.id;
   }
 
-  function renderPublishedIssues(flow, proposal) {
-    const repo = flow.project?.github.repo;
-    const issues = proposal?.createsIssues ? proposal.issues : [];
-    conversationIssues.hidden = !repo || !issues.length;
-    const canViewIssues = !!repo && !!issues.length && github.available;
-    const key = JSON.stringify([flow.id, repo, issues, canViewIssues]);
+  function renderPublishedIssues(flow, issues) {
+    const flowId = flow?.id ?? "";
+    const repo = flow?.project?.github?.repo;
+    conversationIssues.hidden = !issues.length;
+    const canViewIssues = !!issues.length && github.available;
+    const key = JSON.stringify([flowId, repo, issues, canViewIssues]);
     if (conversationIssues.dataset.key === key) return;
     conversationIssues.dataset.key = key;
-    if (conversationIssues.dataset.flow !== flow.id) conversationIssues.open = false;
-    conversationIssues.dataset.flow = flow.id;
+    if (!issues.length || conversationIssues.dataset.flow !== flowId) conversationIssues.open = false;
+    conversationIssues.dataset.flow = flowId;
     conversationIssueList.replaceChildren(...issues.map(number => {
       const link = node("a", "", `#${number}`);
       link.href = `https://github.com/${repo}/issues/${number}`;
@@ -85,9 +97,68 @@ export function createConversationView(node, actionButton, post, github, promptB
     }));
     if (canViewIssues) {
       const action = node("li");
-      action.append(actionButton("查看工作台工单", "", () => github.showIssues(repo, issues)));
+      action.append(actionButton("查看工作台工单", "", () => {
+        if (conversationIssues.dataset.key === key && github.available) github.showIssues(repo, issues);
+      }));
       conversationIssueList.append(action);
     }
+  }
+
+  function renderDeliverySummary(flow, issues, reviews) {
+    const repo = flow?.project?.github?.repo;
+    const batch = issues.length ? JSON.stringify([flow.id, repo, issues]) : "";
+    deliverySummary.hidden = !batch;
+    if (deliverySummary.dataset.batch !== batch) deliverySummary.open = false;
+    deliverySummary.dataset.batch = batch;
+
+    const byIssue = new Map(reviews.map(entry => [entry.number, entry]));
+    const rows = issues.map(number => {
+      const entry = byIssue.get(number);
+      const matches = entry?.pull && entry.head && !entry.running && !entry.unavailable
+        ? (entry.reviews ?? []).filter(({ current, key }) => current === true && key?.issue === number
+          && key.repo === repo && key.pull === entry.pull && key.head === entry.head)
+        : [];
+      const matched = matches.length === 1 ? matches[0] : undefined;
+      const proof = matched?.key.verification !== undefined;
+      const implementation = matched?.implementation?.status;
+      const criteria = matched?.requirements?.criteria;
+      let requirements;
+      if (criteria?.some(row => row.status === "block")) requirements = "block";
+      else if (criteria?.length && criteria.every(row => row.status === "pass")) requirements = "pass";
+      const blocked = matched?.status === "block" || implementation === "block" || requirements === "block";
+      const passed = !proof && matched?.status === "pass" && implementation === "pass" && requirements === "pass";
+      const status = blocked ? (proof ? "复核阻塞 · 附加证明待核对" : "复核阻塞")
+        : passed ? "双项通过" : proof ? "附加证明待核对"
+          : entry?.unavailable ? "复核回执不可用" : entry?.running ? "复核中" : "尚未复核";
+      return { number, implementation: proof ? undefined : implementation, requirements: proof ? undefined : requirements,
+        blocked, passed, status, proof };
+    });
+    const priority = row => row.blocked ? 0 : row.passed ? 2 : 1;
+    rows.sort((left, right) => priority(left) - priority(right));
+    const issueNumbers = items => items.map(row => `#${row.number}`).join("、");
+    const blocked = rows.filter(row => row.blocked);
+    const pending = rows.filter(row => !row.passed);
+    const proofs = rows.filter(row => row.proof);
+    const total = rows.length;
+    const counts = total ? [
+      "整批交付复核",
+      `实现通过 ${rows.filter(row => row.implementation === "pass").length}/${total}`,
+      `需求通过 ${rows.filter(row => row.requirements === "pass").length}/${total}`,
+      `双项通过 ${rows.filter(row => row.passed).length}/${total}`,
+    ].join(" · ") : "整批交付复核";
+    const next = blocked.length ? `先处理 ${issueNumbers(blocked)} 的复核阻塞。`
+      : pending.length ? `核对 ${issueNumbers(pending)} 的当前提交双项复核。`
+        : total ? "全批双项复核通过，请核对验收记录。" : "";
+    const proofText = proofs.length ? `附加证明 · ${issueNumbers(proofs)}` : "";
+    const labels = rows.map(row => `#${row.number} · ${row.status}`);
+    const key = JSON.stringify([batch, counts, next, proofText, labels]);
+    if (deliverySummary.dataset.key === key) return;
+    deliverySummary.dataset.key = key;
+    deliveryCounts.textContent = counts;
+    deliveryNext.textContent = next;
+    deliveryIssues.replaceChildren(...labels.map(label => node("li", "", label)));
+    deliveryProofs.hidden = !proofText;
+    deliveryProofs.textContent = proofText;
   }
 
   function renderInterruptedDecisions(flow, requests) {
