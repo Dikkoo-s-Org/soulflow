@@ -49,6 +49,11 @@ function readyPull(pull: IssuePull) {
     && (pull.reviewDecision === undefined || pull.reviewDecision === "APPROVED");
 }
 
+function repairInProgress(claim: Claim) {
+  const state = claim.reviewFix?.state;
+  return state === "running" || state === "publishing";
+}
+
 export function createIssueAutoMerge({ policy, connection, store }: AutoMergeDispatchOptions, repo: string,
   claims: ReadonlyMap<number, Claim>, currentReview: (claim: Claim) => DeliveryReviewReceipt | undefined,
   signal: AbortSignal, log: (event: GitHubIssueEvent) => boolean) {
@@ -100,7 +105,7 @@ export function createIssueAutoMerge({ policy, connection, store }: AutoMergeDis
   }
 
   function currentReceipt(claim: Claim) {
-    if (claims.get(claim.number) !== claim) return;
+    if (claims.get(claim.number) !== claim || repairInProgress(claim)) return;
     const receipt = currentReview(claim);
     if (receipt && receiptMatches(claim, receipt)) return receipt;
   }
@@ -153,6 +158,7 @@ export function createIssueAutoMerge({ policy, connection, store }: AutoMergeDis
     const id = intentId(pull.number, head);
     const prior = intents.get(id);
     if (prior?.merge || prior?.submitted) return;
+    if (repairInProgress(claim)) return pause("review-fix-in-progress");
     const receipt = currentReceipt(claim);
     if (!receipt) return pause("review-not-current");
     if (!remote?.mergeChecks || !remote.merge || !remote.reviewChanges) return pause("merge-capability-unavailable");

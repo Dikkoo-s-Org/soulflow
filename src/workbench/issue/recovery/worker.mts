@@ -13,6 +13,18 @@ export function workerScope(repo: string, c: Claim): WorkerFailureScope | undefi
       batchDigest: approved.quality.batchDigest } };
 }
 
+type WorkerReceiptLookup = Pick<WorkerRecoveryCapabilities, "confirmedWorkerInterruption" | "failedWorkerAttempt">;
+
+function interruptionOnApprovedBase(delivery: WorkerReceiptLookup, scope: WorkerFailureScope, c: Claim) {
+  const attempt = delivery.confirmedWorkerInterruption?.(scope);
+  if (attempt && attempt.revision === c.delivery?.baseRevision) return attempt;
+}
+
+export function workerRecoveryAttemptId(delivery: WorkerReceiptLookup, scope: WorkerFailureScope, c: Claim) {
+  return c.failure?.reason === "device-interrupted" ? interruptionOnApprovedBase(delivery, scope, c)?.id
+    : delivery.failedWorkerAttempt?.(scope)?.id;
+}
+
 type RecoveryOptions = {
   delivery: WorkerRecoveryCapabilities | undefined; repo: string;
   save: (claim: Claim, action: string) => void;
@@ -25,18 +37,24 @@ export function queueWorkerRecovery(c: Claim, { delivery, repo, save }: Recovery
 }
 
 function readWorkerRecovery(repo: string, c: Claim, delivery: WorkerRecoveryCapabilities | undefined) {
-  if (!delivery?.conversation || !delivery.failedWorkerAttempt) return;
+  if (!delivery?.conversation) return;
   const requested = delivery.sourceRefresh;
   const kind = workerRecoveryKind(c, requested?.attemptId);
   if (!kind || !delivery.reviewScopeCurrent?.(c)) return;
   const scope = workerScope(repo, c);
-  const attempt = scope && delivery.failedWorkerAttempt(scope);
+  if (!scope) return;
+  const interrupted = interruptionOnApprovedBase(delivery, scope, c);
+  const failureAttempt = interrupted ? undefined : delivery.failedWorkerAttempt?.(scope);
+  const attempt = interrupted ?? failureAttempt;
   if (!attempt) return;
-  const failure: DeliveryFailure = { stage: "device", reason: attempt.failureReason ?? "device-failed",
-    ...(attempt.patchDiagnostics ? { patchDiagnostics: attempt.patchDiagnostics } : {}),
-    ...(attempt.failureStage ? { workerStage: attempt.failureStage } : {}), ...(attempt.isolation ? { isolation: attempt.isolation } : {}),
-    ...(attempt.candidateDigest ? { candidateDigest: attempt.candidateDigest, candidateFiles: attempt.candidateFiles } : {}),
-    ...(attempt.candidatePatch ? { candidatePatch: attempt.candidatePatch, candidatePatchDigest: attempt.candidatePatchDigest } : {}) };
+  const failure: DeliveryFailure = failureAttempt ? {
+    stage: "device", reason: failureAttempt.failureReason ?? "device-failed",
+    ...(failureAttempt.patchDiagnostics ? { patchDiagnostics: failureAttempt.patchDiagnostics } : {}),
+    ...(failureAttempt.failureStage ? { workerStage: failureAttempt.failureStage } : {}),
+    ...(failureAttempt.isolation ? { isolation: failureAttempt.isolation } : {}),
+    ...(failureAttempt.candidateDigest ? { candidateDigest: failureAttempt.candidateDigest, candidateFiles: failureAttempt.candidateFiles } : {}),
+    ...(failureAttempt.candidatePatch ? { candidatePatch: failureAttempt.candidatePatch, candidatePatchDigest: failureAttempt.candidatePatchDigest } : {}),
+  } : { stage: "device", reason: "device-interrupted" };
   return decideWorkerReceipt(c, kind, attempt.id, failure, {
     requested, attemptAllowed: delivery.recoverDeviceTestAttempts?.has(attempt.id) === true,
     local: delivery.executionMode === "local", amendmentId: activePrePrAmendment(c)?.id,

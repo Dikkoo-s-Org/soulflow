@@ -34,6 +34,7 @@ export function unstartedDeviceClaim(claim: Claim) {
 
 export function canWaitForDevice(repo: string, claim: Claim, delivery?: DeviceWaitPolicy) {
   return delivery?.executionMode === "device" && delivery.conversation && !!claim.delivery?.baseRevision
+    && !claim.delivery.createFiles?.length
     && qualityBindingCurrent(claim.approval?.quality) && unstartedDeviceClaim(claim)
     // cancelled 也算历史 offer，不能把曾尝试发送的记录当作零派发。
     && delivery.hasAnyWorkerAttempt?.(repo, claim.number) === false;

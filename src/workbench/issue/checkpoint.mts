@@ -49,6 +49,7 @@ export function storedClaimField(value: unknown, { id }: CheckpointRow): string 
   const delivery = value.delivery;
   if (delivery !== undefined && (!isRecord(delivery) || !isText(delivery.instructions) || !isListOf(delivery.files, isText)
     || !isListOf(delivery.dependsOn, isPositiveInteger) || (delivery.sourcePaths !== undefined && !isListOf(delivery.sourcePaths, isText))
+    || (delivery.createFiles !== undefined && !isListOf(delivery.createFiles, isText))
     || (delivery.sourceFrom !== undefined && !isListOf(delivery.sourceFrom, source => isRecord(source)
       && isText(source.path) && isPositiveInteger(source.issue))))) return "delivery";
   for (const field of ["prePrAmendments", "reviewRepairs", "deliveryReviews"] as const) {

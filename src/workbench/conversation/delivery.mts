@@ -1,15 +1,16 @@
 import { randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import type { Checkpoint } from "../../audit/contracts.mts";
 import type { ConversationDeliveryEvent } from "./events.mts";
 import { IssueDeliverySourcesChanged, type SourceHandoff } from "../../execution/issue/source-handoff.mts";
 import { currentDevelopmentPlan, type Flow } from "../../planning/conversation/flow.mts";
 import type { DeliveryReviewScope } from "../../planning/delivery-review.mts";
-import { acceptanceCriteria, qualityCurrent, qualityPacket, reviewTicketSources,
+import { acceptanceCriteria, qualityBatchCurrent, qualityCurrent, qualityPacket, reviewTicketSources,
   type BatchAcceptance, type QualityReviewer } from "../../planning/tickets/quality.mts";
-import { draftUsageKey, MissingBatchSources, planConversationDelivery, reviewError, reviewedSelection, ticketPaths,
+import { creationProofCurrent, draftUsageKey, MissingBatchSources, planConversationDelivery, reviewError, reviewedSelection, ticketPaths,
   type ConversationDeliveryPlanner } from "../../planning/conversation/delivery-loop.mts";
 import { IssueCoverageGap, type SelectGitHubIssues } from "../../planning/github-selection.mts";
-import { approve, approveCreation, createConversationPublication, decline, draftText, publicationBatch, publicationCheckMessage,
+import { createConversationPublication, creationPermitted, draftPreviewText, publicationBatch, publicationCheckMessage, publicationQuestion,
   sourceProducers, type PlannedPublication } from "./publication.mts";
 import type { DecisionCard } from "../decisions/demo.mts";
 import type { Claim, createIssueDispatch } from "../issue/dispatch.mts";
@@ -24,7 +25,7 @@ const valid = (p: IssueProposal, flow: Flow | undefined) => {
   const plan = flow && currentDevelopmentPlan(flow);
   return plan?.id === p.planId && plan.version === p.version;
 };
-const validated = (p: IssueProposal, flow: Flow | undefined) => valid(p, flow)
+const validated = (p: IssueProposal, flow: Flow | undefined) => valid(p, flow) && creationProofCurrent(p)
   && qualityCurrent(p.quality, flow, reviewedSelection(p))
   && (!p.drafts?.some(ticket => ticket.delivery)
     || p.drafts.every(ticket => p.quality?.breakdown?.some(finding => finding.ticket === ticket.id && finding.status === "pass")))
@@ -45,6 +46,7 @@ export function createConversationDelivery(github: Pick<ReturnType<typeof create
       quality: p.quality, reason: p.error,
       issues: p.items.map(({ number, files, dependsOn, sourcePaths }) => ({ number, files, dependsOn, sourcePaths })),
       ...(p.drafts ? { drafts: p.drafts.map(({ id, dependsOn, paths, delivery }) => ({ id, dependsOn, paths, delivery })), published: p.published } : {}),
+      ...(p.creationProof ? { creationProof: p.creationProof } : {}),
       ...(p.batchAcceptance?.length ? { batchAcceptance: p.batchAcceptance } : {}),
       ...(p.corrected ? { corrected: true } : {}),
       ...(p.sourceHandoff ? { sourceHandoff: true } : {}),
@@ -59,14 +61,21 @@ export function createConversationDelivery(github: Pick<ReturnType<typeof create
     // 原批准已落库。补偿写入失败时保留本机的续办入口，续办仍需先保存 authorizing。
     if (!save(held, actor)) proposals.set(p.id, held);
   }
-  function boundProposal(claim: Pick<Claim, "requestId" | "claimedBy" | "approval">, flow: Flow | undefined) {
+  function boundProposal(claim: Pick<Claim, "number" | "requestId" | "claimedBy" | "approval" | "delivery">, flow: Flow | undefined) {
     const p = proposals.get(claim.requestId);
     const bound = claim.approval;
     const receipt = p?.quality;
     if (!p || p.approvedAt === undefined || p.actor !== claim.claimedBy || !bound?.quality || !flow || !receipt
+      || !creationPermitted(p, planned?.createFilesAllowed)
       || p.flowId !== bound.flowId || p.flowId !== flow.id || p.planId !== bound.planId || p.version !== bound.version
       || bound.quality.policy !== receipt.policy || bound.quality.flowDigest !== receipt.flowDigest
       || bound.quality.batchDigest !== receipt.batchDigest || !validated(p, flow)) return;
+    const draft = p.drafts?.[p.published?.indexOf(claim.number) ?? -1];
+    const expected = draft?.createFiles ?? [];
+    const actual = claim.delivery?.createFiles ?? [];
+    if (!isDeepStrictEqual(expected, actual) || (expected.length && (claim.delivery?.baseRevision !== p.base
+      || !isDeepStrictEqual(claim.delivery.files, draft?.paths)
+      || !isDeepStrictEqual(claim.delivery.sourcePaths ?? [], draft?.sources ?? [])))) return;
     return p;
   }
   for (const p of store.load(storedProposalField)) {
@@ -76,6 +85,15 @@ export function createConversationDelivery(github: Pick<ReturnType<typeof create
       continue;
     }
     const incompleteDrafts = p.approvedAt === undefined && p.drafts?.some(ticket => !ticket.delivery);
+    if (p.status === "pending" && p.approvedAt === undefined && p.drafts?.length && !incompleteDrafts
+      && (!creationProofCurrent(p) || (p.quality && !qualityBatchCurrent(p.quality, reviewedSelection(p))))) {
+      const { quality: _quality, creationProof: _proof, sourceReviewRequired: _sourceReview,
+        failureReason: _priorFailure, ...unverified } = p;
+      if (!save({ ...unverified, status: "uncertain", error: "工单的冻结证明或原复核结果已失效，请重新核对。" })) {
+        throw Error("无法恢复 GitHub 选单。");
+      }
+      continue;
+    }
     if (p.status === "pending" && p.approvedAt === undefined && p.drafts?.length && !incompleteDrafts
       && planned?.sourceReview && !p.sourceReviewRequired) {
       const { quality: _previous, ...unapproved } = p;
@@ -107,7 +125,7 @@ export function createConversationDelivery(github: Pick<ReturnType<typeof create
     const snapshot = structuredClone(flow);
     const reuse = retry && planned?.sourceReview && prior?.actor === actor && prior.base === base
       && prior.status === "uncertain" && (prior.failureReason === "missing-batch-sources" || prior.sourceReviewRequired)
-      && prior.drafts?.length ? prior : undefined;
+      && prior.drafts?.length && creationProofCurrent(prior) ? prior : undefined;
     const p: IssueProposal = { id: reuse?.id ?? randomUUID(), flowId: flow.id, planId: plan.id, version: plan.version,
       actor, base, status: "selecting", createdAt: reuse?.createdAt ?? Date.now(), items: [],
       ...(reuse?.drafts ? { drafts: reuse.drafts, ...(reuse.batchAcceptance?.length ? { batchAcceptance: reuse.batchAcceptance } : {}),
@@ -150,20 +168,14 @@ export function createConversationDelivery(github: Pick<ReturnType<typeof create
         id: p.id, kind: "github-authorization", flowId: p.flowId, title: "授权 GitHub 工单交付",
         session: `开发计划 v${p.version} · ${p.base.slice(0, 8)}`, status: "pending",
         prompt: p.drafts ? [...p.drafts.map(draft => [`${draft.id} · ${draft.title}`,
-          `依赖：${draft.dependsOn.join("、") || "无"}`, draftText(p, draft)].join("\n")),
+          `依赖：${draft.dependsOn.join("、") || "无"}`, draftPreviewText(p, draft)].join("\n")),
           ...(p.batchAcceptance?.length ? [["另行待验收（不建 Issue）", ...p.batchAcceptance.map(acceptanceText)].join("\n")] : [])].join("\n\n") : p.items.map(item => [
           `#${item.number} ${item.title}`, `依据：${item.reason}`,
           `范围：${item.files.join("、")}`, `依赖：${item.dependsOn.map(n => `#${n}`).join("、") || "无"}`,
           `执行要求：${item.instructions}`,
           ...item.validation.map(({ criterion, procedure, expected }) => `${criterion}：${procedure} → ${expected}`),
         ].join("\n")).join("\n\n"),
-        questions: [{ id: "authorization", title: "工单交付授权",
-          prompt: p.drafts ? `确认在 ${flows.find(flow => flow.id === p.flowId)?.project?.github.repo ?? "关联仓库"} 创建上述 Issue，并将它们交给 Codex 开发、测试和开草稿 PR？`
-            : "确认本机 Codex 按上述范围开发、测试并开关联草稿 PR？",
-          allowCustom: false, options: [{ label: p.drafts ? approveCreation : approve,
-            description: p.drafts ? "允许创建、认领 Issue 和推送任务分支。评审和合并由成员负责。"
-              : "允许认领和推送任务分支。评审和合并由成员负责。" },
-            { label: decline, description: "结束本次选单。" }] }],
+        questions: [publicationQuestion(p, flows.find(flow => flow.id === p.flowId)?.project?.github.repo, planned?.createFilesAllowed)],
         timeline: [{ label: "待确认交付范围", at: new Date(p.createdAt).toISOString() }],
       }));
     },
@@ -188,7 +200,7 @@ export function createConversationDelivery(github: Pick<ReturnType<typeof create
         published: new Set(published.flatMap(p => p.drafts?.map(draft => draftUsageKey(p.id, draft)) ?? [])),
       };
     },
-    reviewScope(claim: Pick<Claim, "number" | "requestId" | "claimedBy" | "approval" | "sourceRefresh" | "prePrAmendments">, flow: Flow | undefined): DeliveryReviewScope | undefined {
+    reviewScope(claim: Pick<Claim, "number" | "requestId" | "claimedBy" | "approval" | "delivery" | "sourceRefresh" | "prePrAmendments">, flow: Flow | undefined): DeliveryReviewScope | undefined {
       const p = boundProposal(claim, flow);
       if (!p || !flow) return;
       const selected = p.items.find(issue => issue.number === claim.number && issue.revision === claim.approval?.issueRevision);
@@ -201,7 +213,8 @@ export function createConversationDelivery(github: Pick<ReturnType<typeof create
         return text ? [{ ...row, text }] : [];
       });
       if (!mapped.length || mapped.length !== issue.validation.length) return;
-      return amendedScope(claim, { request: flow.prompt, criteria: mapped, files: draft?.paths ?? selected?.files ?? [] });
+      return amendedScope(claim, { request: flow.prompt, criteria: mapped,
+        files: draft ? [...draft.paths, ...(draft.createFiles ?? [])] : selected?.files ?? [] });
     },
     async reviewHandoff(claim: Claim, flow: Flow | undefined, proof: SourceHandoff, sources: Record<string, string>, signal: AbortSignal) {
       const p = boundProposal(claim, flow);

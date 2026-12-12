@@ -117,7 +117,7 @@ export async function discoveryWorkbench(t: TestContext, enabled?: boolean,
       & { progress: string; claimedBy?: string }> };
   };
   return {
-    repo, database, checkpoint, rows, scans, scanEvents, calls, pollReads: () => pollReads,
+    repo, url, database, checkpoint, rows, scans, scanEvents, calls, pollReads: () => pollReads,
     pull, close, snapshot,
     async candidateNumbers() {
       return (await snapshot()).items.filter(item => item.progress === "待认领").map(item => item.number);

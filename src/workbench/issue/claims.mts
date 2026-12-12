@@ -84,6 +84,10 @@ export function createIssueClaims({ claims, jobs, maxActive, delivery, allowedIs
     approval: Omit<NonNullable<Claim["approval"]>, "issueRevision">, recovering = false) {
     if (!delivery?.conversation || !permits(actor)) throw new IssueActionError(403, "当前成员未获交付权限。");
     if (delivery.requireQuality && !qualityBindingCurrent(approval.quality)) throw new IssueActionError(409, "工单缺少当前质量校验。");
+    if ([...specs.values()].some(spec => spec.createFiles?.length
+      && (delivery.executionMode !== "local" || !spec.baseRevision || !qualityBindingCurrent(approval.quality)))) {
+      throw new IssueActionError(409, "新建文件需要本机执行和冻结版本的批次授权。");
+    }
     if (pending) throw new IssueActionError(409, "已有成员正在认领，请重试。");
     const task = (async () => {
       const connection = connectionFor(actor);

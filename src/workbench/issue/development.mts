@@ -10,7 +10,7 @@ import type { SourceHandoff, SourceProducer } from "../../execution/issue/source
 import type { IssueDeliveryOptions, SaveIssueClaim } from "./contracts.mts";
 import { amendmentRecoveryBound } from "./amendment/record.mts";
 import { retriesApprovedDeviceBase } from "./recovery/source-refresh.mts";
-import { workerScope } from "./recovery/worker.mts";
+import { workerRecoveryAttemptId, workerScope } from "./recovery/worker.mts";
 
 type IssueDevelopmentOptions = {
   delivery: IssueDeliveryOptions | undefined;
@@ -45,7 +45,8 @@ export function createIssueDevelopment({ delivery, claims, abortSignal, connecti
         || !pull.mergeCommit || !upstream.includes(pull.mergeCommit) || pull.baseName !== baseName || pull.head !== target.head
         || sources.some(path => !parent.delivery?.files.includes(path))) throw new IssueDeliverySourcesChanged();
       const producer: SourceProducer = {
-        issue, pull: pull.number, head: target.head, merge: pull.mergeCommit, baseName, files: parent.delivery.files, sources,
+        issue, pull: pull.number, head: target.head, merge: pull.mergeCommit, baseName,
+        files: [...parent.delivery.files, ...(parent.delivery.createFiles ?? [])], sources,
       };
       return { target, pull, producer, issueRevision: parent.approval.issueRevision };
     };
@@ -80,6 +81,8 @@ export function createIssueDevelopment({ delivery, claims, abortSignal, connecti
     };
     try {
       if (!remote || !delivery || !permits(c.claimedBy)) throw new IssueDeliverySourcesChanged();
+      if (spec.createFiles?.length && (delivery.executionMode !== "local" || !c.approval?.quality
+        || !delivery.reviewScopeCurrent?.(current()))) throw new IssueDeliverySourcesChanged();
       if (!c.prepared) {
         if ((await connection.account()).toLowerCase() !== c.account.toLowerCase()) throw new IssueDeliverySourcesChanged();
         const issue = await connection.read(c.number);
@@ -139,7 +142,7 @@ export function createIssueDevelopment({ delivery, claims, abortSignal, connecti
             }
             if (recoveringAttempt && pendingAttempt) {
               const scope = workerScope(connection.repo, latest);
-              if (!scope || delivery.failedWorkerAttempt?.(scope)?.id !== pendingAttempt
+              if (!scope || workerRecoveryAttemptId(delivery, scope, latest) !== pendingAttempt
                 || !delivery.recoverDeviceTestAttempts?.has(pendingAttempt)) throw new IssueDeliverySourcesChanged();
             }
             const { handoffReleaseNotRequired: _priorReleaseRequirement, ...ready } = latest;
@@ -180,7 +183,7 @@ export function createIssueDevelopment({ delivery, claims, abortSignal, connecti
                 && claim.sourceHandoff?.finding.status === "pass"
                 || (claim.phase === "developing" || claim.phase === "waitingDevice" && !!claim.deviceWait)
                   && recoveryReady(claim);
-              if (!recoveryScope || delivery.failedWorkerAttempt?.(recoveryScope)?.id !== claim.pendingWorkerAttempt
+              if (!recoveryScope || workerRecoveryAttemptId(delivery, recoveryScope, claim) !== claim.pendingWorkerAttempt
                 || !delivery.recoverDeviceTestAttempts?.has(claim.pendingWorkerAttempt)
                 || claim.deviceWait && claim.deviceWait.offered !== claim.pendingWorkerAttempt
                 || !sourceReady) throw new IssueDeliverySourcesChanged();

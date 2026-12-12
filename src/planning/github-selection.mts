@@ -1,6 +1,7 @@
+import MarkdownIt from "markdown-it";
 import { scrubAuditText } from "../audit/redaction.mts";
 import { issueRevision, type IssueDetail } from "../connections/issue-tracker.mts";
-import { parseDeliveryPlan } from "../delivery/plan.mts";
+import { deliveryPath, parseDeliveryPlan } from "../delivery/plan.mts";
 import { codeEditFileBytes } from "../config/runtime.mts";
 import { currentDevelopmentPlan, type Flow } from "./conversation/flow.mts";
 import { acceptanceCriteria, prepareVerifiedDraft, readVerification, verificationSchema, type Verification } from "./tickets/quality.mts";
@@ -46,6 +47,81 @@ function declaredDependencies(issue: IssueDetail) {
       return match ? [Number(match[0])] : [];
     }),
   ]);
+}
+
+const issueMarkdown = new MarkdownIt();
+
+function skipLinkSpacing(body: string, start: number) {
+  return start + (body.slice(start).match(/^[ \t]*(?:\r?\n[ \t]*)?/u)?.[0].length ?? 0);
+}
+
+function markdownLinkEnd(body: string, start: number) {
+  if (body.charAt(start) === ")") return start + 1;
+  const destination = issueMarkdown.helpers.parseLinkDestination(body, start, body.length);
+  if (!destination.ok) {
+    // 链接不完整时仍跳过疑似 URL，防止其中的反引号被识别为独立声明。
+    return start + (body.slice(start).match(/^\S*/u)?.[0].length ?? 0);
+  }
+  const afterDestination = skipLinkSpacing(body, destination.pos);
+  if (body.charAt(afterDestination) === ")") return afterDestination + 1;
+  if (afterDestination > destination.pos) {
+    const title = issueMarkdown.helpers.parseLinkTitle(body, afterDestination, body.length);
+    if (title.ok) {
+      const end = skipLinkSpacing(body, title.pos);
+      if (body.charAt(end) === ")") return end + 1;
+    }
+  }
+  return destination.pos;
+}
+
+function declaredSourcePaths(issues: readonly IssueDetail[]) {
+  const paths = new Set<string>();
+  const markdownLink = /\[(?<label>[^\[\]\r\n]*)\](?:(?<destination>\()|\[[^\[\]\r\n]*\])?/;
+  const autoLink = /<[a-zA-Z][a-zA-Z\d+.-]*:\/\/[^\s<>]*>/;
+  const bareUrl = /[^\s`\[<>|、，。；！？,;]*:\/\/[^\s<>、，。；！？]*/;
+  const separators = "\\s`\\[<>|、，。；：！？（）【】,;:!?()";
+  const nonSeparator = `[^${separators}]`;
+  const inlineCode = /(?<ticks>`+)(?!`)(?<code>[^`\r\n]+)\k<ticks>(?!`)/;
+  // 边界同时截断路径两边的文字与普通文本，避免前一条声明吞掉后一条。
+  const pathMention = `(?<prefix>${nonSeparator}*)${inlineCode.source}(?<suffix>${nonSeparator}*)(?=[${separators}]|$)|${nonSeparator}+|\\S`;
+  const pattern = `${markdownLink.source}|(?<url>${autoLink.source}|${bareUrl.source})|${pathMention}`;
+  const surroundingProse = /^[\p{Script=Han}、，。；：！？（）【】,.;:!?()|]*$/u;
+  const emphasizedPath = /^(?<marker>\*{1,3}|_{1,3})(?<path>.+)\k<marker>$/u;
+  function collect(body: string) {
+    const mentions = new RegExp(pattern, "gu");
+    for (let mention = mentions.exec(body); mention; mention = mentions.exec(body)) {
+      const label = mention.groups?.label;
+      if (label !== undefined) {
+        // 标签是工单正文。只跳过地址和标题，标签本身仍可声明路径。
+        collect(label);
+        if (mention.groups?.destination) {
+          const start = mentions.lastIndex;
+          mentions.lastIndex = Math.max(start, markdownLinkEnd(body, skipLinkSpacing(body, start)));
+        }
+        continue;
+      }
+      if (mention.groups?.url) continue;
+      const code = mention.groups?.code;
+      if (code !== undefined) {
+        const prefix = mention.groups?.prefix ?? "";
+        const suffix = mention.groups?.suffix ?? "";
+        const emphasis = /^[^*_]*(\*+|_+)$/.exec(prefix)?.[1];
+        const emphasisLength = emphasis && suffix.startsWith(emphasis) ? emphasis.length : 0;
+        if (!surroundingProse.test(prefix.slice(0, prefix.length - emphasisLength))
+          || !surroundingProse.test(suffix.slice(emphasisLength))) continue;
+      }
+      const text = mention[0].replace(/[.:!?]+$/u, "");
+      const path = code?.trim() ?? emphasizedPath.exec(text)?.groups?.path ?? text;
+      if (deliveryPath.test(path) && !path.split("/").some(part => !part || part === "." || part === "..")) paths.add(path);
+    }
+  }
+  for (const issue of issues) {
+    // Markdown 块解析已去掉引用式链接的定义，保留原始行内文本及文件清单代码块。
+    for (const token of issueMarkdown.parse(issue.body, {})) {
+      if (token.type === "inline" || token.type === "fence" || token.type === "code_block") collect(token.content);
+    }
+  }
+  return [...paths];
 }
 
 export function readGitHubSelection(output: string | undefined, issues: readonly IssueDetail[],
@@ -100,19 +176,20 @@ type SelectionRequest = {
 type RunSelection = (request: SelectionRequest, signal: AbortSignal, timeoutMs: number) => Promise<string | undefined>;
 
 export function createGitHubSelector(workspace: string, options: { model?: string; timeoutMs: number; newIssues?: boolean },
-  readCatalog: (revision: string, signal: AbortSignal) => Promise<{ path: string; size: number }[]>, runSelection: RunSelection) {
+  readCatalog: (revision: string, signal: AbortSignal, priorityPaths?: readonly string[]) => Promise<{ path: string; size: number }[]>,
+  runSelection: RunSelection) {
   return async (flow: Flow, planText: string, issues: readonly IssueDetail[], signal: AbortSignal) => {
     const revision = flow.project?.repository?.revision;
     const plan = currentDevelopmentPlan(flow);
     if (!revision || !/^[a-f0-9]{40}$/.test(revision) || !plan) throw Error("缺少冻结的仓库和计划版本。");
-    const catalog = await readCatalog(revision, signal);
+    const discoveredIssue = flow.discoveredIssue;
+    const candidates = discoveredIssue ? issues.filter(issue => issue.number === discoveredIssue.number) : issues;
+    const catalog = await readCatalog(revision, signal, declaredSourcePaths(candidates));
     const editLimit = codeEditFileBytes();
     const files = new Set(catalog.filter(entry => entry.size <= editLimit).map(entry => entry.path));
     const readable = new Set(catalog.map(entry => entry.path));
     const criteria = acceptanceCriteria(flow);
     if (!criteria.length || criteria.length > 24) throw Error("工单校验未通过：缺少本轮验收项，或验收范围过大。");
-    const discoveredIssue = flow.discoveredIssue;
-    const candidates = discoveredIssue ? issues.filter(issue => issue.number === discoveredIssue.number) : issues;
     const candidateNumbers = [...new Set(candidates.map(issue => issue.number))];
     const allowNew = options.newIssues && !discoveredIssue;
     const outputSchema = allowNew ? { ...schema, required: [...schema.required, "intent"],

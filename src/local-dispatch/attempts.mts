@@ -8,6 +8,8 @@ type Start = typeof startCodexReadOnlyTask;
 export type RunDispatchAttempt = (start: () => ReturnType<Start>, session?: ReturnType<DispatchMonitor["begin"]>) =>
   Promise<string | undefined>;
 
+export class DispatchTimeoutError extends Error {}
+
 export function createLocalDispatchAttempts() {
   const attempts = new Set<ReturnType<Start>>();
 
@@ -16,13 +18,20 @@ export function createLocalDispatchAttempts() {
     let cancelDeadline: (() => void) | undefined;
     try {
       const timeoutMs = codexTaskTimeoutMs();
-      attempt = start();
-      attempts.add(attempt);
-      cancelDeadline = codexDeadline(attempt, timeoutMs);
-      const outcome = await attempt.finished;
+      const current = start();
+      attempt = current;
+      attempts.add(current);
+      let timedOut = false;
+      cancelDeadline = codexDeadline(current, timeoutMs, () => {
+        // close 后的终态也可能由主动取消或普通失败产生。
+        timedOut = true;
+        current.close();
+      });
+      const outcome = await current.finished;
       session?.finish(outcome);
+      if (timedOut) throw new DispatchTimeoutError("本机 Codex 未正常完成工单。");
       if (outcome !== "completed") throw Error("本机 Codex 未正常完成工单。");
-      return attempt.output();
+      return current.output();
     } finally {
       session?.finish("failed");
       if (attempt) attempts.delete(attempt);

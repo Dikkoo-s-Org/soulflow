@@ -1,7 +1,11 @@
 import assert from "node:assert/strict";
-import { readdir, readFile } from "node:fs/promises";
+import { execFile } from "node:child_process";
+import { chmod, mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { registerHooks } from "node:module";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
+import { promisify } from "node:util";
 import ts from "typescript";
 
 test("审计模块不导入上层业务实现或类型", async () => {
@@ -20,7 +24,7 @@ test("审计模块不导入上层业务实现或类型", async () => {
   }
 });
 
-test("生产源码无循环，交付模块不依赖执行，执行模块不依赖规划", async () => {
+test("AC-1：Git 模块不依赖交付，生产源码无循环，交付不依赖执行，执行不依赖规划", async () => {
   const root = new URL("../../src/", import.meta.url);
   const files = (await readdir(root, { recursive: true })).filter(name => /\.[cm]?[jt]sx?$/.test(name));
   const sources = new Map(files.map(name => [new URL(name, root).href, name]));
@@ -38,6 +42,9 @@ test("生产源码无循环，交付模块不依赖执行，执行模块不依�
       }
       if (specifier && ts.isStringLiteralLike(specifier) && specifier.text.startsWith(".")) {
         const href = new URL(specifier.text, file).href;
+        if (name.startsWith("connections/git/")) {
+          assert.ok(!href.startsWith(new URL("delivery/", root).href), `src/${name} → src/${href.slice(root.href.length)}`);
+        }
         if (name.startsWith("delivery/")) {
           assert.ok(!href.startsWith(new URL("execution/", root).href), `${name} 引入了 ${specifier.text}`);
         }
@@ -104,13 +111,104 @@ test("规划、恢复和执行辅助模块可以脱离 SQLite、Codex 与交付�
   await import("../../src/planning/github-selection.mts");
   await import("../../src/planning/project-context.mts");
   await import("../../src/planning/delivery-review.mts");
+  await import("../../src/delivery/plan.mts");
   loadingPlanning = false;
   await import("../../src/connections/git/sources.mts");
-  await import("../../src/delivery/plan.mts");
   await import("../../src/delivery/execution-contracts.mts");
   await import("../../src/delivery/recovery-history.mts");
   await import("../../src/execution/issue/source-handoff.mts");
   await import("../../src/execution/issue/isolation.mts");
   await import("../../src/execution/candidate/repair-inspection.mts");
   await import("../../src/execution/code-worker/pool.mts");
+});
+
+test("AC-2：固定提交的文件目录保留路径规则、字节数、顺序和数量上限", async t => {
+  const { qualitySourceFileBytes } = await import("../../src/config/runtime.mts");
+  const { createPlanningFileCatalog, qualitySourcePath } = await import("../../src/connections/git/sources.mts");
+  const { deliveryPath } = await import("../../src/delivery/plan.mts");
+  const { deliveryPath: gitDeliveryPath } = await import("../../src/connections/git/ticket-files.mts");
+  assert.strictEqual(deliveryPath, gitDeliveryPath);
+
+  for (const [path, quality, delivery] of [
+    ["src/a.ts", true, true],
+    ["tests/a.mjs", true, true],
+    ["docs/a.md", true, false],
+    ["AGENTS.md", true, false],
+    ["src/.a.mts", false, true],
+    ["src/.dir/a.mts", false, false],
+    ["src/a.json", false, false],
+  ] as const) {
+    assert.equal(qualitySourcePath(path), quality, `质量资料路径：${path}`);
+    assert.equal(deliveryPath.test(path), delivery, `交付路径：${path}`);
+  }
+
+  const extensions = ["mjs", "mts", "ts", "js", "css", "html"];
+  const extensionPaths = extensions.flatMap(extension => [
+    `src/extensions/lower-${extension}.${extension}`,
+    `src/extensions/upper-${extension}.${extension.toUpperCase()}`,
+  ]).sort();
+  for (const path of extensionPaths) {
+    assert.ok(qualitySourcePath(path), `质量资料路径：${path}`);
+    assert.ok(deliveryPath.test(path), `交付路径：${path}`);
+  }
+
+  const repository = await mkdtemp(join(tmpdir(), "soulflow-file-catalog-"));
+  t.after(() => rm(repository, { recursive: true, force: true }));
+  const execGit = promisify(execFile);
+  const git = (...args: string[]) => execGit("git", ["-C", repository,
+    "-c", "user.name=Catalog Test", "-c", "user.email=catalog-test@example.invalid",
+    "-c", "commit.gpgsign=false", "-c", "core.autocrlf=false", "-c", "core.filemode=true", ...args]);
+  await git("init", "--quiet", "--object-format=sha1");
+
+  for (const directory of ["docs", "src/.dir", "src/extensions", "tests"]) {
+    await mkdir(join(repository, directory), { recursive: true });
+  }
+  for (const [path, contents] of Object.entries({
+    "AGENTS.md": "agents",
+    "docs/a.md": "docs",
+    "src/.a.mts": "hidden",
+    "src/.dir/a.mts": "hidden dir",
+    "src/a.json": "{}",
+    "src/a.ts": "汉字\n",
+    "src/run.js": "#!/bin/sh\n",
+    "tests/a.mjs": "test\n",
+  })) {
+    await writeFile(join(repository, path), contents);
+  }
+  for (const path of extensionPaths) await writeFile(join(repository, path), "x");
+  await chmod(join(repository, "src/run.js"), 0o755);
+  await symlink("a.ts", join(repository, "src/link.ts"));
+  await writeFile(join(repository, "src/large.ts"), Buffer.alloc(qualitySourceFileBytes() + 1, 0x61));
+  await git("add", "--force", "--", ".");
+  await git("commit", "--quiet", "-m", "File catalog fixture");
+  const revision = (await git("rev-parse", "HEAD")).stdout.trim();
+  await writeFile(join(repository, "src/a.ts"), "working tree changed\n");
+
+  const catalog = createPlanningFileCatalog(repository);
+  const { signal } = new AbortController();
+  assert.deepEqual(await catalog(revision, signal, [
+    "tests/a.mjs", "src/a.ts", "tests/a.mjs", "src/link.ts", "src/large.ts",
+  ]), [
+    { path: "tests/a.mjs", size: 5 },
+    { path: "src/a.ts", size: 7 },
+    { path: "src/.a.mts", size: 6 },
+    ...extensionPaths.map(path => ({ path, size: 1 })),
+    { path: "src/run.js", size: 10 },
+  ]);
+
+  const bulkPaths = Array.from({ length: 241 }, (_, index) => `src/catalog/${String(index).padStart(3, "0")}.ts`);
+  await mkdir(join(repository, "src/catalog"));
+  for (const path of bulkPaths) await writeFile(join(repository, path), "x");
+  await git("add", "--force", "--", "src/catalog");
+  await git("commit", "--quiet", "-m", "File catalog limit fixture");
+  const bulkRevision = (await git("rev-parse", "HEAD")).stdout.trim();
+
+  assert.deepEqual(await catalog(bulkRevision, signal), [
+    { path: "src/.a.mts", size: 6 },
+    { path: "src/a.ts", size: 7 },
+    ...bulkPaths.slice(0, 238).map(path => ({ path, size: 1 })),
+  ]);
+  await assert.rejects(catalog(bulkRevision, signal, bulkPaths), {
+    message: "工单校验未通过：正文声明了 241 个合规文件，选单目录上限为 240 个。",
+  });
 });

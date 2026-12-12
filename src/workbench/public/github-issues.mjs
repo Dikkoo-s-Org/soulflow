@@ -303,12 +303,15 @@ export function createGithubPanel(node, reportView) {
         if (requestRepo) sessionStorage.setItem(requestRepoKey, requestRepo);
         sessionStorage.setItem(requestKey, requestId);
       }
-      const options = action === "read" || action === "poll" ? { signal: AbortSignal.timeout(5000) } : {
+      const isRead = action === "read" || action === "poll";
+      const options = isRead ? { signal: AbortSignal.timeout(5000) } : {
         method: "POST", headers: { "Content-Type": "application/json" },
         body: JSON.stringify(action === "claim" ? { requestId, ...(requestRepo ? { repo: requestRepo } : {}) } : {}),
         signal: AbortSignal.timeout(60_000),
       };
-      const response = await fetch(action === "read" || action === "poll" ? "/api/github/issues" : `/api/github/issues/${action}`, options);
+      const path = isRead ? "/api/github/issues" : `/api/github/issues/${action}`;
+      const query = isRead && selection ? `?repo=${encodeURIComponent(selection.repo)}` : "";
+      const response = await fetch(`${path}${query}`, options);
       const result = await response.json();
       if (!response.ok) throw new Error(safeText(result.error || "请求失败，请重试。"));
       if (action === "claim") {
