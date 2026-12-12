@@ -6,11 +6,14 @@ import { planningDigest, qualityBlock, qualityPacket, reviewQuality, reviewTicke
   type QualityTicket, type TicketSourceFinding, type TicketSourceReviewer } from "../tickets/quality.mts";
 import type { Flow } from "./state.mts";
 
+type CreationProof = { revision: string; tickets: { ticket: string; paths: string[] }[] };
+
 export type IssueProposal = {
   id: string; flowId: string; actor: string; planId: string; version: number; base: string;
   items: Selection[]; status: "selecting" | "reviewing" | "blocked" | "pending" | "authorizing" | "submitted" | "declined" | "empty" | "uncertain";
   createdAt: number; approvedAt?: number;
   drafts?: QualityTicket[];
+  creationProof?: CreationProof;
   batchAcceptance?: BatchAcceptance[];
   sourceReviewRequired?: boolean;
   sourceHandoff?: boolean;
@@ -25,9 +28,18 @@ export type IssueProposal = {
 export const draftUsageKey = (batchId: string, ticket: QualityTicket) => sha256Hex(JSON.stringify([batchId, ticket]));
 
 export const reviewedSelection = (p: IssueProposal) => ({ id: p.id, base: p.base, items: p.drafts ?? p.items,
+  ...(p.creationProof ? { creationProof: p.creationProof } : {}),
   ...(p.sourceHandoff ? { sourceHandoff: true } : {}),
   ...(p.batchAcceptance?.length ? { batchAcceptance: p.batchAcceptance } : {}) });
 export const ticketPaths = (ticket: QualityTicket) => [...new Set([...ticket.paths, ...(ticket.sources ?? [])])];
+const creationScope = (drafts: readonly QualityTicket[] = []) => drafts.flatMap(draft =>
+  draft.createFiles?.length ? [{ ticket: draft.id, paths: [...draft.createFiles] }] : []);
+
+export function creationProofCurrent(p: IssueProposal) {
+  const tickets = creationScope(p.drafts);
+  if (!tickets.length) return p.creationProof === undefined;
+  return p.creationProof?.revision === p.base && JSON.stringify(p.creationProof.tickets) === JSON.stringify(tickets);
+}
 export class MissingBatchSources extends Error {
   constructor() {
     super("工单校验未通过：部分源码无法装入复核资料，请缩小范围后重新选单。");
@@ -38,6 +50,7 @@ export const reviewError = (error: unknown, fallback: string) => error instanceo
 
 export type ConversationDeliveryPlanner = {
   draft: (flow: Flow, id: string, correction?: DraftCorrection) => Promise<PlannedTicketBatch>;
+  verifyCreatePath?: (revision: string, path: string, signal: AbortSignal) => Promise<void>;
   sourceReview?: { concurrency: number; reviewer: TicketSourceReviewer };
 };
 
@@ -59,6 +72,27 @@ export async function planConversationDelivery({
   function update(next: IssueProposal) {
     draft = next;
     track(next);
+  }
+
+  async function prepareDrafts(tickets: QualityTicket[]) {
+    publicationValidator(actor)(draft, tickets);
+    const scope = creationScope(tickets);
+    if (!scope.length) return;
+    const verify = planned?.verifyCreatePath;
+    if (!verify) throw Error("工单校验未通过：无法校验冻结提交中的新建路径。");
+    for (const { ticket, paths } of scope) {
+      for (const path of paths) {
+        signal.throwIfAborted();
+        try {
+          await verify(p.base, path, signal);
+        } catch {
+          signal.throwIfAborted();
+          throw Error(`工单校验未通过：${ticket} 的新建路径 ${path} 未能在冻结提交中确认缺失。`);
+        }
+      }
+    }
+    signal.throwIfAborted();
+    update({ ...draft, creationProof: { revision: p.base, tickets: scope } });
   }
 
   async function reviewProposal(draft: IssueProposal, flow: Flow, planText: string,
@@ -132,7 +166,7 @@ export async function planConversationDelivery({
   const sourceReview = drafts && planned?.sourceReview;
   update({ ...p, items, ...(drafts ? { drafts } : {}), ...(sourceReview ? { sourceReviewRequired: true, sourceHandoff: true } : {}),
     ...(batchAcceptance?.length ? { batchAcceptance } : {}), status: "reviewing" });
-  if (drafts) publicationValidator(actor)(draft, drafts);
+  if (drafts) await prepareDrafts(drafts);
   if (!save(draft)) throw Error("无法保存待复核工单。");
   for (;;) {
     const { quality, sourceFailure } = await reviewProposal(draft, snapshot, planText, (sourceFindings, sourceError) => {
@@ -154,10 +188,10 @@ export async function planConversationDelivery({
     const corrected = await planned.draft(snapshot, draft.id, {
       findings: error, tickets: draft.drafts ?? [], batchAcceptance: draft.batchAcceptance ?? [],
     });
-    const validateCorrected = publicationValidator(actor);
-    const { quality: _prior, batchAcceptance: _priorAcceptance, sourceFindings: _priorFindings, sourceError: _priorError, ...proposal } = draft;
+    const { quality: _prior, creationProof: _priorProof, batchAcceptance: _priorAcceptance,
+      sourceFindings: _priorFindings, sourceError: _priorError, ...proposal } = draft;
     update({ ...proposal, drafts: corrected.tickets, ...(corrected.batchAcceptance.length ? { batchAcceptance: corrected.batchAcceptance } : {}) });
-    validateCorrected(draft, corrected.tickets);
+    await prepareDrafts(corrected.tickets);
     if (!save(draft)) throw Error("无法保存修订工单。");
   }
 }

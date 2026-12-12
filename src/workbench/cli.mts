@@ -6,6 +6,7 @@ import { loadLocalEnv, runtimeInteger } from "../config/runtime.mts";
 import { auditThresholds as readAuditThresholds, dispatchConcurrency as readDispatchConcurrency,
   githubExecutionMode as readGitHubExecutionMode, inputLimits as readInputLimits, workbenchLimits } from "../config/workbench.mts";
 import { createGitHubIssues, verifyGitHubRepositoryTransfer } from "../connections/github/tracker.mts";
+import { deliveryPlanMaxFiles, validateCreateFiles } from "../delivery/plan.mts";
 import { readLegacyDeviceWait } from "../delivery/device-wait.mts";
 import { createCodexAccountDispatch, readCodexProfiles } from "../execution/codex/accounts/dispatch.mts";
 import { workerCommit, workerId } from "../execution/code-worker/protocol.mts";
@@ -239,6 +240,20 @@ export async function runWorkbenchCli(start: StartWorkbench, address: string) {
   const autoPlanIssues = readCandidatePlanningScope(process.env.SOULFLOW_GITHUB_AUTO_PLAN_ISSUES);
   const stageBackfill = await loadStageBackfillConfig(process.env.SOULFLOW_GITHUB_STAGE_BACKFILL_FILE?.trim());
   const autoMerge = readAutoMergePolicy(process.env.SOULFLOW_GITHUB_AUTO_MERGE);
+  const createFilesSetting = process.env.SOULFLOW_GITHUB_CREATE_FILES;
+  const githubExecutionMode = readGitHubExecutionMode();
+  let githubCreateFiles: string[] = [];
+  if (createFilesSetting) {
+    if (githubExecutionMode !== "local" || repositories || !issueDelivery || !githubRepo) {
+      throw Error("SOULFLOW_GITHUB_CREATE_FILES 需要单仓、本机执行模式和 GitHub 对话交付。");
+    }
+    try {
+      githubCreateFiles = validateCreateFiles({ createFiles: JSON.parse(createFilesSetting), files: [], sourcePaths: [],
+        isAllowed: () => true, maxFiles: deliveryPlanMaxFiles });
+    } catch {
+      throw Error("SOULFLOW_GITHUB_CREATE_FILES 必须是无重复的精确相对文件路径 JSON 数组。");
+    }
+  }
   const transferredRepo = process.env.SOULFLOW_GITHUB_TRANSFERRED_REPO?.trim();
   if (transferredRepo && (!claimEnabled || !githubRepo || repositories || stageBackfill)) {
     throw Error("迁移仓库连接要求保留原单仓工作台配置，且当前未启用阶段补单。");
@@ -251,7 +266,8 @@ export async function runWorkbenchCli(start: StartWorkbench, address: string) {
   delete process.env.SOULFLOW_MEMBER_IMPLEMENTER_KEY;
   delete process.env.SOULFLOW_MEMBER_REVIEWER_KEY;
   const server = start(undefined, live ? [process.cwd()] : undefined, auditPath, {
-    limits, inputLimits, auditThresholds, dispatchConcurrency, githubExecutionMode: readGitHubExecutionMode(),
+    limits, inputLimits, auditThresholds, dispatchConcurrency, githubExecutionMode,
+    ...(githubCreateFiles.length ? { githubCreateFiles } : {}),
     ...(issueDelivery ? { issueDelivery } : {}),
     candidateDiscovery: !!issueDelivery && process.env.SOULFLOW_GITHUB_CANDIDATE_DISCOVERY === "1",
     candidateProjects: readCandidateProjects(process.env.SOULFLOW_GITHUB_CANDIDATE_PROJECTS, githubAccounts),

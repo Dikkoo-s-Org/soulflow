@@ -4,6 +4,8 @@ import { fileURLToPath } from "node:url";
 import { startCodexReadOnlyTask } from "../src/execution/codex/attempt.mts";
 import { createCodexQualityReviewer } from "../src/workbench/review-adapters/quality.mts";
 import { readDispatchTickets } from "../src/local-dispatch/batch.mts";
+import { validateCreateFiles } from "../src/delivery/plan.mts";
+import { qualityTickets, readDispatchTickets as readDraft, ticketSchema, type CreateFilesPolicy, type DispatchKind } from "../src/planning/tickets/draft.mts";
 import { prepareVerifiedDraft, qualityBlock, qualityCurrent, reviewQuality } from "../src/planning/tickets/quality.mts";
 import { deviceTicketPlan } from "./fixtures/device-ticket-plan.mts";
 import { qualityReviewOutput } from "./fixtures/planning-quality.mts";
@@ -29,6 +31,183 @@ test("GitHub 新工单要求可演示结果、优先顺序和每项真实前置�
   assert.throws(() => read([first]), /uncovered:AC-2/);
   assert.throws(() => read([first, { ...second, editPaths: first.editPaths }]), /重复分配/);
   assert.doesNotThrow(() => read(candidates.map(item => ({ ...item, delivery: undefined })), false));
+});
+
+const markdownPath = "docs/acceptance/research/sample-manifest.md";
+const jsonPath = "config/research/sources/skill.json";
+const createPolicy: CreateFilesPolicy = {
+  isAllowed: path => path === markdownPath || path === jsonPath,
+  maxFiles: 2,
+};
+
+async function createDraftFixture() {
+  const { tickets } = await deviceTicketPlan();
+  const [one, two] = tickets;
+  assert.ok(one && two);
+  const editPath = "src/device.mts";
+  const sourcePath = "docs/device.md";
+  const files = Array.from({ length: 17 }, (_, index) => `src/device-${index}.mts`);
+  const editable = new Set([editPath, ...files]);
+  const evidence = new Set([...editable, sourcePath]);
+  const first = { ...one, editPaths: [editPath], sources: [sourcePath] };
+  const second = { ...two, editPaths: [files[0]], sources: [sourcePath] };
+  function read(items: unknown[], github: boolean, policy?: Partial<CreateFilesPolicy>, kind: DispatchKind = "code") {
+    return readDraft(JSON.stringify({ tickets: items }), ["AC-1", "AC-2"], evidence,
+      kind, undefined, true, 16_000, github, editable, new Set<string>(), policy);
+  }
+  return { first, second, editPath, sourcePath, files, read };
+}
+
+test("AC-1 GitHub 代码草稿显式开放新建字段并保留校验后的精确路径顺序", async () => {
+  const { first, second, read } = await createDraftFixture();
+  const checked: string[] = [];
+  const policy = new class implements CreateFilesPolicy {
+    readonly maxFiles = 2;
+    readonly paths = new Set([markdownPath, jsonPath]);
+    isAllowed(path: string) {
+      checked.push(path);
+      return this.paths.has(path);
+    }
+  }();
+  const schema = ticketSchema("code", false, true, true, policy).properties.tickets.items;
+  assert.deepEqual(schema.properties.createFiles, { type: "array", items: { type: "string" }, maxItems: 2 });
+  assert.ok(schema.required.includes("createFiles"));
+  const createFiles = [markdownPath, jsonPath];
+  const expected = validateCreateFiles({ ...createPolicy, createFiles, files: first.editPaths, sourcePaths: first.sources });
+  const tickets = read([{ ...first, createFiles }, { ...second, createFiles: [] }], true, policy);
+  const [ticket] = tickets;
+  assert.ok(ticket);
+  assert.deepEqual(checked, createFiles);
+  assert.deepEqual(expected, [jsonPath, markdownPath]);
+  assert.deepEqual(ticket.createFiles, expected);
+  assert.deepEqual(ticket.editPaths, first.editPaths);
+  assert.deepEqual(ticket.sources, first.sources);
+  const [reviewed, unchanged] = qualityTickets(tickets);
+  assert.deepEqual(reviewed?.createFiles, expected);
+  assert.ok(unchanged && !("createFiles" in unchanged));
+});
+
+test("AC-2 未开放的入口和不完整策略拒绝新建，旧草稿缺省或空清单仍可解析", async () => {
+  const { first, second, read } = await createDraftFixture();
+  const variants: { kind: DispatchKind; github: boolean; policy?: Partial<CreateFilesPolicy> }[] = [
+    { kind: "code", github: true },
+    { kind: "code", github: false },
+    { kind: "code", github: false, policy: createPolicy },
+    { kind: "report", github: false },
+    { kind: "report", github: false, policy: createPolicy },
+    { kind: "report", github: true, policy: createPolicy },
+    { kind: "code", github: true, policy: {} },
+    { kind: "code", github: true, policy: { isAllowed: createPolicy.isAllowed } },
+    { kind: "code", github: true, policy: { maxFiles: 2 } },
+    { kind: "code", github: true, policy: { ...createPolicy, maxFiles: -1 } },
+    { kind: "code", github: true, policy: { ...createPolicy, maxFiles: 1.5 } },
+  ];
+  for (const { kind, github, policy } of variants) {
+    const schema = ticketSchema(kind, false, true, github, policy).properties.tickets.items;
+    assert.equal("createFiles" in schema.properties, false);
+    assert.equal(schema.required.includes("createFiles"), false);
+    const items = [first, second].map(item => ({ ...item,
+      ...(kind === "report" ? { editPaths: undefined } : {}),
+      ...(!github ? { delivery: undefined } : {}),
+    }));
+    const parse = (createFiles: unknown) => read(items.map((item, index) => index === 0 ? { ...item, createFiles } : item),
+      github, policy, kind);
+    assert.throws(() => parse([markdownPath]), /新建文件清单/);
+    assert.throws(() => parse(null), /新建文件清单/);
+    assert.throws(() => parse(""), /新建文件清单/);
+    for (const value of [undefined, []]) {
+      const result = parse(value);
+      assert.equal(result.length, 2);
+      assert.ok(result.every(ticket => !("createFiles" in ticket)));
+    }
+  }
+  for (const createFiles of [undefined, []]) {
+    const result = read([{ ...first, createFiles }, second], true, createPolicy);
+    assert.ok(result.every(ticket => !("createFiles" in ticket)));
+  }
+  const zero = { ...createPolicy, maxFiles: 0 };
+  assert.throws(() => read([{ ...first, createFiles: [markdownPath] }, second], true, zero), /新建文件清单/);
+  assert.doesNotThrow(() => read([{ ...first, createFiles: [] }, second], true, zero));
+});
+
+test("AC-3 新建清单的未获准、格式、重复、编辑冲突、资料冲突和超额均整单拒绝", async () => {
+  const { first, second, editPath, sourcePath, read } = await createDraftFixture();
+  const malformed = "docs/../device-example.md";
+  // 特意允许格式错误和重叠路径，确保这些用例只能由对应的结构或冲突检查拦截。
+  const allowed = new Set([markdownPath, jsonPath, malformed, editPath, sourcePath]);
+  const policy = { isAllowed: (path: string) => allowed.has(path), maxFiles: 2 };
+  const cases = [
+    { reason: "未获准路径", createFiles: [markdownPath, "docs/unapproved.md"] },
+    { reason: "非法格式", createFiles: [markdownPath, malformed] },
+    { reason: "重复路径", createFiles: [markdownPath, markdownPath] },
+    { reason: "与编辑文件重叠", createFiles: [markdownPath, editPath] },
+    { reason: "与只读资料重叠", createFiles: [markdownPath, sourcePath] },
+    { reason: "超过额度", createFiles: [markdownPath, jsonPath], maxFiles: 1 },
+  ];
+  assert.doesNotThrow(() => read([{ ...first, createFiles: [markdownPath, jsonPath] }, second], true, policy));
+  for (const { reason, createFiles, maxFiles } of cases) {
+    assert.throws(() => read([{ ...first, createFiles }, second], true,
+      { ...policy, maxFiles: maxFiles ?? policy.maxFiles }), /新建文件清单/, reason);
+  }
+});
+
+test("AC-3 同批新建路径避开其他工单的编辑、资料及新建路径", async () => {
+  const { first, second, editPath, sourcePath, read } = await createDraftFixture();
+  const policy = { isAllowed: () => true, maxFiles: 1 };
+  const [secondEdit] = second.editPaths;
+  assert.ok(secondEdit);
+  const draft = { ...first, createFiles: [markdownPath] };
+  const dependent = { ...second, dependsOn: [first.id], delivery: { ...second.delivery,
+    prerequisites: [{ ticket: first.id, reason: "依赖已合并的设备信息接口" }] } };
+  for (const later of [second, dependent]) {
+    const result = read([draft, { ...later, createFiles: [jsonPath] }], true, policy);
+    assert.deepEqual(result.map(ticket => ticket.createFiles), [[markdownPath], [jsonPath]]);
+    for (const path of [markdownPath, markdownPath.toUpperCase()]) {
+      assert.throws(() => read([draft, { ...later, createFiles: [path] }], true, policy), /新建文件清单/);
+    }
+    assert.throws(() => read([{ ...first, createFiles: [secondEdit] }, later], true, policy), /新建文件清单/);
+    assert.throws(() => read([first, { ...later, createFiles: [editPath] }], true, policy), /新建文件清单/);
+    assert.throws(() => read([{ ...first, sources: [], createFiles: [sourcePath] }, later], true, policy), /新建文件清单/);
+  }
+});
+
+test("AC-4 旧草稿允许编辑文件同时作为资料，新建清单不能替代已有编辑文件或改变编辑限额", async () => {
+  const { first, second, editPath, files, read } = await createDraftFixture();
+  const shared = { ...first, sources: [editPath] };
+  const [legacy] = read([shared, second], true);
+  assert.ok(legacy);
+  assert.deepEqual(legacy.editPaths, [editPath]);
+  assert.deepEqual(legacy.sources, [editPath]);
+  assert.doesNotThrow(() => read([{ ...shared, createFiles: [markdownPath] }, second], true, createPolicy));
+  const other = { ...second, editPaths: [editPath] };
+  for (const [github, limit] of [[true, 16], [false, 4]] as const) {
+    const schema = ticketSchema("code", false, true, github, createPolicy).properties.tickets.items.properties;
+    assert.equal(schema.editPaths?.minItems, 1);
+    assert.equal(schema.editPaths?.maxItems, limit);
+    const parse = (editPaths: string[]) => read([{ ...first, editPaths }, other], github, createPolicy);
+    assert.doesNotThrow(() => parse(files.slice(0, 1)));
+    assert.doesNotThrow(() => parse(files.slice(0, limit)));
+    assert.throws(() => parse([]), /代码工单必须列出/);
+    assert.throws(() => parse(files.slice(0, limit + 1)), /代码工单必须列出/);
+    assert.throws(() => parse(["src/missing.mts"]), /编辑文件必须来自冻结的仓库/);
+    assert.throws(() => parse([editPath, editPath]), /编辑文件必须来自冻结的仓库/);
+  }
+  for (const editPaths of [undefined, []]) {
+    assert.throws(() => read([{ ...first, editPaths, createFiles: [markdownPath] }, second], true, createPolicy),
+      /代码工单必须列出/);
+  }
+});
+
+test("AC-4 GitHub 串行和并行工单保持编辑互斥，本地仅禁止并行重复编辑", async () => {
+  const { first, second, read } = await createDraftFixture();
+  const conflict = { ...second, editPaths: first.editPaths };
+  const dependent = { ...conflict, dependsOn: [first.id], delivery: { ...second.delivery,
+    prerequisites: [{ ticket: first.id, reason: "依赖已合并的设备信息接口" }] } };
+  const withCreate = { ...first, createFiles: [markdownPath] };
+  assert.throws(() => read([withCreate, conflict], true, createPolicy), /编辑文件重复分配/);
+  assert.throws(() => read([withCreate, dependent], true, createPolicy), /编辑文件重复分配/);
+  assert.throws(() => read([first, conflict], false, createPolicy), /可并行执行的工单不能重复分配编辑文件/);
+  assert.doesNotThrow(() => read([first, dependent], false, createPolicy));
 });
 
 test("逐单复核必须引用每张工单，并能阻止按技术层拆、虚假依赖和颠倒优先顺序", async () => {

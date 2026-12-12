@@ -12,6 +12,47 @@ export function qualitySourcePath(path: string) {
   return (regularPath.test(path) || deliveryPath.test(path)) && !path.split("/").some(part => part.startsWith("."));
 }
 
+// 调用方负责核对路径授权。这里只验证固定提交中的路径，不读取工作区或改变编辑范围。
+export async function assertGitPathMissing(workspace: string, revision: string, path: string, signal?: AbortSignal): Promise<void> {
+  if (!workspace || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(revision)) {
+    throw Error("缺少仓库或固定 Git 提交。");
+  }
+  const parts = path.split("/");
+  if (path.includes("\0") || /[\\:*?]/.test(path) || path.includes("[")
+    || parts.some(part => !part || part === "." || part === ".." || /^\.git$/i.test(part))) {
+    throw Error("新建路径必须是精确的仓库相对路径。");
+  }
+  const timeout = qualitySourceGitTimeoutMs();
+  const git = async (...args: string[]) => {
+    const { stdout, stderr } = await exec("git", ["-C", workspace, ...args], {
+      encoding: "buffer", timeout, maxBuffer: 96_000, ...(signal ? { signal } : {}),
+      env: { ...process.env, GIT_NO_REPLACE_OBJECTS: "1", GIT_NO_LAZY_FETCH: "1", GIT_LITERAL_PATHSPECS: "1" },
+    });
+    if (stderr.length) throw Error("Git 查询返回了异常诊断，无法确认新建路径。");
+    return stdout;
+  };
+
+  // ls-tree 也接受树对象和标签，先确认输入恰好是完整的提交对象编号。
+  const commit = await git("rev-parse", "--verify", `${revision}^{commit}`);
+  if (!commit.equals(Buffer.from(`${revision}\n`))) throw Error("无法确认固定 Git 提交。");
+  let tree = revision;
+  for (const [index, part] of parts.entries()) {
+    const entry = await git("ls-tree", "-z", "--full-tree", tree, "--", part);
+    if (entry.length === 0) return;
+    if (index === parts.length - 1) break;
+
+    // ls-tree 会解引用提交和标签，需确认目录记录实际指向树对象。
+    const oid = /^040000 tree ([a-f0-9]+)\t/.exec(entry.toString("utf8"))?.[1];
+    if (!oid || oid.length !== revision.length || /^0+$/.test(oid)
+      || !entry.equals(Buffer.from(`040000 tree ${oid}\t${part}\0`))
+      || !(await git("cat-file", "-t", oid)).equals(Buffer.from("tree\n"))) {
+      throw Error("固定提交中的祖先不是目录或 Git 条目无效。");
+    }
+    tree = oid;
+  }
+  throw Error("固定提交中的新建目标已存在或无法确认缺失。");
+}
+
 export function createPlanningFileCatalog(workspace: string) {
   return async (revision: string, signal: AbortSignal, priorityPaths: readonly string[] = []) => {
     if (!/^[a-f0-9]{40}$/.test(revision)) throw Error("缺少冻结的仓库和计划版本。");

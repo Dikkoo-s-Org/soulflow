@@ -13,6 +13,7 @@ const requiredUpstream = {
 
 export type QualityTicket = TicketDraft & {
   title: string; instructions: string; validation: readonly Verification[]; paths: readonly string[];
+  createFiles?: readonly string[];
   sources?: readonly string[]; issue?: { revision: string; text: string }; delivery?: TicketDelivery;
 };
 export type PlannedTicket = QualityTicket & { delivery: TicketDelivery };
