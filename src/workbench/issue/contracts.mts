@@ -30,6 +30,7 @@ export type ReviewIssueDelivery = ((claim: Claim, connection: IssueTracker, remo
 export type SaveIssueClaim = (claim: Claim, event?: string, patchCheck?: PatchIssue) => void;
 
 export type IssueDeliveryOptions = DeviceWaitPolicy & { specs: ReadonlyMap<number, DeliverySpec>; prepare: PrepareIssue; pollMs: number;
+  repositoryJest?: import("../../delivery/validation.mts").RepositoryJestCheck;
   inspectRepairCandidate?: InspectRepairCandidate;
   requireQuality?: boolean; recoverFailedIssue?: number; reviewFix?: ApprovedReviewFix; review?: ReviewIssueDelivery;
   reviewFixes?: readonly ApprovedReviewFix[];

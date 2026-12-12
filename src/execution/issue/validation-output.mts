@@ -40,3 +40,18 @@ export function readSkippedTests(output: string): Pick<DeliveryValidation, "skip
   return { skipped: skipped.slice(0, 32),
     ...(reported.length === 1 && Number.isSafeInteger(skippedTotal) ? { skippedTotal } : {}) };
 }
+
+export function readJestTests(output: string, testFile: string) {
+  const result = JSON.parse(output) as {
+    success?: unknown; numPassedTests?: unknown; numFailedTests?: unknown;
+    testResults?: { name?: unknown; assertionResults?: { status?: unknown; fullName?: unknown }[] }[];
+  };
+  if (result.success !== true || result.numFailedTests !== 0 || result.testResults?.length !== 1
+    || result.testResults[0]?.name !== `/workspace/${testFile}`) throw Error("缺少指定 Jest 专项的通过结果。");
+  const assertions = result.testResults[0]?.assertionResults ?? [];
+  const rows = assertions.filter(row => row.status === "passed");
+  const names = rows.flatMap(row => typeof row.fullName === "string" && row.fullName.trim()
+    ? [scrubAuditText(row.fullName)] : []);
+  if (!names.length || names.length !== result.numPassedTests) throw Error("Jest 专项未执行或没有通过用例。");
+  return { names, skippedTotal: assertions.length - names.length };
+}

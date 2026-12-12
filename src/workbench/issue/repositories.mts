@@ -8,6 +8,7 @@ import { dispatchConcurrency } from "../../config/workbench.mts";
 import { createGitHubIssues, validateGitHubRepo } from "../../connections/github/tracker.mts";
 import { assertRelativeMarkdownPlanPath } from "../../connections/git/planning.mts";
 import type { IssueTracker } from "../../connections/issue-tracker.mts";
+import { readRepositoryJestCheck } from "../../delivery/validation.mts";
 import { createCodexAdmission } from "../../execution/codex/admission.mts";
 import { createMembers } from "../members.mts";
 import type { LiveOptions, RepositorySettings, StartWorkbench, WorkbenchOptions } from "../server-options.mts";
@@ -90,8 +91,10 @@ function repositorySettings(value: unknown): RepositorySettings {
       }
       return [member, login];
     }));
+    const repositoryJest = setting.repositoryJest === undefined ? undefined : readRepositoryJestCheck(repo, setting.repositoryJest);
     entries.set(repo, { workspace: setting.workspace, members,
       ...(typeof setting.planPath === "string" ? { planPath: setting.planPath } : {}),
+      ...(repositoryJest ? { repositoryJest: { packagePath: repositoryJest.packagePath, testFile: repositoryJest.testFile } } : {}),
       ...(setting.verificationBundle === undefined ? {}
         : { verificationBundle: readTrustedVerificationConfigs(JSON.stringify(setting.verificationBundle)) }) });
   }
@@ -208,7 +211,8 @@ export function createRepositoryWorkbench(
     }));
     const tracker = members.get("implementer") ?? members.get("personal") ?? members.values().next().value;
     if (!tracker) throw Error(`仓库 ${repo} 缺少 GitHub 连接。`);
-    return { repo, workspace, planPath, tracker, members, verificationBundle: setting.verificationBundle };
+    const repositoryJest = setting.repositoryJest && readRepositoryJestCheck(repo, setting.repositoryJest);
+    return { repo, workspace, planPath, tracker, members, verificationBundle: setting.verificationBundle, repositoryJest };
   });
   const retained = retainedRepository(auditPath, options.project?.githubRepo, defaultRepo);
   if (!connections.some(connection => connection.repo === retained.repo)) throw Error("多仓配置须包含已绑定的原工作台仓库。");
@@ -255,7 +259,7 @@ export function createRepositoryWorkbench(
   });
   try {
     const { autoPlanIssues, remoteLan, codeDevices, issueDelivery: delivery, stageBackfill, autoMerge, ...shared } = options;
-    for (const { repo, workspace, planPath, tracker, members, verificationBundle } of connections) {
+    for (const { repo, workspace, planPath, tracker, members, verificationBundle, repositoryJest } of connections) {
       const useLegacyOptions = repo === retained.repo;
       // 旧工单恢复配置保留在原仓库，编号不能跨仓复用。
       const scopedDelivery = useLegacyOptions || !delivery ? delivery : {
@@ -266,7 +270,12 @@ export function createRepositoryWorkbench(
         ...(delivery.planningModel ? { planningModel: delivery.planningModel } : {}),
       };
       if (verificationBundle && !scopedDelivery) throw Error("每仓可信验收凭据需要启用 GitHub 对话工单交付。");
-      const issueDelivery = verificationBundle && scopedDelivery ? { ...scopedDelivery, verificationBundle } : scopedDelivery;
+      if (repositoryJest && !scopedDelivery?.conversation) throw Error("每仓 Jest 专项需要启用 GitHub 对话工单交付。");
+      const issueDelivery = scopedDelivery && {
+        ...scopedDelivery,
+        ...(verificationBundle ? { verificationBundle } : {}),
+        ...(repositoryJest ? { repositoryJest } : {}),
+      };
       const server = start(receiptDelay, live[1] ? [workspace, live[1]] : [workspace],
         useLegacyOptions && retained.reuseDatabase ? auditPath : `${auditPath}.github-${encodeURIComponent(repo)}.sqlite`, {
           ...shared, githubExecutionMode: "local", issueTracker: tracker, memberTrackers: members,

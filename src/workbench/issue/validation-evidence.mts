@@ -7,6 +7,7 @@ const commandText: Record<DeliveryValidation["commands"][number]["step"], string
   focused: "node --test",
   hardcoding: "npm run check:hardcoding",
   check: "npm run check",
+  jest: "Jest --runInBand --runTestsByPath",
 };
 
 export function deliveryValidationEvidence(checked: CheckedIssue | undefined, head: string,
@@ -26,12 +27,14 @@ export function deliveryValidationEvidence(checked: CheckedIssue | undefined, he
   if (validation) evidence.push({ id: "verification:commands", kind: "verification", criteria: [],
     text: [
       ...(validation.nodeVersion ? [`专项使用 Node ${validation.nodeVersion}。`] : []),
+      ...(validation.repositoryJest ? [`在 ${validation.repositoryJest.packagePath} 执行 ${validation.repositoryJest.testFile}，${validation.repositoryJest.passed} 个用例通过。`] : []),
       ...validation.commands.map(command => {
         const flags = command.step === "focused" && validation.stripTypes ? " --experimental-strip-types" : "";
         return `${commandText[command.step]}${flags}，退出码 ${command.exitCode}。`;
       }),
       ...validation.testFiles.filter(file => changedFiles.has(file) && scope.files.includes(file)).map(file => `专项文件 ${file}`),
-      ...(validation.skippedTotal === undefined ? [] : [`全量跳过 ${validation.skippedTotal} 个测试用例，套件另列。`]),
+      ...(validation.skippedTotal === undefined ? []
+        : [`${validation.repositoryJest ? "专项" : "全量"}跳过 ${validation.skippedTotal} 个测试用例，套件另列。`]),
       ...validation.skipped.map(test => `跳过${test.suite ? "套件" : "用例"} ${test.name}。原因：${test.reason}。`),
     ].join("\n"),
   });

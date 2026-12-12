@@ -59,6 +59,8 @@ gh api repos/DikkooXie/souflow --jq .delete_branch_on_merge
 
 每仓可用 `verificationBundle` 配置该仓的可信验收凭据，格式与 `SOULFLOW_GITHUB_VERIFICATION_EVIDENCE` 相同。旧的单仓凭据及恢复设置绑定原仓库。
 
+项目使用仓内 Node 子包时，维护者可为该仓配置 `"repositoryJest": {"packagePath":"tests/e2e","testFile":"report_utils.test.js"}`。工作台使用固定提交中的包清单和锁文件，在独立目录禁用安装脚本后取得依赖，再断网、只读运行该文件的 Jest 专项。验收回执记录包目录、测试文件、通过数和对应 PR 提交。配置仅供本机多仓交付使用。未配置的仓库沿用根目录检查。
+
 多仓认领请求须在正文同时提供 `requestId` 和 `repo`。重试沿用原请求的仓库和标识，保证更换默认仓库后不会把旧请求写到另一个仓库。
 
 ## 按批准计划自动补单
