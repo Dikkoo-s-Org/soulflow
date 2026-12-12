@@ -1,5 +1,11 @@
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { Console } from "node:console";
 import { once, EventEmitter } from "node:events";
+import { createServer, type Socket } from "node:net";
+import { createInterface } from "node:readline";
+import { Writable } from "node:stream";
+import { setTimeout as delay } from "node:timers/promises";
 import { mkdtemp, mkdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -17,6 +23,82 @@ async function workspace(t: TestContext) {
   const directory = await mkdtemp(join(tmpdir(), "souflow-approval-"));
   t.after(() => rm(directory, { recursive: true }));
   return directory;
+}
+
+function captureWarnings(t: TestContext, afterWrite?: () => void) {
+  let text = "";
+  const stderr = new Writable({
+    write(chunk: Buffer, _encoding, done) {
+      text += chunk.toString("utf8");
+      done();
+    },
+  });
+  const logger = new Console({ stdout: stderr, stderr });
+  t.mock.method(console, "warn", (message: string) => {
+    logger.warn(message);
+    afterWrite?.();
+  });
+  return () => {
+    const lines = text.split("\n");
+    assert.equal(lines.pop(), "");
+    return lines.map(line => JSON.parse(line));
+  };
+}
+
+function disconnectWarning(reason: string) {
+  return { event: "codex.app_server.disconnected", reason };
+}
+
+const scriptedModel = "fixture-executor";
+const probeHost = "127.0.0.1";
+
+function scriptedServer(onMessage: string, ...args: string[]) {
+  return [process.execPath, "--input-type=module", "--eval", `
+    import { connect } from "node:net";
+    import { createInterface } from "node:readline";
+    const send = message => process.stdout.write(JSON.stringify(message) + "\\n");
+    for await (const line of createInterface({ input: process.stdin })) {
+      const { id, method } = JSON.parse(line);
+      ${onMessage}
+      if (method === "initialize") send({ id, result: {} });
+      if (method === "thread/start") {
+        send({ id, result: { thread: { id: "fixture-thread" }, model: ${JSON.stringify(scriptedModel)} } });
+      }
+    }
+  `, ...args] as const;
+}
+
+async function startScriptedAttempt(t: TestContext, command: ReturnType<typeof scriptedServer>) {
+  const attempt = startCodexCommandAttempt({
+    workspace: await workspace(t), prompt: "验证 App Server 收尾", model: scriptedModel, command, onEvent() {},
+  });
+  t.after(attempt.close);
+  return attempt;
+}
+
+async function openProbeControl(t: TestContext) {
+  const listener = createServer();
+  t.after(() => { listener.close(); });
+  listener.listen(0, probeHost);
+  await once(listener, "listening", { signal: t.signal });
+  const address = listener.address();
+  assert.ok(address && typeof address !== "string");
+  const connection: Promise<Socket> = once(listener, "connection", { signal: t.signal }).then(([socket]) => {
+    t.after(() => { socket.destroy(); });
+    return socket;
+  });
+  return { port: address.port, connection };
+}
+
+function gatedHandshake(port: number) {
+  return scriptedServer(`
+    if (method === "initialize") {
+      const control = connect(Number(process.argv[1]), ${JSON.stringify(probeHost)});
+      control.once("connect", () => control.write(process.pid + "\\n"));
+      control.once("data", () => process.stdout.write("not JSON\\n"));
+      continue;
+    }
+  `, String(port));
 }
 
 function run(
@@ -105,7 +187,8 @@ test("requires reconciliation when the connection drops after sending an answer"
   assert.deepEqual(events.map(event => event.kind), ["approval-requested", "approval-submitted", "approval-uncertain"]);
 });
 
-test("expires pending approvals when a connection closes and rejects them on the next attempt", { timeout: 5_000 }, async t => {
+test("AC-2 explicitly closes an active turn quietly and expires its pending approval", { timeout: 5_000 }, async t => {
+  const readWarnings = captureWarnings(t);
   const directory = await workspace(t);
   const old = run(t, directory, "accept");
   const { approval } = await old.waitFor("approval-requested");
@@ -117,6 +200,7 @@ test("expires pending approvals when a connection closes and rejects them on the
   assert.equal(next.attempt.answer(approval.id, "accept"), false);
   assert.equal(next.attempt.answer(current.approval.id, "accept"), true);
   assert.equal(await next.attempt.finished, "completed");
+  assert.deepEqual(readWarnings(), []);
 });
 
 test("rejects unsupported requests before exposing an approval", { timeout: 5_000 }, async t => {
@@ -164,18 +248,130 @@ test("ignores foreign notifications and preserves a string request ID", { timeou
   assert.deepEqual(events.map(event => event.kind), ["approval-requested", "approval-submitted", "approval-cleared"]);
 });
 
-test("closes the connection on conflicting reuse of a pending request ID", { timeout: 5_000 }, async t => {
+test("AC-1 AC-2 warns and closes on conflicting reuse of a pending request ID", { timeout: 5_000 }, async t => {
+  const readWarnings = captureWarnings(t);
   const { attempt, events, waitFor } = run(t, await workspace(t), "conflicting-id");
   const { approval } = await waitFor("approval-requested");
   assert.equal(await attempt.finished, "needs-reconciliation");
   assert.equal(attempt.answer(approval.id, "accept"), false);
   assert.deepEqual(events.map(event => event.kind), ["approval-requested", "approval-expired"]);
+  assert.deepEqual(readWarnings(), [disconnectWarning("invalid_response")]);
 });
 
-test("settles after a malformed handshake", { timeout: 5_000 }, async t => {
-  const { attempt, events } = run(t, await workspace(t), "malformed");
+test("AC-1 warns once when the startup handshake times out", { timeout: 5_000 }, async t => {
+  const readWarnings = captureWarnings(t);
+  const { port, connection } = await openProbeControl(t);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const attempt = await startScriptedAttempt(t, gatedHandshake(port));
+  await connection;
+  t.mock.timers.runAll();
   assert.equal(await attempt.finished, "failed");
-  assert.deepEqual(events, []);
+  assert.deepEqual(readWarnings(), [disconnectWarning("startup_timeout")]);
+});
+
+test("AC-1 warns once on the first invalid JSON response", { timeout: 5_000 }, async t => {
+  const readWarnings = captureWarnings(t);
+  const attempt = await startScriptedAttempt(t, scriptedServer(`
+    if (method === "initialize") {
+      process.stdout.write("not JSON\\nstill not JSON\\n");
+      continue;
+    }
+  `));
+  assert.equal(await attempt.finished, "failed");
+  assert.deepEqual(readWarnings(), [disconnectWarning("invalid_response")]);
+});
+
+test("AC-1 warns once when thread/start omits the thread ID", { timeout: 5_000 }, async t => {
+  const readWarnings = captureWarnings(t);
+  const attempt = await startScriptedAttempt(t, scriptedServer(`
+    if (method === "thread/start") {
+      send({ id, result: { thread: {}, model: ${JSON.stringify(scriptedModel)} } });
+      continue;
+    }
+  `));
+  assert.equal(await attempt.finished, "failed");
+  assert.deepEqual(readWarnings(), [disconnectWarning("invalid_response")]);
+});
+
+for (const { method, outcome } of [
+  { method: "thread/start", outcome: "failed" },
+  { method: "turn/start", outcome: "needs-reconciliation" },
+]) {
+  test(`AC-1 AC-2 reports a transport close on receipt of ${method}`, { timeout: 5_000 }, async t => {
+    const readWarnings = captureWarnings(t);
+    const attempt = await startScriptedAttempt(t, scriptedServer(`
+      if (method === ${JSON.stringify(method)}) process.exit(0);
+    `));
+    assert.equal(await attempt.finished, outcome);
+    assert.deepEqual(readWarnings(), [disconnectWarning("transport_closed")]);
+  });
+}
+
+for (const status of ["completed", "failed", "interrupted"]) {
+  test(`AC-2 preserves the valid ${status} outcome without a warning`, { timeout: 5_000 }, async t => {
+    const readWarnings = captureWarnings(t);
+    const attempt = await startScriptedAttempt(t, scriptedServer(`
+      if (method === "turn/start") {
+        send({ id, result: { turn: { id: "fixture-turn" } } });
+        send({ method: "turn/completed", params: {
+          threadId: "fixture-thread", turn: { id: "fixture-turn", status: ${JSON.stringify(status)} },
+        } });
+      }
+    `));
+    assert.equal(await attempt.finished, status);
+    assert.deepEqual(readWarnings(), []);
+  });
+}
+
+test("AC-2 explicitly closes before turn/start without a warning", { timeout: 5_000 }, async t => {
+  const readWarnings = captureWarnings(t);
+  const attempt = await startScriptedAttempt(t, scriptedServer(""));
+  attempt.close();
+  assert.equal(await attempt.finished, "failed");
+  assert.deepEqual(readWarnings(), []);
+});
+
+test("AC-3 settles and exits naturally with a broken stderr pipe", { timeout: 5_000 }, async t => {
+  const directory = await workspace(t);
+  const { port, connection } = await openProbeControl(t);
+  const moduleUrl = new URL("../../src/execution/codex/attempt.mts", import.meta.url);
+  const command = gatedHandshake(port);
+  const host = spawn(process.execPath, ["--experimental-strip-types", "--input-type=module", "--eval", `
+    import { startCodexCommandAttempt } from ${JSON.stringify(moduleUrl.href)};
+    const attempt = startCodexCommandAttempt({
+      workspace: process.cwd(), prompt: "验证 stderr 断管", onEvent() {},
+      model: ${JSON.stringify(scriptedModel)}, command: ${JSON.stringify(command)},
+    });
+    console.log(await attempt.finished);
+    setImmediate(() => console.log("alive"));
+  `], { cwd: directory, stdio: ["ignore", "pipe", "pipe"] });
+  t.after(() => { host.kill(); });
+  const hostClosed = once(host, "close");
+  let stdout = "";
+  host.stdout.setEncoding("utf8").on("data", (chunk: string) => { stdout += chunk; });
+
+  const control = await connection;
+  const readiness = createInterface({ input: control });
+  const [pidText] = await once(readiness, "line", { signal: t.signal });
+  const servicePid = Number(pidText);
+  assert.ok(Number.isSafeInteger(servicePid) && servicePid > 0);
+  const serviceClosed = once(control, "close", { signal: t.signal });
+  const stderrClosed = once(host.stderr, "close", { signal: t.signal });
+  host.stderr.destroy();
+  await stderrClosed;
+  control.write("respond\n");
+
+  const [[code, signal]] = await Promise.all([hostClosed, serviceClosed]);
+  assert.equal(code, 0);
+  assert.equal(signal, null);
+  assert.equal(stdout, "failed\nalive\n");
+  await assert.rejects(async () => {
+    // 控制连接先关闭时，允许操作系统随后回收服务进程。
+    for (;;) {
+      process.kill(servicePid, 0);
+      await delay(10, undefined, { signal: t.signal });
+    }
+  }, { code: "ESRCH" });
 });
 
 const firstTokenUsage: CodexTokenUsage = {
@@ -219,8 +415,16 @@ test("preserves the turn outcome when the token usage consumer throws", { timeou
   assert.deepEqual(events.map(event => event.kind), ["approval-requested", "approval-submitted", "approval-cleared"]);
 });
 
-test("settles even if the event consumer throws during delivery and cleanup", { timeout: 5_000 }, async t => {
-  const { attempt, events } = run(t, await workspace(t), "accept", () => { throw new Error("synthetic consumer failure"); });
+test("AC-1 AC-3 settles when warning and consumer callbacks throw during shutdown", { timeout: 5_000 }, async t => {
+  const readWarnings = captureWarnings(t, () => { throw new Error("synthetic warning failure"); });
+  let approvalId: string | undefined;
+  const { attempt, events } = run(t, await workspace(t), "accept", event => {
+    if (event.kind === "approval-requested") approvalId = event.approval.id;
+    throw new Error("synthetic consumer failure");
+  });
   assert.equal(await attempt.finished, "needs-reconciliation");
+  assert.ok(approvalId);
+  assert.equal(attempt.answer(approvalId, "accept"), false);
   assert.deepEqual(events.map(event => event.kind), ["approval-requested", "approval-expired"]);
+  assert.deepEqual(readWarnings(), [disconnectWarning("consumer_error")]);
 });

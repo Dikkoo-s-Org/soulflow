@@ -2,6 +2,7 @@ import type { ApprovedSourceRefresh } from "../contracts.mts";
 export type { ApprovedSourceRefresh } from "../contracts.mts";
 import { workerCommit, workerDigest, workerId } from "../../../execution/code-worker/protocol.mts";
 import type { Claim } from "../../../delivery/issue/state.mts";
+import { canRetryWorkerFailure } from "../../../delivery/issue/recovery.mts";
 import { activePrePrAmendment, amendmentRecoveryBound } from "../amendment/record.mts";
 
 export function readApprovedSourceRefresh(raw: string): ApprovedSourceRefresh {
@@ -42,14 +43,15 @@ export function matchesSourceRefresh(claim: Claim, requested: ApprovedSourceRefr
       || !!amendment && amendment.attemptId === requested.attemptId && amendment.revision === requested.revision
         && claim.sourceRefresh.amendmentId !== amendment.id);
   if (!sameApproval) return false;
-  if (!retriesApprovedDeviceBase(claim, requested)
+  const sameBase = retriesApprovedDeviceBase(claim, requested);
+  if (claim.failure?.reason === "device-interrupted" && !sameBase) return false;
+  if (!sameBase
     && (claim.delivery?.baseRevision === requested.revision || !claim.delivery?.sourceFrom?.length)) return false;
   // 追加测试授权固定了源码版本，后续恢复不得因换版本而悄悄退回原文件范围。
   if (claim.prePrAmendments?.length && (!requested.attemptId
     || !amendmentRecoveryBound(claim, requested.attemptId, requested.revision))) return false;
   if (requested.attemptId) return ["waiting", "uncertain"].includes(claim.phase) && claim.pendingWorkerAttempt === requested.attemptId
-    && claim.failure?.stage === "device" && claim.failure.reason === "device-failed"
-    && ["tests", "dependencies", "patch"].includes(claim.failure.workerStage ?? "");
+    && canRetryWorkerFailure(claim.failure);
   return claim.phase === "uncertain" && claim.failure?.stage === "preflight" && !claim.sessionId
     && !claim.retriedWorkerAttempt && !claim.retryCount;
 }

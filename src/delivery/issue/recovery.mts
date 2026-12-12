@@ -11,6 +11,11 @@ export function isLegacyWorkerWait(c: Claim) {
 
 type WorkerRecoveryKind = "pending" | "legacy" | "failure";
 
+export function canRetryWorkerFailure(failure: Claim["failure"]) {
+  return failure?.stage === "device" && (failure.reason === "device-interrupted"
+    || failure.reason === "device-failed" && ["tests", "dependencies", "patch"].includes(failure.workerStage ?? ""));
+}
+
 function isLegacyWorkerReceipt(c: Claim, attemptId: string | undefined) {
   return isLegacyWorkerWait(c) && c.retryCount === 1 && attemptId === c.retriedWorkerAttempt
     && c.failure?.stage === "device" && c.failure.reason === "device-failed"
@@ -21,7 +26,8 @@ export function workerRecoveryKind(c: Claim, requestedAttempt: string | undefine
   if (c.claimUncertain || c.target || c.pull || c.pulls.length || !c.delivery?.baseRevision
     || !qualityBindingCurrent(c.approval?.quality)) return;
   if (c.pendingWorkerAttempt) return "pending";
-  const deviceFailure = c.failure?.stage === "device" && c.failure.reason === "device-failed";
+  const deviceFailure = c.failure?.stage === "device"
+    && (c.failure.reason === "device-failed" || c.failure.reason === "device-interrupted");
   if (isLegacyWorkerReceipt(c, requestedAttempt)) return "legacy";
   if (c.phase === "deliveryFailed" && deviceFailure) return "failure";
   if (c.phase === "uncertain" && (c.interruptedDevelopment || deviceFailure
@@ -56,7 +62,7 @@ export function decideWorkerReceipt(c: Claim, kind: WorkerRecoveryKind, attemptI
     || (kind === "failure" && (c.retryCount ?? 0) >= 1 && c.recoveryDispatchAttempt !== attemptId)
     || (kind === "pending" && c.pendingWorkerAttempt !== attemptId)
     || !attemptAllowed || !configMatches || sourceBlocked
-    || !["tests", "dependencies", "patch"].includes(failure.workerStage ?? "") || !matchesRefresh(queued)) {
+    || !canRetryWorkerFailure(failure) || !matchesRefresh(queued)) {
     return { claim: evidence, ready: false, ...(evidence !== c ? { action: "worker-failure-restored" } : {}) };
   }
   if (local) return { claim: { ...evidence, phase: "uncertain" }, ready: false,

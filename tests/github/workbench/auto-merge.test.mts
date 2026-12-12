@@ -13,6 +13,7 @@ import { createIssueDispatch } from "../../../src/workbench/issue/dispatch.mts";
 
 const repo = "example/project";
 const head = "a".repeat(40);
+const repairHead = "1".repeat(40);
 const baseHead = "b".repeat(40);
 const merge = "c".repeat(40);
 const policy = { repo, base: "main", account: "merge-user", branchRestricted: true } as const;
@@ -45,8 +46,9 @@ function fixture() {
     },
   };
   const controls: { pull: IssuePull; checks: IssueMergeChecks; issueState: string; rejectMerge: boolean;
-    beforeMerge: () => void; onMerge: () => Promise<void> } = {
-    pull: { ...pull }, checks: { baseRevision: baseHead }, issueState: "OPEN", rejectMerge: false, beforeMerge() {}, async onMerge() {
+    beforeChecks: () => void | Promise<void>; beforeMerge: () => void | Promise<void>; onMerge: () => Promise<void> } = {
+    pull: { ...pull }, checks: { baseRevision: baseHead }, issueState: "OPEN", rejectMerge: false,
+    beforeChecks() {}, beforeMerge() {}, async onMerge() {
       controls.pull = { ...controls.pull, state: "MERGED", mergeCommit: merge, mergedBy: policy.account };
     },
   };
@@ -60,10 +62,14 @@ function fixture() {
         assert.equal(expectedBase, baseHead);
         return { mergeBase: baseHead, files: [] };
       },
-      async mergeChecks() { calls.push("checks"); return controls.checks; },
+      async mergeChecks() {
+        calls.push("checks");
+        await controls.beforeChecks();
+        return controls.checks;
+      },
       async merge(value, _signal, beforeWrite) {
         assert.deepEqual(value, { number: pull.number, head: controls.pull.head, base: policy.base, baseRevision: baseHead });
-        controls.beforeMerge();
+        await controls.beforeMerge();
         await beforeWrite();
         assert.equal(rows.get(`pull:${pull.number}:${value.head}`)?.kind, "intent");
         calls.push("merge");
@@ -89,8 +95,143 @@ function fixture() {
       recordReview: () => { persisted = structuredClone(receipts); },
     };
   }
-  return { start, calls, controls, receipts, rows, claim, connection, store };
+  return { start, calls, controls, receipts, rows, claim, claims, connection, store };
 }
+
+test("AC-1 续修执行或发布待确认时暂停旧头合并，解除后核验当前头", async t => {
+  const states: NonNullable<Claim["reviewFix"]>[] = [
+    { from: head, state: "running" },
+    { from: head, state: "publishing", pendingHead: repairHead, base: policy.base },
+  ];
+  for (const reviewFix of states) {
+    await t.test(`AC-1 ${reviewFix.state} 保留续修记录并等待当前头复核`, async () => {
+      const { start, calls, controls, receipts, rows, claim } = fixture();
+      const workbench = start();
+      const expectedReviewFix = structuredClone(reviewFix);
+      claim.reviewFix = reviewFix;
+      workbench.recordReview();
+
+      await workbench.sync();
+      assert.deepEqual({ intents: [...rows.entries()], writes: calls.filter(call => call === "merge").length },
+        { intents: [], writes: 0 });
+      assert.deepEqual(claim.reviewFix, expectedReviewFix);
+      assert.equal(controls.pull.head, head);
+
+      const target = claim.target;
+      assert.ok(target);
+      const updatedPull = { ...controls.pull, head: repairHead };
+      controls.pull = updatedPull;
+      claim.pull = updatedPull;
+      claim.pulls = [updatedPull];
+      claim.target = { ...target, head: repairHead, base: policy.base };
+      claim.reviewFix = { from: head, state: "complete", pendingHead: repairHead, base: policy.base };
+
+      await workbench.sync();
+      assert.deepEqual({ intents: [...rows.entries()], writes: calls.filter(call => call === "merge").length },
+        { intents: [], writes: 0 });
+
+      receipts.review.key.head = repairHead;
+      receipts.review.packetId = "2".repeat(64);
+      workbench.recordReview();
+      await workbench.sync();
+      assert.equal(calls.filter(call => call === "merge").length, 1);
+      assert.deepEqual([...rows.keys()], [`pull:${updatedPull.number}:${repairHead}`]);
+      const result = rows.get(`pull:${updatedPull.number}:${repairHead}`);
+      assert.equal(result?.packetId, receipts.review.packetId);
+      assert.equal(result?.merge, merge);
+    });
+  }
+});
+
+test("AC-2 意图预留前及最终写入前启动续修时暂停合并", async t => {
+  for (const checkpoint of ["beforeChecks", "beforeMerge"] as const) {
+    const beforeReservation = checkpoint === "beforeChecks";
+    for (const replace of [false, true]) {
+      await t.test(`AC-2 ${beforeReservation ? "预留前" : "写入前"}${replace ? "替换认领记录" : "原地更新认领记录"}`, async () => {
+        const { start, calls, controls, rows, claim, claims } = fixture();
+        let entered!: () => void;
+        let release!: () => void;
+        const waiting = new Promise<void>(resolve => { entered = resolve; });
+        const resume = new Promise<void>(resolve => { release = resolve; });
+        controls[checkpoint] = () => {
+          entered();
+          return resume;
+        };
+        const workbench = start();
+        workbench.recordReview();
+        const sync = workbench.sync();
+        await Promise.race([waiting, sync.then(() => assert.fail("同步提前结束，未进入指定检查点"))]);
+        const originalIntents = [...rows.entries()];
+        try {
+          if (beforeReservation) {
+            assert.deepEqual(originalIntents, []);
+          } else {
+            assert.equal(originalIntents.length, 1);
+            assert.equal(rows.get(mergeKey)?.head, head);
+            assert.equal(rows.get(mergeKey)?.submitted, false);
+          }
+          const reviewFix: NonNullable<Claim["reviewFix"]> = beforeReservation
+            ? { from: head, state: "running" }
+            : { from: head, state: "publishing", pendingHead: repairHead, base: policy.base };
+          if (replace) claims.set(claim.number, { ...claim, reviewFix });
+          else claim.reviewFix = reviewFix;
+        } finally {
+          release();
+          await sync;
+        }
+        assert.deepEqual({ intents: [...rows.entries()], writes: calls.filter(call => call === "merge").length },
+          { intents: originalIntents, writes: 0 });
+      });
+    }
+  }
+});
+
+test("AC-2 续修发布待确认时重叠轮询和重启继续回查已提交请求", async () => {
+  const { start, calls, controls, rows, claim } = fixture();
+  let entered!: () => void;
+  let release!: () => void;
+  const submitted = new Promise<void>(resolve => { entered = resolve; });
+  const lostResponse = new Promise<void>(resolve => { release = resolve; });
+  controls.onMerge = async () => {
+    entered();
+    await lostResponse;
+    throw Error("合并响应丢失");
+  };
+  const workbench = start();
+  workbench.recordReview();
+  const first = workbench.sync();
+  await Promise.race([submitted, first.then(() => assert.fail("同步提前结束，未发出合并请求"))]);
+  const reviewFix = { from: head, state: "publishing" as const, pendingHead: repairHead, base: policy.base };
+  const expectedReviewFix = structuredClone(reviewFix);
+  claim.reviewFix = reviewFix;
+  const beforeOverlap = calls.length;
+  const overlapping = workbench.sync();
+  release();
+  await Promise.all([first, overlapping]);
+  assert.ok(calls.slice(beforeOverlap).includes("find"));
+  assert.equal(controls.pull.state, "OPEN");
+  const intent = rows.get(mergeKey);
+  assert.ok(intent);
+  assert.equal(intent.submitted, true);
+  assert.equal(intent.requestMerge, undefined);
+  assert.equal(intent.merge, undefined);
+  assert.equal(calls.filter(call => call === "merge").length, 1);
+
+  const restarted = start();
+  const beforeOpenReadback = calls.length;
+  await restarted.sync();
+  assert.deepEqual(calls.slice(beforeOpenReadback), ["poll", "find"]);
+  assert.deepEqual([...rows.entries()], [[mergeKey, intent]]);
+
+  const mergedBy = "human-maintainer";
+  controls.pull = { ...controls.pull, state: "MERGED", mergeCommit: merge, mergedBy };
+  const beforeMergedReadback = calls.length;
+  await restarted.sync();
+  assert.deepEqual(calls.slice(beforeMergedReadback), ["poll", "find", "auto-merge-observed"]);
+  assert.deepEqual([...rows.entries()], [[mergeKey, { ...intent, merge, mergedBy }]]);
+  assert.equal(calls.filter(call => call === "merge").length, 1);
+  assert.deepEqual(claim.reviewFix, expectedReviewFix);
+});
 
 test("AC-1 正常 GitHub 交付轮询复用已保存的双项评审，无人工操作完成合并", async t => {
   const { claim, receipts, connection, store, rows, calls } = fixture();

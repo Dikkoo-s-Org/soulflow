@@ -117,7 +117,19 @@ export function createWorkbenchRequestHandler(options: WorkbenchHttpOptions, git
       if (await routeTicketIntake(context, options)) return;
       if (routeTicketDraftGet(context, options.ticketDrafts)) return;
       if (routeRemoteGet(context, options.remoteLink)) return;
-      if (path === "/api/github/issues" && github) return send(200, github.snapshot(canClaim, githubActor));
+      if (github && (path === "/api/github/issues" || path.startsWith("/api/github/issues?"))) {
+        const params = new URLSearchParams(path.slice("/api/github/issues?".length));
+        const repositories = params.getAll("repo");
+        params.delete("repo");
+        if (params.size) return send(404, { error: "地址不存在。" });
+        if (repositories.length > 1 || (repositories.length && !repositories[0]?.trim())) {
+          return send(422, { error: "请指定一个 GitHub 仓库。" });
+        }
+        if (repositories.length && repositories[0]?.trim().toLowerCase() !== githubRepo?.toLowerCase()) {
+          return send(403, { error: "当前成员无权访问此仓库。" });
+        }
+        return send(200, github.snapshot(canClaim, githubActor));
+      }
       if (path === "/api/decisions") return send(200, state());
       if (routeAuditGet(context, options)) return;
       if (path === "/api/dispatch-status") {

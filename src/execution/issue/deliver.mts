@@ -23,6 +23,8 @@ import { qualitySourceInputBytes } from "../../config/runtime.mts";
 import { contentDigest } from "../code-worker/protocol.mts";
 import { applyCheckedCodeChanges, PatchRejection, prepareCodeProposal, readEditableFiles } from "../local-code-changes.mts";
 import type { PatchDiagnostic } from "../patch-diagnostics.mts";
+import { validateCreateFiles } from "../../delivery/plan.mts";
+import { assertCreationTree, checkCreationWorkspace, stageCreationTree } from "./creation.mts";
 
 import { IssueDeliveryFailed, IssueDeviceUnavailable, IssueVerificationUncertain, type DeliveryFailure, type PrepareIssue } from "../../delivery/execution-contracts.mts";
 
@@ -42,6 +44,7 @@ const retryInstruction = {
   empty: "上一次没有实际差异。为每项替换提供明确的行为改动或相关测试。",
   "check-failed": "上一次改动未通过隔离检查。核对类型、静态规则以及受影响的成功与失败路径。",
   "device-failed": "",
+  "device-interrupted": "",
   "receipt-too-large": "",
   unavailable: "恢复旧工单时，优先用较短且唯一的原文锚点；逐字复制 before，按顺序考虑每次替换后的内容，并核对既有测试契约。",
   scope: "",
@@ -52,14 +55,19 @@ const retryInstruction = {
 export function createIssueDeveloper(monitor: DispatchMonitor, options: {
   root: string; image: string; model?: string; timeoutMs: number; codexAccounts?: CodexAccountDispatch; workers?: CodeWorkerPool;
   startTask?: typeof startCodexReadOnlyTask;
+  createFilesAllowed?: readonly string[];
   removeDeferredWorkspace?: (path: string) => Promise<void>;
 }): PrepareIssue {
-  const { root, image, model, timeoutMs, codexAccounts, workers, startTask = startCodexReadOnlyTask,
+  const { root, image, model, timeoutMs, codexAccounts, workers, createFilesAllowed = [], startTask = startCodexReadOnlyTask,
     removeDeferredWorkspace = path => rm(path, { recursive: true, force: true }) } = options;
   return async ({ number, flowId, planVersion, spec, branch, upstream, publisher, previousFailure, previousCandidate,
     reviewTarget, beforeIntegratedModel, repairing, workerProof, requireDevice, deferIfNoDevice, revalidateWorker, workerOffered, sourceHandoff,
     recoverCheckedHead, failedReviewDraft, localCandidate }, connected, signal, assigned) => {
     const runOnDevice = !!(workers && workerProof && !reviewTarget && !localCandidate);
+    const creation = new Set(validateCreateFiles({ createFiles: spec.createFiles, files: spec.files,
+      sourcePaths: spec.sourcePaths ?? [], maxFiles: createFilesAllowed.length, isAllowed: path => createFilesAllowed.includes(path) }));
+    if (creation.size && (!spec.baseRevision || workers || requireDevice || reviewTarget || localCandidate || recoverCheckedHead
+      || failedReviewDraft)) throw new IssueDeliverySourcesChanged();
     if (requireDevice && !runOnDevice) throw new IssueDeliverySourcesChanged();
     if (localCandidate && (upstream.length || reviewTarget || failedReviewDraft || recoverCheckedHead || sourceHandoff)) {
       throw new IssueDeliverySourcesChanged();
@@ -82,6 +90,9 @@ export function createIssueDeveloper(monitor: DispatchMonitor, options: {
       });
       const git = async (args: string[]) => (await exec("git", ["-C", workspace, "-c", "core.hooksPath=/dev/null", ...args],
         { timeout: timeoutMs, signal, env: { ...process.env, GIT_NO_REPLACE_OBJECTS: "1" } })).stdout.trim();
+      if (creation.size && spec.baseRevision) {
+        await checkCreationWorkspace(workspace, spec.baseRevision, await git(["rev-parse", "HEAD"]), creation, signal);
+      }
       let handoff: SourceHandoff | undefined;
       let comparisonBase: string | undefined;
       if (reviewTarget) {
@@ -112,18 +123,25 @@ export function createIssueDeveloper(monitor: DispatchMonitor, options: {
           sourceHandoff && (() => sourceHandoff.current(base, signal)));
       }
       const revision = await git(["rev-parse", "HEAD"]);
+      const verifyCreation = async () => {
+        if (creation.size && spec.baseRevision) await checkCreationWorkspace(workspace, spec.baseRevision, revision, creation, signal);
+      };
+      await verifyCreation();
       const validate = async (legacyHardcoding = false) => {
         // 续修同一个 PR 时，上一轮已提交的验收测试仍属于本工单改动。
         const files = await git(["--literal-pathspecs", "diff", "--name-only", "--diff-filter=AM", "-z",
-          comparisonBase ?? revision, "--", ...spec.files]);
+          comparisonBase ?? revision, "--", ...spec.files, ...creation]);
         return isolatedDeliveryCheck(workspace, image, timeoutMs, signal, revision, files.split("\0").filter(Boolean), legacyHardcoding);
       };
-      async function commitChecked(files: readonly string[], validation: Awaited<ReturnType<typeof validate>>) {
+      async function commitChecked(files: readonly string[], validation: Awaited<ReturnType<typeof validate>>, testedTree?: string) {
         stage = "commit";
-        await git(["add", "--", ...files]);
+        if (testedTree) await assertCreationTree(git, revision, testedTree);
+        else await git(["add", "--", ...files]);
         await git(["-c", `user.name=${author}`, "-c", `user.email=${email}`, "-c", "commit.gpgsign=false",
           "commit", "-m", reviewTarget ? `fix(issue): address review feedback for #${number}` : `feat(issue): deliver GitHub issue #${number}`]);
         const head = await git(["rev-parse", "HEAD"]);
+        if (testedTree && (await git(["rev-parse", `${head}^{tree}`]) !== testedTree
+          || await git(["show", "-s", "--format=%P", head]) !== revision)) throw new IssueDeliverySourcesChanged();
         session?.finish("completed");
         return { workspace, base: reviewTarget?.base ?? base, executionRevision: revision, branch, head, checked: { head, ...validation } };
       }
@@ -224,7 +242,11 @@ export function createIssueDeveloper(monitor: DispatchMonitor, options: {
         startTask, accountOptions, number, flowId, workspace, model, timeoutMs, signal, session, connected,
         instructions: spec.instructions, acceptanceTestInstruction, retryInstruction, diagnostic, untrustedContext,
         previousCandidate, previousFailure, reviewFix: !!reviewTarget, hasFailedReviewDraft: !!failedReviewDraft,
-        ensureCurrent: handoff ? ensureCurrent : undefined,
+        createFiles: [...creation],
+        ensureCurrent: handoff || creation.size ? async currentSignal => {
+          await ensureCurrent(currentSignal);
+          await verifyCreation();
+        } : undefined,
         onStarting() {
           modelStarting?.();
           modelStarting = undefined;
@@ -233,7 +255,7 @@ export function createIssueDeveloper(monitor: DispatchMonitor, options: {
       }), issue => {
         patchDiagnostics.push({ ...issue, attempt: 1 });
         repairing?.(issue);
-      }));
+      }, creation));
       if (remotePatch && contentDigest(JSON.stringify(checked.changes)) !== remotePatch) {
         throw new IssueVerificationUncertain("needs-reconciliation");
       }
@@ -244,6 +266,7 @@ export function createIssueDeveloper(monitor: DispatchMonitor, options: {
       const applied = await applyCheckedCodeChanges(target, workspace, editable, checked);
       const { files } = applied;
       const changedFiles = [...new Set([...recoveredFiles, ...files])];
+      const testedTree = creation.size ? await stageCreationTree(workspace, git, revision, checked.changes) : undefined;
       stage = "tests";
       let validation: Awaited<ReturnType<typeof validate>>;
       try { validation = await validate(); }
@@ -268,7 +291,7 @@ export function createIssueDeveloper(monitor: DispatchMonitor, options: {
         }
         throw error;
       }
-      return await commitChecked(changedFiles, validation);
+      return await commitChecked(changedFiles, validation, testedTree);
     } catch (error) {
       session?.finish(signal.aborted || error instanceof IssueVerificationUncertain ? "interrupted" : "failed");
       if (signal.aborted || error instanceof IssueVerificationUncertain || error instanceof IssueDeliverySourcesChanged

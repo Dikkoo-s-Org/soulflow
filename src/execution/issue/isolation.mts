@@ -77,7 +77,9 @@ async function standardIssueTest(workspace: string, revision: string, signal: Ab
       { maxBuffer: 64 * 1024, signal, env: { ...process.env, GIT_NO_REPLACE_OBJECTS: "1" } });
     if ((await readEditableFile(workspace, "package.json")).content !== stdout) return;
     const { scripts } = JSON.parse(stdout) as { scripts?: Record<string, unknown> };
-    if (scripts?.check !== "npm run typecheck && npm run lint && npm test" || typeof scripts.test !== "string"
+    if ((scripts?.check !== "npm run typecheck && npm run lint && npm test"
+      && scripts?.check !== "npm run typecheck && npm run lint && npm run check:quality-regressions && npm test")
+      || typeof scripts.test !== "string"
       || ["precheck", "postcheck", "pretest", "posttest"].some(name => Object.hasOwn(scripts, name))) return;
     // 只识别仓库使用的标准 Node 测试命令，将已识别参数直接传给 Node。
     const command = /^node (?:(--experimental-strip-types) )?--test (["'])(tests\/\*\*\/\*\.test\.mts)\2$/.exec(scripts.test);

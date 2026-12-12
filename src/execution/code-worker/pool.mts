@@ -113,6 +113,15 @@ export function createCodeWorkerPool(store: Checkpoint<WorkerAttempt, RemoteCode
         ...(latest.receipt.candidatePatch ? { candidatePatch: latest.receipt.candidatePatch,
           candidatePatchDigest: latest.receipt.candidatePatchDigest } : {}) };
     },
+    confirmedInterruption(scope: WorkerFailureScope) {
+      const latest = latestForScope(scope);
+      if (latest?.state !== "interrupted" || !latest.receipt) return;
+      // 主机超时也会标记中断，但保留上一次回执的摘要。
+      const receipt = { id: latest.id, digest: latest.digest, at: latest.receipt.at, phase: "interrupted" };
+      if (latest.receipt.digest === contentDigest(JSON.stringify(receipt))) {
+        return { id: latest.id, revision: latest.revision };
+      }
+    },
     testedPatch(scope: WorkerFailureScope) {
       const latest = latestForScope(scope);
       if (latest?.state === "tested" && latest.receipt?.patch) {

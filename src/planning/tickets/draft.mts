@@ -1,6 +1,6 @@
 import { scrubAuditText } from "../../audit/redaction.mts";
 import { dispatchTicketOutputBytes } from "../../config/runtime.mts";
-import { deliveryPlanMaxFiles } from "../../delivery/plan.mts";
+import { deliveryPlanMaxFiles, validateCreateFiles } from "../../delivery/plan.mts";
 import { currentDevelopmentPlan, type Flow } from "../conversation/flow.mts";
 import { batchAcceptanceSchema, readVerification, verificationSchema, type Verification } from "./quality/acceptance.mts";
 import type { QualityTicket } from "./quality/packet.mts";
@@ -14,11 +14,18 @@ const string = { type: "string" };
 const strings = { type: "array", items: string };
 
 export type DispatchKind = "report" | "code";
+export type CreateFilesPolicy = Pick<Parameters<typeof validateCreateFiles>[0], "isAllowed" | "maxFiles">;
+
+function allowsCreateFiles(kind: DispatchKind, github: boolean,
+  policy?: Partial<CreateFilesPolicy>): policy is CreateFilesPolicy {
+  return kind === "code" && github && typeof policy?.isAllowed === "function"
+    && typeof policy.maxFiles === "number" && Number.isSafeInteger(policy.maxFiles) && policy.maxFiles >= 0;
+}
 type Difficulty = "routine" | "advanced";
 type ModelRoute = { difficulty: Difficulty; reason: string; requestedModel: string };
 export type ModelRouting = Record<Difficulty, string>;
 export type Ticket = TicketDraft & { title: string; instructions: string; sources: readonly string[]; editPaths?: readonly string[];
-  validation?: readonly Verification[]; modelRoute?: ModelRoute; delivery?: TicketDelivery };
+  createFiles?: readonly string[]; validation?: readonly Verification[]; modelRoute?: ModelRoute; delivery?: TicketDelivery };
 
 function object(value: unknown): Record<string, unknown> | undefined {
   if (value && typeof value === "object" && !Array.isArray(value)) return value as Record<string, unknown>;
@@ -36,10 +43,12 @@ function identifiers(value: unknown): value is string[] {
   return Array.isArray(value) && value.length <= 24 && value.every(id => typeof id === "string" && /^[A-Z][A-Z0-9-]{0,23}$/.test(id));
 }
 
-export function ticketSchema(kind: DispatchKind, routeModels: boolean, review: boolean, github: boolean) {
+export function ticketSchema(kind: DispatchKind, routeModels: boolean, review: boolean, github: boolean,
+  createPolicy?: Partial<CreateFilesPolicy>) {
   const properties = {
     id: string, title: string, instructions: string, criteria: strings, dependsOn: strings, sources: strings,
     ...(kind === "code" ? { editPaths: { ...strings, minItems: minEditPaths, maxItems: maxEditPaths(github) } } : {}),
+    ...(allowsCreateFiles(kind, github, createPolicy) ? { createFiles: { ...strings, maxItems: createPolicy.maxFiles } } : {}),
     ...(review ? { validation: verificationSchema } : {}),
     ...(github ? { delivery: ticketDeliverySchema } : {}),
     ...(routeModels ? { difficulty: { type: "string", enum: ["routine", "advanced"] }, routingReason: string } : {}),
@@ -60,10 +69,13 @@ export function assertTicketOutputSize(bytes: number, maxBytes: number) {
 
 export function readDispatchTickets(text: string | undefined, criteria: readonly string[], evidence: ReadonlySet<string>,
   kind: DispatchKind = "report", routing?: ModelRouting, review = false, ticketOutputMaxBytes = dispatchTicketOutputBytes(),
-  github = false, editable = evidence, outsideTickets = new Set<string>()): Ticket[] {
+  github = false, editable = evidence, outsideTickets = new Set<string>(),
+  createPolicy?: Partial<CreateFilesPolicy>): Ticket[] {
   if (text) assertTicketOutputSize(Buffer.byteLength(text), ticketOutputMaxBytes);
   const candidates = parse(text)?.tickets;
   if (!Array.isArray(candidates)) throw Error("返回的工单结构无效。");
+  const policy = allowsCreateFiles(kind, github, createPolicy) ? createPolicy : undefined;
+  const creationRequests = new Map<string, unknown>();
   const tickets = candidates.map(candidate => {
     const item = object(candidate);
     if (!item || typeof item.id !== "string" || !identifiers([item.id])) throw Error("返回的工单 ID 无效。");
@@ -88,6 +100,10 @@ export function readDispatchTickets(text: string | undefined, criteria: readonly
       }
       ticket.modelRoute = { difficulty, reason: scrubAuditText(routingReason), requestedModel: routing[difficulty] };
     }
+    // 未开放的入口仍兼容旧草稿的空清单，报告工单也必须先检查该字段。
+    if (!policy && item.createFiles !== undefined && (!Array.isArray(item.createFiles) || item.createFiles.length !== 0)) {
+      throw Error("工单校验未通过（当前入口未获准提交新建文件清单）。");
+    }
     if (kind === "report") return ticket;
     const paths = item.editPaths;
     const limit = maxEditPaths(github);
@@ -101,6 +117,7 @@ export function readDispatchTickets(text: string | undefined, criteria: readonly
       }
       approvedPaths.add(path.toLowerCase());
     }
+    if (policy && item.createFiles !== undefined) creationRequests.set(ticket.id, item.createFiles);
     return { ...ticket, editPaths: paths };
   });
   const errors = validateTicketPlan(criteria.filter(criterion => !outsideTickets.has(criterion)), tickets);
@@ -126,6 +143,20 @@ export function readDispatchTickets(text: string | undefined, criteria: readonly
         owners.set(key, ticket.id);
       }
     }
+    if (policy && creationRequests.size) {
+      // 无论工单依赖和返回顺序如何，新建路径都要避开本批所有已用路径。
+      const files = [...owners.keys()];
+      const sourcePaths = tickets.flatMap(ticket => ticket.sources);
+      for (const ticket of tickets) {
+        const createFiles = validateCreateFiles({
+          createFiles: creationRequests.get(ticket.id), files, sourcePaths,
+          isAllowed: path => policy.isAllowed(path), maxFiles: policy.maxFiles,
+        });
+        if (!createFiles.length) continue;
+        ticket.createFiles = createFiles;
+        files.push(...createFiles);
+      }
+    }
   } else if (kind === "code") {
     const byId = new Map(tickets.map(ticket => [ticket.id, ticket]));
     const ancestry = new Map(tickets.map(ticket => [ticket.id, ancestorsOf(ticket, byId)]));
@@ -146,6 +177,7 @@ export function readDispatchTickets(text: string | undefined, criteria: readonly
 export function qualityTickets(jobs: readonly Ticket[]): QualityTicket[] {
   return jobs.map(job => ({ id: job.id, title: scrubAuditText(job.title), instructions: scrubAuditText(job.instructions),
     criteria: job.criteria, dependsOn: job.dependsOn, sources: job.sources, validation: job.validation ?? [], paths: job.editPaths ?? [],
+    ...(job.createFiles?.length ? { createFiles: job.createFiles } : {}),
     ...(job.delivery ? { delivery: job.delivery } : {}) }));
 }
 

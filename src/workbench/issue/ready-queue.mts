@@ -4,7 +4,7 @@ import type { Claim } from "../../delivery/issue/state.mts";
 import type { createIssueDevelopment } from "./development.mts";
 import type { IssueReadyQueueCapabilities } from "./contracts.mts";
 import { isLegacyWorkerWait } from "../../delivery/issue/recovery.mts";
-import { type queueWorkerRecovery, workerScope } from "./recovery/worker.mts";
+import { type queueWorkerRecovery, workerRecoveryAttemptId, workerScope } from "./recovery/worker.mts";
 import { canWaitForDevice, deviceWaitBinding, restoreDeviceWait } from "../../delivery/device-wait.mts";
 import { qualityBindingCurrent } from "../../planning/tickets/quality/policy.mts";
 import { matchesSourceRefresh, retriesApprovedDeviceBase } from "./recovery/source-refresh.mts";
@@ -49,6 +49,8 @@ export function createIssueReadyQueue({ tracker, delivery, claims, signal, maxAc
     for (const item of queue) {
       if (jobs.size >= maxActive) break;
       if ((delivery.conversation && item.state === "CLOSED") || deliveries.has(item.number)) continue;
+      // 切换模式后保留未启动的本机授权，直到本机执行恢复。
+      if (item.delivery?.createFiles?.length && delivery.executionMode !== "local") continue;
       const { claim: c, ready: receiptReady } = queueWorkerRetry(item);
       if (!c.delivery || c.requestId === pendingRequest()) continue;
       const claimTracker = connectionFor(c.claimedBy);
@@ -133,7 +135,7 @@ export function createIssueReadyQueue({ tracker, delivery, claims, signal, maxAc
         const pending = claims.get(c.number)?.pendingWorkerAttempt;
         const scope = workerScope(tracker.repo, c);
         if (refresh?.attemptId && pending === refresh.attemptId && scope
-          && delivery.failedWorkerAttempt?.(scope)?.id === refresh.attemptId) startedSourceRefresh = false;
+          && workerRecoveryAttemptId(delivery, scope, c) === refresh.attemptId) startedSourceRefresh = false;
       });
     }
   };
