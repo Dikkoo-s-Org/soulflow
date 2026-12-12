@@ -2,7 +2,8 @@ import { readWorkbenchPageScript } from "../fixtures/workbench/page.mts";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { mkdtemp, rm, } from "node:fs/promises";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { createContext, runInContext } from "node:vm";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -14,6 +15,125 @@ import type { Flow, } from "../../src/planning/conversation/flow.mts";
 import type { StoredFlow } from "../../src/planning/conversation/state.mts";
 import { createWorkbenchServer } from "../../src/workbench/demo-server.mts";
 import type { DecisionCard } from "../../src/workbench/decisions/demo.mts";
+
+function element() {
+  return {
+    open: false, hidden: false, dataset: {}, children: [] as unknown[],
+    append(...children: unknown[]) { this.children.push(...children); },
+    replaceChildren(...children: unknown[]) { this.children = children; },
+    showModal() { this.open = true; }, close() { this.open = false; },
+    querySelector() { return element(); }, querySelectorAll() { return []; },
+    after() {}, addEventListener() {}, setAttribute() {}, removeAttribute() {},
+  };
+}
+
+test("AC-1 已派发既有工单和新建工单仅打开本仓本批可见列表", async () => {
+  const [html, source] = await Promise.all([
+    readFile(new URL("../../src/workbench/public/index.html", import.meta.url), "utf8"),
+    readFile(new URL("../../src/workbench/public/conversation/view.mjs", import.meta.url), "utf8"),
+  ]);
+  assert.match(html, /<details id="conversation-issues"[^>]*>\s*<summary>本轮关联的 GitHub 工单<\/summary>/);
+  type ElementStub = ReturnType<typeof element>;
+  const elements = new Map<string, ElementStub>();
+  function select(selector: string) {
+    const existing = elements.get(selector);
+    if (existing) return existing;
+    const entry = element();
+    elements.set(selector, entry);
+    return entry;
+  }
+  const node = (tag: string, _className = "", textContent = "") => ({
+    ...element(), tag, textContent, href: "", click() {},
+  });
+  const actionButton = (label: string, className: string, click: () => void) => ({
+    ...node("button", className, label), click,
+  });
+  const opened: { repo: string; issues: number[] }[] = [];
+  const github = {
+    available: true,
+    showIssues(repo: string, issues: number[]) { opened.push({ repo, issues: [...issues] }); },
+  };
+  const browser = createContext({ document: { querySelector: select } });
+  const createView = runInContext(source.replace(/^export /gm, "") + "\ncreateConversationView", browser);
+  const view = createView(node, actionButton, () => assert.fail("查看工单不应发起写请求"),
+    github, element(), element(), element(), () => {}, () => {});
+  const flow = (id: string, repo?: string) => ({
+    id, status: "ready", prompt: id, outputs: [],
+    project: { plan: { status: "unconfigured" }, github: repo ? { status: "read", repo } : { status: "unconfigured" } },
+  });
+  const first = flow("first", "team/first");
+  const second = flow("second", "team/second");
+  const existing = { flowId: first.id, status: "submitted", issues: [12, 13] };
+  const created = { flowId: second.id, status: "submitted", createsIssues: true, issues: [27] };
+  const snapshot = { issuePlans: [created, existing], requests: [], deliveryReviews: [], live: true };
+  function render(current: ReturnType<typeof flow> | undefined, issuePlans: object[] = snapshot.issuePlans) {
+    view.render(current, [], { ...snapshot, issuePlans });
+  }
+  const details = select("#conversation-issues");
+  const list = select("#conversation-issue-list");
+  const entries = () => list.children.map(row => (row as ElementStub).children[0] as ReturnType<typeof node>);
+  function assertEmpty() {
+    assert.equal(details.hidden, true);
+    assert.equal(details.open, false);
+    assert.equal(list.children.length, 0);
+  }
+
+  render(first);
+  assert.equal(details.hidden, false);
+  assert.deepEqual(entries().map(item => [item.tag, item.textContent, item.href]), [
+    ["a", "#12", "https://github.com/team/first/issues/12"],
+    ["a", "#13", "https://github.com/team/first/issues/13"],
+    ["button", "查看工作台工单", ""],
+  ]);
+  const firstButton = entries()[2];
+  assert.ok(firstButton);
+  firstButton.click();
+  assert.deepEqual(opened, [{ repo: "team/first", issues: [12, 13] }]);
+  details.open = true;
+  render(first);
+  assert.equal(details.open, true);
+  assert.equal(entries()[2], firstButton);
+
+  render(second);
+  assert.equal(details.open, false);
+  assert.deepEqual(entries().map(item => item.href), ["https://github.com/team/second/issues/27", ""]);
+  firstButton.click();
+  assert.equal(opened.length, 1);
+  const secondButton = entries()[1];
+  assert.ok(secondButton);
+  secondButton.click();
+  assert.deepEqual(opened[1], { repo: "team/second", issues: [27] });
+  render(second, [{ ...created, status: "uncertain" }]);
+  assert.equal(entries()[0]?.textContent, "#27");
+
+  for (const status of ["selecting", "reviewing", "pending", "authorizing", "blocked", "uncertain", "declined", "empty"]) {
+    render(first, [{ ...existing, status }, created]);
+    assertEmpty();
+  }
+  render(first);
+  render(flow(first.id));
+  assertEmpty();
+  render(first);
+  // 服务端已按成员过滤，其他对话的工单不能补入当前列表。
+  render(first, [created]);
+  assertEmpty();
+  render(first, [{ ...existing, issues: [] }]);
+  assertEmpty();
+  render(second);
+  github.available = false;
+  render(second);
+  assert.deepEqual(entries().map(item => item.tag), ["a"]);
+  secondButton.click();
+  assert.equal(opened.length, 2);
+  github.available = true;
+  render(first);
+  const detached = entries()[2];
+  assert.ok(detached);
+  render(undefined);
+  assertEmpty();
+  detached.click();
+  assert.equal(opened.length, 2);
+});
 
 test("工作台从 SQLite 恢复固定计划摘要，兼容旧记录并拒绝不可信摘要", async t => {
   const workspace = await mkdtemp(join(tmpdir(), "souflow-plan-digest-"));
@@ -212,8 +332,6 @@ test("restores interrupted planning and receipt state without redelivering a sta
     assert.deepEqual(delivered, [{ scope: "已发出但无回执", mode }, { scope: "新会话的确认", mode }]);
 
     await t.test("归档只读引用拒绝错误目标和身份变化前的迟到快照", async () => {
-      const { readFile } = await import("node:fs/promises");
-      const { createContext, runInContext } = await import("node:vm");
       const fetchSnapshot = (role: keyof typeof members) => fetch(`${origin}/api/decisions`, {
         headers: { Authorization: identity(role) },
       });
@@ -230,16 +348,6 @@ test("restores interrupted planning and receipt state without redelivering a sta
       const pendingCount = snapshot.requests.filter(entry => entry.status === "pending").length;
 
       // 使用真实 HTTP 快照驱动前端轮询。这里只替换归档视图及浏览器 DOM。
-      function element() {
-        return {
-          open: false, hidden: false, dataset: {}, children: [] as unknown[],
-          append(...children: unknown[]) { this.children.push(...children); },
-          replaceChildren(...children: unknown[]) { this.children = children; },
-          showModal() { this.open = true; }, close() { this.open = false; },
-          querySelector() { return element(); }, querySelectorAll() { return []; },
-          after() {}, addEventListener() {}, setAttribute() {}, removeAttribute() {},
-        };
-      }
       const route = (questionId: string, version = requirements.version) => `#reference=${encodeURIComponent(JSON.stringify([
         [flowId, requirements.id, version, 0, 0], ["clarification", third.id, questionId],
       ]))}`;

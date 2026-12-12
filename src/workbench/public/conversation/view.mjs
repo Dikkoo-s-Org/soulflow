@@ -27,13 +27,17 @@ export function createConversationView(node, actionButton, post, github, promptB
     welcome.hidden = !!flow;
     conversation.hidden = !flow;
     promptBox.placeholder = flow ? "发起另一项需求…" : "描述你的需求…";
-    const proposal = issuePlans.find(item => item.flowId === flow?.id);
+    const proposal = flow && issuePlans.find(item => item.flowId === flow.id);
     renderQualityDetails(conversationQuality, node, flow?.status === "ready" ? proposal?.quality : undefined,
       proposal?.batchAcceptance, proposal?.sourceFindings);
     renderDeliveryReviews(conversationDeliveryReviews, node, flow?.id,
       deliveryReviews.find(entry => entry.flowId === flow?.id)?.reviews ?? [], (issue, target) =>
         post(`/api/github/issues/${issue}/accept-repairs`, target));
-    if (!flow) return;
+    renderPublishedIssues(flow, proposal);
+    if (!flow) {
+      conversationStatus.textContent = "";
+      return;
+    }
     const action = workflowAction(flow, proposal);
     resumeWorkflow.hidden = !live || member?.id === "reviewer" || !action;
     if (action) resumeWorkflow.textContent = action.label;
@@ -58,22 +62,24 @@ export function createConversationView(node, actionButton, post, github, promptB
         : flow.status === "failed" ? "这项需求暂未完成。"
           : waiting ? "有一个问题需要你决定。" : "正在推进你的需求…";
     if (conversationStatus.textContent !== note) conversationStatus.textContent = note;
-    renderPublishedIssues(flow, proposal);
     renderProjectSources(flow);
     openArchive.hidden = !flow.outputs.some(output => output.artifacts.length) && !flow.planHistory?.length;
     openArchive.dataset.subject = flow.id;
   }
 
   function renderPublishedIssues(flow, proposal) {
-    const repo = flow.project?.github.repo;
-    const issues = proposal?.createsIssues ? proposal.issues : [];
-    conversationIssues.hidden = !repo || !issues.length;
-    const canViewIssues = !!repo && !!issues.length && github.available;
-    const key = JSON.stringify([flow.id, repo, issues, canViewIssues]);
+    const flowId = flow?.id ?? "";
+    const repo = flow?.project?.github?.repo;
+    // 新建工单可能已部分发布，既有工单只有派发成功后才属于本轮交付。
+    const issues = repo && (proposal?.createsIssues || proposal?.status === "submitted")
+      ? proposal.issues ?? [] : [];
+    conversationIssues.hidden = !issues.length;
+    const canViewIssues = !!issues.length && github.available;
+    const key = JSON.stringify([flowId, repo, issues, canViewIssues]);
     if (conversationIssues.dataset.key === key) return;
     conversationIssues.dataset.key = key;
-    if (conversationIssues.dataset.flow !== flow.id) conversationIssues.open = false;
-    conversationIssues.dataset.flow = flow.id;
+    if (!issues.length || conversationIssues.dataset.flow !== flowId) conversationIssues.open = false;
+    conversationIssues.dataset.flow = flowId;
     conversationIssueList.replaceChildren(...issues.map(number => {
       const link = node("a", "", `#${number}`);
       link.href = `https://github.com/${repo}/issues/${number}`;
@@ -85,7 +91,9 @@ export function createConversationView(node, actionButton, post, github, promptB
     }));
     if (canViewIssues) {
       const action = node("li");
-      action.append(actionButton("查看工作台工单", "", () => github.showIssues(repo, issues)));
+      action.append(actionButton("查看工作台工单", "", () => {
+        if (conversationIssues.dataset.key === key && github.available) github.showIssues(repo, issues);
+      }));
       conversationIssueList.append(action);
     }
   }
