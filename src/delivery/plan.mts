@@ -33,6 +33,7 @@ export function validateCreateFiles({ createFiles, files, sourcePaths, isAllowed
 }
 
 export type DeliverySpec = { instructions: string; files: string[]; dependsOn: number[]; baseRevision?: string; basePlanPath?: string; sourcePaths?: string[];
+  createFiles?: readonly string[];
   sourceFrom?: { path: string; issue: number }[] };
 
 export function parseDeliveryPlan(raw: string): ReadonlyMap<number, DeliverySpec> {

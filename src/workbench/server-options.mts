@@ -30,6 +30,7 @@ export type WorkbenchOptions = {
   auditThresholds?: typeof defaultAuditThresholds;
   dispatchConcurrency?: number;
   githubExecutionMode?: ReturnType<typeof readGitHubExecutionMode>;
+  githubCreateFiles?: readonly string[];
   dispatchAdapters?: Omit<NonNullable<Parameters<typeof createLocalDispatch>[2]>, "record" | "store" | "artifactRoot">;
   project?: ProjectSettings;
   members?: MemberKeys;

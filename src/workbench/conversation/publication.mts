@@ -1,5 +1,6 @@
 import { issueRevision } from "../../connections/issue-tracker.mts";
-import type { DeliverySpec } from "../../delivery/plan.mts";
+import { validateCreateFiles, type DeliverySpec } from "../../delivery/plan.mts";
+import { creationProofCurrent } from "../../planning/conversation/delivery-loop.mts";
 import type { Flow } from "../../planning/conversation/flow.mts";
 import type { QualityTicket } from "../../planning/tickets/quality.mts";
 import { ticketDeliveryLines } from "../../planning/tickets/delivery.mts";
@@ -12,6 +13,31 @@ export const approveCreation = "授权创建 Issue、执行并开草稿 PR";
 export const decline = "暂不执行";
 
 const approvedAndUncertain = (p: IssueProposal) => p.approvedAt !== undefined && p.status === "uncertain";
+export const requiresFileCreation = (p: IssueProposal) => p.drafts?.some(draft => !!draft.createFiles?.length) ?? false;
+export function creationPermitted(p: IssueProposal, allowed?: readonly string[]) {
+  if (!requiresFileCreation(p)) return true;
+  if (!allowed?.length || !creationProofCurrent(p)) return false;
+  const drafts = p.drafts ?? [];
+  try {
+    validateCreateFiles({ createFiles: drafts.flatMap(draft => draft.createFiles ?? []),
+      files: drafts.flatMap(draft => draft.paths), sourcePaths: drafts.flatMap(draft => draft.sources ?? []),
+      maxFiles: allowed.length, isAllowed: path => allowed.includes(path) });
+    return true;
+  } catch { return false; }
+}
+
+export function publicationQuestion(p: IssueProposal, repo?: string, allowed?: readonly string[]) {
+  const preview = !creationPermitted(p, allowed);
+  const options = [{ label: decline, description: "结束本次选单。" }];
+  if (!preview) options.unshift({ label: p.drafts ? approveCreation : approve,
+    description: p.drafts ? "允许创建、认领 Issue 和推送任务分支。评审和合并由成员负责。"
+      : "允许认领和推送任务分支。评审和合并由成员负责。" });
+  const prompt = preview ? "已确认拟新建路径在冻结提交中缺失。当前仅供预览，执行支持尚未接入。"
+    : p.drafts ? `确认在 ${repo ?? "关联仓库"} 创建上述 Issue，并将它们交给 Codex 开发、测试和开草稿 PR？`
+      : "确认本机 Codex 按上述范围开发、测试并开关联草稿 PR？";
+  return { id: "authorization", title: "工单交付授权", prompt, allowCustom: false, options };
+}
+
 export const publicationCheckMessage = (p: IssueProposal) => p.drafts
   ? "建单或派发结果待核对。续办会核对已创建的 Issue 和认领状态。"
   : "认领结果待核对。续办会核对原批次中各张 Issue 的负责人。";
@@ -25,16 +51,27 @@ const verificationText = (validation: QualityTicket["validation"]) =>
 const draftInstructions = (draft: QualityTicket) => [
   ...(draft.delivery ? ticketDeliveryLines(draft.delivery) : []), draft.instructions,
 ].join("\n");
-export const draftText = (p: IssueProposal, draft: QualityTicket) => [draftInstructions(draft), "", `允许修改：${draft.paths.join("、")}`,
-  ...sourceProducers(p, draft).map(({ path, parent }) => `只读交接：${parent} 合并后重新核对 ${path}`),
-  ...verificationText(draft.validation)].join("\n");
+const draftText = (p: IssueProposal, draft: QualityTicket, preview: string[] = []) =>
+  [draftInstructions(draft), "", `允许修改：${draft.paths.join("、")}`, ...preview,
+    ...sourceProducers(p, draft).map(({ path, parent }) => `只读交接：${parent} 合并后重新核对 ${path}`),
+    ...verificationText(draft.validation)].join("\n");
+export function draftPreviewText(p: IssueProposal, draft: QualityTicket) {
+  if (!requiresFileCreation(p)) return draftText(p, draft);
+  const readOnly = draft.sources?.filter(path => !draft.paths.includes(path));
+  return draftText(p, draft, [
+    ...(draft.createFiles?.length ? [`拟新建：${draft.createFiles.join("、")}`] : []),
+    `只读资料：${readOnly?.join("、") || "无"}`,
+  ]);
+}
 export const publicationBatch = (proposal: IssueProposal, drafts: readonly QualityTicket[]): PlannedIssueBatch => ({
-  ...proposal, drafts: drafts.map(draft => ({ id: draft.id, title: draft.title, body: draftText(proposal, draft), dependsOn: draft.dependsOn })),
+  ...proposal, drafts: drafts.map(draft => ({ id: draft.id, title: draft.title,
+    body: draftPreviewText(proposal, draft), dependsOn: draft.dependsOn })),
 });
 
 export type PlannedPublication = {
   publish: ReturnType<typeof createPlannedIssuePublication>;
   connection: (actor: string) => Parameters<ReturnType<typeof createPlannedIssuePublication>>[1] | undefined;
+  createFilesAllowed?: readonly string[];
 };
 
 type PublicationOptions = {
@@ -50,14 +87,16 @@ type PublicationOptions = {
 };
 
 export function createConversationPublication({ proposals, github, planned, valid, validated, save, holdPublication, signal, active }: PublicationOptions) {
+  const canPublish = (p: IssueProposal) => creationPermitted(p, planned?.createFilesAllowed);
   async function deliver(p: IssueProposal, flow: Flow | undefined, actor: string, resumeClaims: boolean) {
     const quality = p.quality;
-    if (!quality || !validated(p, flow)) return 409;
+    if (!quality || !validated(p, flow) || !canPublish(p)) return 409;
     const basePlanPath = flow?.project?.plan.status === "read" ? flow.project.plan.path : undefined;
     let publication = p;
     try {
       let items = p.items;
       const handoffs = new Map<number, NonNullable<DeliverySpec["sourceFrom"]>>();
+      const creation = new Map<number, readonly string[]>();
       if (p.drafts) {
         const connection = planned?.connection(actor);
         if (!connection || !planned) throw Error("当前成员未连接可用于建单的 GitHub 账号。");
@@ -72,6 +111,7 @@ export function createConversationPublication({ proposals, github, planned, vali
           if (!issue) throw Error("已审核的工单缺少创建回执。");
           const sourceFrom = sourceProducers(p, draft).map(({ path, parent }) => ({ path, issue: numberFor(parent) }));
           if (sourceFrom.length) handoffs.set(issue.number, sourceFrom);
+          if (draft.createFiles?.length) creation.set(issue.number, [...draft.createFiles]);
           return { number: issue.number, title: issue.title, reason: "", revision: issueRevision(issue),
             files: [...draft.paths], instructions: draftInstructions(draft), dependsOn: draft.dependsOn.map(numberFor),
             criteria: [...draft.criteria], validation: [...draft.validation], issueText: issue.body,
@@ -82,9 +122,11 @@ export function createConversationPublication({ proposals, github, planned, vali
       }
       const specs = new Map(items.map(({ number, instructions, files, dependsOn, revision, validation, sourcePaths }): [number, DeliverySpec & { issueRevision: string }] => {
         const sourceFrom = handoffs.get(number);
+        const createFiles = creation.get(number);
         return [number, { instructions: [instructions, ...verificationText(validation)].join("\n"),
           files, dependsOn, baseRevision: p.base, ...(basePlanPath ? { basePlanPath } : {}),
           ...(sourceFrom ? { sourceFrom } : {}),
+          ...(createFiles ? { createFiles } : {}),
           ...(sourcePaths?.length ? { sourcePaths } : {}), issueRevision: revision }];
       }));
       signal.throwIfAborted();
@@ -112,9 +154,9 @@ export function createConversationPublication({ proposals, github, planned, vali
       return p?.actor === actor && approvedAndUncertain(p);
     },
     async resumePublication(flow: Flow, actor: string) {
-      if (flow.requestedBy !== actor || !github.permits(actor)) return 409;
+      if (flow.requestedBy !== actor) return 409;
       const p = [...proposals.values()].reverse().find(item => item.flowId === flow.id && item.actor === actor && valid(item, flow));
-      if (!p || !approvedAndUncertain(p) || !validated(p, flow)) return 409;
+      if (!p || !approvedAndUncertain(p) || !validated(p, flow) || !canPublish(p) || !github.permits(actor)) return 409;
       const resumed = { ...p, status: "authorizing" as const, error: "" };
       if (!save(resumed, actor)) return 503;
       return finishPublication(resumed, flow, actor, true);
@@ -128,7 +170,7 @@ export function createConversationPublication({ proposals, github, planned, vali
       if (!input || typeof input !== "object" || Object.keys(input).length !== 1
         || (value !== (p.drafts ? approveCreation : approve) && value !== decline)) return 422;
       if (value === decline) return save({ ...p, status: "declined" }, actor) ? 200 : 503;
-      if (!github.permits(actor)) return 409;
+      if (!canPublish(p) || !github.permits(actor)) return 409;
       const authorized = { ...p, status: "authorizing" as const, approvedAt: Date.now() };
       if (!save(authorized, actor)) return 503;
       return finishPublication(authorized, flow, actor, !!p.drafts);

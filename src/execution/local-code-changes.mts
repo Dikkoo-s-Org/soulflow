@@ -6,6 +6,7 @@ import { lstat, mkdir, mkdtemp, open, readFile, realpath, rm, writeFile } from "
 import { dirname, join, relative } from "node:path";
 import { promisify } from "node:util";
 import { codeEditFileBytes, codeEditFileHardLimit } from "../config/runtime.mts";
+import { assertNewFileAvailable, newFileMode, writeNewFile } from "./create-file-path.mts";
 
 import type { PatchIssue } from "../delivery/candidate-evidence.mts";
 
@@ -19,7 +20,7 @@ const maxPatchBytes = 160_000;
 export const maxCodeProposalBytes = 320_000;
 
 // Git 对普通文件只追踪可执行位，回放重建文件时其他权限位可随 umask 变化。
-type PatchFile = { path: string; before: string; after: string; mode: number };
+type PatchFile = { path: string; before: string; after: string; mode: number; created?: true };
 export type LocalCodePatch = { patchSha256: string; changes: PatchFile[] };
 type PatchRejectionReason = "format" | "scope" | "redacted" | "match" | "size" | "empty" | "apply";
 export class PatchRejection extends Error {
@@ -42,7 +43,7 @@ export const codeResultSchema = {
   },
 };
 
-function codeEdits(output: string | undefined, sources: EditableSources) {
+function codeEdits(output: string | undefined, sources: EditableSources, creation?: ReadonlySet<string>) {
   if (!output?.trim()) throw new PatchRejection("format", { code: "output-missing" }, "未收到结构化补丁。");
   if (Buffer.byteLength(output) > maxCodeProposalBytes) {
     throw new PatchRejection("size", { code: "output-too-large" }, "补丁回复超过接收容量。");
@@ -52,7 +53,7 @@ function codeEdits(output: string | undefined, sources: EditableSources) {
   let parsed: unknown;
   try { parsed = JSON.parse(fenced?.[1] ?? output); }
   catch { throw new PatchRejection("format", { code: "json" }, "补丁回复不是有效 JSON。"); }
-  if (parsed && typeof parsed === "object" && "edits" in parsed) checkEditScope(sources, parsed.edits);
+  if (parsed && typeof parsed === "object" && "edits" in parsed) checkEditScope(sources, parsed.edits, creation);
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed) || Object.keys(parsed).length !== 2
     || !("report" in parsed) || typeof parsed.report !== "string" || !("edits" in parsed)) {
     throw new PatchRejection("format", { code: "envelope" }, "补丁需要 report 和 edits 两个字段。");
@@ -88,13 +89,13 @@ export async function readEditableFiles(workspace: string, paths: readonly strin
   return sources;
 }
 
-function checkEditScope(sources: EditableSources, edits: unknown) {
+function checkEditScope(sources: EditableSources, edits: unknown, creation?: ReadonlySet<string>) {
   if (!Array.isArray(edits)) return;
   // 先扫描完整提案，确保前面的可纠正错误不会掩盖后面的暂停条件。
   for (const [index, edit] of edits.entries()) {
     const ordinal = index + 1;
     if (!edit || typeof edit !== "object") continue;
-    if (typeof edit.path === "string" && !sources.has(edit.path)) {
+    if (typeof edit.path === "string" && !sources.has(edit.path) && !creation?.has(edit.path)) {
       throw new PatchRejection("scope", { code: "unauthorized-file", edit: ordinal }, "改动包含未获批准的文件。");
     }
     if ([edit.before, edit.after].some(value => typeof value === "string" && /\[已隐藏(?:凭据|私钥)\]/.test(value))) {
@@ -103,7 +104,7 @@ function checkEditScope(sources: EditableSources, edits: unknown) {
   }
 }
 
-function checkEdits(sources: EditableSources, edits: unknown, strict = false) {
+function checkEdits(sources: EditableSources, edits: unknown, strict = false, creation?: ReadonlySet<string>) {
   if (!Array.isArray(edits) || !edits.length || edits.length > maxEdits) {
     throw new PatchRejection("format", { code: "edit-count", ...(Array.isArray(edits) ? { count: edits.length } : {}) }, "未收到有效的代码改动。");
   }
@@ -114,11 +115,20 @@ function checkEdits(sources: EditableSources, edits: unknown, strict = false) {
       throw new PatchRejection("format", { code: "edit-fields", edit: ordinal }, "改动包含无效替换。");
     }
     const { path, before, after } = edit;
-    if (typeof path !== "string" || typeof before !== "string" || !before || typeof after !== "string" || after.includes("\0")
+    if (typeof path !== "string" || typeof before !== "string" || typeof after !== "string" || after.includes("\0")
       || (!strict && before === after)) {
       throw new PatchRejection("format", { code: "edit-fields", edit: ordinal }, "改动包含无效替换。");
     }
     const source = sources.get(path);
+    if (!source && creation?.has(path)) {
+      if (before !== "" || proposed.has(path) || !after.trim() || Buffer.from(after).toString("utf8") !== after
+        || Buffer.byteLength(after) > codeEditFileBytes()) {
+        throw new PatchRejection("format", { code: "edit-fields", edit: ordinal }, "新建文件须用空 before 提交一次完整的 UTF-8 正文。");
+      }
+      proposed.set(path, after);
+      continue;
+    }
+    if (!before) throw new PatchRejection("format", { code: "edit-fields", edit: ordinal }, "改动包含无效替换。");
     if (!source) throw new PatchRejection("scope", { code: "unauthorized-file", edit: ordinal }, "改动包含未获批准的文件。");
     const previous = proposed.get(path) ?? source.content;
     const start = previous.indexOf(before);
@@ -140,15 +150,19 @@ function checkEdits(sources: EditableSources, edits: unknown, strict = false) {
   for (const [path, content] of proposed) {
     if (content === sources.get(path)?.content) proposed.delete(path);
   }
+  if (creation && [...creation].some(path => !proposed.has(path))) {
+    throw new PatchRejection("format", { code: "edit-fields" }, "补丁缺少已批准的新建文件。");
+  }
   if (!proposed.size) throw new PatchRejection("empty", { code: "no-change" }, "未收到实际代码差异。");
   return proposed;
 }
 
 export async function prepareCodeProposal(target: string, sources: EditableSources,
-  generate: (issue?: PatchIssue) => Promise<string | undefined>, repairing?: (issue: PatchIssue) => void) {
+  generate: (issue?: PatchIssue) => Promise<string | undefined>, repairing?: (issue: PatchIssue) => void,
+  creation?: ReadonlySet<string>) {
   const check = async (issue?: PatchIssue) => {
-    const edits = codeEdits(await generate(issue), sources);
-    return buildCodePatch(target, sources, checkEdits(sources, edits, true));
+    const edits = codeEdits(await generate(issue), sources, creation);
+    return buildCodePatch(target, sources, checkEdits(sources, edits, true, creation));
   };
   try { return await check(); }
   catch (error) {
@@ -170,15 +184,20 @@ async function buildCodePatch(target: string, sources: EditableSources, proposed
   // 先在隔离目录生成最终差异并核对实际大小。纠正前不写入执行工作区。
   const directory = await mkdtemp(join(target, "patch-"));
   try {
+    await mkdir(join(directory, "before"));
+    await mkdir(join(directory, "after"));
     for (const path of files) {
       const original = sources.get(path);
       const revised = proposed.get(path);
-      if (!original || revised === undefined) throw Error("未找到待归档的改动。");
-      changes.push({ path, before: sha256Hex(original.content), after: sha256Hex(revised), mode: gitFileMode(original.mode) });
-      for (const [side, content] of [["before", original.content], ["after", revised]] as const) {
+      if (revised === undefined) throw Error("未找到待归档的改动。");
+      const mode = original?.mode ?? newFileMode;
+      changes.push({ path, before: sha256Hex(original?.content ?? ""), after: sha256Hex(revised),
+        mode: gitFileMode(mode), ...(!original ? { created: true as const } : {}) });
+      for (const [side, content] of [["before", original?.content], ["after", revised]] as const) {
+        if (content === undefined) continue;
         const file = join(directory, side, path);
         await mkdir(dirname(file), { recursive: true, mode: 0o700 });
-        await writeFile(file, content, { flag: "wx", mode: original.mode });
+        await writeFile(file, content, { flag: "wx", mode });
       }
     }
     const patch = await exec("git", ["diff", "--no-index", "--no-ext-diff", "--no-textconv", "--no-color", "--binary",
@@ -197,13 +216,21 @@ async function buildCodePatch(target: string, sources: EditableSources, proposed
 
 export async function applyCheckedCodeChanges(target: string, workspace: string, sources: EditableSources, checked: Awaited<ReturnType<typeof buildCodePatch>>) {
   const { files, proposed, patch, changes } = checked;
-  for (const path of files) {
+  for (const { path, created } of changes) {
+    if (created) {
+      await assertNewFileAvailable(workspace, path);
+      continue;
+    }
     const current = await readEditableFile(workspace, path);
     if (current.content !== sources.get(path)?.content) {
       throw new PatchRejection("apply", { code: "workspace-changed" }, "工作区内容在执行期间发生变化。");
     }
   }
-  for (const path of files) await writeFile(join(workspace, path), proposed.get(path) ?? "");
+  for (const { path, created } of changes) {
+    const content = proposed.get(path) ?? "";
+    if (created) await writeNewFile(workspace, path, content);
+    else await writeFile(join(workspace, path), content);
+  }
   const patchPath = join(target, "changes.patch");
   await writeFile(patchPath, patch, { flag: "wx", mode: 0o600 });
   return { files, patchPath, patchSha256: sha256Hex(patch), changes };

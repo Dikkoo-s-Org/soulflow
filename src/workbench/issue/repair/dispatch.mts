@@ -236,8 +236,9 @@ export function createIssueReviewRepairs({ delivery, claims, jobs, maxActive, si
           await linkRepairRound(repair, connection, signal, current, save, delivery.publishRepair);
           await verify();
         }
+        const { createFiles: _initialCreation, ...repairSpec } = approved;
         const prepared = await delivery.prepare({
-          number: c.number, spec: { ...approved, files: [...fix.files, ...(fix.testFiles ?? [])],
+          number: c.number, spec: { ...repairSpec, files: [...fix.files, ...(fix.testFiles ?? [])],
             instructions: [`只处理本轮评审要求。\n${fix.instructions}`,
               ...(integration ? [`已核实的失败依据：${scrubAuditText(integration.note)}`] : []),
               ...(state.testFailureNote && !autoCorrection ? [`上次同一修订的隔离检查诊断（仅供纠正）：${state.testFailureNote}`] : [])].join("\n") },
