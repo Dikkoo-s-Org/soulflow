@@ -105,30 +105,32 @@ export function createConversationView(node, actionButton, post, github, promptB
   }
 
   function renderDeliverySummary(flow, issues, reviews) {
-    const batch = issues.length ? JSON.stringify([flow.id, flow.project.github.repo, issues]) : "";
+    const repo = flow?.project?.github?.repo;
+    const batch = issues.length ? JSON.stringify([flow.id, repo, issues]) : "";
     deliverySummary.hidden = !batch;
     if (deliverySummary.dataset.batch !== batch) deliverySummary.open = false;
     deliverySummary.dataset.batch = batch;
 
     const byIssue = new Map(reviews.map(entry => [entry.number, entry]));
-    const now = Date.now();
-    const outcome = result => result?.verdict ?? result?.status;
-    const isPass = status => status === "pass" || status === "passed";
-    const isBlock = status => ["block", "blocked", "fail", "failed", "changes-requested", "needs-repair"].includes(status);
     const rows = issues.map(number => {
       const entry = byIssue.get(number);
-      const receipt = entry?.head && !entry.unavailable ? (entry.reviews ?? []).find(review => {
-        const proof = review.key?.verification;
-        return review.current === true && review.key?.head === entry.head
-          && (!proof || Date.parse(proof.expiresAt) > now);
-      }) : undefined;
-      const implementation = outcome(receipt?.implementation);
-      const requirements = outcome(receipt?.requirements);
-      const blocked = [implementation, requirements, receipt?.status].some(isBlock);
-      const passed = !blocked && isPass(implementation) && isPass(requirements);
-      const status = blocked ? "复核阻塞" : passed ? "双项通过"
+      const matches = entry?.pull && entry.head && !entry.running && !entry.unavailable
+        ? (entry.reviews ?? []).filter(({ current, key }) => current === true && key?.issue === number
+          && key.repo === repo && key.pull === entry.pull && key.head === entry.head)
+        : [];
+      const matched = matches.length === 1 ? matches[0] : undefined;
+      const proof = matched?.key.verification !== undefined;
+      const receipt = proof ? undefined : matched;
+      const implementation = receipt?.implementation?.status;
+      const criteria = receipt?.requirements?.criteria;
+      let requirements;
+      if (criteria?.some(row => row.status === "block")) requirements = "block";
+      else if (criteria?.length && criteria.every(row => row.status === "pass")) requirements = "pass";
+      const blocked = receipt?.status === "block" || implementation === "block" || requirements === "block";
+      const passed = receipt?.status === "pass" && implementation === "pass" && requirements === "pass";
+      const status = blocked ? "复核阻塞" : passed ? "双项通过" : proof ? "附加证明待核对"
         : entry?.unavailable ? "复核回执不可用" : entry?.running ? "复核中" : "等待复核回执";
-      return { number, implementation, requirements, blocked, passed, status, proof: receipt?.key.verification };
+      return { number, implementation, requirements, blocked, passed, status, proof };
     });
     const priority = row => row.blocked ? 0 : row.passed ? 2 : 1;
     rows.sort((left, right) => priority(left) - priority(right));
@@ -139,8 +141,8 @@ export function createConversationView(node, actionButton, post, github, promptB
     const total = rows.length;
     const counts = total ? [
       "整批交付复核",
-      `实现通过 ${rows.filter(row => isPass(row.implementation)).length}/${total}`,
-      `需求通过 ${rows.filter(row => isPass(row.requirements)).length}/${total}`,
+      `实现通过 ${rows.filter(row => row.implementation === "pass").length}/${total}`,
+      `需求通过 ${rows.filter(row => row.requirements === "pass").length}/${total}`,
       `双项通过 ${rows.filter(row => row.passed).length}/${total}`,
     ].join(" · ") : "整批交付复核";
     const next = blocked.length ? `先处理 ${issueNumbers(blocked)} 的复核阻塞。`

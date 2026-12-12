@@ -160,27 +160,49 @@ test("AC-2 按当前提交汇总整批双项复核，轮询保留展开且切换
   });
   const first = flow("first");
   const second = flow("second");
-  const batch = { flowId: first.id, status: "submitted", issues: [12, 13, 14, 15, 16, 17] };
+  const batch = { flowId: first.id, status: "submitted", issues: [12, 13, 14, 15, 16, 17, 18, 19] };
   const other = { flowId: second.id, status: "submitted", createsIssues: true, issues: [12, 21] };
   const head = "a".repeat(40);
   const oldHead = "b".repeat(40);
-  const liveProof = "2999-01-01T00:00:00.000Z";
-  const expiredProof = "2000-01-01T00:00:00.000Z";
-  const pass = (revision: string, expiresAt?: string) => ({
+  const pullFor = (number: number) => number + 100;
+  const finding = (summary: string, status: "pass" | "block" = "pass") => ({ status, summary, evidence: [] });
+  const receipt = (number: number) => ({
     current: true, status: "pass",
-    key: { head: revision, ...(expiresAt ? { verification: { expiresAt } } : {}) },
-    implementation: { status: "pass" }, requirements: { status: "pass" },
-  });
-  const reviews = [
-    { number: 12, head, reviews: [pass(head, liveProof)] },
-    { number: 13, head, running: true, reviews: [
-      { ...pass(head), current: false }, pass(oldHead, liveProof),
-      { ...pass(head, liveProof), status: "incomplete", requirements: undefined },
+    key: { repo: first.project.github.repo, issue: number, pull: pullFor(number), head,
+      plan: { id: `${first.id}/development-plan`, version: 1 } },
+    implementation: finding("实现符合工单范围"),
+    requirements: { criteria: [
+      { criterion: "AC-1", ...finding("首项验收通过") },
+      { criterion: "AC-2", ...finding("第二项验收通过") },
     ] },
-    { number: 14, head, reviews: [{ ...pass(head), status: "blocked", implementation: { status: "block" } }] },
-    { number: 16, head, unavailable: true, reviews: [pass(head, liveProof)] },
-    { number: 17, head, reviews: [pass(head, expiredProof)] },
-    { number: 99, head, reviews: [pass(head, liveProof)] },
+  });
+  const entry = (number: number, reviews: object[] = [receipt(number)]) => ({
+    number, pull: pullFor(number), head, running: false, unavailable: false, reviews,
+  });
+  const withProof = (number: number, expiresAt: string) => {
+    const ordinary = receipt(number);
+    return { ...ordinary, key: { ...ordinary.key, verification: { expiresAt } } };
+  };
+  const ordinary = receipt(12);
+  const blocked = receipt(13);
+  const differentHead = receipt(18);
+  const reviews = [
+    entry(12, [
+      { ...ordinary, key: { ...ordinary.key, repo: second.project.github.repo } },
+      { ...ordinary, key: { ...ordinary.key, issue: 99 } },
+      { ...ordinary, key: { ...ordinary.key, pull: pullFor(99) } },
+      ordinary,
+    ]),
+    entry(13, [{ ...blocked, status: "block", requirements: { criteria: [
+      ...blocked.requirements.criteria.slice(0, 1),
+      { criterion: "AC-2", ...finding("第二项验收未通过", "block") },
+    ] } }]),
+    entry(14, [{ ...receipt(14), current: false }]),
+    { ...entry(15), running: true },
+    { ...entry(16), unavailable: true },
+    entry(17, [withProof(17, "2999-01-01T00:00:00.000Z")]),
+    entry(18, [{ ...differentHead, key: { ...differentHead.key, head: oldHead } }]),
+    entry(99),
   ];
   function render(current: ReturnType<typeof flow> | undefined, receipts: object[], issuePlans = [batch, other]) {
     view.render(current, [], {
@@ -196,25 +218,39 @@ test("AC-2 按当前提交汇总整批双项复核，轮询保留展开且切换
 
   render(first, reviews);
   assert.equal(details.hidden, false);
-  assert.equal(counts.textContent, "整批交付复核 · 实现通过 2/6 · 需求通过 2/6 · 双项通过 1/6");
-  assert.equal(next.textContent, "先处理 #14 的复核阻塞。");
-  assert.deepEqual(labels(), ["#14 · 复核阻塞", "#13 · 复核中", "#15 · 等待复核回执",
-    "#16 · 复核回执不可用", "#17 · 等待复核回执", "#12 · 双项通过"]);
+  assert.equal(counts.textContent, "整批交付复核 · 实现通过 2/8 · 需求通过 1/8 · 双项通过 1/8");
+  assert.equal(next.textContent, "先处理 #13 的复核阻塞。");
+  assert.deepEqual(labels(), ["#13 · 复核阻塞", "#14 · 等待复核回执", "#15 · 复核中",
+    "#16 · 复核回执不可用", "#17 · 附加证明待核对", "#18 · 等待复核回执",
+    "#19 · 等待复核回执", "#12 · 双项通过"]);
   assert.equal(proofs.hidden, false);
-  assert.equal(proofs.textContent, "附加证明 · #13、#12");
+  assert.equal(proofs.textContent, "附加证明 · #17");
 
   details.open = true;
   const originalRows = list.children;
   render(first, reviews);
   assert.equal(details.open, true);
   assert.equal(list.children, originalRows);
-  const complete = batch.issues.map(number => ({ number, head, reviews: [pass(head)] }));
-  render(first, complete);
+  render(first, batch.issues.map(number => entry(number)));
   assert.equal(details.open, true);
-  assert.equal(counts.textContent, "整批交付复核 · 实现通过 6/6 · 需求通过 6/6 · 双项通过 6/6");
+  assert.equal(counts.textContent, "整批交付复核 · 实现通过 8/8 · 需求通过 8/8 · 双项通过 8/8");
   assert.equal(next.textContent, "全批双项复核通过，请核对验收记录。");
   assert.equal(proofs.hidden, true);
   assert.equal(proofs.textContent, "");
+
+  const singleIssue = [{ ...batch, issues: [12] }];
+  render(first, [entry(12, [ordinary, { ...ordinary }])], singleIssue);
+  assert.equal(counts.textContent, "整批交付复核 · 实现通过 0/1 · 需求通过 0/1 · 双项通过 0/1");
+  assert.deepEqual(labels(), ["#12 · 等待复核回执"]);
+
+  render(first, [entry(12, [{ ...ordinary, status: "incomplete" }])], singleIssue);
+  assert.equal(counts.textContent, "整批交付复核 · 实现通过 1/1 · 需求通过 1/1 · 双项通过 0/1");
+  render(first, [entry(12, [{ ...ordinary, requirements: { criteria: [] } }])], singleIssue);
+  assert.equal(counts.textContent, "整批交付复核 · 实现通过 1/1 · 需求通过 0/1 · 双项通过 0/1");
+
+  render(first, [entry(12, [withProof(12, "2000-01-01T00:00:00.000Z")])], singleIssue);
+  assert.equal(counts.textContent, "整批交付复核 · 实现通过 0/1 · 需求通过 0/1 · 双项通过 0/1");
+  assert.deepEqual(labels(), ["#12 · 附加证明待核对"]);
 
   render(first, reviews);
   render(second, reviews);
