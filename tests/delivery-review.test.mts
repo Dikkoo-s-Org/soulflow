@@ -374,7 +374,7 @@ test("AC-1 · 实现侧 JSON 重试仅执行一次并完整校验第二次结果
     ...invalidImplementationReplies,
   ] as const;
   for (const [name, reply, status] of cases) {
-    await t.test(name, () => checkImplementationReplies(brokenImplementation, reply, 2, status));
+    await t.test(`AC-1 · 实现侧 JSON 重试结果校验 · ${name}`, () => checkImplementationReplies(brokenImplementation, reply, 2, status));
   }
 });
 
@@ -385,7 +385,7 @@ test("AC-2 · 实现侧 JSON 重试仅由非空首答的语法错误触发，需
     ...invalidImplementationReplies,
   ] as const;
   for (const [name, reply, status] of cases) {
-    await t.test(name, () => checkImplementationReplies(reply, code(), 1, status));
+    await t.test(`AC-2 · 实现侧 JSON 重试触发条件 · ${name}`, () => checkImplementationReplies(reply, code(), 1, status));
   }
 });
 
@@ -506,7 +506,7 @@ test("AC-1 · 实现侧 JSON 重试通过 Codex 适配器复用原始材料和�
     ["二次通过", code(), "pass", code()],
     ["二次语法错误", brokenImplementation, "incomplete", undefined],
   ] as const) {
-    await t.test(name, async () => {
+    await t.test(`AC-1 · Codex 适配器的实现侧 JSON 重试 · ${name}`, async () => {
       const controller = new AbortController();
       const { attempts, reviewer } = controlledReviewer();
       const snapshot = freezeEligibilityInput(structuredClone(packet));
@@ -551,7 +551,7 @@ test("AC-1 · 实现侧 JSON 重试通过 Codex 适配器复用原始材料和�
 
 test("AC-2 · 实现侧 JSON 重试在首次调用前、重试前和重试中均可取消", async t => {
   for (const stage of ["首次调用前", "重试前", "重试中"] as const) {
-    await t.test(stage, async () => {
+    await t.test(`AC-2 · 实现侧 JSON 重试取消 · ${stage}`, async () => {
       const controller = new AbortController();
       const reason = Error(stage);
       const snapshot = freezeEligibilityInput(structuredClone(packet));
