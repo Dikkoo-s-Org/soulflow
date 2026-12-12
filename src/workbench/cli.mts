@@ -34,7 +34,8 @@ function stringMapSetting(name: string): Record<string, string> {
 }
 
 type ReplayProblem = {
-  code: "invalid-json" | "invalid-input" | "invalid-manifest" | "invalid-candidate" | "missing" | "invalid-value" | "different" | "out-of-scope";
+  code: "invalid-json" | "invalid-input" | "invalid-manifest" | "invalid-candidate" | "unchanged-candidate"
+    | "missing" | "invalid-value" | "different" | "out-of-scope";
   path: string;
 };
 
@@ -81,7 +82,7 @@ function replayDifferences(left: unknown, right: unknown, path: string,
   reasons.push({ code, path });
 }
 
-function checkReplay(input: unknown): ReplayProblem[] {
+function checkReplay(input: unknown, requireCandidateChange: boolean): ReplayProblem[] {
   if (!replayObject(input)) return [{ code: "invalid-input", path: "" }];
   const { a, b, candidate } = input;
   const reasons: ReplayProblem[] = [];
@@ -94,6 +95,12 @@ function checkReplay(input: unknown): ReplayProblem[] {
     && !/[\s,;，；]/u.test(candidate) && !replayFixedFields.has(candidate)
     && Object.hasOwn(a, candidate) && Object.hasOwn(b, candidate);
   if (!validCandidate) reasons.push({ code: "invalid-candidate", path: "/candidate" });
+  else if (requireCandidateChange) {
+    const path = replayPath("", candidate);
+    const differences: ReplayProblem[] = [];
+    replayDifferences(a[candidate], b[candidate], path, "different", differences);
+    if (!differences.length) reasons.push({ code: "unchanged-candidate", path });
+  }
 
   for (const [field, valid] of replayFixedFields) {
     for (const [side, manifest] of [["a", a], ["b", b]] as const) {
@@ -117,10 +124,10 @@ function checkReplay(input: unknown): ReplayProblem[] {
   return reasons;
 }
 
-async function runReplayCheck() {
+async function runReplayCheck(requireCandidateChange: boolean) {
   let reasons: ReplayProblem[];
   try {
-    reasons = checkReplay(await readJson(process.stdin));
+    reasons = checkReplay(await readJson(process.stdin), requireCandidateChange);
   } catch (error) {
     // 解析异常可能包含输入原文，离线回执只返回稳定的错误类别。
     reasons = [{ code: error instanceof SyntaxError ? "invalid-json" : "invalid-input", path: "" }];
@@ -129,7 +136,7 @@ async function runReplayCheck() {
 }
 
 export async function runWorkbenchCli(start: StartWorkbench, address: string) {
-  if (process.argv.includes("--check-replay")) return runReplayCheck();
+  if (process.argv.includes("--check-replay")) return runReplayCheck(process.argv.includes("--require-candidate-change"));
   loadLocalEnv();
   const port = runtimeInteger("SOULFLOW_DEMO_PORT", 0, 65_535);
   const live = process.argv.includes("--codex");
