@@ -41,8 +41,8 @@ function fixture(t: TestContext) {
     writeFileSync(target, content);
   }
   const baseline = (entries: readonly string[]) => write(baselinePath, JSON.stringify(entries));
-  const run = (base = "") => spawnSync(process.execPath, ["--experimental-strip-types", "scripts/check-quality-regressions.mjs"], {
-    cwd: directory, encoding: "utf8", env: { ...process.env, SOULFLOW_QUALITY_BASE_REVISION: base },
+  const run = (base = "", gitEnv: NodeJS.ProcessEnv = {}) => spawnSync(process.execPath, ["--experimental-strip-types", "scripts/check-quality-regressions.mjs"], {
+    cwd: directory, encoding: "utf8", env: { ...process.env, ...gitEnv, SOULFLOW_QUALITY_BASE_REVISION: base },
   });
   const git = (...args: string[]) => execFileSync("git", [
     "-c", "user.name=Test", "-c", "user.email=test@example.test", "-c", "commit.gpgsign=false", ...args,
@@ -70,6 +70,21 @@ test("原 Git 目录不能创建 worktree 元数据时仍执行查重", t => {
   assert.equal(rejected.status, 1, rejected.stdout + rejected.stderr);
   assert.match(rejected.stderr, /1 new clones not in the baseline/);
   assert.equal(readFileSync(join(directory, ".git/worktrees"), "utf8"), marker);
+});
+
+test("临时基准签出不受调用方指定的 Git 目录和暂存区影响", t => {
+  const { run, write, commit, directory, base } = fixture(t);
+  write("src/distinct.mts", "export const sample = 1;");
+  commit("advance source branch");
+  const gitDir = join(directory, ".git");
+  const headFile = join(gitDir, "HEAD");
+  const indexFile = join(gitDir, "index");
+  const head = readFileSync(headFile);
+  const index = readFileSync(indexFile);
+  const result = run(base, { GIT_DIR: gitDir, GIT_WORK_TREE: directory, GIT_INDEX_FILE: indexFile });
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.deepEqual(readFileSync(headFile), head);
+  assert.deepEqual(readFileSync(indexFile), index);
 });
 
 test("查重拦截跨 TS 和 JS 的改名片段及历史片段的新副本", t => {
