@@ -1,6 +1,7 @@
 import { X509Certificate } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
+import { json as readJson } from "node:stream/consumers";
 import { loadLocalEnv, runtimeInteger } from "../config/runtime.mts";
 import { auditThresholds as readAuditThresholds, dispatchConcurrency as readDispatchConcurrency,
   githubExecutionMode as readGitHubExecutionMode, inputLimits as readInputLimits, workbenchLimits } from "../config/workbench.mts";
@@ -31,7 +32,103 @@ function stringMapSetting(name: string): Record<string, string> {
   throw Error(`${name} 必须是登录名到字符串的 JSON 对象。`);
 }
 
+type ReplayProblem = {
+  code: "invalid-json" | "invalid-input" | "invalid-manifest" | "invalid-candidate" | "missing" | "invalid-value" | "different" | "out-of-scope";
+  path: string;
+};
+
+function replayObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function replayText(value: unknown) {
+  return typeof value === "string" && value.trim().length > 0;
+}
+
+const replayFixedFields = new Map<string, (value: unknown) => boolean>([
+  ["repository", replayText],
+  ["repoCommit", value => typeof value === "string" && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(value) && !/^0+$/.test(value)],
+  ["acceptanceVersion", value => replayText(value) || (typeof value === "number" && Number.isSafeInteger(value) && value > 0)],
+  ["inputDigest", value => typeof value === "string" && /^[a-f0-9]{64}$/.test(value)],
+  ["model", replayText],
+  ["budget", value => (typeof value === "number" && Number.isFinite(value) && value > 0)
+    || (replayObject(value) && Object.keys(value).length > 0)],
+]);
+
+// 使用 JSON Pointer，避免字段名中的斜线或波浪号造成路径歧义。
+function replayPath(parent: string, key: string) {
+  return `${parent}/${key.replaceAll("~", "~0").replaceAll("/", "~1")}`;
+}
+
+function replayDifferences(left: unknown, right: unknown, path: string,
+  code: "different" | "out-of-scope", reasons: ReplayProblem[]) {
+  if (left === right) return;
+  if (Array.isArray(left) && Array.isArray(right)) {
+    for (let index = 0; index < Math.max(left.length, right.length); index++) {
+      replayDifferences(left[index], right[index], `${path}/${index}`, code, reasons);
+    }
+    return;
+  }
+  if (replayObject(left) && replayObject(right)) {
+    const keys = new Set([...Object.keys(left), ...Object.keys(right)]);
+    for (const key of keys) {
+      replayDifferences(Object.hasOwn(left, key) ? left[key] : undefined,
+        Object.hasOwn(right, key) ? right[key] : undefined, replayPath(path, key), code, reasons);
+    }
+    return;
+  }
+  reasons.push({ code, path });
+}
+
+function checkReplay(input: unknown): ReplayProblem[] {
+  if (!replayObject(input)) return [{ code: "invalid-input", path: "" }];
+  const { a, b, candidate } = input;
+  const reasons: ReplayProblem[] = [];
+  if (!replayObject(a)) reasons.push({ code: "invalid-manifest", path: "/a" });
+  if (!replayObject(b)) reasons.push({ code: "invalid-manifest", path: "/b" });
+  if (!replayObject(a) || !replayObject(b)) return reasons;
+
+  // 固定条件独立检查，即使被错误声明为候选也要保留实际差异。
+  const validCandidate = typeof candidate === "string" && candidate.length > 0
+    && !/[\s,;，；]/u.test(candidate) && !replayFixedFields.has(candidate)
+    && Object.hasOwn(a, candidate) && Object.hasOwn(b, candidate);
+  if (!validCandidate) reasons.push({ code: "invalid-candidate", path: "/candidate" });
+
+  for (const [field, valid] of replayFixedFields) {
+    for (const [side, manifest] of [["a", a], ["b", b]] as const) {
+      const path = replayPath(`/${side}`, field);
+      const value = manifest[field];
+      if (!Object.hasOwn(manifest, field)) {
+        reasons.push({ code: "missing", path });
+      } else if (!valid(value)) {
+        reasons.push({ code: "invalid-value", path });
+      }
+    }
+    if (Object.hasOwn(a, field) && Object.hasOwn(b, field)) {
+      replayDifferences(a[field], b[field], replayPath("", field), "different", reasons);
+    }
+  }
+  for (const key of new Set([...Object.keys(a), ...Object.keys(b)])) {
+    if (replayFixedFields.has(key) || (validCandidate && key === candidate)) continue;
+    replayDifferences(Object.hasOwn(a, key) ? a[key] : undefined,
+      Object.hasOwn(b, key) ? b[key] : undefined, replayPath("", key), "out-of-scope", reasons);
+  }
+  return reasons;
+}
+
+async function runReplayCheck() {
+  let reasons: ReplayProblem[];
+  try {
+    reasons = checkReplay(await readJson(process.stdin));
+  } catch (error) {
+    // 解析异常可能包含输入原文，离线回执只返回稳定的错误类别。
+    reasons = [{ code: error instanceof SyntaxError ? "invalid-json" : "invalid-input", path: "" }];
+  }
+  process.stdout.write(`${JSON.stringify({ comparable: reasons.length === 0, reasons })}\n`);
+}
+
 export async function runWorkbenchCli(start: StartWorkbench, address: string) {
+  if (process.argv.includes("--check-replay")) return runReplayCheck();
   loadLocalEnv();
   const port = runtimeInteger("SOULFLOW_DEMO_PORT", 0, 65_535);
   const live = process.argv.includes("--codex");
