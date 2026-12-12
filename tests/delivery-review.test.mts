@@ -366,7 +366,7 @@ async function checkImplementationReplies(first: ReviewReply, retry: ReviewReply
   }
 }
 
-test("AC-1 实现首答为损坏 JSON 时只重试一次，第二次结果仍须完整校验", async t => {
+test("AC-1 · 实现侧 JSON 重试仅执行一次并完整校验第二次结果", async t => {
   const cases = [
     ["合法通过", code(), "pass"],
     ["合法阻塞", code("block"), "block"],
@@ -378,7 +378,7 @@ test("AC-1 实现首答为损坏 JSON 时只重试一次，第二次结果仍须
   }
 });
 
-test("AC-2 实现首答未发生非空 JSON 语法错误时不重试，需求侧独立复核与纠正", async t => {
+test("AC-2 · 实现侧 JSON 重试仅由非空首答的语法错误触发，需求侧独立复核与纠正", async t => {
   const cases = [
     ["合法通过", code(), "pass"],
     ["合法阻塞", code("block"), "block"],
@@ -501,7 +501,55 @@ function controlledReviewer() {
   return { attempts, reviewer: createCodexDeliveryReviewer("fixed-workspace", 60_000, "review-model", startAttempt) };
 }
 
-test("AC-2 实现首次调用前、重试前和重试中取消，传播原始原因并清理监听", async t => {
+test("AC-1 · 实现侧 JSON 重试通过 Codex 适配器复用原始材料和参数，二次失败后结束", async t => {
+  for (const [name, reply, status, implementation] of [
+    ["二次通过", code(), "pass", code()],
+    ["二次语法错误", brokenImplementation, "incomplete", undefined],
+  ] as const) {
+    await t.test(name, async () => {
+      const controller = new AbortController();
+      const { attempts, reviewer } = controlledReviewer();
+      const snapshot = freezeEligibilityInput(structuredClone(packet));
+      const originalId = deliveryReviewPacketId(snapshot);
+      const result = reviewDelivery(snapshot, (...args) => {
+        const [axis, copy] = args;
+        assert.deepEqual(copy, snapshot);
+        const response = reviewer(...args);
+        if (axis === "implementation" && attempts.length === 1) {
+          copy.key.head = "f".repeat(40);
+          const evidence = copy.evidence[0];
+          assert.ok(evidence);
+          evidence.text = "仅修改首轮调用的副本";
+        }
+        return response;
+      }, controller.signal, "delivery-flow");
+      try {
+        await nextTurn();
+        assert.equal(attempts.length, 2);
+        const [first, product] = attempts;
+        assert.ok(first && product);
+        product.complete(requirements());
+        first.complete(brokenImplementation);
+        await nextTurn();
+        assert.equal(attempts.length, 3);
+        const retry = attempts[2];
+        assert.ok(retry);
+        assert.equal(retry.options.untrustedContext, JSON.stringify({ key: snapshot.key, evidence: snapshot.evidence }));
+        assert.deepEqual(retry.options, { ...first.options, onEvent: retry.options.onEvent });
+        retry.complete(reply);
+        assert.deepEqual(await result, expectedReceipt(status, implementation, requirements()));
+        assert.equal(attempts.length, 3);
+        assert.equal(deliveryReviewPacketId(snapshot), originalId);
+        assert.deepEqual(getEventListeners(controller.signal, "abort"), []);
+      } finally {
+        controller.abort();
+        await result.catch(() => {});
+      }
+    });
+  }
+});
+
+test("AC-2 · 实现侧 JSON 重试在首次调用前、重试前和重试中均可取消", async t => {
   for (const stage of ["首次调用前", "重试前", "重试中"] as const) {
     await t.test(stage, async () => {
       const controller = new AbortController();
@@ -520,7 +568,6 @@ test("AC-2 实现首次调用前、重试前和重试中取消，传播原始原
       try {
         await nextTurn();
         assert.equal(attempts.length, stage === "首次调用前" ? 0 : 2);
-        attempts[1]?.complete(requirements());
         attempts[0]?.complete(brokenImplementation);
         if (stage === "重试中") {
           await nextTurn();
@@ -530,7 +577,7 @@ test("AC-2 实现首次调用前、重试前和重试中取消，传播原始原
         await checked;
         assertReviewInputs(calls, snapshot, controller.signal,
           stage === "首次调用前" ? 0 : stage === "重试前" ? 1 : 2, stage === "首次调用前" ? 0 : 1);
-        assert.deepEqual(attempts.map(task => task.closes), stage === "首次调用前" ? [] : stage === "重试前" ? [0, 0] : [0, 0, 1]);
+        assert.deepEqual(attempts.map(task => task.closes), stage === "首次调用前" ? [] : stage === "重试前" ? [0, 1] : [0, 1, 1]);
         assert.equal(deliveryReviewPacketId(snapshot), originalId);
         assert.deepEqual(getEventListeners(controller.signal, "abort"), []);
       } finally {
@@ -540,7 +587,7 @@ test("AC-2 实现首次调用前、重试前和重试中取消，传播原始原
   }
 });
 
-test("AC-2 实现重试不等待需求首答，需求纠正不等待实现重试，双方沿用独立只读上下文", async () => {
+test("AC-2 · 实现侧 JSON 重试与需求侧纠正独立并行，双方沿用各自的只读上下文", async () => {
   const controller = new AbortController();
   const { attempts, reviewer } = controlledReviewer();
   const calls: Parameters<DeliveryReviewer>[] = [];
