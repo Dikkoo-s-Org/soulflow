@@ -6,6 +6,12 @@ import { join } from "node:path";
 import { setImmediate, setTimeout as delay } from "node:timers/promises";
 import test from "node:test";
 import { createLocalDispatch, runLocalJobs } from "../../src/local-dispatch/batch.mts";
+import { createLocalDispatchAttempts } from "../../src/local-dispatch/attempts.mts";
+import { createLocalDispatchExecution } from "../../src/local-dispatch/execute.mts";
+import { localRunStopped, type Run } from "../../src/local-dispatch/state.mts";
+import { createCodexAdmission } from "../../src/execution/codex/admission.mts";
+import type { CodexOutcome } from "../../src/execution/codex/attempt.mts";
+import { applyLocalCodeChanges, readEditableFiles } from "../../src/execution/local-code-changes.mts";
 import type { Flow } from "../../src/planning/conversation/flow.mts";
 import { createDispatchMonitor } from "../../src/execution/dispatch-monitor.mts";
 import { evidenceCatalog } from "../../src/local-dispatch/sources.mts";
@@ -107,6 +113,27 @@ test("a ready successor starts while an independent job is still running", { tim
   assert.ok(jobs.every(job => typeof job.startedAt === "number" && typeof job.finishedAt === "number"));
 });
 
+function executionFixture() {
+  const flow: Flow = {
+    id: "flow", title: "验收", prompt: "核验首版", status: "ready",
+    source: { id: "flow/request", version: 1, kind: "request", upstream: [] },
+    outputs: [
+      { title: "需求澄清", artifacts: [{ id: "flow/requirements", version: 1, kind: "requirements", upstream: [],
+        sections: [{ title: "验收条件", text: "版本报告\n依赖报告\n汇总报告" }] }] },
+      { title: "开发文档", artifacts: [{ id: "flow/development-plan", version: 1, kind: "development-plan", upstream: [],
+        sections: [{ title: "开发计划", text: "两项核验后汇总。" }] }] },
+    ],
+  };
+  const terminal = (outcome: CodexOutcome = "completed") => ({ finished: Promise.resolve(outcome), close() {} });
+  const routing = { routine: "fixture-sol", advanced: "fixture-astra" };
+  const classified = draft.map(ticket => ({
+    ...ticket,
+    ...(ticket.id === "T1" ? { sources: [acceptancePath] } : {}),
+    difficulty: ticket.id === "T2" ? "advanced" : "routine", routingReason: `核对 ${ticket.id} 的验收范围`,
+  }));
+  return { flow, terminal, routing, classified };
+}
+
 test("prepares without executing, rejects stale confirmation and reads only the pinned Git blobs", { timeout: 8000 }, async t => {
   const repo = await mkdtemp(join(tmpdir(), "souflow-dispatch-test-"));
   const commit = () => commitFixture(repo, "docs");
@@ -119,23 +146,7 @@ test("prepares without executing, rejects stale confirmation and reads only the 
   let allowValid = false;
   const actualWorkspaces: string[] = [];
   const acceptanceReads: string[] = [];
-  const flow: Flow = {
-    id: "flow", title: "验收", prompt: "核验首版", status: "ready",
-    source: { id: "flow/request", version: 1, kind: "request", upstream: [] },
-    outputs: [
-      { title: "需求澄清", artifacts: [{ id: "flow/requirements", version: 1, kind: "requirements", upstream: [],
-        sections: [{ title: "验收条件", text: "版本报告\n依赖报告\n汇总报告" }] }] },
-      { title: "开发文档", artifacts: [{ id: "flow/development-plan", version: 1, kind: "development-plan", upstream: [],
-        sections: [{ title: "开发计划", text: "两项核验后汇总。" }] }] },
-    ],
-  };
-  const terminal = () => ({ finished: Promise.resolve("completed" as const), close() {} });
-  const routing = { routine: "fixture-sol", advanced: "fixture-astra" };
-  const classified = draft.map(ticket => ({
-    ...ticket,
-    ...(ticket.id === "T1" ? { sources: [acceptancePath] } : {}),
-    difficulty: ticket.id === "T2" ? "advanced" : "routine", routingReason: `核对 ${ticket.id} 的验收范围`,
-  }));
+  const { flow, terminal, routing, classified } = executionFixture();
   const monitor = createDispatchMonitor("测试机器");
   let snapshotsChecked = 0;
   const dispatch = createLocalDispatch(repo, 2, {
@@ -241,4 +252,173 @@ test("prepares without executing, rejects stale confirmation and reads only the 
     assert.ok(session.connectedAt && session.finishedAt && session.finishedAt >= session.connectedAt);
   }
   assert.equal(JSON.parse(await readFile(join(done.directory ?? "", "run.json"), "utf8")).status, "finished");
+});
+
+test("local code jobs distinguish deadlines and missing output and release their execution slot", { timeout: 15000 }, async t => {
+  const repo = await mkdtemp(join(tmpdir(), "souflow-code-deadline-test-"));
+  const { flow, terminal, routing, classified } = executionFixture();
+  const editable = "src/example.mts";
+  const original = "export const version = 1;\n";
+  const edit = { path: editable, before: original, after: "export const version = 2;\n" };
+  const invalidEdits = [{ ...edit, before: "missing anchor" }];
+  const attempts = createLocalDispatchAttempts();
+  const admission = createCodexAdmission(1);
+  const controller = new AbortController();
+  const monitor = createDispatchMonitor("测试机器");
+  const batches = createLocalDispatch(repo, 1, {
+    routing,
+    split() {
+      return { ...terminal(), answerQuestions() { return false; }, output: () => JSON.stringify({ tickets: classified }) };
+    },
+  });
+  t.after(async () => {
+    controller.abort();
+    attempts.close();
+    admission.close();
+    await batches.close();
+    await rm(repo, { recursive: true, force: true });
+  });
+  await exec("git", ["-C", repo, "init", "-q"]);
+  await mkdir(join(repo, "docs/acceptance"), { recursive: true });
+  await mkdir(join(repo, "src"));
+  await writeFile(join(repo, acceptancePath), frozenJson);
+  await writeFile(join(repo, guide), "frozen evidence");
+  await writeFile(join(repo, editable), original);
+  await commitFixture(repo, "docs", "src");
+
+  assert.equal(batches.prepare(flow), 200);
+  for (let round = 0; round < 100 && !batches.list().some(run => run.status === "ready"); round++) {
+    await delay(20);
+  }
+  const ready = batches.list().find(run => run.status === "ready");
+  assert.ok(ready?.revision);
+  const prepared = ready;
+  const firstJob = prepared.jobs[0];
+  assert.ok(firstJob);
+  const ticket = firstJob;
+  const newJob = (): Run["jobs"][number] => ({
+    ...ticket, status: "queued", dependsOn: [], sources: [guide], editPaths: [editable],
+  });
+  // 对照调度器原有的失败处理，避免把其默认文案固定在执行层测试中。
+  async function originalFailure(message: string) {
+    const job = newJob();
+    await runLocalJobs([job], 1, async () => { throw Error(message); });
+    assert.equal(job.status, "failed");
+    return job.error;
+  }
+  const failedError = await originalFailure("本机 Codex 未正常完成工单。");
+  const invalidReportError = await originalFailure("未收到包含所需内容的报告。");
+  const files = await readEditableFiles(repo, [editable]);
+  let patchError: string | undefined;
+  await assert.rejects(applyLocalCodeChanges(repo, repo, files, invalidEdits), (error: unknown) => {
+    assert.ok(error instanceof Error);
+    assert.match(error.message, /^(未收到|改动|工作区内容)/);
+    patchError = error.message;
+    return true;
+  });
+  assert.ok(patchError);
+
+  const timeoutMs = 40;
+  const previousTimeout = process.env.SOULFLOW_CODEX_TASK_TIMEOUT_MS;
+  t.after(() => {
+    if (previousTimeout === undefined) delete process.env.SOULFLOW_CODEX_TASK_TIMEOUT_MS;
+    else process.env.SOULFLOW_CODEX_TASK_TIMEOUT_MS = previousTimeout;
+    assert.equal(process.env.SOULFLOW_CODEX_TASK_TIMEOUT_MS, previousTimeout);
+  });
+  process.env.SOULFLOW_CODEX_TASK_TIMEOUT_MS = String(timeoutMs);
+
+  const replies = {
+    timeout: undefined,
+    missing: undefined,
+    overflow: undefined,
+    missingAfterOverflow: undefined,
+    success: JSON.stringify({ report: "更新版本。", edits: [edit] }),
+    failed: undefined,
+    reconciliation: undefined,
+    invalid: "{",
+    invalidReport: JSON.stringify({ report: " ", edits: [edit] }),
+    invalidPatch: JSON.stringify({ report: "校验补丁。", edits: invalidEdits }),
+    cancelled: undefined,
+  };
+  type Scenario = keyof typeof replies;
+  let scenario: Scenario = "timeout";
+  const calls: { scenario: Scenario; closes: number }[] = [];
+  const saved = new Map<string, Run>();
+  const dispatch = createLocalDispatchExecution({
+    workspace: repo, concurrency: 1, artifactRoot: join(repo, "artifacts"), monitor,
+    codexAccounts: undefined, signal: controller.signal, persistent: false,
+    async reviewChanged() {}, result: attempts.run,
+    save(run, event) {
+      if (event?.kind === "dispatch.finished") saved.set(run.id, structuredClone(run));
+      return true;
+    },
+    execute(options) {
+      const current = scenario;
+      const call = { scenario: current, closes: 0 };
+      calls.push(call);
+      const scheduled = admission.schedule(options.admissionGroup, () => {
+        if (current === "timeout" || current === "cancelled") {
+          let settle!: (outcome: CodexOutcome) => void;
+          const finished = new Promise<CodexOutcome>(resolve => { settle = resolve; });
+          if (current === "cancelled") queueMicrotask(() => {
+            controller.abort();
+            attempts.close();
+          });
+          // 只有 close 才结算，超时和普通失败故意使用相同终态。
+          return { finished, close() { settle(current === "cancelled" ? "interrupted" : "failed"); } };
+        }
+        return terminal(current === "failed" ? "failed" : current === "reconciliation" ? "needs-reconciliation" : "completed");
+      });
+      if (current === "overflow" || current === "missingAfterOverflow") options.onOutputOverflow?.(17_000);
+      if (current === "missingAfterOverflow") options.onOutputOverflow?.(undefined);
+      return {
+        started: scheduled.started, finished: scheduled.finished, output: () => replies[current],
+        close() { call.closes++; scheduled.close(); },
+      };
+    },
+  });
+
+  const expectedCalls: typeof calls = [];
+  async function check(current: Scenario, expectedError?: string) {
+    scenario = current;
+    const run: Run = {
+      ...prepared, id: `code-${calls.length}`, kind: "code", status: "running", jobs: [newJob()],
+    };
+    expectedCalls.push({ scenario: current, closes: current === "timeout" || current === "cancelled" ? 1 : 0 });
+    await dispatch(run, flow.title);
+    const done = saved.get(run.id);
+    assert.ok(done?.directory, current);
+    const job = done.jobs.find(item => item.id === ticket.id);
+    assert.ok(job, current);
+    assert.equal(done.status, current === "success" ? "finished" : "failed", current);
+    assert.equal(job.status, current === "success" ? "ready" : "failed", current);
+    assert.equal(job.error, expectedError, current);
+    if (current === "success") assert.ok(job.artifact);
+    if (current === "cancelled") assert.equal(done.error, localRunStopped);
+    const persisted: Run = JSON.parse(await readFile(join(done.directory, "run.json"), "utf8"));
+    const persistedJob = persisted.jobs.find(item => item.id === job.id);
+    assert.ok(persistedJob);
+    assert.equal(persistedJob.status, job.status);
+    assert.equal(persistedJob.error, job.error);
+    assert.deepEqual(admission.snapshot(), { capacity: 1, active: 0, queued: 0 });
+    assert.deepEqual(monitor.snapshot().hosts[0]?.active, []);
+    assert.deepEqual(calls, expectedCalls, current);
+  }
+
+  await check("timeout", "本地代码工单执行超时。");
+  await check("success");
+  await check("missing", "本地代码工单未返回产物。");
+  await check("overflow", "本地代码工单输出超过长度限制。");
+  await check("missingAfterOverflow", "本地代码工单未返回产物。");
+  await check("success");
+  await check("failed", failedError);
+  await check("reconciliation", failedError);
+  await check("invalid", invalidReportError);
+  await check("invalidReport", invalidReportError);
+  await check("invalidPatch", patchError);
+  await check("cancelled", failedError);
+  await delay(timeoutMs * 2);
+  assert.deepEqual(calls, expectedCalls, "截止计时器不得迟到关闭已结束的尝试");
+  attempts.close();
+  assert.deepEqual(calls, expectedCalls, "已结束的尝试应从活动集合移除");
 });

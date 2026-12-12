@@ -9,7 +9,7 @@ import { withCodexAccount, type CodexAccountDispatch } from "../execution/codex/
 import type { startCodexReadOnlyTask } from "../execution/codex/attempt.mts";
 import type { DispatchMonitor } from "../execution/dispatch-monitor.mts";
 import { applyLocalCodeChanges, codeResultSchema, readEditableFile, readEditableFiles, replayLocalCodePatch } from "../execution/local-code-changes.mts";
-import { readDispatchReply, type RunDispatchAttempt } from "./attempts.mts";
+import { DispatchTimeoutError, readDispatchReply, type RunDispatchAttempt } from "./attempts.mts";
 import type { LocalDispatchEvent } from "./events.mts";
 import { evidenceCatalog } from "./sources.mts";
 import { canResumeLocalRun, localRunStopped, type PatchRef, type Run } from "./state.mts";
@@ -87,7 +87,8 @@ export function createLocalDispatchExecution({ workspace, concurrency, execute, 
         }));
         const editable = await readEditableFiles(source, job.editPaths ?? []);
         if (signal.aborted) throw Error("本地工作台已关闭。");
-        const reply = readDispatchReply(await withCodexAccount(codexAccounts, signal, assignment => {
+        let outputTooLong = false;
+        const output = await withCodexAccount(codexAccounts, signal, assignment => {
           job.accountAssignment = assignment;
           if (!save(run, { kind: "dispatch.account-assigned", flowId: run.flowId, subject: run.id,
             details: { ticketId: job.id, assignment } })) throw Error("无法保存工单账号分配。");
@@ -97,6 +98,7 @@ export function createLocalDispatchExecution({ workspace, concurrency, execute, 
           return result(() => execute({
             ...accountOptions,
             workspace: source, admissionGroup: run.flowId, outputSchema: code ? codeResultSchema : reportSchema, onEvent() {},
+            onOutputOverflow(bytes) { outputTooLong = bytes !== undefined; },
             ...(job.modelRoute ? { model: job.modelRoute.requestedModel } : {}),
             onModel(model) {
               job.model = model;
@@ -118,7 +120,17 @@ export function createLocalDispatchExecution({ workspace, concurrency, execute, 
                 previousReports: inputs.map(({ id, report, startedAt, finishedAt, threadId }) => ({ id, report, startedAt, finishedAt, threadId })) }),
             ].join("\n\n"),
           }), session);
-        }));
+        }).catch((error: unknown) => {
+          if (code && !signal.aborted && error instanceof DispatchTimeoutError) {
+            job.error = "本地代码工单执行超时。";
+          }
+          throw error;
+        });
+        if (code && !signal.aborted && !output) {
+          job.error = outputTooLong ? "本地代码工单输出超过长度限制。" : "本地代码工单未返回产物。";
+          throw Error(job.error);
+        }
+        const reply = readDispatchReply(output);
         const report = reply?.report;
         if (!boundedText(report, maxReportLength) || (!code && (!job.sources.every(path => report.includes(path))
           || !inputs.every(input => report.includes(input.id))))) throw Error("未收到包含所需内容的报告。");
