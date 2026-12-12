@@ -283,19 +283,111 @@ function selectRows(...ids: string[]) {
   }) });
 }
 
-function recordReviews(implementation: string, first: string, corrected?: string | (() => Promise<string | undefined>),
-  snapshot = packet) {
+type ReviewReply = string | undefined | (() => Promise<string | undefined>);
+
+function recordReviews(implementation: ReviewReply, first: string, corrected?: ReviewReply,
+  snapshot = packet, retry?: ReviewReply) {
   const calls: Parameters<DeliveryReviewer>[] = [];
+  const signal = new AbortController().signal;
+  let implementationCalls = 0;
   const receipt = reviewDelivery(snapshot, async (...args) => {
     calls.push(args);
-    if (args[0] === "implementation") return implementation;
-    if (!args[4]) return first;
-    return typeof corrected === "function" ? corrected() : corrected;
-  }, new AbortController().signal, "delivery-flow");
-  return { calls, receipt };
+    const reply = args[0] === "implementation"
+      ? (++implementationCalls === 1 ? implementation : retry)
+      : args[4] ? corrected : first;
+    return typeof reply === "function" ? reply() : reply;
+  }, signal, "delivery-flow");
+  return { calls, receipt, signal };
 }
 
 const correctionReason = "引用编号及引文长度有效，但引文未逐字出现在对应的固定证据中。";
+const brokenImplementation = '{"summary":"损坏的实现复核输出",';
+const invalidImplementationReplies = [
+  ["结构错误", editReply(code(), [], item => { item.extra = true; }), undefined],
+  ["可解析的空值", "null", undefined],
+  ["说明为空", editReply(code(), [], item => { item.summary = "  "; }), undefined],
+  ["错误引文", code().replace("return deny()", "return allow()"), undefined],
+  ["缺少当前变更证据", editReply(code(), [], item => {
+    item.evidence = [{ ref: "reconnect", quote: "显示在线" }];
+  }), undefined],
+  ["无输出", undefined, undefined],
+  ["空字符串", "", undefined],
+  ["纯空白", " \t\r\n", undefined],
+  ["执行异常", () => Promise.reject(Error("实现复核执行失败")), undefined],
+  ["执行器直接抛出 SyntaxError", () => { throw new SyntaxError("执行器内部解析失败"); }, undefined],
+] as const;
+
+function assertReviewInputs(calls: Parameters<DeliveryReviewer>[], snapshot: DeliveryReviewPacket,
+  signal: AbortSignal, implementationCount: number, requirementsCount: number) {
+  const copies = [snapshot];
+  assert.equal(calls.length, implementationCount + requirementsCount);
+  if (calls.length) assert.deepEqual(calls.slice(0, 2).map(call => call[0]), ["implementation", "requirements"]);
+  for (const axis of ["implementation", "requirements"] as const) {
+    const attempts = calls.filter(call => call[0] === axis);
+    assert.equal(attempts.length, axis === "implementation" ? implementationCount : requirementsCount);
+    for (const [index, args] of attempts.entries()) {
+      const copy = args[1];
+      assert.ok(copy);
+      assert.deepEqual(copy, snapshot);
+      for (const previous of copies) {
+        assert.notEqual(copy, previous);
+        assert.notEqual(copy.key, previous.key);
+        assert.notEqual(copy.criteria, previous.criteria);
+        assert.notEqual(copy.evidence, previous.evidence);
+        assert.notEqual(copy.evidence[0], previous.evidence[0]);
+      }
+      copies.push(copy);
+      assert.equal(args[2], signal);
+      assert.equal(args[3], "delivery-flow");
+      assert.deepEqual(args.slice(4), axis === "requirements" && index === 1
+        ? [{ criterionIds: ["AC-2"], reason: correctionReason }] : []);
+    }
+  }
+  assert.deepEqual(snapshot, packet);
+}
+
+async function checkImplementationReplies(first: ReviewReply, retry: ReviewReply,
+  count: number, implementationStatus: "pass" | "block" | undefined) {
+  const snapshot = freezeEligibilityInput(structuredClone(packet));
+  const originalId = deliveryReviewPacketId(snapshot);
+  for (const [productStatus, needsCorrection] of [["pass", false], ["block", false], ["pass", true], ["block", true]] as const) {
+    const product = requirements(productStatus);
+    const initial = needsCorrection ? mismatch(product, 1) : product;
+    const correction = needsCorrection ? JSON.stringify({ criteria: [JSON.parse(product).criteria[1]] }) : undefined;
+    const { calls, receipt, signal } = recordReviews(first, initial, correction, snapshot, retry);
+    const result = await receipt;
+    assertReviewInputs(calls, snapshot, signal, count, needsCorrection ? 2 : 1);
+    assert.equal(deliveryReviewPacketId(snapshot), originalId);
+    assert.equal(result.packetId, originalId);
+    const status = implementationStatus === "block" || productStatus === "block" ? "block"
+      : implementationStatus === "pass" ? "pass" : "incomplete";
+    assert.deepEqual(result, expectedReceipt(status, implementationStatus && code(implementationStatus), product));
+    assert.deepEqual(getEventListeners(signal, "abort"), []);
+  }
+}
+
+test("AC-1 实现首答为损坏 JSON 时只重试一次，第二次结果仍须完整校验", async t => {
+  const cases = [
+    ["合法通过", code(), "pass"],
+    ["合法阻塞", code("block"), "block"],
+    ["再次损坏", brokenImplementation, undefined],
+    ...invalidImplementationReplies,
+  ] as const;
+  for (const [name, reply, status] of cases) {
+    await t.test(name, () => checkImplementationReplies(brokenImplementation, reply, 2, status));
+  }
+});
+
+test("AC-2 实现首答未发生非空 JSON 语法错误时不重试，需求侧独立复核与纠正", async t => {
+  const cases = [
+    ["合法通过", code(), "pass"],
+    ["合法阻塞", code("block"), "block"],
+    ...invalidImplementationReplies,
+  ] as const;
+  for (const [name, reply, status] of cases) {
+    await t.test(name, () => checkImplementationReplies(reply, code(), 1, status));
+  }
+});
 
 test("AC-1 单项错配只纠正目标，保留其余结论、顺序及固定版本", async () => {
   const first = mismatch(requirements(), 1);
@@ -408,6 +500,90 @@ function controlledReviewer() {
   };
   return { attempts, reviewer: createCodexDeliveryReviewer("fixed-workspace", 60_000, "review-model", startAttempt) };
 }
+
+test("AC-2 实现首次调用前、重试前和重试中取消，传播原始原因并清理监听", async t => {
+  for (const stage of ["首次调用前", "重试前", "重试中"] as const) {
+    await t.test(stage, async () => {
+      const controller = new AbortController();
+      const reason = Error(stage);
+      const snapshot = freezeEligibilityInput(structuredClone(packet));
+      const originalId = deliveryReviewPacketId(snapshot);
+      const { attempts, reviewer } = controlledReviewer();
+      const calls: Parameters<DeliveryReviewer>[] = [];
+      if (stage === "首次调用前") controller.abort(reason);
+      const checked = assert.rejects(reviewDelivery(snapshot, async (...args) => {
+        calls.push(args);
+        const reply = await reviewer(...args);
+        if (stage === "重试前" && args[0] === "implementation") controller.abort(reason);
+        return reply;
+      }, controller.signal, "delivery-flow"), error => error === reason);
+      try {
+        await nextTurn();
+        assert.equal(attempts.length, stage === "首次调用前" ? 0 : 2);
+        attempts[1]?.complete(requirements());
+        attempts[0]?.complete(brokenImplementation);
+        if (stage === "重试中") {
+          await nextTurn();
+          assert.equal(attempts.length, 3);
+          controller.abort(reason);
+        }
+        await checked;
+        assertReviewInputs(calls, snapshot, controller.signal,
+          stage === "首次调用前" ? 0 : stage === "重试前" ? 1 : 2, stage === "首次调用前" ? 0 : 1);
+        assert.deepEqual(attempts.map(task => task.closes), stage === "首次调用前" ? [] : stage === "重试前" ? [0, 0] : [0, 0, 1]);
+        assert.equal(deliveryReviewPacketId(snapshot), originalId);
+        assert.deepEqual(getEventListeners(controller.signal, "abort"), []);
+      } finally {
+        controller.abort(reason);
+      }
+    });
+  }
+});
+
+test("AC-2 实现重试不等待需求首答，需求纠正不等待实现重试，双方沿用独立只读上下文", async () => {
+  const controller = new AbortController();
+  const { attempts, reviewer } = controlledReviewer();
+  const calls: Parameters<DeliveryReviewer>[] = [];
+  const snapshot = freezeEligibilityInput(structuredClone(packet));
+  const originalId = deliveryReviewPacketId(snapshot);
+  const result = reviewDelivery(snapshot, (...args) => {
+    calls.push(args);
+    return reviewer(...args);
+  }, controller.signal, "delivery-flow");
+  try {
+    await nextTurn();
+    assert.equal(attempts.length, 2);
+    attempts[0]?.complete(brokenImplementation);
+    await nextTurn();
+    assert.deepEqual(calls.map(call => call[0]), ["implementation", "requirements", "implementation"]);
+    const first = attempts[0]?.options;
+    const retry = attempts[2]?.options;
+    assert.ok(first && retry);
+    assert.equal(retry.untrustedContext, JSON.stringify({ key: snapshot.key, evidence: snapshot.evidence }));
+    assert.equal(retry.prompt, first.prompt);
+    assert.deepEqual(retry.outputSchema, first.outputSchema);
+    assert.equal(retry.outputMaxBytes, first.outputMaxBytes);
+    assert.equal(retry.workspace, first.workspace);
+    assert.equal(retry.model, first.model);
+    assert.equal(retry.admissionGroup, "delivery-flow");
+    assert.equal(retry.localLoginOnly, true);
+    assert.equal(retry.disableWebSearch, true);
+    attempts[1]?.complete(mismatch(requirements(), 1));
+    await nextTurn();
+    assert.equal(attempts.length, 4);
+    assertReviewInputs(calls, snapshot, controller.signal, 2, 2);
+    attempts[3]?.complete(selectRows("AC-2"));
+    attempts[2]?.complete(code("block"));
+    assert.deepEqual(await result, expectedReceipt("block", code("block"), requirements()));
+    assertReviewInputs(calls, snapshot, controller.signal, 2, 2);
+    assert.equal(deliveryReviewPacketId(snapshot), originalId);
+    assert.deepEqual(attempts.map(task => task.closes), [0, 0, 0, 0]);
+    assert.deepEqual(getEventListeners(controller.signal, "abort"), []);
+  } finally {
+    controller.abort();
+    await result.catch(() => {});
+  }
+});
 
 test("AC-3 首次调用前、纠正前和纠正中取消，关闭活动任务并清理监听", async t => {
   for (const stage of ["首次调用前", "纠正前", "纠正中"] as const) {
