@@ -10,7 +10,7 @@ import { qualityBindingCurrent } from "../planning/tickets/quality/policy.mts";
 import type { DeliveryCriterion, DeliveryEvidence, DeliveryReviewKey, DeliveryReviewScope } from "../planning/delivery-review.mts";
 import type { Claim } from "../delivery/issue/state.mts";
 
-export type TrustedVerificationConfig = { path: string; sha256: string };
+type TrustedVerificationConfig = { path: string; sha256: string };
 export type VerificationBundle = {
   version: 1; repo: string; issue: number; issueRevision: string; pull: number; head: string;
   plan: DeliveryReviewKey["plan"]; integration: string; observedAt: string; expiresAt: string;
@@ -43,10 +43,6 @@ function parseConfigJson(raw: string): unknown {
 
 const invalidItem = (position: number) => Error(`运行验收包第 ${position} 项无效：需要有效配置、固定版本、公开安全材料和完整摘要。`);
 const emptyGroup = () => Error("运行验收包配置数组不能为空。");
-
-export function readTrustedVerificationConfig(raw: string): TrustedVerificationConfig {
-  return checkedConfig(parseConfigJson(raw));
-}
 
 export function readTrustedVerificationConfigs(raw: string): TrustedVerificationConfigs {
   const value = parseConfigJson(raw);
@@ -162,10 +158,7 @@ function loadVerificationBundle(config: unknown, workspace: string, now: () => n
   return { repo: bundle.repo, issue: bundle.issue, observer };
 }
 
-export function loadTrustedVerification(config: TrustedVerificationConfig, workspace: string, now = Date.now) {
-  return loadVerificationBundle(config, workspace, now).observer;
-}
-export type TrustedVerification = ReturnType<typeof loadTrustedVerification>;
+export type TrustedVerification = ReturnType<typeof loadVerificationBundle>["observer"];
 
 const verificationBinding = (repo: string, issue: number) => `${repo.toLowerCase()}#${issue}`;
 
