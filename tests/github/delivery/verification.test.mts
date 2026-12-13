@@ -240,9 +240,11 @@ test("[AC-1] 同一对话逐单展示只读补证文字，保留普通结论且�
       verification: { integration: (index ? "d" : "c").repeat(40), observedAt: "2026-11-28T09:00:00Z", expiresAt: "2026-11-29T09:00:00Z" } };
     const finding = { status: "pass", summary: "模型声称全部通过", evidence: [{ ref: "verification:77", quote: "来源不明" }] };
     return { number, pull: key.pull, head, issueUrl: `https://github.com/a/b/issues/${number}`,
-      reviews: [{ key, status: "pass", current: false, verificationExpired: true },
+      reviews: [{ key, status: "pass", current: false, verificationExpired: true,
+        ...(index ? { evidenceSummary: { commands: [], unattributed: false,
+          criteria: [{ criterion: "AC-1", description: "历史工单要求", passedTests: 3, outcome: "pass" }] } } : {}) },
         { key, current: true, status: "block", implementation: finding, requirements: { criteria: [{ ...finding, criterion: "AC-1" }] },
-          evidenceSummary: { commands: [{ step: "check", exitCode: 0 }], unattributed: true, skipped: 2,
+          evidenceSummary: { testAttribution: "file-and-criterion-id-only", commands: [{ step: "check", exitCode: 0 }], unattributed: true, skipped: 2,
             criteria: [{ criterion: "AC-1", description: `工单要求${number}`, passedTests: index, outcome: index ? "partial" : "fail" },
               { criterion: "AC-2", description: "尚未运行", passedTests: 0 }] } }] };
   });
@@ -261,8 +263,11 @@ test("[AC-1] 同一对话逐单展示只读补证文字，保留普通结论且�
     assert.ok(text.value.includes(`AC-1 · 验收要求摘要 · 工单要求${entry.number}`));
     assert.ok(text.value.includes(index ? "部分完成" : "失败"));
     assert.match(text.value, /有效期至 2026-11-29T09:00:00.000Z/);
-    assert.match(text.value, /专项通过不能抵消此结果/);
-    assert.match(text.value, /AC-2 · 验收要求摘要 · 尚未运行\n缺少可归属的专项通过记录 · 缺少该项受控集成证明/);
+    const tests = index ? "同编号通过用例 1 个 · 工单归属需核对" : "同编号通过用例 0 个";
+    const integration = index ? "部分完成" : "失败";
+    assert.ok(text.value.includes(`${tests}\n受控集成结果 · ${integration} · 需补齐或修复后重新核验`));
+    assert.match(text.value, /AC-2 · 验收要求摘要 · 尚未运行\n同编号通过用例 0 个\n缺少该项受控集成证明/);
+    assert.doesNotMatch(text.value, /当前专项通过|历史工单要求|同编号通过用例 3 个/);
     assert.match(text.value, /维护者请核对原工单/);
     assert.match(text.value, /既有受控清单/);
     assert.doesNotMatch(text.value, /模型声称|verification:77|来源不明/);
@@ -273,6 +278,8 @@ test("[AC-1] 同一对话逐单展示只读补证文字，保留普通结论且�
   assert.match(content, /npm run check · 退出码 0/);
   assert.match(content, /历史 · 证明已过期/);
   assert.match(content, /此回执未记录依据摘要/);
+  assert.match(content, /历史工单要求\n同编号通过用例 3 个 · 工单归属需核对\n受控集成结果 · 通过/);
+  assert.doesNotMatch(content, /(?:当前|当时)专项通过/);
   assert.match(content, /模型声称全部通过/);
   assert.match(content, /代码与测试质量/);
   assert.match(content, /需求与验收/);
@@ -285,7 +292,7 @@ test("[AC-1] 同一对话逐单展示只读补证文字，保留普通结论且�
   for (const draft of drafts) {
     assert.match(draft.value, /本轮复核失败/);
     assert.match(draft.value, /受控证明已失效/);
-    assert.doesNotMatch(draft.value, /工单要求|受控集成提交|专项通过 1 个用例/);
+    assert.doesNotMatch(draft.value, /工单要求|受控集成提交|同编号通过用例/);
   }
 });
 

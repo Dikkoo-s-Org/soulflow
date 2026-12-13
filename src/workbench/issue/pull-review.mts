@@ -42,6 +42,8 @@ function summarizeEvidence(scope: DeliveryReviewScope, checked: CheckedIssue | u
   });
   return {
     criteria,
+    // passedTests 只按受检改动文件和验收编号匹配，工单归属仍需核对。
+    testAttribution: "file-and-criterion-id-only" as const,
     commands: validation?.commands.map(({ step, exitCode }) => ({ step, exitCode })) ?? [],
     unattributed: validation ? validation.passed.length > tests.length : !!checked?.passingTests.length,
     ...(validation?.skipped.length ? { skipped: validation.skipped.length } : {}),
@@ -60,7 +62,8 @@ export function createGitHubDeliveryReviewer(workspace: string, getScope: (claim
     const external = observe(claim, true);
     if (external && trusted?.repo.toLowerCase() !== connection.repo.toLowerCase()) return;
     const issue = await connection.read(claim.number);
-    if (issueRevision(issue) !== approval.issueRevision || !issue.pulls.some(other => other.number === pull.number)) return;
+    if (issue.number !== claim.number || issueRevision(issue) !== approval.issueRevision
+      || !issue.pulls.some(other => other.number === pull.number)) return;
     const { mergeBase, files } = await remote.reviewChanges(pull, signal);
     if (!files.length || files.some(file => !scope.files.includes(file.path))) throw Error("PR 改动超出复核的获授权文件。");
     const rules = await qualitySources(workspace, delivery.baseRevision, ["AGENTS.md", "docs/engineering-quality.md"], signal);
@@ -81,7 +84,7 @@ export function createGitHubDeliveryReviewer(workspace: string, getScope: (claim
     }, reviewer, signal, approval.flowId);
     const latest = await connection.read(claim.number);
     const readBack = await remote.find(claim.target?.branch ?? "", pull.head, pull.number);
-    if (issue.number !== claim.number || latest.number !== claim.number || issueRevision(latest) !== approval.issueRevision
+    if (latest.number !== claim.number || issueRevision(latest) !== approval.issueRevision
       || !latest.pulls.some(other => other.number === pull.number)
       || readBack?.number !== pull.number || readBack.head !== pull.head || readBack.baseName !== pull.baseName || !getScope(claim)
       || observe(claim, true)?.version !== external?.version) return;

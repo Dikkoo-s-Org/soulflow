@@ -223,7 +223,7 @@ test("部分或失败材料不能被模型或普通 passingTests 报成完整通
   assert.equal((await reviewer(f.claim, f.tracker, f.tracker.delivery, new AbortController().signal))?.status, "block");
 });
 
-test("[AC-1] 固定摘要仅统计当前改动内受检用例，部分及失败证明独立保留", async t => {
+test("[AC-1] 同一受检文件中的旧工单用例只计入同编号用例数，部分及失败证明独立保留", async t => {
   const f = await fixture(t);
   const config = await f.write({ ...f.bundle, results: f.bundle.results.map((row, index) => ({ ...row,
     outcome: index ? "fail" : "partial", facts: `夹具观测 PRIVATE_FACT_${index}` })) });
@@ -236,14 +236,25 @@ test("[AC-1] 固定摘要仅统计当前改动内受检用例，部分及失败�
     { criterion: "AC-3", text: "核对 /private/fixture/manifest.json", procedure: "检查", expected: "尚未运行" }] };
   const checked = { head: f.head, passingTests: ["[AC-2] 旧名称不能补勾"], validation: {
     commands: [{ step: "check", exitCode: 0 }], testFiles: [testPath, unchanged, other],
-    passed: [{ path: testPath, name: "[AC-1] 专项实际通过" },
+    passed: [{ path: testPath, name: "[AC-1] 旧工单保留离线设备" },
+      { path: testPath, name: "[AC-2] 本工单撤销后拒绝" },
       { path: unchecked, name: "[AC-2] 未列入受检文件" }, { path: unchanged, name: "[AC-2] 未改动" },
       { path: other, name: "[AC-2] 其他工单" }, { path: testPath, name: "无验收编号" }],
     skipped: [{ name: "[AC-2] 跳过", reason: "skip" }, { name: "[AC-2] 待办", reason: "todo" }],
   } } as unknown as NonNullable<Claim["checked"]>;
+  const testDiff = [
+    "@@ -1,2 +1,2 @@",
+    ' test("[AC-1] 旧工单保留离线设备", () => {});',
+    '-test("[AC-2] 撤销检查", () => {});',
+    '+test("[AC-2] 本工单撤销后拒绝", () => {});',
+  ].join("\n");
   const publisher = { ...f.tracker.delivery, reviewChanges: async () => ({ mergeBase: f.head,
-    files: [{ path: "src/device.mts", diff: "+guarded" }, { path: testPath, diff: "+test" }, { path: unchecked, diff: "+unchecked" }] }) };
+    files: [{ path: "src/device.mts", diff: "+guarded" }, { path: testPath, diff: testDiff }, { path: unchecked, diff: "+unchecked" }] }) };
+  const testEvidence: string[][] = [];
   const evaluate = createGitHubDeliveryReviewer(f.root, () => selectedScope, async (axis, packet, signal) => {
+    if (axis === "requirements") {
+      testEvidence.push(packet.evidence.filter(item => /^verification:\d+$/.test(item.id)).map(item => item.text));
+    }
     const result = JSON.parse(await mockReview(axis, packet, signal) ?? "null");
     if (axis === "implementation") result.summary = "模型声称 AC-2 专项已全部通过";
     return JSON.stringify(result);
@@ -258,18 +269,20 @@ test("[AC-1] 固定摘要仅统计当前改动内受检用例，部分及失败�
     return receipt.evidenceSummary;
   };
   const criteria = [{ criterion: "AC-1", description: "设备上线", passedTests: 1, outcome: "partial" },
-    { criterion: "AC-2", description: "撤销后拒绝", passedTests: 0, outcome: "fail" },
+    { criterion: "AC-2", description: "撤销后拒绝", passedTests: 1, outcome: "fail" },
     { criterion: "AC-3", description: "摘要已隐藏，请核对原工单", passedTests: 0 }];
+  const testAttribution = "file-and-criterion-id-only";
   const summary = await review(checked);
-  assert.deepEqual(summary, { commands: [{ step: "check", exitCode: 0 }], unattributed: true, skipped: 2, criteria });
-  assert.doesNotMatch(JSON.stringify(summary), /PRIVATE_FACT|fixture\.png|manifest\.json|模型声称|tests\/|旧名称|private/);
+  assert.deepEqual(summary, { testAttribution, commands: [{ step: "check", exitCode: 0 }], unattributed: true, skipped: 2, criteria });
+  assert.deepEqual(testEvidence, [[`${testPath} · [AC-1] 旧工单保留离线设备`, `${testPath} · [AC-2] 本工单撤销后拒绝`]]);
+  assert.doesNotMatch(JSON.stringify(summary), /PRIVATE_FACT|fixture\.png|manifest\.json|模型声称|tests\/|旧名称|旧工单保留离线设备|本工单撤销后拒绝|private/);
   assert.ok(!JSON.stringify(summary).includes(f.root));
   const noTests = criteria.map(item => ({ ...item, passedTests: 0 }));
   const stale = await review({ ...checked, head: f.integration });
-  assert.deepEqual(stale, { commands: [], unattributed: false, criteria: noTests });
+  assert.deepEqual(stale, { testAttribution, commands: [], unattributed: false, criteria: noTests });
   const { validation: _validation, ...legacy } = checked;
   const old = await review(legacy);
-  assert.deepEqual(old, { commands: [], unattributed: true, criteria: noTests });
+  assert.deepEqual(old, { testAttribution, commands: [], unattributed: true, criteria: noTests });
 });
 
 test("[AC-2] 跨仓、复核期间更换 PR 提交和模型自行声明证明均不能取得有效证明", async t => {
@@ -301,6 +314,69 @@ test("[AC-2] 跨仓、复核期间更换 PR 提交和模型自行声明证明均
   assert.equal(receipt.key.verification, undefined);
   assert.equal(receipt.requirements, undefined);
   assert.doesNotMatch(JSON.stringify(receipt.evidenceSummary), /outcome|approved|digest/);
+});
+
+test("同一提交的关联编号回读", async t => {
+  const f = await fixture(t), config = await f.write();
+  const trusted = { repo: "a/b", bundle: loadTrustedVerification(config, f.root, () => f.now) };
+  const cases = [
+    { name: "保存前回读返回错误 PR 编号", wrongPull: true },
+    { name: "首次读取返回错误工单编号", wrongRead: 1 },
+    { name: "保存前回读返回错误工单编号", wrongRead: 2 },
+  ];
+  for (const { name, wrongPull, wrongRead } of cases) {
+    await t.test(`[AC-2] ${name}时不保存回执与摘要`, async () => {
+      let stored = f.claim;
+      let reads = 0, calls = 0;
+      let returnedWrongNumber = false, savedReview = false;
+      const evaluate = createGitHubDeliveryReviewer(f.root, () => scope, (axis, packet, signal) => {
+        calls++;
+        return mockReview(axis, packet, signal);
+      }, trusted);
+      const review: typeof evaluate = (claim, connection, remote, signal) => evaluate(claim, {
+        ...connection,
+        async read(number) {
+          const issue = await connection.read(number);
+          if (++reads !== wrongRead) return issue;
+          returnedWrongNumber = true;
+          return { ...issue, number: issue.number + 1 };
+        },
+      }, {
+        ...remote,
+        async find(...args) {
+          const pull = await remote.find(...args);
+          if (!pull || !wrongPull) return pull;
+          returnedWrongNumber = true;
+          return { ...pull, number: pull.number + 1 };
+        },
+      }, signal);
+      if (evaluate.version) review.version = evaluate.version;
+      const dispatch = createIssueDispatch(f.tracker, {
+        load: () => [stored],
+        save(_id, value) {
+          savedReview ||= !!value.deliveryReviews?.length;
+          stored = value;
+          return true;
+        },
+      }, async () => assert.fail(), () => true, 1, new Map(), {
+        specs: new Map(), conversation: true, pollMs: 60_000, prepare: async () => assert.fail(),
+        review, reviewScopeCurrent: () => true,
+      });
+      const status = () => dispatch.reviewStatus("flow", "member")[0];
+      try {
+        await dispatch.refresh();
+        for (let n = 0; n < 100 && !status()?.reviewFailed; n++) await delay(10);
+        assert.equal(returnedWrongNumber, true);
+        assert.equal(stored.pull?.head, f.head);
+        assert.equal(reads, wrongRead === 1 ? 1 : 2);
+        assert.equal(calls, wrongRead === 1 ? 0 : 2);
+        assert.equal(status()?.reviewFailed, true);
+        assert.deepEqual(status()?.reviews, []);
+        assert.deepEqual(stored.deliveryReviews ?? [], []);
+        assert.equal(savedReview, false);
+      } finally { await dispatch.close(); }
+    });
+  }
 });
 
 test("旧包不阻塞新提交的正常复核，复核中材料变化不能保存旧通过结果", async t => {

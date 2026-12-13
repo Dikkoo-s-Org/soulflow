@@ -148,20 +148,21 @@ function reviewEvidence(node, review, entry) {
     }
     if (!summary.commands.length) line("未记录该提交的检查命令。");
     if (summary.skipped) line(`记录了 ${summary.skipped} 项跳过或待办，未计入通过。`);
-    if (summary.unattributed) line("部分用例缺少可靠的文件或验收编号归属，未计入专项通过，请维护者核对。");
+    if (summary.unattributed) line("部分用例无法按受检改动文件和验收编号匹配，未计入同编号通过用例数。");
     const list = node("ul");
     for (const item of summary.criteria) {
       const requirement = `${item.criterion} · 验收要求摘要 · ${item.description}`;
-      const tests = item.passedTests ? `${entry ? "当前" : "当时"}专项通过 ${item.passedTests} 个用例` : "缺少可归属的专项通过记录";
+      const count = `同编号通过用例 ${item.passedTests} 个`;
+      const tests = item.passedTests ? `${count} · 工单归属需核对` : count;
       const outcome = proof && Object.hasOwn(proofLabels, item.outcome) ? item.outcome : undefined;
       const integration = outcome ? `受控集成结果 · ${proofLabels[outcome]}` : "缺少该项受控集成证明";
       const warning = item.uncertain ? "证明归属待核对" : outcome === "partial" || outcome === "fail"
-        ? "需补齐或修复后重新核验，专项通过不能抵消此结果" : "";
-      const facts = [tests, integration, warning].filter(Boolean).join(" · ");
+        ? "需补齐或修复后重新核验" : "";
+      const proofStatus = [integration, warning].filter(Boolean).join(" · ");
       const row = node("li", "archive-text", requirement);
-      row.append(node("p", "archive-text", facts));
+      row.append(node("p", "archive-text", tests), node("p", "archive-text", proofStatus));
       list.append(row);
-      lines.push(requirement, facts);
+      lines.push(requirement, tests, proofStatus);
     }
     section.append(list);
     line("跳过、待办、未运行和范围外用例不能证明通过。归属不明的引文请核对原记录。");
