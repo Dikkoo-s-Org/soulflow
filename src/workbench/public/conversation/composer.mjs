@@ -6,6 +6,8 @@ export function createWorkflowComposer(node, actionButton, start, promptBox, { p
   const submissions = document.querySelector("#workflow-submissions");
   const conversationActivity = document.querySelector("#conversation-activity");
   let composer = newComposerState();
+  // 渲染缓存仅保存在内存中，避免把活动原文写入页面属性。
+  const historyKeys = new WeakMap();
 
   promptBox.addEventListener("keydown", event => {
     if (event.key === "Enter" && !event.isComposing && !event.shiftKey) {
@@ -97,7 +99,7 @@ export function createWorkflowComposer(node, actionButton, start, promptBox, { p
     if (panel.dataset.flow !== (flowId ?? "")) {
       panel.dataset.flow = flowId ?? "";
       panel.open = false;
-      delete body.dataset.key;
+      historyKeys.delete(body);
       body.textContent = flowId ? "正在读取工作台活动…" : "";
     }
     if (!flowId || !panel.open) return;
@@ -120,7 +122,7 @@ export function createWorkflowComposer(node, actionButton, start, promptBox, { p
       if (scope !== composer || panel.dataset.flow !== flowId || scope.histories.get(flowId) !== history) return;
       if (!result) {
         if (!body.querySelector(".workflow-history-error")) {
-          if (!body.dataset.key) body.replaceChildren();
+          if (!historyKeys.has(body)) body.replaceChildren();
           body.append(node("p", "workflow-history-error muted", "暂时无法读取工作台活动，正在重试。"));
         }
         return;
@@ -128,6 +130,33 @@ export function createWorkflowComposer(node, actionButton, start, promptBox, { p
       body.querySelector(".workflow-history-error")?.remove();
       renderWorkflowHistory(body, flowId, result, status);
     });
+  }
+
+  function describeWorkflowFinish({ kind, details }) {
+    const state = details?.status ?? details?.outcome;
+    if (kind !== "flow.finished" || !["failed", "interrupted"].includes(state)) return "";
+    // 旧记录可能没有阶段信息，不能用相邻活动推断本次失败发生在哪一阶段。
+    const phase = ["调研", "需求澄清", "技术选型", "开发文档", "拆单"].includes(details.phase)
+      ? `${details.phase}阶段 · ` : "";
+    if (details.reconciliation === "start-unconfirmed") {
+      return `${phase}启动尚未确认。请维护者核对原尝试编号和时间，确认前不要重复启动。`;
+    }
+    switch (details.reason) {
+      case "before-claim-failed":
+        return `${phase}领取前未能启动。请联系维护者核对启动条件，条件恢复后由原提交者从原需求继续。`;
+      case "execution-failed":
+        return `${phase}执行失败。请联系维护者核对执行记录。`;
+      case "missing-output":
+        return `${phase}未取得预期结果。请联系维护者核对结果生成情况。`;
+      case "invalid-json":
+        return `${phase}结果格式无法解析。请联系维护者核对输出格式。`;
+      case "output-too-long":
+        return `${phase}输出超过长度限制。请联系维护者核对长度限制。`;
+      case "restart":
+        return `${phase}工作台重启，规划中断。请查看活动记录并联系维护者核对。`;
+      default:
+        return `${phase}原因尚不明确。请查看活动记录并联系维护者核对。`;
+    }
   }
 
   function readWorkflowActivity({ kind, details }) {
@@ -169,26 +198,35 @@ export function createWorkflowComposer(node, actionButton, start, promptBox, { p
     const waiting = [];
     if (queued) waiting.push(`首次入队至实际开始：${duration(queued.time, started?.time)}`);
     for (const [id, card] of cards) waiting.push(`决策卡 ${id} 发出至确认：${duration(card.start, card.end)}`);
-    const key = JSON.stringify([events, waiting]);
-    if (body.dataset.key === key) return;
-    body.dataset.key = key;
+    const entries = ordered.map(({ event, time, stage: eventStage }) => {
+      const finished = event.kind === "flow.finished";
+      // 结束事件只展示已知状态和固定说明，原因、输出及其他任意文本不进入视图。
+      const fields = finished ? ["status", "outcome"] : ["decisionId", "cardId", "requestId", "issue", "issueNumber", "issues", "issueNumbers",
+        "jobId", "pr", "pullRequest", "action", "status", "result", "outcome"];
+      const details = fields.flatMap(field => {
+        const value = event.details?.[field];
+        if (finished && !["ready", "failed", "interrupted", "reset", "uncertain", "needs-reconciliation"].includes(value)) return [];
+        const values = [value].flat().filter(item => ["string", "number", "boolean"].includes(typeof item));
+        return values.length ? [`${field}=${values.join("、")}`] : [];
+      });
+      const text = [activityLabels[eventStage], event.kind, finished ? undefined : event.subject,
+        event.attemptId, ...details, describeWorkflowFinish(event)].filter(Boolean).join(" · ");
+      return { time, text };
+    });
+    const key = JSON.stringify([flowId, label, entries, waiting]);
+    if (historyKeys.get(body) === key) return;
     const rows = node("ol");
-    for (const { event, time, stage: eventStage } of ordered) {
+    for (const { time, text } of entries) {
       const row = node("li");
       const stamp = node("time", "", new Date(time).toLocaleString("zh-CN"));
       stamp.dateTime = new Date(time).toISOString();
-      const fields = ["decisionId", "cardId", "requestId", "issue", "issueNumber", "issues", "issueNumbers",
-        "jobId", "pr", "pullRequest", "action", "status", "result", "outcome"];
-      const details = fields.flatMap(field => {
-        const values = [event.details?.[field]].flat().filter(value => ["string", "number", "boolean"].includes(typeof value));
-        return values.length ? [`${field}=${values.join("、")}`] : [];
-      });
-      row.append(stamp, document.createTextNode(` · ${[activityLabels[eventStage], event.kind, event.subject, event.attemptId, ...details].filter(Boolean).join(" · ")}`));
+      row.append(stamp, document.createTextNode(` · ${text}`));
       rows.append(row);
     }
     const source = node("p", "muted", "来源为本机工作台活动记录。进行中的时长截至服务端响应时间。");
     body.replaceChildren(source, node("p", "", `${flowId} · ${label ?? "状态待核对"}`),
       ...waiting.map(text => node("p", "", text)), rows.childElementCount ? rows : node("p", "muted", "暂无带时间的活动记录。"));
+    historyKeys.set(body, key);
 
     function duration(start, end) {
       if (end !== undefined) return `${(end - start) / 1_000} 秒`;
