@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
+import { createHash, randomUUID } from "node:crypto";
 import { once } from "node:events";
+import { request } from "node:http";
 import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -244,6 +246,131 @@ async function withAuditWriteBlocked(path: string, check: () => Promise<void>) {
     writer.close();
   }
 }
+
+test("AC-1 AC-2 AC-3 AC-4 AC-5 AC-6 持久化受理、成员隔离、容量与重启重放", { timeout: 15000 }, async t => {
+  const dir = await mkdtemp(join(tmpdir(), "souflow-queue-"));
+  const file = join(dir, "audit.sqlite");
+  const keys = { implementer: "a".repeat(32), reviewer: "b".repeat(32), second: "c".repeat(32) };
+  const auth = (name: keyof typeof keys) => `Basic ${Buffer.from(`${name}:${keys[name]}`).toString("base64")}`;
+  const a = auth("implementer"), b = auth("second");
+  let starts = 0;
+  const launch = () => start(t, [process.cwd(), () => {
+    starts++;
+    let close!: () => void;
+    const finished = new Promise<"interrupted">(resolve => { close = () => resolve("interrupted"); });
+    return { finished, close, answerQuestions: () => false, output: () => undefined };
+  }], { limits: { codex: 1, demo: 1 }, members: { implementer: keys.implementer,
+    reviewer: keys.reviewer, additionalImplementers: { second: keys.second } } }, file);
+  let server = await launch();
+  const db = new DatabaseSync(file);
+  t.after(async () => { await server.close(); db.close(); await rm(dir, { recursive: true, force: true }); });
+  const path = "/api/workflows";
+  const post = (input: object, who = a) => server.post(path, input, server.url, who);
+  const plain = { prompt: "旧需求" };
+  const body = { prompt: "  新需求🎯  ", requestId: randomUUID() };
+  async function queue(input = body, who = a, status = 202) {
+    const res = await post(input, who);
+    assert.equal(res.status, status);
+    const data = await res.json();
+    if (status !== 202) {
+      assert.deepEqual(Object.keys(data), ["error"]);
+      return "";
+    }
+    assert.equal(typeof data.flowId, "string");
+    assert.deepEqual(data, { flowId: data.flowId, status: "queued" });
+    return String(data.flowId);
+  }
+  const rows = db.prepare("SELECT payload FROM workbench_checkpoints WHERE id = ?");
+  const events = db.prepare("SELECT details FROM activity_events WHERE flow_id = ? AND kind = 'request.submitted'");
+  function check(id: string, input = body, actor = "implementer") {
+    const { flow, requestId, promptSha256 } = JSON.parse(String(rows.get(id)?.payload));
+    assert.deepEqual([flow.id, flow.status, flow.requestedBy, requestId], [id, "queued", actor, input.requestId]);
+    assert.equal(promptSha256, createHash("sha256").update(input.prompt.trim()).digest("hex"));
+    assert.deepEqual(events.all(id).map(e => JSON.parse(String(e.details))), [{ actor, text: flow.prompt }]);
+    return flow.prompt as string;
+  }
+  async function accept(input = body) {
+    const before = starts;
+    const sql = t.mock.method(DatabaseSync.prototype, "exec");
+    const [id, replay] = await Promise.all([queue(input), queue(input)]);
+    sql.mock.restore();
+    assert.deepEqual(sql.mock.calls.map(c => c.arguments[0]), ["BEGIN IMMEDIATE", "COMMIT"]);
+    assert.equal(id, replay);
+    assert.equal(starts, before);
+    assert.equal(check(id, input), input.prompt.trim());
+    return id;
+  }
+  for (const input of [plain, body]) {
+    const req = request(server.url + path, { method: "POST", headers: { host: "invalid", origin: server.url, authorization: a } });
+    const response = once(req, "response");
+    req.end(JSON.stringify(input));
+    const [res] = await response;
+    res.resume();
+    assert.equal(res.statusCode, 403);
+    assert.equal((await server.post(path, input)).status, 401);
+    assert.equal((await post(input, auth("reviewer"))).status, 403);
+    assert.equal((await server.post(path, input, "https://example.test", a)).status, 403);
+    const raw = (text: string, type = "application/json") => fetch(server.url + path, {
+      method: "POST", headers: { origin: server.url, authorization: a, "Content-Type": type }, body: text,
+    });
+    assert.equal((await raw(JSON.stringify(input), "text/plain")).status, 415);
+    assert.equal((await raw(JSON.stringify(input).slice(0, -1))).status, 400);
+    assert.equal((await raw(JSON.stringify(input) + " ".repeat(100000))).status, 413);
+    assert.equal((await post({ ...input, prompt: " " })).status, 422);
+  }
+  for (const requestId of [null, "", "bad", "A".repeat(8) + body.requestId.slice(8)]) {
+    assert.equal((await post({ ...body, requestId })).status, 422);
+  }
+  await withAuditWriteBlocked(file, async () => {
+    await queue(body, a, 503);
+    assert.equal((await post(plain)).status, 503);
+  });
+  assert.deepEqual((await server.read(a)).flows, []);
+  assert.equal(db.prepare("SELECT 1 FROM workbench_checkpoints WHERE payload LIKE ?").get(`%${body.requestId}%`), undefined);
+  assert.equal(db.prepare("SELECT 1 FROM activity_events WHERE kind = 'request.submitted'").get(), undefined);
+  assert.equal(starts, 0);
+  const demo = await start(t);
+  assert.equal((await demo.post(path, body)).status, 503);
+  assert.deepEqual((await demo.read()).flows, []);
+  const id = await accept();
+  assert.equal(await queue({ ...body, prompt: body.prompt.trim() }), id);
+  await queue({ ...body, prompt: "改文" }, a, 409);
+  const secret = { requestId: randomUUID(), prompt: ["OPENAI_API_KEY", "synthetic-first"].join("=") };
+  const other = { ...secret, prompt: secret.prompt.replace("first", "second") };
+  const hidden = await queue(secret);
+  await queue(other, a, 409);
+  assert.doesNotMatch(check(hidden, secret), /synthetic-first/);
+  assert.equal(await queue(secret), hidden);
+  const second = await queue(body, b);
+  assert.notEqual(second, id);
+  assert.equal(await queue(body, b), second);
+  check(second, body, "second");
+  assert.equal(await queue(), id);
+  check(id);
+  assert.equal(starts, 0);
+  const old = await post(plain);
+  assert.equal(old.status, 200);
+  const snapshot = await old.json();
+  assert.ok(snapshot.flows.some((f: Flow) => f.id === snapshot.flowId && f.status === "running"));
+  assert.equal((await post(plain)).status, 409);
+  assert.equal(starts, 1);
+  await accept({ ...body, requestId: randomUUID() });
+  await server.close();
+  // 模拟进程在旧流程运行中退出，保留同库已提交的带键回执。
+  db.prepare("UPDATE workbench_checkpoints SET payload = json_set(payload, '$.flow.status', 'running') WHERE id = ?").run(snapshot.flowId);
+  server = await launch();
+  const flows = (await server.read(a)).flows;
+  assert.equal(flows.find(f => f.id === snapshot.flowId)?.status, "interrupted");
+  assert.equal(flows.find(f => f.id === id)?.status, "queued");
+  assert.equal(await queue(), id);
+  await queue({ ...body, prompt: "重启后改文" }, a, 409);
+  check(id);
+  assert.equal(starts, 1);
+  assert.equal((await server.post("/api/sessions", plain, server.url, a)).status, 200);
+  assert.equal((await post(plain)).status, 409);
+  assert.equal(starts, 2);
+  await accept({ ...body, requestId: randomUUID() });
+});
 
 test("复核拦截后只有原发起者能在同一对话重规划，旧批次无法启动", { timeout: 10000 }, async t => {
   const repo = await mkdtemp(join(tmpdir(), "souflow-replan-"));

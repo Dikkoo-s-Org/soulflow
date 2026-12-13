@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { isListOf, isPositiveInteger, isRecord, isText } from "../audit/checkpoint-validation.mts";
 import type { BusinessEvent, Checkpoint, CheckpointRow, RecordBusiness } from "../audit/contracts.mts";
 import { scrubAuditText } from "../audit/redaction.mts";
@@ -56,7 +56,7 @@ export type Flow = {
   title: string;
   requestedBy?: string;
   source: ArtifactTrace<"request">;
-  status: "running" | "ready" | "failed" | "interrupted";
+  status: "queued" | "running" | "ready" | "failed" | "interrupted";
   outputs: { title: string; artifacts: readonly Artifact[] }[];
   planHistory?: readonly Artifact[];
   project?: ProjectEvidence;
@@ -64,7 +64,25 @@ export type Flow = {
   clarifications?: readonly (ClarificationLink & { question: string; answer: string; origin?: ClarificationOrigin })[];
 };
 
-export type StoredFlow = { flow: Flow; planText?: string };
+// 查重材料仅保存在检查点中，避免随工作台共享快照返回正文摘要。
+export type StoredFlow = { flow: Flow; planText?: string; requestId?: string; promptSha256?: string };
+
+export function isRequestId(value: unknown): value is string {
+  return typeof value === "string" && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(value);
+}
+
+function submissionKey(actor: string, requestId: string) {
+  return JSON.stringify([actor, requestId]);
+}
+
+function newFlow(prompt: string, status: "running" | "queued", requestedBy?: string): Flow {
+  const id = randomUUID();
+  return {
+    id, prompt, title: [...(prompt.split("\n")[0] ?? prompt)].slice(0, 32).join(""),
+    source: { id: `${id}/request`, version: 1, kind: "request", upstream: [] },
+    status, outputs: [], ...(requestedBy ? { requestedBy } : {}),
+  };
+}
 
 function optionalText(value: unknown) {
   return value === undefined || isText(value);
@@ -134,7 +152,13 @@ function storedFlowField(payload: unknown, row: CheckpointRow): string | undefin
   if (!isText(flow.prompt)) return "flow.prompt";
   if (!isText(flow.title)) return "flow.title";
   if (!optionalText(flow.requestedBy)) return "flow.requestedBy";
-  if (flow.status !== "running" && flow.status !== "interrupted" && flow.status !== "ready" && flow.status !== "failed") return "flow.status";
+  if (flow.status === "queued" || payload.requestId !== undefined || payload.promptSha256 !== undefined) {
+    if (flow.status !== "queued") return "flow.status";
+    if (!isText(flow.requestedBy) || !flow.requestedBy.trim()) return "flow.requestedBy";
+    if (!isRequestId(payload.requestId)) return "requestId";
+    if (!isText(payload.promptSha256) || !/^[a-f0-9]{64}$/.test(payload.promptSha256)) return "promptSha256";
+    if (!Array.isArray(flow.outputs) || flow.outputs.length) return "flow.outputs";
+  } else if (flow.status !== "running" && flow.status !== "interrupted" && flow.status !== "ready" && flow.status !== "failed") return "flow.status";
   const source = flow.source;
   if (!isRecord(source) || source.kind !== "request" || !isVersionRef(source) || !isListOf(source.upstream, isVersionRef)) return "flow.source";
   if (!isListOf(flow.outputs, output => isRecord(output) && isText(output.title) && isListOf(output.artifacts, isStoredArtifact))) return "flow.outputs";
@@ -214,6 +238,7 @@ export function createConversationFlows(runPhase: RunPhase, limit: number, recor
   const flows: Flow[] = [];
   const planTexts = new Map<string, string>();
   const running = new Set<Promise<void>>();
+  const submissions = new Map<string, { flowId: string; promptSha256: string }>();
 
   function save(flow: Flow, event: BusinessEvent) {
     if (store) {
@@ -226,6 +251,12 @@ export function createConversationFlows(runPhase: RunPhase, limit: number, recor
 
   // 先读完并校验整区，避免后面的坏行导致前面的运行中对话被部分改写。
   const storedFlows = store?.load(storedFlowField) ?? [];
+  for (const { flow, requestId, promptSha256 } of storedFlows) {
+    if (flow.status !== "queued" || !flow.requestedBy || !requestId || !promptSha256) continue;
+    const key = submissionKey(flow.requestedBy, requestId);
+    if (submissions.has(key)) throw Error("无法恢复规划状态，成员的受理键重复。");
+    submissions.set(key, { flowId: flow.id, promptSha256 });
+  }
   for (const { flow, planText } of storedFlows) {
     if (planText) planTexts.set(flow.id, planText);
     if (flow.status === "running") {
@@ -304,15 +335,28 @@ export function createConversationFlows(runPhase: RunPhase, limit: number, recor
     reopenReady() {
       for (const flow of flows) if (flow.status === "ready") onReady?.(flow, planTexts.get(flow.id));
     },
+    enqueue(input: string, actor: string, requestId: string): string | 409 | 503 {
+      if (!store) return 503;
+      const text = input.trim();
+      const promptSha256 = createHash("sha256").update(text, "utf8").digest("hex");
+      const key = submissionKey(actor, requestId);
+      const previous = submissions.get(key);
+      if (previous) return previous.promptSha256 === promptSha256 ? previous.flowId : 409;
+
+      // 从查重到登记之间保持同步，事务提交前不暴露内存中的受理记录。
+      const flow = newFlow(scrubAuditText(text), "queued", actor);
+      if (!store.save(flow.id, { flow, requestId, promptSha256 }, {
+        kind: "request.submitted", flowId: flow.id, subject: flow.source.id,
+        details: { actor, text: flow.prompt },
+      })) return 503;
+      submissions.set(key, { flowId: flow.id, promptSha256 });
+      flows.push(flow);
+      return flow.id;
+    },
     begin(input: string, requestedBy?: string) {
       if (atLimit()) return;
       const prompt = store ? scrubAuditText(input) : input;
-      const id = randomUUID();
-      const flow: Flow = {
-        id, prompt, title: [...(prompt.split("\n")[0] ?? prompt)].slice(0, 32).join(""),
-        source: { id: `${id}/request`, version: 1, kind: "request", upstream: [] },
-        status: "running", outputs: [], ...(requestedBy ? { requestedBy } : {}),
-      };
+      const flow = newFlow(prompt, "running", requestedBy);
       if (!save(flow, { kind: "request.submitted", flowId: flow.id, subject: flow.source.id, details: { text: prompt } })) return null;
       flows.push(flow);
       launch(flow);
@@ -385,6 +429,7 @@ export function createConversationFlows(runPhase: RunPhase, limit: number, recor
       }
       flows.length = 0;
       planTexts.clear();
+      submissions.clear();
     },
     settled: () => Promise.allSettled(running),
   };

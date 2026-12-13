@@ -6,7 +6,7 @@ import { maxQuestionsPerDecision } from "../decisions/questions.mts";
 import type { createCodeWorkerPool } from "../execution/code-worker-pool.mts";
 import type { createLocalDispatch } from "../execution/local-dispatch.mts";
 import type { createRemoteHandoff } from "../execution/remote-handoff.mts";
-import { currentDevelopmentPlan, maxArtifactTextLength, readPlanRevision, type createConversationFlows, type Flow } from "../planning/conversation-flow.mts";
+import { currentDevelopmentPlan, isRequestId, maxArtifactTextLength, readPlanRevision, type createConversationFlows, type Flow } from "../planning/conversation-flow.mts";
 import { maxAcceptanceNote, type AcceptanceAction, type createAcceptance } from "./acceptance.mts";
 import type { createCodexInbox } from "./codex-inbox.mts";
 import type { createConversationDelivery } from "./conversation-delivery.mts";
@@ -231,7 +231,7 @@ export function createWorkbenchRequestHandler({ address, getAddress, memberFor, 
         const body = await readJson(request);
         if ("status" in body) return send(body.status, { error: body.error });
         const id = (body.value as { requestId?: unknown } | null)?.requestId;
-        if (claim && (typeof id !== "string" || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(id))) {
+        if (claim && !isRequestId(id)) {
           return send(422, { error: "认领请求缺少有效标识。" });
         }
         try {
@@ -254,11 +254,19 @@ export function createWorkbenchRequestHandler({ address, getAddress, memberFor, 
         if (!allowed("implementer", "request.start")) return;
         const body = await readJson(request, promptBodyBytes);
         if ("status" in body) return send(body.status, { error: body.error });
-        const prompt = (body.value as { prompt?: unknown } | null)?.prompt;
+        const input = body.value as { prompt?: unknown; requestId?: unknown } | null;
+        const prompt = input?.prompt;
         if (typeof prompt !== "string" || !prompt.trim() || prompt.length > promptMaxLength) {
           return send(422, { error: `请填写不超过 ${promptMaxLength} 字的需求。` });
         }
         if (path === "/api/workflows") {
+          if (input && Object.hasOwn(input, "requestId")) {
+            if (!isRequestId(input.requestId)) return send(422, { error: "请提供有效的需求请求标识。" });
+            const result = flows.enqueue(prompt, githubActor, input.requestId);
+            if (result === 409) return send(409, { error: "此请求标识已用于其他需求内容。" });
+            if (result === 503) return send(503, { error: "暂时无法保存需求。" });
+            return send(202, { flowId: result, status: "queued" });
+          }
           const flow = !codex || codex.canBegin() ? flows.begin(prompt.trim(), codex ? githubActor : undefined) : undefined;
           if (flow === null) return send(503, { error: "暂时无法保存需求。" });
           return flow ? send(200, { ...state(), flowId: flow.id }) : send(409, {
