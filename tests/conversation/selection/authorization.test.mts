@@ -1,6 +1,6 @@
 import { QualityReviewError } from "../../../src/planning/tickets/errors.mts";
 import assert from "node:assert/strict";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import { setImmediate } from "node:timers/promises";
 import { issueRevision, type DeliveryTracker } from "../../../src/connections/issue-tracker.mts";
 import { snapshotIssueCandidates } from "../../../src/planning/project-context.mts";
@@ -8,6 +8,7 @@ import { createConversationDelivery, type IssueProposal } from "../../../src/wor
 import { type Claim, createIssueDispatch } from "../../../src/workbench/issue/dispatch.mts";
 import { passingQualityReview, qualityReviewOutput, readyQualityFlow, validation } from "../../fixtures/planning-quality.mts";
 import { makeIssue, up, down } from "../fixtures/batch.mts";
+import { existingIssueBatch } from "./fixtures.mts";
 
 test("Issue 正文在规划后变化时不进入选单或授权", async () => {
   const flow = await readyQualityFlow();
@@ -30,6 +31,184 @@ test("Issue 正文在规划后变化时不进入选单或授权", async () => {
     assert.match(service.statuses([flow], "member")[0]?.error ?? "", /候选 Issue 已变化/);
     assert.deepEqual(service.cards([flow], "member"), []);
   } finally { await service.close(); }
+});
+
+type CandidateFault = "list" | "body" | "denied" | "changed" | "selection";
+
+async function candidateSelection(t: TestContext, fault: CandidateFault) {
+  const { flow, issues, rows } = await existingIssueBatch(t, 2);
+  const frozen = structuredClone(flow.project?.issueCandidates);
+  const planText = "推进既有工单交付";
+  const calls = { lists: 0, reads: [] as number[], successfulReads: [] as number[], selections: [] as number[][],
+    reviews: 0, claims: 0 };
+  const records: { proposal: IssueProposal; audit: unknown }[] = [];
+  let connected = false;
+  const tracker: DeliveryTracker = {
+    repo: "a/b", account: async () => "login",
+    async candidates() {
+      calls.lists++;
+      if (!connected && fault === "list") throw new Error("external-list-marker-449");
+      return structuredClone(issues);
+    },
+    async read(number) {
+      calls.reads.push(number);
+      const issue = issues.find(item => item.number === number);
+      assert.ok(issue);
+      if (!connected && fault === "body" && number === 2) throw new Error("external-body-marker-449");
+      calls.successfulReads.push(number);
+      return fault === "changed" ? { ...issue, body: `${issue.body}\n规划后变更` } : structuredClone(issue);
+    },
+    assign: async () => assert.fail("授权前不得指派"),
+    delivery: { checkout: async () => assert.fail("授权前不得准备工作区"), find: async () => undefined,
+      publish: async () => assert.fail("授权前不得发布") },
+  };
+  const github = createIssueDispatch(tracker, { load: (): Claim[] => [], save: () => true },
+    async () => assert.fail("不得启动核验"), () => true, 2, new Map([[fault === "denied" ? "another" : "member", tracker]]), {
+      specs: new Map(), conversation: true, pollMs: 60_000,
+      prepare: async () => assert.fail("授权前不得开工"),
+    });
+  const service = createConversationDelivery({
+    permits: actor => github.permits(actor), suggest: number => github.suggest(number),
+    claimApproved: (...args) => { calls.claims++; return github.claimApproved(...args); },
+  }, {
+    load: () => [],
+    save(_id, proposal, event) {
+      records.push({ proposal: structuredClone(proposal), audit: structuredClone(event) });
+      return true;
+    },
+  }, async (_snapshot, _planText, candidates) => {
+    calls.selections.push(candidates.map(item => item.number));
+    if (fault === "selection") throw new Error("external-selection-marker-449");
+    return rows.map(row => {
+      const issue = candidates.find(item => item.number === row.number);
+      assert.ok(issue);
+      return { ...row, title: issue.title, reason: "覆盖本轮验收条件", revision: issueRevision(issue), issueText: issue.body };
+    });
+  }, async (packet, signal) => {
+    calls.reviews++;
+    return passingQualityReview(packet, signal);
+  }, async (_revision, paths) => Object.fromEntries(paths.map(path => [path, `固定源码 ${path}`])));
+  t.after(async () => { await service.close(); await github.close(); });
+  return {
+    calls, records,
+    recover() { connected = true; },
+    async run(retry = false) {
+      const started = service.begin(flow, planText, retry);
+      await setImmediate();
+      assert.deepEqual(flow.project?.issueCandidates, frozen);
+      return { started, status: service.statuses([flow], "member")[0], cards: service.cards([flow], "member"),
+        record: records.at(-1) };
+    },
+  };
+}
+
+async function failedCandidateRead(t: TestContext, fault: "list" | "body") {
+  const scenario = await candidateSelection(t, fault);
+  const { calls, records } = scenario;
+  const { started, status, cards, record } = await scenario.run();
+  const message = fault === "list" ? "查询 GitHub 候选工单清单失败，可以重试。" : "读取 GitHub 候选工单正文失败，可以重试。";
+  assert.equal(started, true);
+  assert.equal(status?.status, "uncertain");
+  assert.equal(status?.error, message);
+  assert.ok(record);
+  assert.equal(record.proposal.status, "uncertain");
+  assert.equal(record.proposal.error, message);
+  assert.equal(record.proposal.failureReason, "other");
+  assert.partialDeepStrictEqual(record.audit, { kind: "github.selection", subject: record.proposal.id,
+    details: { status: "uncertain", reason: message } });
+  assert.doesNotMatch(JSON.stringify({ status, records }), /external-(list|body)-marker-449/);
+  assert.equal(calls.lists, 1);
+  assert.deepEqual(calls.reads, fault === "list" ? [] : [1, 2]);
+  assert.deepEqual(calls.successfulReads, fault === "list" ? [] : [1]);
+  assert.deepEqual(calls.selections, []);
+  assert.equal(calls.reviews, 0);
+  assert.equal(calls.claims, 0);
+  assert.deepEqual(cards, []);
+  return { scenario, failed: record.proposal };
+}
+
+async function retryCandidateRead(t: TestContext, fault: "list" | "body") {
+  const { scenario, failed } = await failedCandidateRead(t, fault);
+  const { calls } = scenario;
+  scenario.recover();
+  const { started, status, cards, record } = await scenario.run(true);
+  assert.equal(started, true);
+  assert.equal(calls.lists, 2);
+  assert.deepEqual(calls.reads, fault === "list" ? [1, 2] : [1, 2, 1, 2]);
+  assert.deepEqual(calls.successfulReads, fault === "list" ? [1, 2] : [1, 1, 2]);
+  assert.deepEqual(calls.selections, [[1, 2]]);
+  assert.equal(calls.reviews, 1);
+  assert.equal(calls.claims, 0);
+  assert.equal(status?.status, "pending");
+  assert.equal(status?.error, undefined);
+  assert.deepEqual(status?.issues, [1, 2]);
+  assert.ok(record);
+  assert.equal(record.proposal.flowId, failed.flowId);
+  assert.equal(record.proposal.planId, failed.planId);
+  assert.equal(record.proposal.version, failed.version);
+  assert.equal(record.proposal.base, failed.base);
+  assert.equal(record.proposal.status, "pending");
+  assert.equal(record.proposal.approvedAt, undefined);
+  assert.equal(record.proposal.failureReason, undefined);
+  assert.equal(cards.length, 1);
+  assert.equal(cards[0]?.id, record.proposal.id);
+  assert.equal(cards[0]?.kind, "github-authorization");
+  assert.equal(cards[0]?.status, "pending");
+}
+
+test("[AC-1] [Issue #449] 清单查询失败保存固定提示和审计原因，且不读取正文", async t => {
+  await failedCandidateRead(t, "list");
+});
+
+test("[AC-1] [Issue #449] 一张正文读取失败时保存固定提示并终止整轮选单", async t => {
+  await failedCandidateRead(t, "body");
+});
+
+test("[AC-2] [Issue #449] 清单查询恢复后沿用原计划完整选单并等待成员授权", async t => {
+  await retryCandidateRead(t, "list");
+});
+
+test("[AC-2] [Issue #449] 正文读取恢复后重新读取全部候选并等待成员授权", async t => {
+  await retryCandidateRead(t, "body");
+});
+
+test("[AC-2] [Issue #449] 无权限成员不能启动选单", async t => {
+  const scenario = await candidateSelection(t, "denied");
+  const result = await scenario.run();
+  assert.equal(result.started, false);
+  assert.equal(result.status, undefined);
+  assert.deepEqual(result.cards, []);
+  assert.deepEqual(scenario.records, []);
+  assert.equal(scenario.calls.lists, 0);
+  assert.deepEqual(scenario.calls.reads, []);
+  assert.deepEqual(scenario.calls.selections, []);
+  assert.equal(scenario.calls.claims, 0);
+});
+
+test("[AC-2] [Issue #449] 候选正文版本变化保留原有诊断", async t => {
+  const scenario = await candidateSelection(t, "changed");
+  const result = await scenario.run();
+  assert.equal(result.started, true);
+  assert.equal(result.status?.status, "uncertain");
+  assert.equal(result.status?.error, "工单校验未通过：候选 Issue 已变化，请按最新资料开启新一轮规划。");
+  assert.deepEqual(scenario.calls.successfulReads, [1, 2]);
+  assert.deepEqual(scenario.calls.selections, []);
+  assert.equal(scenario.calls.claims, 0);
+  assert.deepEqual(result.cards, []);
+});
+
+test("[AC-2] [Issue #449] 选单阶段的其他异常沿用通用提示", async t => {
+  const scenario = await candidateSelection(t, "selection");
+  const result = await scenario.run();
+  assert.equal(result.started, true);
+  assert.equal(result.status?.status, "uncertain");
+  assert.equal(result.status?.error, "无法完成 GitHub 选单或质量复核，可以重试。");
+  assert.equal(result.record?.proposal.failureReason, "other");
+  assert.doesNotMatch(JSON.stringify(scenario.records), /external-selection-marker-449/);
+  assert.deepEqual(scenario.calls.selections, [[1, 2]]);
+  assert.equal(scenario.calls.reviews, 0);
+  assert.equal(scenario.calls.claims, 0);
+  assert.deepEqual(result.cards, []);
 });
 
 test("一次授权批量认领后，只派发就绪工单，合并后接续下游", async () => {

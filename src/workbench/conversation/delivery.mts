@@ -14,7 +14,7 @@ import { IssueCoverageGap, type SelectGitHubIssues } from "../../planning/github
 import { createConversationPublication, creationPermitted, draftPreviewText, publicationBatch, publicationCheckMessage, publicationQuestion,
   sourceProducers, type PlannedPublication } from "./publication.mts";
 import type { DecisionCard } from "../decisions/demo.mts";
-import type { Claim, createIssueDispatch } from "../issue/dispatch.mts";
+import { GitHubCandidateReadError, type Claim, type createIssueDispatch } from "../issue/dispatch.mts";
 import { preparePlannedIssues } from "../issue/publication.mts";
 import { activePrePrAmendment, amendedScope, amendmentRecoveryBound } from "../issue/amendment/record.mts";
 
@@ -149,7 +149,8 @@ export function createConversationDelivery(github: Pick<ReturnType<typeof create
           save({ ...draft, status: "blocked", error: error.message });
           return;
         }
-        const message = reviewError(error, "无法完成 GitHub 选单或质量复核，可以重试。");
+        const message = error instanceof GitHubCandidateReadError ? error.message
+          : reviewError(error, "无法完成 GitHub 选单或质量复核，可以重试。");
         const failureReason = error instanceof MissingBatchSources ? "missing-batch-sources" : "other";
         save({ ...draft, status: "uncertain", error: message, failureReason });
       }
