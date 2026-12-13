@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import type { GitHubIssueEvent } from "../../delivery/issue/events.mts";
 import { issuePublisher, issueRevision, type IssueTracker } from "../../connections/issue-tracker.mts";
 import type { Claim } from "../../delivery/issue/state.mts";
@@ -34,24 +35,35 @@ export function createIssueDeliveryReviews({ claims, delivery, repo, signal, max
   const lastReview = (c: Claim, observed: string) => [...(c.deliveryReviews ?? [])].reverse().find(row => row.observed === observed);
   const activeReviewScope = (c: Claim) => c.observedIssueRevision === c.approval?.issueRevision && c.observedReviewLink === true
     && (delivery?.reviewScopeCurrent?.(c) ?? true);
-  function currentDeliveryReview(c: Claim) {
-    if (!delivery?.reviewScopeCurrent || !activeReviewScope(c)) return;
-    const { observed, verification } = reviewObservation(c);
-    const receipt = lastReview(c, observed)?.receipt;
-    const proof = receipt?.key.verification;
+  function currentReview(c: Claim, { observed, verification } = reviewObservation(c)) {
+    if (!activeReviewScope(c) || reviewUnavailable.get(c.number) === observed) return;
+    const row = lastReview(c, observed);
+    if (!row) return;
+    const { key } = row.receipt;
+    if (key.repo.toLowerCase() !== repo.toLowerCase() || key.issue !== c.number
+      || key.pull !== c.pull?.number || key.head !== c.pull?.head || key.issueRevision !== c.approval?.issueRevision
+      || key.plan.id !== c.approval?.planId || key.plan.version !== c.approval?.version
+      || !isDeepStrictEqual(key.plan.quality, c.approval?.quality)) return;
+    const proof = key.verification;
     // 校验器已用自身时钟核对有效期，预加载证明可能使用自定义时钟。
-    if (!proof || (verification === `verified:${proof.digest}` && Number.isFinite(Date.parse(proof.expiresAt)))) return receipt;
+    if (!proof) return verification?.startsWith("verified:") ? undefined : row;
+    if (verification === `verified:${proof.digest}` && Number.isFinite(Date.parse(proof.expiresAt))) return row;
   }
-  const repairTarget = (c: Claim) => activeReviewScope(c) && canManageRepairIssues(c, connectionFor(c.claimedBy))
-    ? repairAcceptanceTarget(c, lastReview(c, reviewVersion(c))?.receipt) : undefined;
+  // 自动合并必须显式复核授权范围。旧版展示和修复流程仍使用其既有的范围检查。
+  const currentDeliveryReview = (c: Claim) => delivery?.reviewScopeCurrent ? currentReview(c)?.receipt : undefined;
+  function repairTarget(c: Claim) {
+    const receipt = currentReview(c)?.receipt;
+    if (!receipt || !canManageRepairIssues(c, connectionFor(c.claimedBy))) return;
+    return repairAcceptanceTarget(c, receipt);
+  }
   function repairProposal(c: Claim) {
-    if (!delivery?.publishRepair || !activeReviewScope(c) || !permits(c.claimedBy)) return;
+    if (!delivery?.publishRepair || !permits(c.claimedBy)) return;
+    const receipt = currentReview(c)?.receipt;
+    if (!receipt) return;
     const connection = connectionFor(c.claimedBy);
     const remote = issuePublisher(connection);
     if (!connection.creation || !remote?.checkoutPublished || !remote.updatePublished) return;
-    const observed = reviewVersion(c);
-    const receipt = lastReview(c, observed)?.receipt;
-    return receipt && repairFromReceipt(connection.repo, c, receipt);
+    return repairFromReceipt(connection.repo, c, receipt);
   }
   function currentRepair(c: Claim) {
     const proposal = repairProposal(c);
@@ -79,12 +91,12 @@ export function createIssueDeliveryReviews({ claims, delivery, repo, signal, max
     const review = delivery?.review;
     if (!review || !remote.reviewChanges || !c.approval?.quality || !c.pull?.head) return true;
     if (!activeReviewScope(c)) return true;
-    const observed = reviewVersion(c);
-    const prior = lastReview(c, observed)?.receipt;
+    const observation = reviewObservation(c);
+    const { observed } = observation;
+    const prior = currentReview(c, observation)?.receipt;
     if (prior && (!retry || prior.implementation && prior.requirements)) return true;
     if (reviewUnavailable.get(c.number) === observed && !retry) return true;
     if (reviewJobs.size >= maxActive || reviewJobs.has(c.number)) return false;
-    reviewUnavailable.delete(c.number);
     const unavailable = () => {
       const latest = claims.get(c.number);
       if (!latest || signal.aborted || reviewVersion(latest) !== observed || !activeReviewScope(latest)) return;
@@ -99,6 +111,7 @@ export function createIssueDeliveryReviews({ claims, delivery, repo, signal, max
       if (!receipt) { unavailable(); return; }
       save({ ...latest, deliveryReviews: [...(latest.deliveryReviews ?? []), { observed, receipt, recordedAt: Date.now() }] },
         `delivery-review-${receipt.status}`);
+      reviewUnavailable.delete(c.number);
     }).catch(unavailable).finally(() => { reviewJobs.delete(c.number); });
     reviewJobs.set(c.number, job);
     return true;
@@ -135,7 +148,7 @@ export function createIssueDeliveryReviews({ claims, delivery, repo, signal, max
       if (!claim.approval || !claim.target) return false;
       const [issue, pull] = await Promise.all([connection.read(number),
         issuePublisher(connection)?.find(claim.target.branch, target.head, target.pull)]);
-      return !!pull && sameAcceptedPull(target, pull) && issueRevision(issue) === claim.approval.issueRevision
+      return issue.number === claim.number && !!pull && sameAcceptedPull(target, pull) && issueRevision(issue) === claim.approval.issueRevision
         && issue.pulls.some(item => item.number === target.pull);
     }, save);
     if (status === 200) void syncDelivery().catch(() => undefined);
@@ -153,7 +166,7 @@ export function createIssueDeliveryReviews({ claims, delivery, repo, signal, max
         const repairs = c.reviewRepairs?.filter(item => item.decision === "approved").map(({ head, issue, id, completedHead }) =>
           ({ head, issue, completedHead, state: c.reviewFix?.repairId === id ? c.reviewFix.state : completedHead ? "complete" : issue ? "linked" : "queued",
             ...(issue ? { url: `https://github.com/${repo}/issues/${issue}` } : {}) }));
-        const latestReview = lastReview(c, observed);
+        const currentRow = currentReview(c, { observed, verification });
         const acceptance = sharedReviewer && !c.repairAcceptance ? repairTarget(c) : undefined;
         return { number: c.number, pull: c.pull?.number, head: c.pull?.head, running: reviewJobs.has(c.number),
           ...(acceptance ? { acceptRepairs: acceptance } : {}),
@@ -168,16 +181,10 @@ export function createIssueDeliveryReviews({ claims, delivery, repo, signal, max
           reviews: (c.deliveryReviews ?? []).map(row => {
             // 旧记录没有摘要，不能用本轮材料重新解释历史结论。
             const receipt: typeof row.receipt & { evidenceSummary?: import("./pull-review.mts").ReviewEvidenceSummary } = row.receipt;
-            const { key } = receipt;
-            const proof = key.verification;
-            const matches = key.repo.toLowerCase() === repo.toLowerCase() && key.issue === c.number
-              && key.pull === c.pull?.number && key.head === c.pull?.head && key.issueRevision === c.approval?.issueRevision
-              && key.plan.id === c.approval?.planId && key.plan.version === c.approval?.version;
+            const proof = receipt.key.verification;
             const expiresAt = proof ? Date.parse(proof.expiresAt) : undefined;
             const verified = !!proof && verification === `verified:${proof.digest}`;
-            const isCurrent = current && !failed && row === latestReview && matches
-              && (!proof || (verified && Number.isFinite(expiresAt)));
-            return { ...receipt, ...(row.recordedAt ? { recordedAt: row.recordedAt } : {}), current: isCurrent,
+            return { ...receipt, ...(row.recordedAt ? { recordedAt: row.recordedAt } : {}), current: row === currentRow,
               ...(!verified && expiresAt !== undefined && now >= expiresAt ? { verificationExpired: true } : {}) };
           }) };
       });

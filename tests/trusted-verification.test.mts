@@ -405,6 +405,87 @@ test("同一提交的关联编号回读", async t => {
   }
 });
 
+test("[AC-2] [Issue #383] 恢复回执身份不符或同版本复核失败时，展示、业务读取和修复验收均拒绝该回执", async t => {
+  const f = await fixture(t);
+  const { createIssueDeliveryReviews } = await import("../src/workbench/issue/reviews.mts");
+  assert.ok(f.claim.pull);
+  const pull = { ...f.claim.pull, state: "MERGED", mergeCommit: f.integration };
+  const original: Claim = { ...f.claim, pull };
+  const claims = new Map([[original.number, original]]);
+  const key = { repo: f.tracker.repo, issue: original.number, issueRevision: f.bundle.issueRevision,
+    pull: pull.number, head: f.head, mergeBase: f.head, plan: f.bundle.plan };
+  const finding = { status: "pass" as const, summary: "夹具复核通过", evidence: [] };
+  const receipt = { packetId: sha("review"), key, status: "pass" as const, implementation: finding,
+    requirements: { criteria: scope.criteria.map(({ criterion }) => ({ ...finding, criterion })) } };
+  let reviewFails = false;
+  let trackerLookups = 0;
+  const open = () => createIssueDeliveryReviews({
+    claims, delivery: { review: async () => reviewFails ? undefined : receipt, reviewScopeCurrent: () => true },
+    repo: f.tracker.repo, signal: new AbortController().signal, maxActive: 1,
+    connectionFor: () => { trackerLookups++; return f.tracker; },
+    save: claim => { claims.set(claim.number, claim); return true; },
+    log: () => true, permits: () => true, syncDelivery: async () => assert.fail("拒绝的验收不能调度交付"),
+  });
+  const writer = open();
+  assert.equal(writer.queueReview(original, f.tracker, f.tracker.delivery, false), true);
+  await Promise.all(writer.pending());
+  const restored = claims.get(original.number);
+  const row = restored?.deliveryReviews?.at(-1);
+  assert.ok(restored && row);
+
+  const reader = open();
+  assert.deepEqual(reader.currentDeliveryReview(restored), receipt);
+  const current = reader.reviewStatus("flow", original.claimedBy, true)[0];
+  assert.equal(current?.reviews[0]?.current, true);
+  assert.equal(trackerLookups, 1, "有效回执应进入修复验收资格检查");
+
+  async function assertRejected(service: ReturnType<typeof open>, claim: Claim, context: string, failed?: true) {
+    const before = trackerLookups;
+    const entry = service.reviewStatus("flow", claim.claimedBy, true)[0];
+    assert.ok(entry, context);
+    assert.equal(entry.reviewFailed, failed, context);
+    assert.deepEqual(entry.reviews.map(review => [review.packetId, review.current]), [[receipt.packetId, false]], context);
+    assert.equal(entry.acceptRepairs, undefined, context);
+    assert.equal(service.currentDeliveryReview(claim), undefined, context);
+    const status = await service.acceptRepairs(claim.number, claim.claimedBy,
+      { pull: pull.number, head: pull.head, mergeCommit: pull.mergeCommit, packetId: receipt.packetId });
+    assert.ok(status >= 400 && status < 500, context);
+    assert.equal(claims.get(claim.number), claim, context);
+    assert.equal(trackerLookups, before, `无效回执不应进入修复验收资格检查 ${context}`);
+  }
+
+  const mismatches = {
+    repo: { ...key, repo: "other/repo" },
+    issue: { ...key, issue: key.issue + 1 },
+    issueRevision: { ...key, issueRevision: sha("different issue revision") },
+    pull: { ...key, pull: key.pull + 1 },
+    head: { ...key, head: f.integration },
+    planId: { ...key, plan: { ...key.plan, id: "different-plan" } },
+    planVersion: { ...key, plan: { ...key.plan, version: key.plan.version + 1 } },
+    quality: { ...key, plan: { ...key.plan, quality: { ...key.plan.quality, batchDigest: sha("different batch") } } },
+  };
+  for (const [field, mismatchedKey] of Object.entries(mismatches)) {
+    const claim = { ...restored, deliveryReviews: [{ ...row, receipt: { ...receipt, key: mismatchedKey } }] };
+    claims.set(claim.number, claim);
+    await assertRejected(open(), claim, field);
+  }
+
+  const incomplete = { packetId: receipt.packetId, key, status: "incomplete" as const };
+  const claim = { ...restored, deliveryReviews: [{ ...row, receipt: incomplete }] };
+  claims.set(claim.number, claim);
+  const retry = open();
+  assert.deepEqual(retry.currentDeliveryReview(claim), incomplete);
+  reviewFails = true;
+  assert.equal(retry.queueReview(claim, f.tracker, f.tracker.delivery, true), true);
+  await Promise.all(retry.pending());
+  await assertRejected(retry, claim, "同一 observed 的复核重试失败", true);
+  reviewFails = false;
+  assert.equal(retry.queueReview(claim, f.tracker, f.tracker.delivery, true), true);
+  assert.equal(retry.currentDeliveryReview(claim), undefined);
+  await Promise.all(retry.pending());
+  assert.deepEqual(retry.currentDeliveryReview(claims.get(claim.number)!), receipt);
+});
+
 test("旧包不阻塞新提交的正常复核，复核中材料变化不能保存旧通过结果", async t => {
   const f = await fixture(t), config = await f.write();
   const bundle = loadTrustedVerification(config, f.root, () => f.now);
