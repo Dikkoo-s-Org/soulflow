@@ -180,7 +180,7 @@ test("AC-3 AC-4 普通本地任务发送共享结构且 17 项直接拒绝", { t
   } finally { await dispatch.close(); }
 });
 
-for (const scenario of ["tested", "patch-failed", "rejected-evidence", "rejected-failure-evidence", "rejected-terminal"] as const) test(
+for (const scenario of ["host-interrupted", "tested", "patch-failed", "rejected-evidence", "rejected-failure-evidence", "rejected-terminal"] as const) test(
   `AC-3 AC-4 设备 CLI 真实领单和回执 · ${scenario}`, { timeout: 25_000 }, async t => {
   const secondCount = scenario === "patch-failed" || scenario === "rejected-failure-evidence" ? 17 : 1;
   const fixture = await ingressFixture(t, secondCount);
@@ -216,6 +216,12 @@ for (const scenario of ["tested", "patch-failed", "rejected-evidence", "rejected
         assert.equal(receipt.id, offer.id);
         assert.equal(receipt.digest, offer.digest);
         receipts.push(receipt);
+        if (scenario === "host-interrupted") {
+          terminalReceipt = receipt;
+          res.statusCode = 410;
+          res.end("{}");
+          return;
+        }
         if ((receipt.phase === "tested" && (scenario === "rejected-terminal"
           || scenario === "rejected-evidence" && receipt.patchDiagnostics))
           || (receipt.phase === "failed" && scenario === "rejected-failure-evidence" && receipt.patchDiagnostics)) {
@@ -251,6 +257,12 @@ for (const scenario of ["tested", "patch-failed", "rejected-evidence", "rejected
     const terminal = await Promise.race([completion,
       exited.then(() => { throw Error(`设备提前退出：${stderr}`); }),
       delay(15_000, undefined, { ref: false }).then(() => { throw Error(`设备未回执：${stderr}`); })]);
+    if (scenario === "host-interrupted") {
+      // 只有再次 ready 才能完成等待，证明 410 已释放执行位且未进入实现。
+      assert.deepEqual(receipts.map(receipt => receipt.phase), ["accepted"]);
+      await fixture.verifyRequests(0);
+      return;
+    }
     const terminalPhases = scenario === "rejected-terminal" ? ["tested", "tested", "interrupted"]
       : scenario === "rejected-evidence" ? ["tested", "tested"]
       : scenario === "rejected-failure-evidence" ? ["failed", "failed"] : [secondCount === 1 ? "tested" : "failed"];
