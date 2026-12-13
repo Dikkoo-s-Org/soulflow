@@ -396,12 +396,13 @@ function trialMetric(round: TrialRound | undefined, name: MetricName, alias: Ali
       && (metric.unit !== "percent" || metric.value <= 100)
       && (expectedDirection === "lower" || (name === "quality" && expectedDirection === "higher"));
     if (!valid) problems.add("invalid-metric-or-unit");
-    if (name === "totalCost" && metric.complete !== true) problems.add("incomplete-cost");
+    const complete = name === "totalCost" ? metric.complete === true : metric.complete !== false;
+    if (!complete) problems.add(name === "totalCost" ? "incomplete-cost" : "incomplete-metric");
     const currentDefinition = alias("definition", metric.definition);
     if (definition !== null && (definition !== currentDefinition || unit !== metric.unit || direction !== expectedDirection)) {
       problems.add("inconsistent-metric-definition");
     }
-    if (valid) {
+    if (valid && complete) {
       definition = currentDefinition;
       unit = metric.unit;
       direction = expectedDirection;
@@ -412,7 +413,7 @@ function trialMetric(round: TrialRound | undefined, name: MetricName, alias: Ali
         sum += name === "totalCost" ? costInCents(metric.value) : metric.value;
       }
     }
-    return { sample: sampleId, value: valid && (name !== "totalCost" || metric.complete === true) ? metric.value : null,
+    return { sample: sampleId, value: valid && complete ? metric.value : null,
       evidence: alias("evidence", metric.evidence) };
   });
   const total = decimalSum ? decimalToNumber(decimalSum) : sum;

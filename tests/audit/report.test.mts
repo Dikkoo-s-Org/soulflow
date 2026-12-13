@@ -395,6 +395,22 @@ test("AC-2 离线分析缺少完整成本或质量凭据时保留其他指标，
   assert.equal(incomplete.automaticPromotion, false);
 });
 
+test("AC-2 显式不完整的指标不参与比较，不影响其余指标", () => {
+  const sample = evidenceSample("private-pair", 3);
+  for (const name of ["quality", "interventions", "rework"] as const) {
+    const metric = sample.metrics[name];
+    assert.ok(metric);
+    const result = analyzeTrialEvidence(pairedEvidence(undefined, { ...sample,
+      metrics: { ...sample.metrics, [name]: { ...metric, complete: false } } }));
+    const compared = result.comparison.metrics[name];
+    assert.ok(compared.problems.includes("incomplete-metric"));
+    assert.equal(compared.after.value, null);
+    assert.equal(compared.delta, null);
+    assert.equal(result.evidenceComplete, false);
+    assert.notEqual(result.comparison.metrics.totalCost.delta, null);
+  }
+});
+
 test("AC-2 离线分析逐项检查指标定义、单位和质量方向，错配时不计算对应变化", () => {
   const sample = evidenceSample("private-pair", 3);
   const { interventions, rework, totalCost, quality } = sample.metrics;
