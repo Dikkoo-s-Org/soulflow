@@ -155,6 +155,12 @@ export function createGithubPanel(node, reportView) {
       else if (selection && issue.handoffReleasePending && !issue.dependencyWait) row.append(node("p", "github-meta", "放行待核对"));
       if (/^feat\/\d+-[a-f0-9]{12}$/.test(issue.target?.branch ?? "")) {
         row.append(node("p", "github-meta", `分支：${issue.target.branch}`));
+        if (issue.progress === "待核对") {
+          row.append(node("p", "github-meta", "请先刷新工单状态，核对原分支及关联 PR，不要重复发起发布。"));
+        }
+      }
+      if (issue.progress === "正在核对续修发布") {
+        row.append(node("p", "github-meta", "已有 PR 与 CI 可能属于上次提交，不能据此认定本次续修已通过。请刷新后核对最新提交及其 CI。"));
       }
       if (issue.claimedBy) row.append(node("p", "github-meta", `本地实施成员：${safeText(issue.claimedBy)}`));
       if (issue.accountAssignment) row.append(node("p", "github-meta",

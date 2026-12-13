@@ -82,7 +82,8 @@ export function openActivityStore<Event extends AuditEvent = AuditEvent>(path = 
         load(validate) {
           return load.all(area).map(({ id, version, payload }) => {
             const location = `area=${JSON.stringify(area)} id=${JSON.stringify(id)} version=${version}`;
-            if (version !== 1n) throw Error(`工作台状态版本不兼容。${location}`);
+            if (typeof id !== "string") throw Error(`无法读取工作台状态。${location} field=id`);
+            if (version !== 1n) throw Error(`工作台状态版本不兼容。${location} field=version`);
             const invalidPayload = () => Error(`无法读取工作台状态。${location} field=payload`);
             if (typeof payload !== "string") throw invalidPayload();
             let item: unknown;
@@ -92,7 +93,13 @@ export function openActivityStore<Event extends AuditEvent = AuditEvent>(path = 
               throw invalidPayload();
             }
             if (!item || typeof item !== "object" || Array.isArray(item)) throw invalidPayload();
-            const field = validate?.(item, { area, id: id as string, version: 1 });
+            let field: string | undefined;
+            try {
+              field = validate?.(item, { area, id, version: 1 });
+            } catch {
+              // 校验器的异常也可能携带原始载荷，只允许预定义的字段名出现在诊断中。
+              throw invalidPayload();
+            }
             if (field !== undefined) throw Error(`无法读取工作台状态。${location} field=${field}`);
             return item as T;
           });

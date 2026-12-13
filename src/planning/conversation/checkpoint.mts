@@ -14,7 +14,7 @@ function optionalText(value: unknown) {
 }
 
 function isVersionRef(value: unknown) {
-  return isRecord(value) && isText(value.id) && value.id.length > 0
+  return isRecord(value) && isText(value.id) && value.id.trim().length > 0
     && isPositiveInteger(value.version);
 }
 
@@ -81,7 +81,7 @@ function storedProjectField(project: unknown): string | undefined {
 export function storedFlowField(payload: unknown, row: CheckpointRow): string | undefined {
   if (!isRecord(payload) || !isRecord(payload.flow)) return "flow";
   const flow = payload.flow;
-  if (!row.id.length || flow.id !== row.id) return "flow.id";
+  if (!row.id.trim() || flow.id !== row.id) return "flow.id";
   if (!isText(flow.prompt)) return "flow.prompt";
   if (!isText(flow.title)) return "flow.title";
   if (!optionalText(flow.requestedBy)) return "flow.requestedBy";
@@ -91,7 +91,7 @@ export function storedFlowField(payload: unknown, row: CheckpointRow): string | 
     && flow.status !== "ready" && flow.status !== "failed") return "flow.status";
   const admission = payload.admission;
   if (flow.status === "queued" && admission === undefined) return "admission";
-  if (admission !== undefined && (!isRecord(admission) || !isText(admission.memberId) || !admission.memberId.length
+  if (admission !== undefined && (!isRecord(admission) || !isText(admission.memberId) || !admission.memberId.trim()
     || admission.memberId !== flow.requestedBy || !isWorkflowRequestId(admission.requestId) || !isText(admission.promptSha256)
     || !/^[a-f0-9]{64}$/.test(admission.promptSha256))) return "admission";
   const source = flow.source;

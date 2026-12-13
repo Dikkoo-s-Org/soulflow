@@ -91,9 +91,14 @@ async function createPanel(respond: (request: GithubRequest) => GithubResponse |
 const defaultRepo = "example/first";
 const targetRepo = "example/second";
 
-function issue(repo: string, number: number, title: string) {
+function issue(repo: string, number: number, title: string,
+  options: { progress?: string; branch?: string; pull?: number } = {}) {
+  const { progress = "开发或测试失败", branch, pull } = options;
   return { number, title, url: `https://github.com/${repo}/issues/${number}`, state: "OPEN", assignees: [],
-    mode: "delivery", progress: "开发或测试失败", pulls: [] };
+    mode: "delivery", progress,
+    ...(branch === undefined ? {} : { target: { branch } }),
+    pulls: pull === undefined ? [] : [{ number: pull, url: `https://github.com/${repo}/pull/${pull}`, state: "OPEN", ci: "SUCCESS" }],
+  };
 }
 
 function snapshot(repo: string, items: (ReturnType<typeof issue> & { retryCount?: number })[], canClaim = false) {
@@ -113,6 +118,18 @@ function issueRows(items: Element) {
 
 function renderedTexts(element: Element): string[] {
   return [element.textContent, ...element.children.flatMap(renderedTexts)];
+}
+
+const publishHint = "请先刷新工单状态，核对原分支及关联 PR，不要重复发起发布。";
+const repairHint = "已有 PR 与 CI 可能属于上次提交，不能据此认定本次续修已通过。请刷新后核对最新提交及其 CI。";
+
+function rowHints(items: Element) {
+  return items.children.map(row => renderedTexts(row).filter(text => text === publishHint || text === repairHint));
+}
+
+function renderedLinks(element: Element): { title: string; href: string }[] {
+  const own = element.href ? [{ title: element.textContent, href: element.href }] : [];
+  return [...own, ...element.children.flatMap(renderedLinks)];
 }
 
 function holdResponse() {
@@ -135,6 +152,119 @@ test("工单面板按实际累计次数显示重试，不把恢复描述为自�
   const texts = renderedTexts(items);
   assert.ok(texts.includes("已安排 3 次重试"));
   assert.doesNotMatch(texts.join("\n"), /自动重试|补丁格式修复/);
+});
+
+test("AC-1 普通列表按工单显示发布核对提醒，保留原链接、绿色 CI、手动同步和领取续办", async () => {
+  const repo = defaultRepo;
+  const branch = "feat/7-abcdef123456";
+  const pending = [
+    issue(repo, 7, "发布回执待核对", { progress: "待核对", branch, pull: 17 }),
+    issue(repo, 8, "尚无关联 PR", { progress: "待核对", branch: "feat/8-123456abcdef" }),
+    issue(repo, 9, "续修发布核对", { progress: "正在核对续修发布", pull: 19 }),
+    issue(repo, 10, "正常发布", { progress: "已提交 PR", branch: "feat/10-abcdef123456", pull: 20 }),
+    issue(repo, 11, "缺少目标", { progress: "待核对" }),
+    issue(repo, 12, "无效目标", { progress: "待核对", branch: "feat/12-invalid" }),
+    issue(repo, 13, "有目标的续修", { progress: "正在核对续修发布", branch: "feat/13-abcdef123456", pull: 23 }),
+  ];
+  const recovered = pending.map(item => ({ ...item, progress: "已提交 PR" }));
+  let claimAttempts = 0;
+  const { click, get, requests } = await createPanel(({ url }) => {
+    if (url === "/api/github/issues/claim" && ++claimAttempts === 1) {
+      return { ok: false, json: async () => ({ error: "领取回执未确认" }) };
+    }
+    return snapshot(repo, url === "/api/github/issues" ? pending : recovered, true);
+  });
+  const items = get("#github-issues");
+  click("#open-github");
+  await setImmediate();
+  assert.deepEqual(rowHints(items), [[publishHint], [publishHint], [repairHint], [], [], [], [repairHint]]);
+  assert.ok(renderedTexts(items).includes(`分支：${branch}`));
+  assert.ok(!renderedTexts(items).includes("分支：feat/12-invalid"));
+  assert.deepEqual(items.children.map(renderedLinks), pending.map(item => [
+    { title: `#${item.number} · ${item.title}`, href: item.url },
+    ...item.pulls.map(pull => ({ title: `#${pull.number} · 待合并 · CI 通过`, href: pull.url })),
+  ]));
+  assert.equal(get("#claim-github").hidden, false);
+  assert.equal(get("#claim-github").disabled, false);
+  assert.equal(get("#refresh-github").textContent, "同步 GitHub");
+  click("#refresh-github");
+  await setImmediate();
+  assert.deepEqual(rowHints(items), recovered.map(() => []));
+  assert.deepEqual(requests, [
+    { method: "GET", url: "/api/github/issues", body: undefined },
+    { method: "POST", url: "/api/github/issues/refresh", body: "{}" },
+  ]);
+  click("#claim-github");
+  await setImmediate();
+  assert.match(get("#github-status").textContent, /领取结果未确认/);
+  const firstBody = requests[2]?.body;
+  assert.ok(firstBody);
+  const { requestId } = JSON.parse(firstBody);
+  assert.match(requestId, /^[a-f0-9-]{36}$/);
+  click("#claim-github");
+  await setImmediate();
+  const claim = { method: "POST", url: "/api/github/issues/claim", body: JSON.stringify({ requestId, repo }) };
+  assert.deepEqual(requests.slice(2), [claim, claim]);
+  assert.equal(get("#github-error").hidden, true);
+  assert.deepEqual(rowHints(items), recovered.map(() => []));
+});
+
+test("AC-1 对话列表轮询恢复后清除两类提醒，切仓时迟到的旧响应不能恢复提醒", async () => {
+  const pending = [
+    issue(targetRepo, 7, "原仓发布", { progress: "待核对", branch: "feat/7-abcdef123456", pull: 17 }),
+    issue(targetRepo, 8, "原仓续修", { progress: "正在核对续修发布", pull: 18 }),
+  ];
+  const recovered = pending.map(item => ({ ...item, progress: "已提交 PR" }));
+  const other = issue(defaultRepo, 7, "新仓同号工单", { progress: "已提交 PR", branch: "feat/7-123456abcdef", pull: 27 });
+  const oldRead = holdResponse();
+  const newRead = holdResponse();
+  let targetResponse: GithubResponse | Promise<GithubResponse> = snapshot(targetRepo, pending, true);
+  const { panel, click, get, poll, requests } = await createPanel(({ url }) =>
+    requestedRepo(url) === targetRepo ? targetResponse : newRead.response);
+  const items = get("#github-issues");
+  const readTarget = { method: "GET", url: "/api/github/issues?repo=example%2Fsecond", body: undefined };
+  const readOther = { method: "GET", url: "/api/github/issues?repo=example%2Ffirst", body: undefined };
+
+  panel.showIssues(targetRepo.toUpperCase(), [7, 8]);
+  await setImmediate();
+  assert.deepEqual(rowHints(items), [[publishHint], [repairHint]]);
+  assert.deepEqual(renderedLinks(items), [
+    { title: "#7 · 原仓发布", href: `https://github.com/${targetRepo}/issues/7` },
+    { title: "#17 · 待合并 · CI 通过", href: `https://github.com/${targetRepo}/pull/17` },
+    { title: "#8 · 原仓续修", href: `https://github.com/${targetRepo}/issues/8` },
+    { title: "#18 · 待合并 · CI 通过", href: `https://github.com/${targetRepo}/pull/18` },
+  ]);
+  assert.equal(get("#claim-github").hidden, true);
+  assert.equal(get("#claim-github").disabled, true);
+  targetResponse = snapshot(targetRepo, recovered, true);
+  poll();
+  await setImmediate();
+  assert.deepEqual(rowHints(items), [[], []]);
+  assert.deepEqual(issueRows(items), recovered.map(item => ({ title: `#${item.number} · ${item.title}`, href: item.url })));
+
+  targetResponse = snapshot(targetRepo, pending, true);
+  assert.equal(get("#refresh-github").textContent, "刷新工单状态");
+  click("#refresh-github");
+  await setImmediate();
+  assert.deepEqual(rowHints(items), [[publishHint], [repairHint]]);
+  targetResponse = oldRead.response;
+  poll();
+  panel.showIssues(defaultRepo, [7]);
+  assert.equal(items.children.length, 0);
+  assert.deepEqual(requests, [readTarget, readTarget, readTarget, readTarget]);
+  oldRead.release(snapshot(targetRepo, pending, true));
+  await setImmediate();
+  assert.equal(items.children.length, 0);
+  assert.deepEqual(requests, [readTarget, readTarget, readTarget, readTarget, readOther]);
+  newRead.release(snapshot(defaultRepo, [other], true));
+  await setImmediate();
+  assert.deepEqual(rowHints(items), [[]]);
+  assert.deepEqual(renderedLinks(items), [
+    { title: "#7 · 新仓同号工单", href: other.url },
+    { title: "#27 · 待合并 · CI 通过", href: `https://github.com/${defaultRepo}/pull/27` },
+  ]);
+  assert.equal(get("#claim-github").hidden, true);
+  assert.equal(get("#claim-github").disabled, true);
 });
 
 test("AC-1 非默认仓对话首次打开、轮询和手动刷新都只显示选中的工单", async () => {

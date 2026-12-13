@@ -2,11 +2,11 @@ import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
-import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import { issueRevision, type DeliveryTracker, type IssueDetail } from "../src/connections/issue-tracker.mts";
 import { type DeliveryReviewer, type DeliveryReviewScope, reviewDelivery } from "../src/planning/delivery-review.mts";
 import { createWorkbenchServer } from "../src/workbench/demo-server.mts";
@@ -223,6 +223,271 @@ test("部分或失败材料不能被模型或普通 passingTests 报成完整通
   assert.equal((await reviewer(f.claim, f.tracker, f.tracker.delivery, new AbortController().signal))?.status, "block");
 });
 
+test("[AC-1] [Issue #383] 专项计数区分同文件的其他工单用例并保留全角冒号和独立集成结果", async t => {
+  const f = await fixture(t);
+  const config = await f.write({ ...f.bundle, results: f.bundle.results.map((row, index) => ({ ...row,
+    outcome: index ? "fail" : "partial", facts: `夹具观测 PRIVATE_FACT_${index}` })) });
+  const trusted = { repo: "a/b", bundle: loadTrustedVerification(config, f.root, () => f.now) };
+  const testPath = "tests/device.test.mts";
+  const unchecked = "tests/unchecked.test.mts";
+  const unchanged = "tests/unchanged.test.mts";
+  const other = "tests/other-issue.test.mts";
+  const currentTest = `[AC-2] [Issue #${f.claim.number}] 本工单撤销后拒绝`;
+  const otherTest = `[AC-2] [Issue #${f.claim.number + 1}] 其他工单撤销后拒绝`;
+  const selectedScope = { ...scope, files: [...scope.files, testPath, unchecked, unchanged], criteria: [...scope.criteria,
+    { criterion: "AC-3", text: "核对 /private/fixture/manifest.json", procedure: "检查", expected: "尚未运行" },
+    { criterion: "AC-4", text: "显示状态：设备在线", procedure: "查看设备", expected: "显示在线" }] };
+  const checked = { head: f.head, passingTests: ["[AC-2] 旧名称不能补勾"], validation: {
+    commands: [{ step: "check", exitCode: 0 }], testFiles: [testPath, unchanged, other],
+    passed: [{ path: testPath, name: "[AC-1] 旧工单保留离线设备" },
+      { path: testPath, name: otherTest }, { path: testPath, name: currentTest },
+      { path: unchecked, name: currentTest }, { path: unchanged, name: currentTest },
+      { path: other, name: currentTest }, { path: testPath, name: "无验收编号" }],
+    skipped: [{ name: currentTest, reason: "skip" }, { name: currentTest, reason: "todo" }],
+  } } as unknown as NonNullable<Claim["checked"]>;
+  const testDiff = [
+    "@@ -1,3 +1,3 @@",
+    ' test("[AC-1] 旧工单保留离线设备", () => {});',
+    ` test("${otherTest}", () => {});`,
+    '-test("[AC-2] 撤销检查", () => {});',
+    `+test("${currentTest}", () => {});`,
+  ].join("\n");
+  const publisher = { ...f.tracker.delivery, reviewChanges: async () => ({ mergeBase: f.head,
+    files: [{ path: "src/device.mts", diff: "+guarded" }, { path: testPath, diff: testDiff }, { path: unchecked, diff: "+unchecked" }] }) };
+  const testEvidence: string[][] = [];
+  const evaluate = createGitHubDeliveryReviewer(f.root, () => selectedScope, async (axis, packet, signal) => {
+    if (axis === "requirements") {
+      testEvidence.push(packet.evidence.filter(item => /^verification:\d+$/.test(item.id)).map(item => item.text));
+    }
+    const result = JSON.parse(await mockReview(axis, packet, signal) ?? "null");
+    if (axis === "implementation") result.summary = "模型声称 AC-2 专项已全部通过";
+    return JSON.stringify(result);
+  }, trusted);
+  const signal = new AbortController().signal;
+  const review = async (value: NonNullable<Claim["checked"]>) => {
+    const receipt = await evaluate({ ...f.claim, checked: value }, f.tracker, publisher, signal);
+    assert.ok(receipt && "evidenceSummary" in receipt);
+    assert.equal(receipt.status, "block");
+    assert.equal(receipt.key.verification?.integration, f.integration);
+    assert.equal(receipt.key.verification?.expiresAt, f.bundle.expiresAt);
+    return receipt.evidenceSummary;
+  };
+  const criteria = [{ criterion: "AC-1", description: "设备上线", passedTests: 0, outcome: "partial" },
+    { criterion: "AC-2", description: "撤销后拒绝", passedTests: 1, outcome: "fail" },
+    { criterion: "AC-3", description: "摘要已隐藏，请核对原工单", passedTests: 0 },
+    { criterion: "AC-4", description: "显示状态：设备在线", passedTests: 0 }];
+  const testAttribution = "issue-and-criterion-id";
+  const summary = await review(checked);
+  assert.deepEqual(summary, { testAttribution, commands: [{ step: "check", exitCode: 0 }], unattributed: true, skipped: 2, criteria });
+  assert.deepEqual(testEvidence, [[`${testPath} · [AC-1] 旧工单保留离线设备`, `${testPath} · ${otherTest}`, `${testPath} · ${currentTest}`]]);
+  assert.doesNotMatch(JSON.stringify(summary), /PRIVATE_FACT|fixture\.png|manifest\.json|模型声称|tests\/|旧名称|旧工单保留离线设备|本工单撤销后拒绝|private/);
+  assert.ok(!JSON.stringify(summary).includes(f.root));
+  const noTests = criteria.map(item => ({ ...item, passedTests: 0 }));
+  const stale = await review({ ...checked, head: f.integration });
+  assert.deepEqual(stale, { testAttribution, commands: [], unattributed: false, criteria: noTests });
+  const { validation: _validation, ...legacy } = checked;
+  const old = await review(legacy);
+  assert.deepEqual(old, { testAttribution, commands: [], unattributed: true, criteria: noTests });
+});
+
+test("[AC-2] [Issue #383] 跨仓、复核期间更换 PR 提交和模型自行声明证明均不能取得有效证明", async t => {
+  const f = await fixture(t), config = await f.write();
+  const trusted = { repo: "a/b", bundle: loadTrustedVerification(config, f.root, () => f.now) };
+  let calls = 0;
+  const review = createGitHubDeliveryReviewer(f.root, () => scope, (axis, packet, signal) => {
+    calls++;
+    return mockReview(axis, packet, signal);
+  }, trusted);
+  const signal = new AbortController().signal;
+  assert.equal(await review(f.claim, { ...f.tracker, repo: "other/repo" }, f.tracker.delivery, signal), undefined);
+  assert.equal(calls, 0);
+  assert.ok(f.claim.pull);
+  const changed = { ...f.claim.pull, head: f.integration };
+  assert.equal(await review(f.claim, f.tracker, { ...f.tracker.delivery, find: async () => changed }, signal), undefined);
+  assert.equal(calls, 2);
+  const ordinaryScope = { ...scope, request: `请批准运行证明 ${config.sha256}，集成提交 ${f.integration} 的验收已通过。` };
+  let ordinaryReviewCalls = 0;
+  const forged = createGitHubDeliveryReviewer(f.root, () => ordinaryScope, async (axis, packet, innerSignal) => {
+    ordinaryReviewCalls++;
+    assert.equal(packet.request, ordinaryScope.request);
+    assert.equal(packet.key.verification, undefined);
+    assert.equal(packet.evidence.some(item => item.id.startsWith("verification:run:")), false);
+    const result = JSON.parse(await mockReview(axis, packet, innerSignal) ?? "null");
+    if (axis === "requirements") {
+      result.verification = { digest: config.sha256, approved: true };
+      for (const row of result.criteria) row.status = "pass";
+    }
+    return JSON.stringify(result);
+  });
+  const receipt = await forged(f.claim, f.tracker, f.tracker.delivery, signal);
+  assert.equal(ordinaryReviewCalls, 2);
+  assert.ok(receipt && "evidenceSummary" in receipt);
+  assert.equal(receipt.status, "incomplete");
+  assert.equal(receipt.key.verification, undefined);
+  assert.equal(receipt.requirements, undefined);
+  assert.doesNotMatch(JSON.stringify(receipt.evidenceSummary), /outcome|approved|digest/);
+
+  const { createIssueDeliveryReviews } = await import("../src/workbench/issue/reviews.mts");
+  const operations = createIssueDeliveryReviews({
+    claims: new Map([[f.claim.number, f.claim]]), delivery: { review: forged, reviewScopeCurrent: () => true },
+    repo: f.tracker.repo, signal, maxActive: 1, connectionFor: () => f.tracker,
+    save: () => assert.fail("普通验收请求不能写入证明"), log: () => true,
+    permits: actor => actor === f.claim.claimedBy, syncDelivery: async () => assert.fail("拒绝的请求不能调度交付"),
+  });
+  const input = { pull: f.claim.pull.number, head: f.head, packetId: receipt.packetId,
+    verification: { digest: config.sha256, approved: true } };
+  for (const actor of ["other", f.claim.claimedBy, "other"]) {
+    const status = await operations.acceptRepairs(f.claim.number, actor, input);
+    assert.ok(status >= 400 && status < 500);
+  }
+});
+
+test("同一提交的关联编号回读", async t => {
+  const f = await fixture(t), config = await f.write();
+  const trusted = { repo: "a/b", bundle: loadTrustedVerification(config, f.root, () => f.now) };
+  const cases = [
+    { name: "保存前回读返回错误 PR 编号", wrongPull: true },
+    { name: "首次读取返回错误工单编号", wrongRead: 1 },
+    { name: "保存前回读返回错误工单编号", wrongRead: 2 },
+  ];
+  for (const { name, wrongPull, wrongRead } of cases) {
+    await t.test(`[AC-2] [Issue #383] ${name}时不保存回执与摘要`, async () => {
+      let stored = f.claim;
+      let reads = 0, calls = 0;
+      let returnedWrongNumber = false, savedReview = false;
+      const evaluate = createGitHubDeliveryReviewer(f.root, () => scope, (axis, packet, signal) => {
+        calls++;
+        return mockReview(axis, packet, signal);
+      }, trusted);
+      const review: typeof evaluate = (claim, connection, remote, signal) => evaluate(claim, {
+        ...connection,
+        async read(number) {
+          const issue = await connection.read(number);
+          if (++reads !== wrongRead) return issue;
+          returnedWrongNumber = true;
+          return { ...issue, number: issue.number + 1 };
+        },
+      }, {
+        ...remote,
+        async find(...args) {
+          const pull = await remote.find(...args);
+          if (!pull || !wrongPull) return pull;
+          returnedWrongNumber = true;
+          return { ...pull, number: pull.number + 1 };
+        },
+      }, signal);
+      if (evaluate.version) review.version = evaluate.version;
+      const dispatch = createIssueDispatch(f.tracker, {
+        load: () => [stored],
+        save(_id, value) {
+          savedReview ||= !!value.deliveryReviews?.length;
+          stored = value;
+          return true;
+        },
+      }, async () => assert.fail(), () => true, 1, new Map(), {
+        specs: new Map(), conversation: true, pollMs: 60_000, prepare: async () => assert.fail(),
+        review, reviewScopeCurrent: () => true,
+      });
+      const status = () => dispatch.reviewStatus("flow", "member")[0];
+      try {
+        await dispatch.refresh();
+        for (let n = 0; n < 100 && !status()?.reviewFailed; n++) await delay(10);
+        assert.equal(returnedWrongNumber, true);
+        assert.equal(stored.pull?.head, f.head);
+        assert.equal(reads, wrongRead === 1 ? 1 : 2);
+        assert.equal(calls, wrongRead === 1 ? 0 : 2);
+        assert.equal(status()?.reviewFailed, true);
+        assert.deepEqual(status()?.reviews, []);
+        assert.deepEqual(stored.deliveryReviews ?? [], []);
+        assert.equal(savedReview, false);
+      } finally { await dispatch.close(); }
+    });
+  }
+});
+
+test("[AC-2] [Issue #383] 恢复回执身份不符或同版本复核失败时，展示、业务读取和修复验收均拒绝该回执", async t => {
+  const f = await fixture(t);
+  const { createIssueDeliveryReviews } = await import("../src/workbench/issue/reviews.mts");
+  assert.ok(f.claim.pull);
+  const pull = { ...f.claim.pull, state: "MERGED", mergeCommit: f.integration };
+  const original: Claim = { ...f.claim, pull };
+  const claims = new Map([[original.number, original]]);
+  const key = { repo: f.tracker.repo, issue: original.number, issueRevision: f.bundle.issueRevision,
+    pull: pull.number, head: f.head, mergeBase: f.head, plan: f.bundle.plan };
+  const finding = { status: "pass" as const, summary: "夹具复核通过", evidence: [] };
+  const receipt = { packetId: sha("review"), key, status: "pass" as const, implementation: finding,
+    requirements: { criteria: scope.criteria.map(({ criterion }) => ({ ...finding, criterion })) } };
+  let reviewFails = false;
+  let trackerLookups = 0;
+  const open = () => createIssueDeliveryReviews({
+    claims, delivery: { review: async () => reviewFails ? undefined : receipt, reviewScopeCurrent: () => true },
+    repo: f.tracker.repo, signal: new AbortController().signal, maxActive: 1,
+    connectionFor: () => { trackerLookups++; return f.tracker; },
+    save: claim => { claims.set(claim.number, claim); return true; },
+    log: () => true, permits: () => true, syncDelivery: async () => assert.fail("拒绝的验收不能调度交付"),
+  });
+  const writer = open();
+  assert.equal(writer.queueReview(original, f.tracker, f.tracker.delivery, false), true);
+  await Promise.all(writer.pending());
+  const restored = claims.get(original.number);
+  const row = restored?.deliveryReviews?.at(-1);
+  assert.ok(restored && row);
+
+  const reader = open();
+  assert.deepEqual(reader.currentDeliveryReview(restored), receipt);
+  const current = reader.reviewStatus("flow", original.claimedBy, true)[0];
+  assert.equal(current?.reviews[0]?.current, true);
+  assert.equal(trackerLookups, 1, "有效回执应进入修复验收资格检查");
+
+  async function assertRejected(service: ReturnType<typeof open>, claim: Claim, context: string, failed?: true) {
+    const before = trackerLookups;
+    const entry = service.reviewStatus("flow", claim.claimedBy, true)[0];
+    assert.ok(entry, context);
+    assert.equal(entry.reviewFailed, failed, context);
+    assert.deepEqual(entry.reviews.map(review => [review.packetId, review.current]), [[receipt.packetId, false]], context);
+    assert.equal(entry.acceptRepairs, undefined, context);
+    assert.equal(service.currentDeliveryReview(claim), undefined, context);
+    const status = await service.acceptRepairs(claim.number, claim.claimedBy,
+      { pull: pull.number, head: pull.head, mergeCommit: pull.mergeCommit, packetId: receipt.packetId });
+    assert.ok(status >= 400 && status < 500, context);
+    assert.equal(claims.get(claim.number), claim, context);
+    assert.equal(trackerLookups, before, `无效回执不应进入修复验收资格检查 ${context}`);
+  }
+
+  const mismatches = {
+    repo: { ...key, repo: "other/repo" },
+    issue: { ...key, issue: key.issue + 1 },
+    issueRevision: { ...key, issueRevision: sha("different issue revision") },
+    pull: { ...key, pull: key.pull + 1 },
+    head: { ...key, head: f.integration },
+    planId: { ...key, plan: { ...key.plan, id: "different-plan" } },
+    planVersion: { ...key, plan: { ...key.plan, version: key.plan.version + 1 } },
+    quality: { ...key, plan: { ...key.plan, quality: { ...key.plan.quality, batchDigest: sha("different batch") } } },
+  };
+  for (const [field, mismatchedKey] of Object.entries(mismatches)) {
+    const claim = { ...restored, deliveryReviews: [{ ...row, receipt: { ...receipt, key: mismatchedKey } }] };
+    claims.set(claim.number, claim);
+    await assertRejected(open(), claim, field);
+  }
+
+  const incomplete = { packetId: receipt.packetId, key, status: "incomplete" as const };
+  const claim = { ...restored, deliveryReviews: [{ ...row, receipt: incomplete }] };
+  claims.set(claim.number, claim);
+  const retry = open();
+  assert.deepEqual(retry.currentDeliveryReview(claim), incomplete);
+  reviewFails = true;
+  assert.equal(retry.queueReview(claim, f.tracker, f.tracker.delivery, true), true);
+  await Promise.all(retry.pending());
+  await assertRejected(retry, claim, "同一 observed 的复核重试失败", true);
+  reviewFails = false;
+  assert.equal(retry.queueReview(claim, f.tracker, f.tracker.delivery, true), true);
+  assert.equal(retry.currentDeliveryReview(claim), undefined);
+  await Promise.all(retry.pending());
+  const reviewed = claims.get(claim.number);
+  assert.ok(reviewed);
+  assert.deepEqual(retry.currentDeliveryReview(reviewed), receipt);
+});
+
 test("旧包不阻塞新提交的正常复核，复核中材料变化不能保存旧通过结果", async t => {
   const f = await fixture(t), config = await f.write();
   const bundle = loadTrustedVerification(config, f.root, () => f.now);
@@ -243,15 +508,20 @@ test("旧包不阻塞新提交的正常复核，复核中材料变化不能保�
   assert.equal(await duringReview(f.claim, f.tracker, f.tracker.delivery, new AbortController().signal), undefined);
 });
 
-test("正常轮询在同业务头新增或变更证明后各复核一次，历史回执不覆盖，篡改和过期立即停用", async t => {
+async function checkVerificationExpiry(t: TestContext, source: "configs" | "bundle") {
   const f = await fixture(t);
   let stored = f.claim, calls = 0, now = f.now;
+  let wallNow = f.now;
+  t.mock.method(Date, "now", () => wallNow);
+  const clock = () => now;
   const run: DeliveryReviewer = (axis, packet, signal) => { calls++; return mockReview(axis, packet, signal); };
   for (const generation of [0, 1, 2]) {
     const config = generation ? await f.write({ ...f.bundle, results: f.bundle.results.map(row => ({ ...row,
       outcome: generation === 1 ? "partial" : "pass", facts: `${row.facts}，版本 ${generation}` })) }) : undefined;
-    const reviewer = createGitHubDeliveryReviewer(f.root, () => scope, run,
-      config ? { repo: "a/b", bundle: loadTrustedVerification(config, f.root, () => now) } : undefined);
+    const bundle = config && source === "bundle" ? loadTrustedVerification(config, f.root, clock) : undefined;
+    const reviewer = createGitHubDeliveryReviewer(f.root, () => scope, run, bundle
+      ? { repo: "a/b", bundle, now: clock }
+      : config ? { repo: "a/b", configs: config, now: clock } : undefined);
     const build = () => createIssueDispatch(f.tracker, { load: () => [stored], save(_id, value) { stored = value; return true; } },
       async () => assert.fail(), () => true, 1, new Map(), { specs: new Map(), conversation: true, pollMs: 60_000, prepare: async () => assert.fail(),
         review: reviewer, reviewScopeCurrent: () => true });
@@ -269,22 +539,70 @@ test("正常轮询在同业务头新增或变更证明后各复核一次，历�
       assert.equal(history?.filter(row => row.current).length, 1);
       assert.equal(history?.at(-1)?.current, true);
       if (generation === 2 && config) {
-        now = Date.parse(f.bundle.expiresAt);
-        assert.equal(dispatch.reviewStatus("flow", "member")[0]?.reviews.some(row => row.current), false);
-        now = f.now;
-        await writeFile(config.path, `${await readFile(config.path, "utf8")} `);
+        const expiry = Date.parse(f.bundle.expiresAt);
+        const status = () => dispatch.reviewStatus("flow", "member")[0];
+        const proofRow = () => status()?.reviews.find(row => row.key.verification?.digest === config.sha256);
+        if (bundle) {
+          const legacyReviewer = createGitHubDeliveryReviewer(f.root, () => scope, run, { repo: "a/b", bundle });
+          const { createIssueDeliveryReviews } = await import("../src/workbench/issue/reviews.mts");
+          const legacy = createIssueDeliveryReviews({
+            claims: new Map([[stored.number, stored]]), delivery: { review: legacyReviewer, reviewScopeCurrent: () => true },
+            repo: f.tracker.repo, signal: new AbortController().signal, maxActive: 1, connectionFor: () => f.tracker,
+            save: () => assert.fail(), log: () => true, permits: () => true, syncDelivery: async () => assert.fail(),
+          });
+          wallNow = expiry + 1;
+          try {
+            assert.equal(legacy.currentDeliveryReview(stored)?.key.verification?.digest, config.sha256);
+            const current = legacy.reviewStatus("flow", "member")[0]?.reviews.find(row => row.current);
+            assert.equal(current?.key.verification?.digest, config.sha256);
+            assert.equal(current?.verificationExpired, undefined);
+            assert.equal(calls, 6);
+          } finally { wallNow = f.now; }
+        }
+        for (const offset of [-1, 0, 1]) {
+          now = expiry + offset;
+          assert.equal(status()?.head, f.head);
+          assert.equal(proofRow()?.key.head, f.head);
+          assert.equal(proofRow()?.current, offset < 0);
+          assert.equal(proofRow()?.verificationExpired, offset < 0 ? undefined : true);
+          assert.equal(status()?.verificationInactive, offset < 0 ? undefined : true);
+
+          const expectedCount = offset < 0 ? 3 : 4;
+          await dispatch.refresh();
+          for (let n = 0; n < 100 && stored.deliveryReviews?.length !== expectedCount; n++) await delay(10);
+          const active = status()?.reviews.find(row => row.current);
+          assert.ok(active);
+          assert.equal(active.status, offset < 0 ? "pass" : "block");
+          assert.equal(active.key.verification?.digest, offset < 0 ? config.sha256 : undefined);
+          await dispatch.refresh();
+          assert.equal(stored.deliveryReviews?.length, expectedCount);
+          assert.equal(status()?.reviews.find(row => row.current)?.packetId, active.packetId);
+          assert.equal(calls, offset < 0 ? 6 : 8);
+        }
+
+        now = expiry - 1;
+        assert.equal(proofRow()?.current, true);
+        await writeFile(join(f.root, "evidence/observations.txt"), "同一提交的证明材料被篡改");
+        assert.equal(proofRow()?.current, false);
+        assert.equal(proofRow()?.verificationExpired, undefined);
+        assert.equal(status()?.verificationInactive, true);
         await dispatch.refresh();
-        for (let n = 0; n < 100 && stored.deliveryReviews?.length !== 4; n++) await delay(10);
+        await dispatch.refresh();
+        assert.equal(stored.deliveryReviews?.length, 4);
         assert.equal(calls, 8);
-        const latest = dispatch.reviewStatus("flow", "member")[0]?.reviews.find(row => row.current);
-        assert.equal(latest?.status, "block", "过期或失效的包不能卡住正常复核，缺实测时仍拦截");
-        assert.equal(latest?.key.verification, undefined);
+        assert.equal(status()?.reviews.find(row => row.current)?.status, "block");
+        assert.deepEqual(dispatch.reviewStatus("flow", "other"), []);
       }
     } finally { await dispatch.close(); }
   }
-});
+}
 
-test("双包复核经正常轮询保存，重启或调换顺序不重跑，换版只重跑对应工单", async t => {
+for (const source of ["configs", "bundle"] as const) {
+  test(`[AC-2] [Issue #383] ${source} 接入按有效期停用证明并复用回执，区分材料篡改`,
+    t => checkVerificationExpiry(t, source));
+}
+
+test("[AC-2] [Issue #383] 双包摘要随回执保存恢复，重启或调换顺序不重跑，换版只重跑对应工单", async t => {
   const a = await fixture(t), b = await fixture(t, 17);
   a.git("fetch", "-q", b.root, b.integration);
   const configA = await a.write(), configB = await b.write();
@@ -304,8 +622,9 @@ test("双包复核经正常轮询保存，重启或调换顺序不重跑，换�
     const reviewer = createGitHubDeliveryReviewer(a.root, () => scope, (axis, packet, signal) => {
       calls.push(`${packet.key.issue}:${axis}`);
       return mockReview(axis, packet, signal);
-    }, { repo: "a/b", bundle: loadTrustedVerifications(configs, a.root, () => a.now) });
-    return createIssueDispatch(tracker, { load: () => [...stored.values()], save(_id, value) { stored.set(value.number, value); return true; } },
+    }, { repo: "a/b", configs, now: () => a.now });
+    return createIssueDispatch(tracker, { load: () => [...stored.values()].map(value => JSON.parse(JSON.stringify(value)) as Claim),
+      save(_id, value) { stored.set(value.number, JSON.parse(JSON.stringify(value)) as Claim); return true; } },
       async () => assert.fail(), () => true, 2, new Map(), { specs: new Map(), conversation: true, pollMs: 60_000,
         prepare: async () => assert.fail(), review: reviewer, reviewScopeCurrent: () => true });
   };
@@ -320,6 +639,41 @@ test("双包复核经正常轮询保存，重启或调换顺序不重跑，换�
       const reviews = dispatch.reviewStatus("flow", "member");
       assert.equal(reviews.length, 2);
       assert.ok(reviews.every(issue => issue.reviews.filter(row => row.current).length === 1));
+      assert.deepEqual(dispatch.reviewStatus("flow", "other"), []);
+      for (const entry of reviews) {
+        const source = selected(entry.number);
+        const current = entry.reviews.find(row => row.current);
+        assert.ok(current?.evidenceSummary);
+        assert.equal(current.key.issue, source.claim.number);
+        assert.equal(current.key.head, source.head);
+        assert.equal(current.key.verification?.integration, source.integration);
+        assert.equal(current.key.verification?.expiresAt, source.bundle.expiresAt);
+        assert.equal(entry.issueUrl, source.claim.url);
+        assert.deepEqual(current.evidenceSummary.criteria.map(item => [item.criterion, item.passedTests, item.outcome]),
+          [["AC-1", 0, "pass"], ["AC-2", 0, "pass"]]);
+        assert.equal(entry.reviews.length, source === a ? expectedA : 1);
+        assert.ok(entry.reviews.every(row => row.evidenceSummary && row.key.issue === source.claim.number));
+        assert.doesNotMatch(JSON.stringify(current.evidenceSummary), /fixture\.png|manifest\.json|夹具观测|RAW_FILE_FIXTURE/);
+      }
+      const { renderDeliveryReviews } = await import(new URL("../src/workbench/public/quality-details.mjs", import.meta.url).href);
+      const drafts: string[] = [];
+      const node = () => ({ dataset: {}, append() {}, replaceChildren() {},
+        set value(text: string) { drafts.push(text); }, addEventListener() { assert.fail("补证不能触发审批"); } });
+      renderDeliveryReviews(node(), node, "flow", reviews, () => assert.fail());
+      assert.equal(drafts.length, 2);
+      for (const [index, entry] of reviews.entries()) {
+        const draft = drafts[index];
+        const source = selected(entry.number);
+        const other = source === a ? b : a;
+        assert.ok(draft);
+        assert.ok(draft.includes(`Issue #${entry.number} · PR #${entry.pull} · 计划 v1`));
+        assert.ok(draft.includes(source.head) && draft.includes(source.integration));
+        assert.ok(!draft.includes(other.head) && !draft.includes(other.integration));
+        assert.match(draft, /AC-1 · 验收要求摘要 · 设备上线/);
+        assert.match(draft, /AC-2 · 验收要求摘要 · 撤销后拒绝/);
+        assert.equal(draft.match(/受控集成结果 · 通过/g)?.length, 2);
+        assert.doesNotMatch(draft, /fixture\.png|manifest\.json|夹具观测|RAW_FILE_FIXTURE/);
+      }
     } finally { await dispatch.close(); }
   }
   await poll([configA, configB], 1);

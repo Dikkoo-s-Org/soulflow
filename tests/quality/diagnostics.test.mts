@@ -39,7 +39,22 @@ test("TS 与 Biome 只保安全定位，info 不触发续修，warning 与 error
   assert.equal(inspect("SOUFLOW_DIAGNOSTICS_INCOMPLETE").diagnosticsIncomplete, true);
 });
 
-test("Node reporter 只采集普通和嵌套断言，拒绝混合失败及测试日志", async t => {
+test("AC-1 · 无法安全定位的诊断标记为不完整，已识别类型错误保留", () => {
+  const signal = new AbortController().signal;
+  const known = "tests/example.test.mts(10,2): error TS2322: fixture-private-detail";
+  for (const other of ["error TS2688: fixture-private-detail",
+    "scripts/build.mts(2,1): error TS2322: fixture-private-detail",
+    "tests/example.test.mts(0,2): error TS2322: fixture-private-detail",
+    "SOUFLOW_DIAGNOSTIC tests/example.test.mts:1:1 TEST:ERR_ASSERTION"]) {
+    const evidence = diagnoseIsolationFailure({ code: 1, stdout: known, stderr: other }, false, signal);
+    assert.deepEqual(evidence.diagnostics, ["tests/example.test.mts:10:2 TS2322"]);
+    assert.equal(evidence.diagnosticsIncomplete, true);
+    assert.deepEqual(readIsolationEvidence(evidence), evidence);
+    assert.doesNotMatch(JSON.stringify(evidence), /fixture-private-detail|scripts\/build/);
+  }
+});
+
+test("AC-1 · Node reporter 采集普通和嵌套断言，拒绝混合失败及测试日志", async t => {
   const root = await mkdtemp(join(tmpdir(), "souflow-assertions-"));
   t.after(() => rm(root, { recursive: true, force: true }));
   await mkdir(join(root, "tests"));
@@ -81,6 +96,10 @@ test("Node reporter 只采集普通和嵌套断言，拒绝混合失败及测试
   const mixed = await run([...fixture, 'test("非断言错误", () => { throw Error("private"); });']);
   assert.equal(mixed.status, 1);
   assert.equal(JSON.parse(mixed.stdout), null);
+  const nestedMixed = await run(fixture.map(line => line === '    assert.equal(200, 403);'
+    ? '    throw Error("private nested failure");' : line));
+  assert.equal(nestedMixed.status, 1);
+  assert.equal(JSON.parse(nestedMixed.stdout), null);
   const logsOnly = await run([...fixture.slice(0, 3), 'test("正常通过", () => {});']);
   assert.equal(logsOnly.status, 0);
   assert.equal(JSON.parse(logsOnly.stdout), null);

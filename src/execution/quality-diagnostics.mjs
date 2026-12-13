@@ -37,7 +37,8 @@ export default async function* assertionReporter(source) {
   let invalid = false;
   for await (const { type, data } of source) {
     if (type === "test:summary" && data.file === undefined) {
-      if (summarized || data.success !== false || !Number.isSafeInteger(data.counts?.failed) || data.counts.failed < 1) invalid = true;
+      if (summarized || data.success !== false || !Number.isSafeInteger(data.counts?.failed)
+        || data.counts.failed < 1 || data.counts.cancelled !== 0) invalid = true;
       summarized = true;
     } else if (type === "test:fail") {
       const error = data.details?.error;

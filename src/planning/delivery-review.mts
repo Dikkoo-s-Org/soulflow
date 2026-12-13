@@ -84,14 +84,35 @@ function parseFinding(value: ReviewFinding, references: ReadonlyMap<string, stri
 }
 
 function parseReview<T>(raw: string | undefined, validate: (value: unknown) => value is T): T {
-  const value: unknown = JSON.parse(raw ?? "null");
+  return validateReview(JSON.parse(raw ?? "null"), validate);
+}
+
+function validateReview<T>(value: unknown, validate: (value: unknown) => value is T): T {
   if (!validate(value)) throw Error("复核记录格式无效。");
   return value;
 }
 
-function parseImplementation(raw: string | undefined, packet: DeliveryReviewPacket): ImplementationReview {
+async function reviewImplementation(packet: DeliveryReviewPacket, run: DeliveryReviewer,
+  signal: AbortSignal, flowId?: string): Promise<ImplementationReview> {
+  const request = async () => {
+    signal.throwIfAborted();
+    const raw = await run("implementation", structuredClone(packet), signal, flowId);
+    signal.throwIfAborted();
+    return raw;
+  };
+  const raw = await request();
+  if (typeof raw !== "string" || !raw.trim()) throw Error("复核记录格式无效。");
+
+  // 只有首答本身的 JSON 语法错误允许重试，执行异常和复核校验失败均直接结束。
+  let value: unknown;
+  try {
+    value = JSON.parse(raw);
+  } catch (error) {
+    if (!(error instanceof SyntaxError)) throw error;
+    value = JSON.parse((await request()) ?? "null");
+  }
   const facts = new Map(packet.evidence.map(item => [item.id, item.text]));
-  const finding = parseFinding(parseReview(raw, reviewValidators.implementation), facts);
+  const finding = parseFinding(validateReview(value, reviewValidators.implementation), facts);
   if (!packet.evidence.some(item => item.kind === "change" && finding.evidence.some(quote => quote.ref === item.id))) {
     throw Error("实现复核缺少当前提交的代码或测试证据。");
   }
@@ -177,17 +198,14 @@ export function deliveryReviewPacketId(packet: DeliveryReviewPacket) {
 
 export async function reviewDelivery(packet: DeliveryReviewPacket, run: DeliveryReviewer, signal: AbortSignal,
   flowId?: string): Promise<DeliveryReviewReceipt> {
-  // 两次调用都只收到同一份快照，任何一方的判断都不会作为另一方的输入。
+  // 两侧每次调用都独立复制固定快照，任何一方的判断都不会作为另一方的输入。
   signal.throwIfAborted();
   const packetId = deliveryReviewPacketId(packet);
   if (!packet.criteria.length || new Set(packet.criteria.map(item => item.criterion)).size !== packet.criteria.length
     || new Set(packet.evidence.map(item => item.id)).size !== packet.evidence.length
     || packet.evidence.some(item => item.id.startsWith("criterion:"))) return { packetId, key: packet.key, status: "incomplete" };
   const [implementation, requirements] = await Promise.allSettled([
-    Promise.resolve().then(async () => {
-      signal.throwIfAborted();
-      return parseImplementation(await run("implementation", structuredClone(packet), signal, flowId), packet);
-    }),
+    Promise.resolve().then(() => reviewImplementation(packet, run, signal, flowId)),
     Promise.resolve().then(() => reviewRequirements(packet, run, signal, flowId)),
   ]);
   signal.throwIfAborted();

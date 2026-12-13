@@ -1,5 +1,16 @@
 import assert from "node:assert/strict";
-import test from "node:test";
+import { execFileSync } from "node:child_process";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test, { type TestContext } from "node:test";
+import { pathToFileURL } from "node:url";
+import { verifyCandidatePatch } from "../../src/execution/candidate/patch.mts";
+import type { startCodexReadOnlyTask } from "../../src/execution/codex/attempt.mts";
+import { createCodeWorkerPool, type WorkerAttempt } from "../../src/execution/code-worker/pool.mts";
+import { contentDigest, readCodeReceipt } from "../../src/execution/code-worker/protocol.mts";
+import { readEditableFiles } from "../../src/execution/local-code-changes.mts";
+import { doWork, type ReceiptContent } from "../../src/workbench/device/execute.mts";
 import { setImmediate } from "node:timers/promises";
 import { issueRevision, type DeliveryTracker, type IssueDetail, type IssuePull } from "../../src/connections/issue-tracker.mts";
 import { IssueDeliveryFailed, IssueDeliverySourcesChanged } from "../../src/execution/issue/deliver.mts";
@@ -15,13 +26,263 @@ import { id, base, mergedHead, revision, memory } from "./fixtures.mts";
 const source = "src/upstream.mts", files = [1, 2, 3, 4].map(n => `src/main${n}.mts`);
 
 const testFiles = ["tests/main.test.mts", "tests/other.test.mts"];
+const standardTestScript = 'node --experimental-strip-types --test "tests/**/*.test.mts"';
+const ordinaryAssertion = 'test("普通断言", () => assert.equal(actual, 403, "fixture-private-assertion"));';
+const nestedAssertion = [
+  'test("父测试", async t => {',
+  '  await t.test("嵌套断言", () => assert.equal(actual, 403));',
+  '});',
+].join("\n");
+
+type FailureScope = Parameters<ReturnType<typeof createCodeWorkerPool>["failedAttempt"]>[0];
+type FailureFixture = { body: string; testScript?: string; typecheck?: string; lint?: string; unapproved?: string };
+type CheckRun = { step: "install" | "check"; status: number; stdout: string };
+
+// 只替换 Docker 进程边界，质量脚本和诊断 reporter 仍由真实子进程执行。
+const dockerFixture = `#!/usr/bin/env node
+const { spawnSync } = require("node:child_process");
+const { appendFileSync } = require("node:fs");
+const args = process.argv.slice(2);
+if (args[0] === "rm") process.exit(0);
+const mounts = new Map();
+for (let index = 0; index < args.length; index++) {
+  if (args[index] !== "--mount") continue;
+  const match = /^type=bind,source=(.+),target=([^,]+)(?:,readonly)?$/.exec(args[index + 1]);
+  if (match) mounts.set(match[2], match[1]);
+}
+const image = args.indexOf("fixture-image");
+const cwd = mounts.get("/workspace");
+if (args[0] !== "run" || image < 0 || !cwd) process.exit(125);
+const [tool, ...command] = args.slice(image + 1);
+const { NODE_TEST_CONTEXT: ignored, ...env } = process.env;
+env.npm_config_loglevel = "notice";
+let step;
+let result;
+if (tool === "npm" && command.join(" ") === "ci --ignore-scripts") {
+  step = "install";
+  result = { status: 0, stdout: "", stderr: "" };
+} else if (tool === "sh" && command[0] === "/souflow-issue-check.sh" && mounts.has(command[0])) {
+  step = "check";
+  result = spawnSync("sh", [mounts.get(command[0]), ...command.slice(1)], { cwd, env, encoding: "utf8" });
+} else {
+  process.exit(125);
+}
+if (result.error) throw result.error;
+appendFileSync(process.env.SOUFLOW_FIXTURE_CHECK_TRACE, JSON.stringify({ step, status: result.status, stdout: result.stdout }) + "\\n");
+process.stdout.write(result.stdout);
+process.stderr.write(result.stderr);
+process.exitCode = result.status ?? 125;
+`;
+
+async function runDeviceTestFailure(t: TestContext, scope: FailureScope, fixture: FailureFixture) {
+  const root = await mkdtemp(join(tmpdir(), "souflow-worker-test-receipt-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const repository = join(root, "repository");
+  const bin = join(root, "bin");
+  const tracePath = join(root, "checks.jsonl");
+  await mkdir(join(repository, "src"), { recursive: true });
+  await mkdir(join(repository, "tests"));
+  await mkdir(bin);
+  await writeFile(join(bin, "docker"), dockerFixture, { mode: 0o700 });
+  const [path, otherPath] = testFiles as [string, string];
+  const before = "const actual = 403;";
+  const sourceText = [
+    'import assert from "node:assert/strict";', 'import test from "node:test";', before, "",
+    'console.log("fixture-private-test-log");', fixture.body, "",
+  ].join("\n");
+  await writeFile(join(repository, path), sourceText);
+  await writeFile(join(repository, otherPath), "export {};\n");
+  for (const file of files) await writeFile(join(repository, file), "export {};\n");
+  if (fixture.unapproved) await writeFile(join(repository, "tests/shared.test.mts"), fixture.unapproved);
+  await writeFile(join(repository, "package.json"), JSON.stringify({ scripts: {
+    check: "npm run typecheck && npm run lint && npm test",
+    typecheck: "node typecheck.mjs", lint: "node lint.mjs", test: fixture.testScript ?? standardTestScript,
+  } }));
+  await writeFile(join(repository, "typecheck.mjs"), fixture.typecheck ?? "");
+  await writeFile(join(repository, "lint.mjs"), fixture.lint ?? "");
+  const git = (...args: string[]) => execFileSync("git", ["-C", repository, "-c", "core.hooksPath=/dev/null", ...args],
+    { encoding: "utf8" }).trim();
+  git("init", "--quiet", "--template=");
+  git("add", "--all");
+  git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false", "commit", "--quiet", "-m", "fixture");
+  const executionRevision = git("rev-parse", "HEAD");
+  const editable = await readEditableFiles(repository, [...files, ...testFiles]);
+  const device = { id: id(30), instance: id(31), name: "回执测试设备", repo: scope.repo.toLowerCase(), ready: true, slots: 1 };
+  const allowed = new Set([device.id]);
+  const store = memory(new Map<string, WorkerAttempt>());
+  const pool = createCodeWorkerPool(store, allowed);
+  const env = {
+    PATH: `${bin}:${process.env.PATH ?? ""}`,
+    GIT_CONFIG_COUNT: "1",
+    GIT_CONFIG_KEY_0: `url.${pathToFileURL(repository).href}.insteadOf`,
+    GIT_CONFIG_VALUE_0: `https://github.com/${scope.repo}.git`,
+    GIT_ALLOW_PROTOCOL: "file",
+    SOUFLOW_FIXTURE_CHECK_TRACE: tracePath,
+  };
+  const saved = Object.keys(env).map(key => [key, process.env[key]] as const);
+  Object.assign(process.env, env);
+  try {
+    const timeoutMs = 30_000;
+    const signal = AbortSignal.timeout(timeoutMs);
+    const thread = id(32);
+    const stages: string[] = [];
+    const work = {
+      ...scope, revision: executionRevision, upstream: [],
+      files: [...editable].map(([file, data]) => ({ path: file, sha256: contentDigest(data.content), bytes: Buffer.byteLength(data.content) })),
+      instructions: "修改已批准的测试文件。",
+      context: JSON.stringify({ editableFiles: [...editable].map(([file, data]) => ({ path: file, text: data.content })), readOnlySources: {} }),
+    };
+    const execution = pool.execute(work, signal, timeoutMs, started => assert.equal(started, thread), async () => {}, receipt =>
+      !!receipt.candidateFiles && !!receipt.candidatePatch && verifyCandidatePatch(editable, receipt.candidateFiles, receipt.candidatePatch));
+    const polled = await Promise.race([pool.poll(device, signal), execution.then(() => assert.fail("收到派发前工单已结束"))]);
+    if (polled.status !== 200 || !polled.offer) assert.fail("设备没有收到派发");
+    const { offer } = polled;
+    async function post(detail: ReceiptContent, at = Date.now()) {
+      const request = JSON.parse(JSON.stringify({ instance: device.instance, receipt: { id: offer.id, digest: offer.digest, at, ...detail } }));
+      const decoded = readCodeReceipt(request.receipt, pool.config);
+      assert.ok(decoded);
+      if (decoded.phase === "accepted") assert.equal(await pool.revalidateAcceptance(device, decoded), 200);
+      assert.equal(pool.receipt({ id: device.id, instance: request.instance }, decoded), 200);
+      return decoded;
+    }
+    await post({ phase: "accepted" });
+    const startTask: typeof startCodexReadOnlyTask = options => {
+      queueMicrotask(() => options.onThread?.(thread));
+      return {
+        close() {}, finished: Promise.resolve("completed" as const),
+        output: () => JSON.stringify({ report: "测试补丁", edits: [{ path, before, after: "const actual = 200;" }] }),
+      } as ReturnType<typeof startCodexReadOnlyTask>;
+    };
+    const result = await doWork(offer, root, "fixture-image", timeoutMs, signal,
+      async (receipt, at) => { await post(receipt, at); }, stage => stages.push(stage),
+      { diagnostics: [], attempt: 1, applying: false }, () => () => {}, startTask);
+    assert.equal(result.phase, "failed");
+    assert.equal(result.failureStage, "tests");
+    assert.ok(result.isolation && result.candidatePatch && result.candidateFiles);
+    assert.deepEqual(stages, ["codex", "patch", "dependencies", "patch", "tests"]);
+    assert.equal(result.isolation.step, "quality");
+    assert.equal(result.isolation.outcome, "exit");
+    assert.equal(result.isolation.exitCode, 1);
+    assert.doesNotMatch(JSON.stringify(result.isolation), /fixture-private|expected|actual/);
+    const receipt = await post(result);
+    assert.deepEqual(await execution, receipt);
+    pool.close();
+    const reopened = createCodeWorkerPool(store, allowed);
+    try {
+      const attempt = reopened.failedAttempt(scope);
+      assert.ok(attempt);
+      assert.equal(attempt.id, offer.id);
+      assert.equal(attempt.failureStage, "tests");
+      assert.deepEqual(attempt.isolation, result.isolation);
+      assert.equal(attempt.candidatePatchDigest, result.candidatePatchDigest);
+      const trace = (await readFile(tracePath, "utf8")).trim().split("\n").map(line => JSON.parse(line) as CheckRun);
+      return { attempt, revision: executionRevision, trace, sourceText };
+    } finally { reopened.close(); }
+  } finally {
+    pool.close();
+    for (const [key, value] of saved) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
+}
+
+const diagnosticScope = { repo: "a/b", issue: 2, issueRevision: contentDigest("诊断测试工单"),
+  plan: { flowId: id(1), version: 1, flowDigest: contentDigest("方案"), batchDigest: contentDigest("工单批次") } } satisfies FailureScope;
+
+test("AC-1 · 设备只从真实 Node 普通及嵌套断言中回传安全定位", async t => {
+  const { attempt, trace, sourceText } = await runDeviceTestFailure(t, diagnosticScope, { body: `${ordinaryAssertion}\n${nestedAssertion}` });
+  assert.deepEqual(trace.map(({ step, status }) => [step, status]), [["install", 0], ["check", 1]]);
+  assert.ok(trace[1]?.stdout.includes(`> ${standardTestScript}\n\nTAP version 13`));
+  assert.match(trace[1]?.stdout ?? "", /fixture-private-test-log/);
+  const lines = sourceText.split("\n");
+  const locations = [ordinaryAssertion, "嵌套断言"].map(text => lines.findIndex(line => line.includes(text)) + 1);
+  assert.equal(attempt.isolation?.diagnostics?.length, locations.length);
+  for (const [index, line] of locations.entries()) {
+    const diagnostic: string | undefined = attempt.isolation?.diagnostics?.[index];
+    const location: string[] | undefined = diagnostic?.split(" ")[0]?.split(":");
+    assert.equal(location?.[0], testFiles[0]);
+    assert.equal(Number(location?.[1]), line);
+    assert.ok(Number(location?.[2]) > 0);
+    assert.ok(diagnostic?.endsWith(" TEST:ERR_ASSERTION"));
+  }
+  assert.doesNotMatch(trace[1]?.stdout.split("SOUFLOW_ASSERTIONS ")[1] ?? "", /fixture-private|普通断言|嵌套断言/);
+});
+
+test("AC-1 · 普通及嵌套混合失败和未授权测试不生成断言定位", async t => {
+  const error = 'test("普通运行错误", () => { throw Error("fixture-private-runtime"); });';
+  const nestedError = [
+    'test("混合父测试", async t => {',
+    '  await t.test("嵌套断言", () => assert.equal(actual, 403));',
+    '  await t.test("嵌套运行错误", () => { throw Error("fixture-private-runtime"); });',
+    '});',
+  ].join("\n");
+  const unapproved = 'import assert from "node:assert/strict";\nimport test from "node:test";\ntest("共享断言", () => assert.fail());\n';
+  const scenarios = [
+    { name: "仅原始检查出现运行错误，补跑会误判为断言",
+      body: `${ordinaryAssertion}\nif (process.env.npm_lifecycle_event === "test") ${error}`, reporter: null },
+    { name: "普通断言与运行错误", body: `${ordinaryAssertion}\n${error}`, reporter: null },
+    { name: "同一父测试包含断言和运行错误", body: nestedError, reporter: null },
+    { name: "已授权断言与未授权共享测试同时失败", body: ordinaryAssertion, unapproved, reporter: "tests/shared.test.mts" },
+  ];
+  for (const { name, reporter, ...fixture } of scenarios) await t.test(name, async child => {
+    const { attempt, trace } = await runDeviceTestFailure(child, diagnosticScope, fixture);
+    assert.deepEqual(trace.map(({ step, status }) => [step, status]), [["install", 0], ["check", 1]]);
+    assert.equal(attempt.isolation?.diagnostics, undefined);
+    const output = JSON.parse(trace[1]?.stdout.split("SOUFLOW_ASSERTIONS ")[1] ?? "");
+    if (reporter === null) assert.equal(output, null);
+    else {
+      assert.ok(Array.isArray(output));
+      assert.ok(output.some(row => row.path === reporter));
+      assert.ok(output.some(row => row.path === testFiles[0]));
+    }
+  });
+});
+
+test("前置 lint 打印历史 TAP 和断言报告时不采纳旧位置", async t => {
+  const historical = [`> ${standardTestScript}`, "", "TAP version 13", "1..1", "# tests 1", "# suites 0",
+    "# pass 0", "# fail 1", "# cancelled 0", "# skipped 0", "# todo 0", "# duration_ms 1",
+    `SOUFLOW_ASSERTIONS ${JSON.stringify([{ path: testFiles[0], line: 5, column: 1 }])}`].join("\n");
+  const { attempt, trace } = await runDeviceTestFailure(t, diagnosticScope, {
+    body: ordinaryAssertion, lint: `console.log(${JSON.stringify(historical)}); process.exitCode = 1;`,
+  });
+  assert.ok(trace[1]?.stdout.includes(historical));
+  assert.ok(trace[1]?.stdout.trimEnd().endsWith("SOUFLOW_ASSERTIONS null"));
+  assert.equal(attempt.isolation?.diagnostics, undefined);
+});
+
+test("AC-1 · 诊断不完整时保留可定位的类型错误，lint 失败及非标准脚本零诊断启动", async t => {
+  const testScript = standardTestScript.replace("--test ", "--test --test-reporter=tap ");
+  const scenarios = [
+    { name: "同时存在可定位和全局类型错误", fixture: { body: ordinaryAssertion,
+      typecheck: `console.log(${JSON.stringify(`${testFiles[0]}(5,1): error TS2322: fixture-private-type\nerror TS2688: fixture-private-global`)}); process.exitCode = 1;` },
+      banner: "> node typecheck.mjs", reachesTests: false, incomplete: true },
+    { name: "lint 在原测试前失败", fixture: { body: ordinaryAssertion,
+      lint: 'console.log("fixture-private-lint"); process.exitCode = 1;' },
+      banner: "> node lint.mjs", reachesTests: false, incomplete: undefined },
+    { name: "非标准原脚本真实运行并失败", fixture: { body: ordinaryAssertion, testScript },
+      banner: `> ${testScript}`, reachesTests: true, incomplete: undefined },
+  ];
+  for (const { name, fixture, banner, reachesTests, incomplete } of scenarios) await t.test(name, async child => {
+    const { attempt, trace } = await runDeviceTestFailure(child, diagnosticScope, fixture);
+    assert.deepEqual(trace.map(({ step, status }) => [step, status]), [["install", 0], ["check", 1]]);
+    const original = trace[1]?.stdout ?? "";
+    assert.ok(original.includes(banner));
+    assert.equal(original.includes("TAP version 13"), reachesTests);
+    assert.equal(original.includes("fixture-private-test-log"), reachesTests);
+    assert.equal(attempt.isolation?.diagnosticsIncomplete, incomplete);
+    assert.deepEqual(attempt.isolation?.diagnostics, incomplete ? [`${testFiles[0]}:5:1 TS2322`] : undefined);
+  });
+});
 
 test("已修订工单的每个明确失败回执仅续派一次，保留原 4+2 文件授权", async t => {
   for (const deviceMode of [false, true]) for (const scenario of ["success", "fails-again", "no-request", "old-request", "wrong-revision", "wrong-version", "wrong-issue",
     "wrong-owner", "wrong-parent", "wrong-amendment", "scope-revoked", "review-blocked", "review-transient", "offer-save-failed",
-    "consumed-receipt", "unknown-lineage", "wrong-offer", "local-mode"] as const) {
+    "consumed-receipt", "unknown-lineage", "wrong-offer", "local-mode", "tests-no-request"] as const) {
     if (!deviceMode && scenario === "wrong-offer") continue;
-    await t.test(`${deviceMode ? "设备等待标记" : "旧记录"}/${scenario}`, async () => {
+    const failedTests = scenario === "tests-no-request";
+    const label = failedTests ? "AC-1 · tests 失败回执缺少新恢复请求时零续派 · " : "";
+    await t.test(`${label}${deviceMode ? "设备等待标记" : "旧记录"}/${scenario}`, async subtest => {
     const flow = await readyQualityFlow();
     flow.project = { repository: { revision: base, commits: [] }, plan: { status: "read" }, github: { status: "read" } };
     const plan = currentDevelopmentPlan(flow);
@@ -39,15 +300,22 @@ test("已修订工单的每个明确失败回执仅续派一次，保留原 4+2 
     const child: IssueDetail = { ...parent, number: 2, title: "下游", body: "下游", state: "OPEN", pulls: [] };
     const approval = (issue: IssueDetail) => ({ flowId: flow.id, planId: plan.id, version: plan.version, quality: binding, issueRevision: issueRevision(issue) });
     const shared = { requestId: id(1), claimedBy: "member", account: "member", syncedAt: 0 };
+    const deviceFailure = failedTests ? await runDeviceTestFailure(subtest, {
+      repo: "a/b", issue: child.number, issueRevision: issueRevision(child),
+      plan: { flowId: flow.id, version: plan.version, flowDigest: binding.flowDigest, batchDigest: binding.batchDigest },
+    }, { body: ordinaryAssertion }) : undefined;
+    const failedAttemptId = deviceFailure?.attempt.id ?? id(4);
+    const refreshedRevision = deviceFailure?.revision ?? revision;
     const amendment = { id: id(3), flowId: flow.id, actor: "member", requestId: id(1), issue: 2, version: plan.version,
-      issueRevision: issueRevision(child), attemptId: id(2), blockedRevision: "d".repeat(40), revision, testFiles, validation, approvedAt: 1 };
+      issueRevision: issueRevision(child), attemptId: id(2), blockedRevision: "d".repeat(40), revision: refreshedRevision, testFiles, validation, approvedAt: 1 };
     const records = new Map<string, Claim>([
       ["1", { ...parent, ...shared, phase: "submitted", approval: approval(parent), target: { branch: "feat/parent", head: mergedHead },
         pull: merged, delivery: { baseRevision: base, files: [source], dependsOn: [], instructions: "上游" } }],
       ["2", { ...child, ...shared, phase: "deliveryFailed", approval: approval(child), retryCount: 1,
-        retriedWorkerAttempt: id(2), recoveryDispatchAttempt: scenario === "unknown-lineage" ? id(99) : id(4),
-        failure: { stage: "device", reason: "device-failed", workerStage: "patch" },
-        sourceRefresh: { revision, state: "passed", amendmentId: scenario === "wrong-amendment" ? id(99) : amendment.id, woken: true },
+        retriedWorkerAttempt: id(2), recoveryDispatchAttempt: scenario === "unknown-lineage" ? id(99) : failedAttemptId,
+        failure: { stage: "device", reason: "device-failed", workerStage: deviceFailure?.attempt.failureStage ?? "patch",
+          ...(deviceFailure?.attempt.isolation ? { isolation: deviceFailure.attempt.isolation } : {}) },
+        sourceRefresh: { revision: refreshedRevision, state: "passed", amendmentId: scenario === "wrong-amendment" ? id(99) : amendment.id, woken: true },
         ...(scenario === "review-blocked" ? { handoffReleaseNotRequired: true } : {}),
         prePrAmendments: [amendment], ...(scenario === "consumed-receipt" ? { recoveredWorkerAttempts: [id(4)] } : {}),
         delivery: { baseRevision: base, files, dependsOn: [1], instructions: "下游", sourcePaths: [source], sourceFrom: [{ issue: 1, path: source }] } }],
@@ -55,12 +323,12 @@ test("已修订工单的每个明确失败回执仅续派一次，保留原 4+2 
     if (deviceMode) {
       const claim = records.get("2");
       assert.ok(claim);
-      claim.deviceWait = { version: 1, binding: deviceWaitBinding("a/b", claim), offered: scenario === "wrong-offer" ? id(99) : id(4) };
+      claim.deviceWait = { version: 1, binding: deviceWaitBinding("a/b", claim), offered: scenario === "wrong-offer" ? id(99) : failedAttemptId };
     }
     const original = structuredClone(records.get("2"));
     const proposals = new Map<string, IssueProposal>([[id(1), { id: id(1), flowId: flow.id, actor: "member", planId: plan.id, version: plan.version,
       base, items: [], drafts, published: [1, 2], sourceHandoff: true, quality, status: "submitted", approvedAt: 1, createdAt: 0 }]]);
-    let latestAttempt = id(4), starts = 0, publications = 0, reviews = 0, reviewTransient = scenario === "review-transient";
+    let latestAttempt = failedAttemptId, starts = 0, publications = 0, reviews = 0, reviewTransient = scenario === "review-transient";
     let refuseOfferSave = scenario === "offer-save-failed";
     const events: string[] = [];
     const childPull: IssuePull = { number: 11, url: "https://github.com/a/b/pull/11", state: "OPEN", head: "e".repeat(40), baseName: "main" };
@@ -71,16 +339,16 @@ test("已修订工单的每个明确失败回执仅续派一次，保留原 4+2 
         find: async branch => branch === "feat/parent" ? { ...merged, ...(scenario === "wrong-parent" ? { head: base } : {}) } : publications ? childPull : undefined,
         publish: async () => { publications++; return childPull; } } };
     const requested = { issue: 2, requestId: id(1), version: scenario === "wrong-version" ? 99 : plan.version,
-      issueRevision: issueRevision(child), revision: scenario === "wrong-revision" ? "f".repeat(40) : revision,
-      attemptId: scenario === "old-request" ? id(2) : id(4), requireAmendment: true as const };
-    const recoveryRequests = new Set(scenario === "no-request" ? [] : [requested.attemptId]);
+      issueRevision: issueRevision(child), revision: scenario === "wrong-revision" ? "f".repeat(40) : refreshedRevision,
+      attemptId: scenario === "old-request" ? id(2) : failedAttemptId, requireAmendment: true as const };
+    const recoveryRequests = new Set(scenario === "no-request" || failedTests ? [] : [requested.attemptId]);
     for (let restart = 0; restart < 3; restart++) {
       let conversation: ReturnType<typeof createConversationDelivery>;
       const options: IssueDeliveryOptions = { specs: new Map(), pollMs: 60_000, conversation: true, requireQuality: true,
         ...(scenario === "local-mode" ? { executionMode: "local" as const, hasAnyWorkerAttempt: () => true }
           : deviceMode ? { executionMode: "device" as const, hasAnyWorkerAttempt: () => true } : {}),
         sourceRefresh: requested, recoverDeviceTestAttempts: recoveryRequests, hasWorkerAttempt: () => true,
-        failedWorkerAttempt: () => ({ id: latestAttempt, failureStage: "patch" }),
+        failedWorkerAttempt: () => deviceFailure?.attempt ?? { id: latestAttempt, failureStage: "patch" },
         reviewScopeCurrent: c => scenario !== "scope-revoked" && !!conversation?.reviewScope(c, flow),
         reviewSourceHandoff: (c, proof, sources, signal) => conversation.reviewHandoff(c, flow, proof, sources, signal),
         async prepare({ spec, sourceHandoff, revalidateWorker, workerOffered, branch, previousFailure, requireDevice }, connected, signal) {
@@ -156,6 +424,18 @@ test("已修订工单的每个明确失败回执仅续派一次，保留原 4+2 
     assert.deepEqual(records.get("2")?.approval, original?.approval);
     assert.deepEqual(records.get("2")?.delivery, original?.delivery);
     assert.deepEqual(records.get("2")?.prePrAmendments, [amendment]);
+    if (deviceFailure) {
+      const claim = records.get("2");
+      assert.equal(deviceFailure.attempt.failureStage, "tests");
+      assert.equal(deviceFailure.attempt.isolation?.diagnostics?.length, 1);
+      assert.ok(deviceFailure.attempt.isolation?.diagnostics?.[0]?.startsWith(`${testFiles[0]}:`));
+      assert.equal(claim?.phase, "deliveryFailed");
+      assert.equal(claim?.retryCount, original?.retryCount);
+      assert.equal(claim?.recoveryDispatchAttempt, failedAttemptId);
+      assert.deepEqual(claim?.failure?.isolation, deviceFailure.attempt.isolation);
+      assert.equal(reviews, 0);
+      assert.equal(events.filter(action => action === "worker-retry-queued" || action === "worker-retry-resumed").length, 0);
+    }
     if (scenario === "local-mode") {
       assert.equal(records.get("2")?.phase, "uncertain");
       assert.equal(records.get("2")?.retryCount, 1);

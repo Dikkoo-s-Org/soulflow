@@ -36,7 +36,7 @@ export { checkoutReviewedIssueBase, IssueDeliverySourcesChanged } from "./source
 export { isolatedIssueCheck, isolatedTestAssertionDiagnostics, passingAcceptanceTests } from "./isolation.mts";
 
 const exec = promisify(execFile);
-const acceptanceTestInstruction = "在获授权的测试文件里验证实际行为。测试名标注其真正验证的 AC 编号，沿用工单里的编号格式。不要给无关测试加编号。";
+const acceptanceTestInstruction = "在获授权的测试文件里验证实际行为。测试名标注其真正验证的 AC 编号，沿用工单里的编号格式。Node 嵌套子测试必须在真正验证对应行为的最末层用例名称中按原格式标注 AC 编号，禁止只标父级。不要给无关测试加编号。";
 
 const retryInstruction = {
   format: "返回结构化 edits，每项只包含 path、before、after。",
