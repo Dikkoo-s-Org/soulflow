@@ -1,5 +1,312 @@
 import assert from "node:assert/strict";
 import test, { type TestContext } from "node:test";
+import { analyzeTrialEvidence, type TrialEvidenceInput } from "../../src/audit/report.mts";
+import { openActivityStore } from "../../src/audit/store.mts";
+
+type EvidenceRound = NonNullable<TrialEvidenceInput["baseline"]>;
+type EvidenceSample = EvidenceRound["samples"][number];
+type EvidenceEvent = EvidenceSample["events"][number];
+type EvidenceAttempt = NonNullable<EvidenceSample["usage"]>[number]["direct"]["attempts"][number];
+
+function evidenceEvent(id: number, at: number, kind: string, details: unknown = null,
+  attemptId: string | null = "private-attempt"): EvidenceEvent {
+  return { source: "private-source", row: { id, at, kind, details, attemptId, version: 1,
+    flowId: "private-flow", subject: "private-subject" } };
+}
+
+function evidenceAttempt(id: string, tokens: number, overrides: Partial<EvidenceAttempt> = {}): EvidenceAttempt {
+  return { id, origin: "host", stage: "development", startedAt: 1, status: "recorded", outcome: "completed",
+    usage: { inputTokens: tokens, cachedInputTokens: 0, outputTokens: 0, reasoningOutputTokens: 0, totalTokens: tokens }, ...overrides };
+}
+
+function evidenceSample(id: string, interventions: number, overrides: Partial<EvidenceSample> = {}): EvidenceSample {
+  return { id, pairId: id, outcome: "passed", evidence: `private-result-${id}`, events: [],
+    usage: [{ issue: 386, direct: { attempts: [] } }],
+    metrics: {
+      interventions: { value: interventions, definition: "private-intervention-rule", unit: "count", evidence: "private-interventions" },
+      rework: { value: 2, definition: "private-rework-rule", unit: "count", evidence: "private-rework" },
+      totalCost: { value: 30, definition: "private-cost-rule", unit: "CNY", evidence: "private-cost", complete: true },
+      quality: { value: 95, definition: "private-quality-rule", unit: "percent", evidence: "private-quality" },
+    }, ...overrides };
+}
+
+function evidenceRound(id: string, samples: readonly EvidenceSample[], overrides: Partial<EvidenceRound> = {}): EvidenceRound {
+  return { id, repository: "private-repository", scope: "private-scope", acceptanceVersion: "private-acceptance",
+    acceptanceConditions: "private-conditions", fixed: { input: "private-input", model: "private-model", budget: "private-budget" },
+    samples, ...overrides };
+}
+
+function pairedEvidence(before = evidenceSample("private-pair", 10), after = evidenceSample("private-pair", 3)): TrialEvidenceInput {
+  return { baseline: evidenceRound("private-before", [before]), trial: evidenceRound("private-after", [after]) };
+}
+
+function withFinding(event: EvidenceEvent, reason: NonNullable<EvidenceEvent["finding"]>["reason"]): EvidenceEvent {
+  return { ...event, finding: { reason, scope: "private-scope", policyVersion: "private-policy",
+    links: { discovery: "private-discovery", experiment: "private-experiment", proposal: "private-proposal",
+      issue: "private-issue", reverification: "private-reverification" } } };
+}
+
+test("AC-1 离线分析按事件身份去重，区分排队、领取后启动和显式人工响应，并合并交叠时间", () => {
+  const queued = withFinding(evidenceEvent(1, 0, "request.submitted", { queued: true, text: "private-dialogue" }, null), "planning-wait");
+  const events: EvidenceEvent[] = [queued, structuredClone(queued),
+    evidenceEvent(2, 10, "flow.resumed", { reason: "admission-claimed" }),
+    evidenceEvent(3, 15, "phase.started"),
+    { ...evidenceEvent(4, 12, "review.pending"), human: { role: "pending", evidence: "private-pending-a" } },
+    { ...evidenceEvent(5, 17, "review.pending"), human: { role: "pending", evidence: "private-pending-b" } },
+    { ...evidenceEvent(6, 22, "review.responded"), human: { role: "response", pendingId: 4, evidence: "private-response-a" } },
+    { ...evidenceEvent(7, 25, "review.responded"), human: { role: "response", pendingId: 5, evidence: "private-response-b" } },
+    withFinding(evidenceEvent(8, 26, "validation.failed", { token: "private-credential" }), "validation-failed"),
+    withFinding(evidenceEvent(9, 27, "validation.failed"), "validation-failed"),
+    withFinding(evidenceEvent(10, 28, "worker.redispatched"), "redispatch"),
+    withFinding(evidenceEvent(11, 29, "review.evidence-requested"), "evidence-gap"),
+  ];
+  const input = pairedEvidence(evidenceSample("private-pair", 10, { events }));
+  const snapshot = structuredClone(input);
+  const result = analyzeTrialEvidence(input);
+  assert.deepEqual(result, analyzeTrialEvidence(input));
+  assert.deepEqual(input, snapshot);
+  assert.deepEqual(JSON.parse(JSON.stringify(result)), result);
+  assert.doesNotMatch(JSON.stringify(result), /private-/);
+  const audit = result.baseline?.audit;
+  assert.ok(audit);
+  assert.equal(audit.eventCount, 11);
+  assert.equal(audit.waits.queue.totalMs, 10);
+  assert.equal(audit.waits.startup.totalMs, 5);
+  assert.equal(audit.waits.human.totalMs, 13);
+  assert.equal(audit.waits.totalMs, 25);
+  assert.equal(audit.waits.pairs.length, 4);
+  assert.equal(audit.findings.length, 4);
+  const failures = audit.findings.find(group => group.reason === "validation-failed");
+  assert.equal(failures?.count, 2);
+  assert.notEqual(failures?.occurrences[0]?.event, failures?.occurrences[1]?.event);
+  assert.deepEqual(failures?.occurrences[0]?.missingLinks, []);
+  assert.equal(Object.keys(failures?.occurrences[0]?.links ?? {}).length, 5);
+  assert.equal(failures?.occurrences[0]?.sample, result.baseline?.samples[0]?.id);
+});
+
+test("AC-1 离线分析标记身份冲突、缺失关联、倒置时间及未确认的等待端点", () => {
+  const conflict = evidenceEvent(1, 10, "validation.failed");
+  const events: EvidenceEvent[] = [conflict, evidenceEvent(1, 11, "validation.failed"),
+    { ...conflict, source: "another-source" },
+    evidenceEvent(2, 50, "request.submitted", { status: "queued" }),
+    evidenceEvent(3, 40, "flow.resumed", { reason: "admission-claimed" }),
+    evidenceEvent(4, 60, "phase.started", null, "different-attempt"),
+    evidenceEvent(5, 61, "flow.resumed", { reason: "start-unconfirmed" }),
+    evidenceEvent(6, 62, "request.submitted", { queued: true }),
+    evidenceEvent(7, 63, "flow.resumed", { reason: "before-claim-failed" }),
+    evidenceEvent(8, 64, "request.submitted", { queued: true }),
+    { ...evidenceEvent(9, 65, "review.pending"), human: { role: "pending", evidence: "pending" } },
+    { ...evidenceEvent(10, 66, "review.responded"), human: { role: "response", pendingId: 999, evidence: "response" } },
+    { ...evidenceEvent(11, 67, "review.evidence-requested"), finding: { reason: "evidence-gap", scope: "scope",
+      policyVersion: "v1", links: { discovery: "discovery" } } },
+  ];
+  const result = analyzeTrialEvidence(pairedEvidence(evidenceSample("private-pair", 10, { events })));
+  const audit = result.baseline?.audit;
+  assert.ok(audit);
+  assert.equal(audit.conflicts.length, 1);
+  assert.equal(audit.eventCount, 11);
+  assert.equal(audit.waits.totalMs, null);
+  assert.equal(audit.waits.knownMs, 0);
+  const reasons = audit.waits.unknown.map(item => item.reason);
+  for (const reason of ["invalid-time-order", "missing-claim", "start-unconfirmed", "before-claim-failed", "missing-response", "missing-pending"]) {
+    assert.ok(reasons.includes(reason), reason);
+  }
+  assert.equal(audit.findings[0]?.occurrences[0]?.links.reverification, null);
+  assert.ok(audit.findings[0]?.occurrences[0]?.missingLinks.includes("reverification"));
+  assert.equal(result.comparison.reductionPercent, null);
+  assert.ok(result.comparison.problems.includes("event-conflict"));
+});
+
+test("AC-1 离线分析跨工单共享回执只计一次，保留设备、纠正、失败续派和记录为零的尝试", () => {
+  const shared = { flowId: "private-flow", attempts: [evidenceAttempt("shared", 20)] };
+  const direct = [evidenceAttempt("first", 10), evidenceAttempt("first", 10),
+    evidenceAttempt("correction", 4, { stage: "correction" }),
+    evidenceAttempt("redispatch", 6, { outcome: "failed", stage: "development" }),
+    evidenceAttempt("first", 3, { origin: "device" }), evidenceAttempt("zero", 0)];
+  const sample = evidenceSample("private-pair", 10, { usage: [
+    { issue: 386, direct: { attempts: direct }, shared },
+    { issue: 387, direct: { attempts: [evidenceAttempt("first", 2)] }, shared: structuredClone(shared) },
+  ] });
+  const result = analyzeTrialEvidence(pairedEvidence(sample, { ...sample, metrics: evidenceSample("private-pair", 3).metrics }));
+  const usage = result.baseline?.modelUsage;
+  assert.ok(usage);
+  assert.equal(usage.counts.recorded, 7);
+  assert.equal(usage.total?.totalTokens, 45);
+  assert.equal(result.trial?.modelUsage.total?.totalTokens, 45);
+  assert.equal(usage.attempts.filter(attempt => attempt.kind === "shared").length, 1);
+  assert.equal(usage.attempts.filter(attempt => attempt.origin === "device").length, 1);
+  assert.equal(usage.attempts.filter(attempt => attempt.outcome === "failed").length, 1);
+  assert.ok(usage.attempts.some(attempt => attempt.status === "recorded" && attempt.usage?.totalTokens === 0));
+  assert.equal(result.comparison.metrics.totalCost.before.value, 30);
+});
+
+test("AC-1 离线分析将保存中、运行中、缺失及冲突用量与已知小计分开", () => {
+  const incomplete = (["missing", "running", "saving"] as const).map(status => ({
+    id: status, status, stage: "development", origin: "host" as const, startedAt: 1,
+  }));
+  const attempts = [...incomplete, evidenceAttempt("known", 8), evidenceAttempt("conflict", 1), evidenceAttempt("conflict", 2)];
+  const sample = evidenceSample("private-pair", 10, { usage: [{ issue: 386, direct: { attempts } }] });
+  const result = analyzeTrialEvidence(pairedEvidence(sample));
+  const usage = result.baseline?.modelUsage;
+  assert.ok(usage);
+  assert.deepEqual(usage.counts, { recorded: 1, missing: 1, running: 1, saving: 1, conflict: 1, invalid: 0 });
+  assert.equal(usage.known?.totalTokens, 8);
+  assert.equal(usage.total, null);
+  assert.equal(result.evidenceComplete, false);
+  assert.equal(result.comparison.comparable, false);
+});
+
+test("AC-1 离线分析使用显式完整历史，原审计报告仍只展示最近 60 条业务事件", t => {
+  const store = openActivityStore(":memory:", () => 1000);
+  t.after(() => store.close());
+  for (let index = 0; index < 65; index++) {
+    assert.equal(store.record({ kind: "validation.failed", flowId: "flow" }), true);
+  }
+  const original = store.report(7);
+  const events = store.readFlowHistory("flow").map(row => withFinding({ source: "audit", row }, "validation-failed"));
+  const result = analyzeTrialEvidence(pairedEvidence(evidenceSample("private-pair", 10, { events })));
+  assert.equal(original.recent.length, 60);
+  assert.equal(result.baseline?.audit.findings[0]?.count, 65);
+  assert.deepEqual(store.report(7), original);
+  assert.equal(store.readFlowHistory("flow").length, 65);
+});
+
+test("AC-2 离线分析保留失败配对样本，分别计算四项指标和 10 次降至 3 次的试验目标", () => {
+  const before = evidenceSample("a", 7), after = evidenceSample("a", 2);
+  const failedBefore = evidenceSample("b", 3, { outcome: "failed" });
+  const failedAfter = evidenceSample("b", 1, { outcome: "failed" });
+  const input = { baseline: evidenceRound("before", [before, failedBefore]),
+    trial: evidenceRound("after", [failedAfter, after]) };
+  const result = analyzeTrialEvidence(input);
+  assert.equal(result.baseline?.failed, 1);
+  assert.equal(result.trial?.failed, 1);
+  assert.equal(result.comparison.comparable, true);
+  assert.equal(result.comparison.metrics.interventions.before.value, 10);
+  assert.equal(result.comparison.metrics.interventions.after.value, 3);
+  assert.equal(result.comparison.metrics.interventions.delta, -7);
+  assert.equal(result.comparison.reductionPercent, 70);
+  assert.equal(result.comparison.experimentTargetPercent, 70);
+  assert.equal(result.comparison.targetReached, true);
+  assert.equal(result.comparison.metrics.rework.before.value, 4);
+  assert.equal(result.comparison.metrics.totalCost.after.value, 60);
+  assert.equal(result.comparison.metrics.quality.after.value, 95);
+  assert.equal(result.comparison.metrics.quality.after.observations.length, 2);
+  assert.deepEqual(result.comparison.regressions, []);
+  assert.equal(result.automaticPromotion, false);
+  assert.equal(result.automaticSwitch, false);
+  assert.equal(result.acceptance, "pending-human-review");
+});
+
+test("AC-2 离线分析零基线不计算降幅，缺少整轮时保留已知单轮数据", () => {
+  const zero = analyzeTrialEvidence(pairedEvidence(evidenceSample("private-pair", 0)));
+  assert.equal(zero.comparison.reductionPercent, null);
+  assert.equal(zero.comparison.reductionProblem, "zero-baseline");
+  assert.equal(zero.comparison.targetReached, null);
+  assert.equal(zero.comparison.metrics.interventions.delta, 3);
+  assert.ok(zero.comparison.regressions.includes("interventions"));
+  const missing = analyzeTrialEvidence({ baseline: evidenceRound("before", [evidenceSample("a", 10)]) });
+  assert.equal(missing.comparison.metrics.interventions.before.value, 10);
+  assert.equal(missing.comparison.metrics.interventions.after.value, null);
+  assert.equal(missing.comparison.metrics.interventions.delta, null);
+  assert.ok(missing.comparison.problems.includes("missing-round"));
+});
+
+test("AC-2 离线分析拒绝仓库、范围、验收、固定条件和样本配对错配", () => {
+  const before = evidenceRound("before", [evidenceSample("a", 10)]);
+  const after = evidenceRound("after", [evidenceSample("a", 3)]);
+  const cases: Array<[Partial<EvidenceRound>, string]> = [
+    [{ repository: "other" }, "mismatched-repository"], [{ scope: "other" }, "mismatched-scope"],
+    [{ acceptanceVersion: "other" }, "mismatched-acceptanceVersion"],
+    [{ acceptanceConditions: "other" }, "mismatched-acceptanceConditions"],
+    [{ fixed: { ...after.fixed, input: "other" } }, "mismatched-fixed-input"],
+    [{ fixed: { ...after.fixed, model: "other" } }, "mismatched-fixed-model"],
+    [{ fixed: { ...after.fixed, budget: "other" } }, "mismatched-fixed-budget"],
+    [{ fixed: {} }, "missing-fixed-model"],
+    [{ samples: [evidenceSample("b", 3)] }, "mismatched-samples"],
+    [{ samples: [evidenceSample("a", 3), evidenceSample("a", 3)] }, "duplicate-sample-or-pair"],
+  ];
+  for (const [change, reason] of cases) {
+    const result = analyzeTrialEvidence({ baseline: before, trial: { ...after, ...change } });
+    assert.ok(result.comparison.problems.includes(reason), reason);
+    assert.equal(result.comparison.comparable, false);
+    assert.equal(result.comparison.reductionPercent, null);
+    assert.equal(result.comparison.metrics.interventions.before.value, 10);
+    assert.equal(result.comparison.metrics.totalCost.delta, null);
+    assert.equal(result.automaticPromotion, false);
+  }
+});
+
+test("AC-2 离线分析缺少完整成本或质量凭据时保留其他指标，模型用量不能填补成本", () => {
+  const sample = evidenceSample("private-pair", 3);
+  const { totalCost, quality, ...remaining } = sample.metrics;
+  assert.ok(totalCost && quality);
+  const trial = { ...sample, metrics: remaining, usage: [{ issue: 386, direct: { attempts: [evidenceAttempt("usage", 100)] } }] };
+  const missing = analyzeTrialEvidence(pairedEvidence(undefined, trial));
+  assert.equal(missing.trial?.modelUsage.total?.totalTokens, 100);
+  assert.equal(missing.comparison.metrics.totalCost.after.value, null);
+  assert.equal(missing.comparison.metrics.quality.delta, null);
+  assert.equal(missing.comparison.metrics.interventions.delta, -7);
+  assert.equal(missing.comparison.comparable, false);
+  assert.equal(missing.evidenceComplete, false);
+  const incomplete = analyzeTrialEvidence(pairedEvidence(undefined, { ...sample, metrics: { ...sample.metrics,
+    totalCost: { ...totalCost, complete: false }, quality: { ...quality, evidence: "" } } }));
+  assert.ok(incomplete.comparison.metrics.totalCost.problems.includes("incomplete-cost"));
+  assert.ok(incomplete.comparison.metrics.quality.problems.includes("missing-metric-evidence"));
+  assert.equal(incomplete.comparison.metrics.totalCost.after.value, null);
+  assert.equal(incomplete.automaticPromotion, false);
+});
+
+test("AC-2 离线分析逐项检查指标定义、单位和质量方向，错配时不计算对应变化", () => {
+  const sample = evidenceSample("private-pair", 3);
+  const { interventions, rework, totalCost, quality } = sample.metrics;
+  assert.ok(interventions && rework && totalCost && quality);
+  const result = analyzeTrialEvidence(pairedEvidence(undefined, { ...sample, metrics: {
+    interventions: { ...interventions, definition: "changed-rule" }, rework: { ...rework, unit: "minutes" },
+    totalCost: { ...totalCost, unit: "USD" }, quality: { ...quality, direction: "lower" },
+  } }));
+  assert.ok(result.comparison.metrics.interventions.problems.includes("mismatched-metric-definition"));
+  assert.ok(result.comparison.metrics.rework.problems.includes("mismatched-unit"));
+  assert.ok(result.comparison.metrics.totalCost.problems.includes("mismatched-unit"));
+  assert.ok(result.comparison.metrics.quality.problems.includes("mismatched-direction"));
+  assert.equal(result.comparison.reductionPercent, null);
+  assert.equal(result.comparison.metrics.quality.degraded, null);
+});
+
+test("AC-2 离线分析达到干预目标仍提示质量、返工和成本退化，仅列出当前合规且有验证依据的版本", () => {
+  const sample = evidenceSample("private-pair", 3);
+  const { rework, totalCost, quality } = sample.metrics;
+  assert.ok(rework && totalCost && quality);
+  const after: EvidenceSample = { ...sample, outcome: "failed", metrics: { ...sample.metrics,
+    rework: { ...rework, value: 4 }, totalCost: { ...totalCost, value: 35 }, quality: { ...quality, value: 80 } } };
+  const candidate = { version: "private-policy", rulesVersion: "private-current", compliant: true, verified: true,
+    complianceEvidence: "private-compliance-proof", verificationEvidence: "private-verification-proof" };
+  const input: TrialEvidenceInput = { ...pairedEvidence(undefined, after), currentRulesVersion: "private-current",
+    rollbackVersions: [candidate, { ...candidate, version: "expired", rulesVersion: "old" },
+      { ...candidate, version: "unverified", verified: false }, { ...candidate, version: "forbidden", compliant: false },
+      { ...candidate, version: "missing", verificationEvidence: "" }, { ...candidate, version: "contradictory" },
+      { ...candidate, version: "contradictory", compliant: false }] };
+  const snapshot = structuredClone(input);
+  const result = analyzeTrialEvidence(input);
+  assert.deepEqual(input, snapshot);
+  assert.equal(result.comparison.targetReached, true);
+  assert.deepEqual(result.comparison.regressions, ["rework", "totalCost", "quality"]);
+  assert.equal(result.comparison.metrics.quality.delta, -15);
+  assert.equal(result.comparison.metrics.rework.delta, 2);
+  assert.equal(result.comparison.metrics.totalCost.delta, 5);
+  assert.equal(result.comparison.newlyFailed.length, 1);
+  assert.equal(result.rollback.status, "review-verified-versions");
+  assert.equal(result.rollback.versions.length, 1);
+  assert.ok(result.rollback.versions[0]?.verification);
+  assert.ok(result.rollback.versions[0]?.compliance);
+  assert.equal(result.permissionChangesRequireApproval, true);
+  assert.equal(result.acceptanceChangesRequireApproval, true);
+  assert.equal(result.automaticSwitch, false);
+  assert.equal(result.automaticPromotion, false);
+  assert.doesNotMatch(JSON.stringify(result), /private-/);
+  const unavailable = analyzeTrialEvidence({ ...input, rollbackVersions: input.rollbackVersions?.slice(1) ?? [] });
+  assert.equal(unavailable.rollback.status, "unconfirmed");
+  assert.deepEqual(unavailable.rollback.versions, []);
+});
 
 class AuditElement extends EventTarget {
   children: AuditElement[] = [];
