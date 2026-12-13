@@ -326,3 +326,175 @@ test("续修沿用批准范围和现有 PR，推送响应丢失时只回读", as
     });
   }
 });
+
+test("新修复轮次冻结安全标题并沿用原发布入口", async t => {
+  const { scrubAuditText } = await import("../../../src/audit/redaction.mts");
+  const secret = `${["gh", "p"].join("")}_${"x".repeat(36)}`;
+  const descriptions = [
+    { name: "安全短句", text: "连续写入失败产生重复审计", safe: true },
+    { name: "超长描述", text: "连续写入失败产生重复审计。".repeat(12), safe: false },
+    { name: "空白描述", text: "   ", safe: false },
+    { name: "合成敏感描述", text: `请求泄露 token=${secret}`, safe: false },
+  ];
+  for (const entry of ["member", "maintainer"] as const) for (const managed of [false, true]) {
+    const cases = entry === "member" ? descriptions : [...descriptions, { name: "跨行说明", text: "连续写入失败时\n产生重复审计", safe: false }];
+    for (const description of cases) for (const mismatch of description.safe ? [false, true] : [false]) {
+      await t.test(`AC-2 ${entry} ${managed ? "受管" : "无 repairIssues"} ${description.name} ${mismatch ? "远端不符" : "响应丢失"} 后恢复标题`, async () => {
+        const head = "a".repeat(40);
+        const next = "b".repeat(40);
+        const hash = "c".repeat(64);
+        const quality = { policy: 1, flowDigest: hash, batchDigest: hash };
+        let pull: IssuePull = { number: 53, url: "https://github.com/a/b/pull/53", state: "OPEN", head, baseName: "main" };
+        const original: IssueDetail = { number: 47, title: "审计去重", body: "连续写入失败只保留一次审计。",
+          url: "https://github.com/a/b/issues/47", state: "OPEN", assignees: ["member"], pulls: [pull] };
+        const revision = issueRevision(original);
+        const approval = { flowId: "flow", planId: "plan", version: 1, issueRevision: revision, quality };
+        const receipt = { packetId: hash, key: { repo: "a/b", issue: 47, issueRevision: revision, pull: 53, head,
+          mergeBase: head, plan: { id: "plan", version: 1, quality } }, status: "block" as const,
+          implementation: { status: "block" as const, summary: description.text, evidence: [] }, requirements: { criteria: [] } };
+        const observed = JSON.stringify([pull.number, pull.head, pull.baseName, approval, revision, true, undefined]);
+        let stored: Claim = { ...original, pull, requestId: "authorized", claimedBy: "member", account: "member", phase: "submitted", syncedAt: 0,
+          target: { branch: "feat/47-original", head, base: "main" }, delivery: { ...spec, baseRevision: head }, approval,
+          observedIssueRevision: revision, observedReviewLink: true, deliveryReviews: [{ observed, receipt }] };
+        const expectedTitle = description.safe ? `fix(review): 修复${description.text}` : "fix(review): 修复 PR #53 的复核阻塞";
+        let published: IssueDetail | undefined;
+        let creates = 0;
+        let prepares = 0;
+        let pushes = 0;
+        const rows = new Map<string, IssuePublication>();
+        const tracker: DeliveryTracker = {
+          repo: "a/b", candidates: async () => [], account: async () => "member", assign: async () => assert.fail("续修不能重新认领"),
+          read: async number => {
+            if (number === original.number) return { ...original, pulls: [pull] };
+            assert.equal(number, 66);
+            assert.ok(published);
+            return structuredClone(published);
+          },
+          creation: {
+            async create({ title, body }) {
+              creates++;
+              assert.equal(title, expectedTitle);
+              assert.equal(savedTitle(), expectedTitle);
+              assert.equal(body.includes(secret), false);
+              const safeDescription = scrubAuditText(description.text).trim();
+              if (safeDescription) assert.ok(body.includes(safeDescription.replaceAll("\n", "\n> ")));
+              published = { number: 66, title: mismatch ? "远端被改动的标题" : title, body,
+                url: "https://github.com/a/b/issues/66", state: "OPEN", assignees: [], pulls: [] };
+              if (!mismatch) throw Error("发布成功后响应丢失");
+              return 66;
+            },
+            findCreated: async marker => published?.body.split("\n").includes(marker) ? [66] : [],
+          },
+          ...(managed ? { repairIssues: { comment: async () => {}, commentsWithMarker: async () => [],
+            close: async () => {}, containsCommit: async () => true } } : {}),
+          delivery: {
+            checkout: async () => assert.fail(), publish: async () => assert.fail("不得新建 PR"), checkoutPublished: async () => {},
+            find: async () => structuredClone(pull),
+            async updatePublished({ from, head: proposed, pull: number }) {
+              assert.deepEqual([from, number, proposed], [head, 53, next]);
+              pushes++;
+              pull = { ...pull, head: proposed };
+              return structuredClone(pull);
+            },
+          },
+        };
+        const members = new Map([["other", tracker]]);
+        const savedTitle = () => stored.reviewRepairs?.[0]?.title ?? stored.reviewRepairs?.[0]?.publication?.batch.drafts[0]?.title;
+        const open = () => createIssueDispatch(tracker, {
+          load: () => [structuredClone(stored)], save(_key, value) { stored = structuredClone(value); return true; },
+        }, async () => assert.fail(), () => true, 1, members, {
+          specs: new Map(), conversation: true, pollMs: 60_000,
+          publishRepair: createPlannedIssuePublication({ load: () => [...rows.values()], save(key, value) { rows.set(key, value); return true; } }),
+          ...(entry === "maintainer" ? { reviewFix: { issue: 47, pull: 53, head, base: "main", files: [...spec.files],
+            testFiles: ["tests/review.test.mts"], instructions: description.text } } : {}),
+          async prepare({ spec: fix }) {
+            prepares++;
+            assert.equal(stored.reviewRepairs?.[0]?.issue, 66);
+            assert.equal(savedTitle(), expectedTitle);
+            assert.deepEqual(fix.files, [...spec.files, ...(entry === "maintainer" ? ["tests/review.test.mts"] : [])]);
+            return { workspace: "fixture", branch: "feat/47-original", base: "main", head: next };
+          },
+        });
+        const first = open();
+        try {
+          await first.refresh();
+          await setImmediate();
+          assert.deepEqual(first.repairCards("member"), []);
+          assert.deepEqual([creates, prepares], [0, 0]);
+          assert.equal(stored.reviewRepairs?.length ?? 0, 0);
+          members.set("member", tracker);
+          if (entry === "member") {
+            const [card] = first.repairCards("member");
+            assert.ok(card);
+            assert.equal(first.answerRepair(card.id, "other", { authorization: "授权创建修复 Issue 并续修" }), 409);
+            assert.equal(first.answerRepair(card.id, "member", { authorization: "授权创建修复 Issue 并续修" }), 200);
+          } else await first.refresh();
+          await setImmediate();
+          assert.deepEqual([creates, prepares], [1, 0]);
+          assert.equal(stored.reviewFix?.state, "failed");
+          assert.equal(savedTitle(), expectedTitle);
+          if (managed) assert.equal(stored.reviewRepairs?.[0]?.publication?.batch.drafts[0]?.title, expectedTitle);
+          else assert.equal(stored.reviewRepairs?.[0]?.publication, undefined);
+        } finally { await first.close(); }
+        const restored = open();
+        try {
+          if (mismatch) {
+            await restored.refresh();
+            await setImmediate();
+            assert.deepEqual([creates, prepares, pushes], [1, 0, 0]);
+            assert.ok(published);
+            published.title = expectedTitle;
+          }
+          await restored.refresh();
+          await setImmediate();
+          assert.deepEqual([creates, prepares, pushes], [1, 1, 1]);
+          assert.equal(published?.title, expectedTitle);
+          assert.equal(published?.body.includes(secret), false);
+          assert.equal(savedTitle(), expectedTitle);
+          assert.equal(stored.reviewRepairs?.[0]?.completedHead, next);
+          await restored.refresh();
+          await setImmediate();
+          assert.equal(creates, 1);
+          assert.equal(pushes, 1);
+        } finally { await restored.close(); }
+      });
+    }
+  }
+});
+
+test("旧修复授权继续使用原始标题和发布格式", async t => {
+  const { linkRepairRound, readLinkedRepair } = await import("../../../src/workbench/issue/repair/lifecycle.mts");
+  for (const managed of [false, true]) await t.test(`AC-2 ${managed ? "受管" : "无 repairIssues"}旧记录按原文恢复并拦截远端变化`, async () => {
+    const head = "a".repeat(40);
+    const hash = "b".repeat(64);
+    const repair = { id: hash, fix: { issue: 47, pull: 53, head, base: "main", files: [...spec.files], instructions: "连续写入失败产生重复审计" },
+      batch: { id: hash, actor: "member", flowId: "flow", planId: "plan", version: 1,
+        drafts: [{ id: "REPAIR", title: "修复 #47 的交付复核问题", body: "原工单 #47 · 原 PR #53\n\n完整旧授权正文。", dependsOn: [] }] } };
+    const rows = new Map<string, IssuePublication>();
+    let published: IssueDetail | undefined;
+    const tracker: DeliveryTracker = { repo: "a/b", candidates: async () => [], account: async () => "member", assign: async () => assert.fail(),
+      read: async () => { assert.ok(published); return structuredClone(published); },
+      creation: { async create({ title, body }) {
+        assert.equal(published, undefined, "恢复时不能重复创建旧工单");
+        assert.equal(title, repair.batch.drafts[0]?.title);
+        assert.ok(body.startsWith("工单 REPAIR · 开发计划 v1\n"));
+        assert.ok(body.includes("> 完整旧授权正文。"));
+        published = { number: 66, title, body, url: "https://github.com/a/b/issues/66", state: "OPEN", assignees: [], pulls: [] };
+        return 66;
+      }, findCreated: async () => [66] },
+      delivery: { checkout: async () => assert.fail(), publish: async () => assert.fail(), find: async () => undefined } };
+    const checkpoint = { load: () => [...rows.values()], save(key: string, value: IssuePublication) { rows.set(key, value); return true; } };
+    const signal = new AbortController().signal;
+    await createPlannedIssuePublication(checkpoint)(repair.batch, tracker, signal, "member");
+    assert.ok(published);
+    let claim: Claim = { number: 47, title: "原工单", url: "https://github.com/a/b/issues/47", state: "OPEN",
+      assignees: ["member"], pulls: [], requestId: "approved", claimedBy: "member", account: "member", phase: "submitted", syncedAt: 0,
+      reviewRepairs: [{ id: repair.id, head, decision: "approved", at: 1, issue: 66,
+        ...(managed ? { publication: { batch: repair.batch, root: repair.id, pull: 53, files: [...spec.files] } } : {}) }] };
+    await linkRepairRound(repair, tracker, signal, () => claim, value => { claim = value; }, createPlannedIssuePublication(checkpoint));
+    assert.equal(claim.reviewRepairs?.[0]?.title, undefined);
+    await readLinkedRepair(claim, repair, tracker, 66);
+    published.title = "远端标题已变化";
+    await assert.rejects(readLinkedRepair(claim, repair, tracker, 66), /与原授权不一致/);
+  });
+});

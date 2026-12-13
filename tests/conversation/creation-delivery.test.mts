@@ -163,7 +163,8 @@ test("AC-1 验证新建文件", () => {
         assert.match(JSON.stringify(options.outputSchema), /createFiles/);
         return { finished: Promise.resolve("completed"), close() {}, answerQuestions: () => false,
           output: () => JSON.stringify({ tickets: [{
-            id: "T1", title: "生成研究样本", instructions: "写入两份研究样本并核对其内容。",
+            id: "T1", title: "feat(research): 新增研究样本清单",
+            instructions: "问题：研究流程缺少可读取的样本清单。\n\n改动：写入两份已授权的研究样本文件。\n\n不做什么：仅新增指定样本文件，沿用现有执行入口。",
             editPaths: [edit], createFiles: paths, sources: [], criteria: ["AC-1"], dependsOn: [], validation,
             delivery: { outcome: "查看两份新文件", priorityReason: "满足样本验收要求", prerequisites: [] },
           }], batchAcceptance: [] }) };
