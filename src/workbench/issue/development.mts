@@ -7,7 +7,7 @@ import { IssueDeliveryFailed, IssueDeliverySourcesChanged, IssueDeviceUnavailabl
 import type { Claim } from "../../delivery/issue/state.mts";
 import type { DeliverySpec } from "../../delivery/plan.mts";
 import type { LocalCandidate } from "../../execution/candidate/local-recovery.mts";
-import { verifyPreparedRetry } from "../../execution/candidate/issue.mts";
+import { verifyPreparedRetry, verifyPreparedRun } from "../../execution/candidate/issue.mts";
 import type { SourceHandoff, SourceProducer } from "../../execution/issue/source-handoff.mts";
 import type { IssueDeliveryOptions, SaveIssueClaim } from "./contracts.mts";
 import { amendmentRecoveryBound } from "./amendment/record.mts";
@@ -102,7 +102,7 @@ export function createIssueDevelopment({ delivery, claims, abortSignal, connecti
         throw new IssueDeliverySourcesChanged();
       }
       const scope = workerScope(connection.repo, c);
-      if (resume && c.prepared) {
+      if (resume && c.prepared && !Object.hasOwn(c.prepared.checked ?? {}, "runReceipt")) {
         const child = c.issueCandidates?.[1];
         if (!scope || !child) throw new IssueDeliverySourcesChanged();
         await verifyPreparedRetry(c.prepared, { issue: c.number, proof: scope, spec }, resume, child, abortSignal)
@@ -276,6 +276,31 @@ export function createIssueDevelopment({ delivery, claims, abortSignal, connecti
         || result.repo !== connection.repo.toLowerCase() || result.repo !== profile.repo
         || result.packagePath !== profile.packagePath || result.testFile !== profile.testFile
         || !Number.isSafeInteger(result.passed) || result.passed < 1)) throw new IssueDeliverySourcesChanged();
+      if (Object.hasOwn(prepared.checked ?? {}, "runReceipt")) {
+        const currentScope = workerScope(connection.repo, latest);
+        const checkAuthorization = () => {
+          if (current() !== latest || !permits(latest.claimedBy) || delivery.executionMode === "device"
+            || delivery.hasAnyWorkerAttempt?.(connection.repo, latest.number) || delivery.hasWorkerAttempt?.(connection.repo, latest.number)
+            || (delivery.reviewScopeCurrent && !delivery.reviewScopeCurrent(latest))
+            || upstream.length !== spec.dependsOn.length || spec.dependsOn.some((number, index) => {
+              const pull = claims.get(number)?.pull;
+              return pull?.state !== "MERGED" || pull.mergeCommit !== upstream[index];
+            })) throw new IssueDeliverySourcesChanged();
+        };
+        checkAuthorization();
+        const authorization = candidateAuthorization(latest, upstream);
+        if (!currentScope || authorization !== candidateAuthorization(c, upstream)
+          || !isDeepStrictEqual(latest.delivery, spec) || !isDeepStrictEqual(latest.prepared, prepared)) {
+          throw new IssueDeliverySourcesChanged();
+        }
+        const parent = retryCandidate(latest, connection.repo, delivery, upstream);
+        await verifyPreparedRun(prepared, { issue: latest.number, proof: currentScope, spec, authorization },
+          latest.issueCandidates ?? [], (latest.retryCount ?? 0) + 1, parent, abortSignal).catch(() => {
+          abortSignal.throwIfAborted();
+          throw new IssueDeliverySourcesChanged();
+        });
+        checkAuthorization();
+      }
       abortSignal.throwIfAborted();
       const target = { branch, head: prepared.head, base: prepared.base };
       const { prepared: _prepared, ...local } = latest;

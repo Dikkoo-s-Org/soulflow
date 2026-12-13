@@ -55,7 +55,13 @@ test("本机候选的增量修正与重启恢复", async t => {
   await exerciseCreation(t, "resume");
 });
 
-async function exerciseCreation(t: TestContext, scenario: "publish" | "retry" | "tamper" | "device" | "switch" | "checkpoint" | "resume") {
+test("历史待发布记录沿用原有恢复行为", async t => {
+  await t.test("[AC-2] [Issue #457] 旧首轮提交重启后继续发布", child => exerciseCreation(child, "publish", true));
+  await t.test("[AC-2] [Issue #457] 旧续修核对候选和提交后继续发布", child => exerciseCreation(child, "resume", true));
+});
+
+async function exerciseCreation(t: TestContext,
+  scenario: "publish" | "retry" | "tamper" | "device" | "switch" | "checkpoint" | "resume", legacy = false) {
   const root = await mkdtemp(join(tmpdir(), "souflow-local-creation-"));
   const audit = openActivityStore(":memory:");
   const priorPath = process.env.PATH;
@@ -110,8 +116,9 @@ test("AC-1 验证新建文件", () => {
     let draftCalls = 0;
     const prompts: { prompt: string; context: string }[] = [];
     let assigned = 0;
-    let holdPublish = scenario === "resume";
+    let holdPublish = scenario === "publish" || scenario === "resume";
     let publishCalls = 0;
+    const preparations: Parameters<ReturnType<typeof createIssueDeveloper>>[0][] = [];
     const workspaces: string[] = [];
     const adapter = createGitHubDelivery(repo, async args => {
       if (args[0] === `repos/${repo}`) return JSON.stringify({ default_branch: "main" });
@@ -184,7 +191,12 @@ test("AC-1 验证新建文件", () => {
     const openDispatch = (executionMode: "device" | "local", maxActive: number, offered = false) =>
       createIssueDispatch(tracker, claims, async () => assert.fail("工单应进入代码派发"), () => true, maxActive, new Map(),
         { conversation: true, requireQuality: true, executionMode, specs: new Map(), hasAnyWorkerAttempt: () => offered,
-          pollMs: 60_000, prepare, reviewScopeCurrent: claim => !!delivery?.reviewScope(claim, flow) }, false, () => false);
+          pollMs: 60_000,
+          prepare(input, connected, signal, account) {
+            preparations.push(input);
+            return prepare(input, connected, signal, account);
+          },
+          reviewScopeCurrent: claim => !!delivery?.reviewScope(claim, flow) }, false, () => false);
     const github = openDispatch(scenario === "device" ? "device" : "local", scenario === "switch" ? 0 : 1);
     dispatch = github;
     const planner = createLocalDispatchPlanner({ workspace: repository, routing: undefined, monitor: undefined,
@@ -242,8 +254,143 @@ test("AC-1 验证新建文件", () => {
       dispatch = openDispatch("local", 1);
       await dispatch.refresh();
     }
+    async function verifyReadyPublication() {
+      while (claims.load()[0]?.phase !== "readyToPublish") {
+        assert.ok(!["uncertain", "deliveryFailed"].includes(claims.load()[0]?.phase ?? ""));
+        await delay(20, undefined, { signal });
+      }
+      await dispatch?.close();
+      holdPublish = false;
+      const ready = claims.load()[0];
+      const prepared = ready?.prepared;
+      const checked = prepared?.checked;
+      const receipt = checked?.runReceipt;
+      const candidates = ready?.issueCandidates;
+      const candidate = candidates?.at(-1);
+      const input = preparations.at(-1);
+      assert.ok(ready?.approval && prepared && checked && receipt && candidates && candidate && input?.workerProof);
+      const { repo: proofRepo, issueRevision, plan } = input.workerProof;
+      const { spec } = input;
+      const round = scenario === "resume" ? 2 : 1;
+      const refsBefore = git(repository, "for-each-ref", "refs/heads");
+      const callsBefore = [assigned, draftCalls, workspaces.length, preparations.length];
+      const replayPrepared = async (seed: Claim, expected: "submitted" | "uncertain") => {
+        const path = join(root, "prepared.sqlite");
+        const writer = openActivityStore(path);
+        try { assert.ok(writer.checkpoint<Claim>("claims").save(String(issueNumber), seed)); }
+        finally { writer.close(); }
+        const reader = openActivityStore(path);
+        const original = claims;
+        claims = reader.checkpoint<Claim>("claims");
+        const restored = openDispatch("local", 1);
+        try {
+          await restored.refresh();
+          while (!["uncertain", "submitted", "deliveryFailed"].includes(claims.load()[0]?.phase ?? "")) {
+            await delay(20, undefined, { signal });
+          }
+          const result = claims.load()[0];
+          assert.equal(result?.phase, expected);
+          assert.deepEqual([assigned, draftCalls, workspaces.length, preparations.length], callsBefore);
+          assert.deepEqual(result.issueCandidates, seed.issueCandidates);
+          if (expected === "uncertain") {
+            assert.equal(result.target, undefined);
+            assert.equal(publishCalls, 0);
+            assert.equal(git(repository, "for-each-ref", "refs/heads"), refsBefore);
+          }
+          return result;
+        } finally {
+          await restored.close();
+          claims = original;
+          reader.close();
+        }
+      };
+      const withChecked = (value: typeof checked): Claim => ({ ...ready, prepared: { ...prepared, checked: value } });
+      const withoutReceipt = (seed: Claim) => {
+        assert.ok(seed.prepared?.checked);
+        const { runReceipt: _runReceipt, ...previousChecked } = seed.prepared.checked;
+        return { ...seed, prepared: { ...seed.prepared, checked: previousChecked } };
+      };
+      const withHead = (head: string): Claim => ({ ...ready, prepared: { ...prepared, head,
+        checked: { ...checked, head, runReceipt: { ...receipt, head } } } });
+      const withCandidate = (changes: Partial<typeof candidate>): Claim => {
+        const { digest: _digest, ...record } = { ...candidate, ...changes };
+        const digest = sha256Hex(JSON.stringify(record));
+        return { ...withChecked({ ...checked, runReceipt: { ...receipt, candidateDigest: digest } }),
+          issueCandidates: [...candidates.slice(0, -1), { ...record, digest }] };
+      };
+      if (!legacy) {
+        await t.test(`[AC-1] [Issue #457] 第 ${round} 轮凭据对应实际候选、检查和提交`, () => {
+          assert.equal(proofRepo, repo);
+          assert.equal(issueRevision, ready.approval?.issueRevision);
+          assert.equal(plan.flowId, ready.approval?.flowId);
+          assert.equal(plan.version, ready.approval?.version);
+          assert.deepEqual(spec, ready.delivery);
+          assert.equal(candidate.round, round);
+          assert.equal(candidate.parentDigest, round === 2 ? candidates[0]?.digest : undefined);
+          assert.equal(candidate.authorization, candidateAuthorization(ready, input.upstream));
+          assert.equal(candidate.binding, sha256Hex(JSON.stringify([issueNumber, proofRepo, issueRevision, plan.flowId,
+            plan.version, plan.flowDigest, plan.batchDigest, base, round, spec.baseRevision, spec.instructions, spec.files,
+            spec.createFiles, spec.dependsOn, spec.sourcePaths, spec.sourceFrom, spec.basePlanPath])));
+          const result = { passingTests: checked.passingTests,
+            ...(checked.validation === undefined ? {} : { validation: checked.validation }) };
+          assert.deepEqual(receipt, { version: 1, candidateDigest: candidate.digest, tree: candidate.tree,
+            executionRevision: base, head: prepared.head, resultDigest: sha256Hex(JSON.stringify(result)) });
+          assert.equal(checked.head, prepared.head);
+          assert.equal(prepared.executionRevision, base);
+          assert.equal(git(prepared.workspace, "show", "-s", "--format=%P %T", prepared.head), `${base} ${candidate.tree}`);
+        });
+        const otherParent = git(prepared.workspace, "commit-tree", candidate.tree, "-m", "other parent");
+        const multipleParents = git(prepared.workspace, "commit-tree", candidate.tree, "-p", base, "-p", otherParent, "-m", "merge");
+        const wrongParent = git(prepared.workspace, "commit-tree", candidate.tree, "-p", otherParent, "-m", "wrong parent");
+        const wrongTree = git(prepared.workspace, "commit-tree", git(repository, "rev-parse", `${base}^{tree}`), "-p", base, "-m", "wrong tree");
+        const invalidReceipt = (changes: object) => withChecked({ ...checked, runReceipt: { ...receipt, ...changes } });
+        const { tree: _tree, ...missingTree } = receipt;
+        const invalid: [string, Claim][] = [
+          ["认领变化", { ...ready, requestId: "other-request" }],
+          ["批准范围变化", { ...ready, delivery: { ...spec, instructions: `${spec.instructions}\n范围变化` } }],
+          ["上游版本错配", withCandidate({ authorization: candidateAuthorization(ready, [otherParent]) })],
+          ["候选缺失", { ...ready, issueCandidates: candidates.slice(0, -1) }],
+          ["候选重复", { ...ready, issueCandidates: [...candidates, candidate] }],
+          ["候选绑定错配", withCandidate({ binding: "0".repeat(64) })],
+          ["候选摘要错配", { ...ready, issueCandidates: [...candidates.slice(0, -1), { ...candidate, digest: "0".repeat(64) }] }],
+          ["检查结果变化", withChecked({ ...checked, passingTests: [...checked.passingTests, "其他运行的测试"] })],
+          ["检查摘要变化", invalidReceipt({ resultDigest: "0".repeat(64) })],
+          ["执行基线错配", { ...ready, prepared: { ...prepared, executionRevision: otherParent } }],
+          ["检查头错配", withChecked({ ...checked, head: otherParent })],
+          ["待发布头错配", { ...ready, prepared: { ...prepared, head: otherParent } }],
+          ["Git 父提交不唯一", withHead(multipleParents)],
+          ["Git 父提交错配", withHead(wrongParent)],
+          ["Git 树错配", withHead(wrongTree)],
+          ["凭据缺少字段", withChecked({ ...checked, runReceipt: missingTree as typeof receipt })],
+          ["凭据损坏", withChecked({ ...checked, runReceipt: null as unknown as typeof receipt })],
+          ["凭据版本未知", invalidReceipt({ version: 2 })],
+        ];
+        if (scenario === "resume") invalid.push(
+          ["续修父子关系错配", withCandidate({ parentDigest: "0".repeat(64) })],
+          ["旧续修提交错配", withoutReceipt(withHead(wrongTree))],
+        );
+        for (const [name, seed] of invalid) {
+          await t.test(`[AC-2] [Issue #457] ${name}时不记录发布目标或推送`, async () => {
+            await replayPrepared(seed, "uncertain");
+          });
+        }
+      }
+      const publish = async () => {
+        const seed = legacy ? withoutReceipt(ready) : ready;
+        const result = await replayPrepared(seed, "submitted");
+        assert.deepEqual(result.target, { branch: prepared.branch, base: prepared.base, head: prepared.head });
+        assert.deepEqual(result.checked, seed.prepared?.checked);
+        assert.equal(publishCalls, 1);
+        assert.equal(git(repository, "rev-parse", headRef), prepared.head);
+        assert.equal(git(repository, "show", "-s", "--format=%P %T", published), `${base} ${candidate.tree}`);
+        assert.ok(claims.save(String(issueNumber), result));
+      };
+      if (legacy) await publish();
+      else await t.test(`[AC-2] [Issue #457] 第 ${round} 轮重启后仅发布一次原受检提交`, publish);
+    }
     const success = scenario === "publish" || scenario === "switch" || scenario === "resume";
     const phase = success ? "submitted" : "uncertain";
+    if (scenario === "publish") await verifyReadyPublication();
     if (scenario === "resume") {
       while (claims.load()[0]?.phase !== "waiting" || claims.load()[0]?.retryCount !== 1) await delay(20, undefined, { signal });
       await github.close();
