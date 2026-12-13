@@ -33,38 +33,46 @@ function assertionLocation(file, stack) {
 // 只保留最多 16 条定位及统计状态，不保留事件、错误对象或测试输出。
 export function createAssertionCollector() {
   const failures = [];
+  const observed = { tests: 0, passed: 0, failed: 0, skipped: 0, todo: 0, cancelled: 0 };
   let summarized = false;
   let invalid = false;
   let failed = false;
-  let failedTests = 0;
-  let expectedFailed;
   return {
     get failed() { return failed; },
     collect(type, data) {
-      if (type === "test:fail") failed = true;
+      // TODO 内的断言失败仍计入待办，不能阻断原生成功回执。
+      if (type === "test:fail" && !data.todo) failed = true;
       if (invalid) return;
       if (type === "test:summary" && data.file === undefined) {
         const counts = data.counts;
         if (summarized || data.success !== false || !counts
-          || !["tests", "passed", "failed", "skipped", "todo", "cancelled"].every(key =>
-            Number.isSafeInteger(counts[key]) && counts[key] >= 0)
+          || !Object.keys(observed).every(key =>
+            Number.isSafeInteger(counts[key]) && counts[key] === observed[key])
           || counts.failed < 1 || counts.cancelled !== 0
           || counts.tests !== counts.passed + counts.failed + counts.skipped + counts.todo + counts.cancelled) {
           invalid = true;
           return;
         }
         summarized = true;
-        expectedFailed = counts.failed;
-      } else if (type === "test:fail") {
+      } else if (type === "test:pass" || type === "test:fail") {
         const details = data.details;
         const error = details?.error;
-        if (summarized || data.todo || data.skip || !["test", "suite"].includes(details?.type)) {
+        if (summarized || !["test", "suite"].includes(details?.type)) {
           invalid = true;
           return;
         }
-        // 原生 failed 统计包含失败的父测试，但不包含套件。
-        if (details.type === "test") failedTests++;
-        if (!Number.isSafeInteger(failedTests)) {
+        // 原生统计包含父测试但不包含套件；每种结果都必须有对应事件。
+        if (details.type === "test") {
+          const status = data.skip ? "skipped" : data.todo ? "todo" : type === "test:pass" ? "passed" : "failed";
+          observed.tests++;
+          observed[status]++;
+          if (!Number.isSafeInteger(observed.tests)) {
+            invalid = true;
+            return;
+          }
+        }
+        if (type === "test:pass" || data.todo) return;
+        if (data.skip) {
           invalid = true;
           return;
         }
@@ -76,7 +84,7 @@ export function createAssertionCollector() {
       }
     },
     result() {
-      return summarized && !invalid && expectedFailed === failedTests && failures.length > 0 ? failures : null;
+      return summarized && !invalid && failures.length > 0 ? failures : null;
     },
   };
 }

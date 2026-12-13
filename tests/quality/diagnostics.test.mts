@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 import { readCodeWorkerConfig } from "../../src/config/runtime.mts";
 import { IssueDeliveryFailed } from "../../src/delivery/execution-contracts.mts";
 import { focusedIssueCheckFailure } from "../../src/execution/issue/isolation.mts";
+import { runLocalProposal } from "../../src/execution/issue/local-proposal.mts";
 import { readFocusedTests } from "../../src/execution/issue/validation-output.mts";
 import { blockingTestDiagnostic, diagnoseIsolationFailure, readAssertionDiagnostics, readIsolationEvidence } from "../../src/execution/isolation-evidence.mts";
 
@@ -142,8 +143,10 @@ async function acceptanceFixture(t: TestContext, body: string[], containerRoot =
   const nativeOutput = join(root, "native-summary.json");
   await writeFile(nativeReporter, `
     export default async function* summary(events) {
+      let todoFailures = 0;
       for await (const { type, data } of events) {
-        if (type === "test:summary" && data.file === undefined) yield JSON.stringify(data);
+        if (type === "test:fail" && data.todo) todoFailures++;
+        if (type === "test:summary" && data.file === undefined) yield JSON.stringify({ ...data, todoFailures });
       }
     }
   `);
@@ -181,6 +184,7 @@ async function acceptanceFixture(t: TestContext, body: string[], containerRoot =
   }
   const native = JSON.parse(await readFile(nativeOutput, "utf8")) as {
     success: boolean;
+    todoFailures: number;
     counts: Record<"tests" | "passed" | "failed" | "skipped" | "todo" | "cancelled", number>;
   };
   return { path, status: result.status, output: result.stdout, native };
@@ -224,6 +228,30 @@ test("AC-1 · 同次专项采集普通和嵌套断言，成功回执保留原生
   });
 });
 
+test("AC-1 · TODO 实际断言失败时保留普通通过回执及原生成功统计", async t => {
+  const result = await acceptanceFixture(t, [
+    'test("AC-1 · 普通通过", () => { assert.equal(200, 200); });',
+    'test("AC-1 · 待办 SENSITIVE_NAME", { todo: "尚待实现" }, () => {',
+    '  assert.equal("SENSITIVE_ACTUAL", "SENSITIVE_EXPECTED");',
+    '});',
+  ]);
+  assert.equal(result.status, 0);
+  assert.equal(result.native.success, true);
+  assert.equal(result.native.todoFailures, 1);
+  const { tests, passed: passedTotal, failed, skipped, todo, cancelled } = result.native.counts;
+  assert.deepEqual({ tests, passed: passedTotal, failed, skipped, todo, cancelled }, {
+    tests: 2, passed: 1, failed: 0, skipped: 0, todo: 1, cancelled: 0,
+  });
+  const passed = [{ path: result.path, name: "AC-1 · 普通通过" }];
+  assert.deepEqual(JSON.parse(result.output), {
+    nodeVersion: process.version, passed, success: true, counts: result.native.counts,
+  });
+  assert.deepEqual(readFocusedTests(result.output, [result.path]), {
+    nodeVersion: process.version, passed, focusedCounts: { passed: 1, failed: 0, skipped: 0, todo: 1 },
+  });
+  assert.doesNotMatch(result.output, /SENSITIVE|ERR_ASSERTION|stack/);
+});
+
 test("AC-2 · 专项失败入口只安全补充完整报告，保留原失败分类及重试诊断形式", async t => {
   const result = await acceptanceFixture(t, ordinaryAssertion);
   const signal = new AbortController().signal;
@@ -237,8 +265,40 @@ test("AC-2 · 专项失败入口只安全补充完整报告，保留原失败分
     step: "quality", outcome: "exit", exitCode: 1, diagnostics,
   });
   assert.deepEqual(readIsolationEvidence(valid.failure.isolation), valid.failure.isolation);
-  // local-proposal 原有输入字段消费的仍然只是这些校验后的定位字符串。
-  const previousFailureDiagnostics = valid.failure.isolation?.diagnostics;
+  // 截获真实任务入口的重试输入，不创建 Codex 会话。
+  const stopped = new Error("已截获重试输入");
+  let retryContext: string | undefined;
+  await assert.rejects(runLocalProposal({
+    startTask(request) {
+      retryContext = request.untrustedContext;
+      throw stopped;
+    },
+    accountOptions: {} as Parameters<typeof runLocalProposal>[0]["accountOptions"],
+    number: 1,
+    flowId: undefined,
+    workspace: process.cwd(),
+    model: undefined,
+    timeoutMs: 5000,
+    signal,
+    session: undefined,
+    connected() {},
+    instructions: "修正专项断言。",
+    createFiles: [],
+    acceptanceTestInstruction: "验证专项行为。",
+    retryInstruction: { "check-failed": "根据诊断修正测试。" } as Parameters<typeof runLocalProposal>[0]["retryInstruction"],
+    diagnostic: undefined,
+    untrustedContext: {},
+    previousCandidate: undefined,
+    previousFailure: valid.failure,
+    reviewFix: false,
+    hasFailedReviewDraft: false,
+    ensureCurrent: undefined,
+    onStarting() {},
+    setStage() {},
+  }), (error: unknown) => error === stopped);
+  assert.ok(retryContext);
+  assert.deepEqual(JSON.parse(retryContext), { previousFailureDiagnostics: diagnostics });
+  const previousFailureDiagnostics = JSON.parse(retryContext).previousFailureDiagnostics;
   assert.deepEqual(previousFailureDiagnostics, diagnostics);
   assert.doesNotMatch(JSON.stringify({ previousFailureDiagnostics, failure: valid.failure }),
     /SENSITIVE|普通|stack|actual|expected|console/);
@@ -298,6 +358,9 @@ test("AC-2 · 共享收集器拒绝缺失重复矛盾汇总、取消、混合失
   const counts = { tests: 1, passed: 0, failed: 1, skipped: 0, todo: 0, cancelled: 0 };
   const summary = { type: "test:summary", data: { success: false, counts } };
   const stdout = { type: "test:stdout", data: { message: JSON.stringify([location]) } };
+  const passed = { type: "test:pass", data: { file, details: { type: "test" } } };
+  const skipped = { ...passed, data: { ...passed.data, skip: true } };
+  const todo = { ...failure, data: { ...failure.data, todo: true } };
   for (const url of [qualityUrl, acceptanceUrl]) {
     const reporter = (await import(url)).default;
     const read = async (events: { type: string; data: object }[]) => {
@@ -312,9 +375,16 @@ test("AC-2 · 共享收集器拒绝缺失重复矛盾汇总、取消、混合失
       data: { success: false, counts: { ...counts, tests: 2, failed: 2 } } }]), [location]);
     assert.deepEqual(await read([failure, { ...parent, data: { file,
       details: { type: "suite", error: { failureType: "subtestsFailed" } } } }, summary]), [location]);
+    assert.deepEqual(await read([failure, passed, { ...summary,
+      data: { success: false, counts: { ...counts, tests: 2, passed: 1 } } }]), [location]);
+    assert.deepEqual(await read([failure, passed, skipped, todo, { ...summary,
+      data: { success: false, counts: { ...counts, tests: 4, passed: 1, skipped: 1, todo: 1 } } }]), [location]);
     const invalid = [
       [failure], [stdout, summary], [parent, summary], [failure, summary, summary],
-      [failure, summary, failure],
+      [failure, summary, failure], [failure, summary, passed], [failure, passed, summary],
+      [failure, { ...summary, data: { success: false, counts: { ...counts, tests: 2, passed: 1 } } }],
+      [failure, { ...summary, data: { success: false, counts: { ...counts, tests: 2, skipped: 1 } } }],
+      [failure, { ...summary, data: { success: false, counts: { ...counts, tests: 2, todo: 1 } } }],
       [failure, { ...summary, data: { file, success: false, counts } }],
       [failure, { ...summary, data: { success: true, counts } }],
       [failure, { ...summary, data: { success: false, counts: { ...counts, tests: 2, failed: 2 } } }],
