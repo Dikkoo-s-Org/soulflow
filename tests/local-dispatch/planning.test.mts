@@ -355,7 +355,7 @@ test("GitHub 新工单标题和说明通过实际准备入口校验", async t =>
   const instructions = "问题：成员难以找到自己的待办。\n\n改动：展示成员已确认的待办。\n\n不做什么：仅调整已有待办入口。";
   const ticket = { id: "T1", title: "feat(tasks): 新增成员待办列表", instructions,
     editPaths: [path], sources: [], criteria: ["AC-1"], dependsOn: [],
-    validation: [{ criterion: "AC-1", procedure: "成员登录后打开待办入口", expected: "仅显示该成员已确认的待办" }],
+    validation: [{ criterion: "AC-1", procedure: "成员登录后打开待办入口；刷新列表", expected: "仅显示该成员已确认的待办" }],
     delivery: { outcome: "成员可以找到自己的待办", priorityReason: "先交付已有入口的列表", prerequisites: [] } };
   const controlled = (context: TestContext, responses: unknown[]) => planningDispatch(repo, context, () => [responses.shift()]);
   const titles = [

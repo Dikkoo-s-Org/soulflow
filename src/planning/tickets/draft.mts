@@ -89,8 +89,9 @@ function validateIssueText(ticket: Ticket, criteria: readonly string[]) {
   }
   const paragraphs = instructions.split(/\r?\n\r?\n/);
   // 短预期（如“成功”）也可能是问题描述的一部分，只检查完整句子。
-  const sentences = new Set(instructions.split(/[：。！？；\r\n]/u).map(text => text.trim()).filter(Boolean));
-  const repeated = (value: string) => sentences.has(value.replace(/[。！？；]$/u, "").trim());
+  const sentences = (text: string) => text.split(/[：。！？；\r\n]/u).map(part => part.trim()).filter(Boolean).join("\n");
+  const body = `\n${sentences(instructions)}\n`;
+  const repeated = (value: string) => body.includes(`\n${sentences(value)}\n`);
   if (instructions.length > descriptionLimit || paragraphs.length !== sections.length
     || sections.some((label, index) => {
       const text = paragraphs[index] ?? "";
