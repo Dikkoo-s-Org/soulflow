@@ -48,10 +48,16 @@
         <div class="conversation-reply">
           <p id="conversation-status" class="flow-status" role="status"></p>
           <details id="conversation-issues" class="history project-context" hidden>
-            <summary>本轮创建的 GitHub Issue</summary>
+            <summary>本轮关联的 GitHub 工单</summary>
             <ul id="conversation-issue-list"></ul>
           </details>
           <details id="conversation-quality" class="history project-context" hidden></details>
+          <details id="conversation-delivery-summary" class="history project-context" hidden>
+            <summary id="conversation-delivery-counts">整批交付复核</summary>
+            <p id="conversation-delivery-next"></p>
+            <ul id="conversation-delivery-issues"></ul>
+            <p id="conversation-delivery-proofs" hidden></p>
+          </details>
           <details id="conversation-delivery-reviews" class="history project-context" hidden></details>
           <button type="button" id="resume-workflow" class="archive-entry" data-track="resume-workflow" hidden>继续未完成的规划</button>
           <details id="interrupted-decisions" class="history project-context" hidden>
