@@ -479,7 +479,6 @@ export function analyzeTrialEvidence(input: TrialEvidenceInput) {
     for (const problem of round.audit.problems) {
       if (problem !== "missing-finding-link" && problem !== "missing-event-history") problems.add(problem);
     }
-    if (round.modelUsage.counts.conflict) problems.add("usage-conflict");
   }
   function compare(name: MetricName) {
     const { aggregate: beforeValue, decimalSum: beforeSum, summary: before } = trialMetric(input.baseline, name, alias);

@@ -112,6 +112,27 @@ test("AC-1 离线分析按事件身份去重，区分排队、领取后启动和
   assert.equal(failures?.occurrences[0]?.sample, result.baseline?.samples[0]?.id);
 });
 
+test("AC-1 离线分析按范围和策略版本隔离同类审计发现", () => {
+  const original = withFinding(evidenceEvent(1, 10, "validation.failed"), "validation-failed");
+  assert.ok(original.finding);
+  const events: EvidenceEvent[] = [
+    original,
+    { ...original, row: evidenceEvent(2, 11, "validation.failed").row },
+    { ...evidenceEvent(3, 12, "validation.failed"), finding: { ...original.finding, scope: "another-scope" } },
+    { ...evidenceEvent(4, 13, "validation.failed"), finding: { ...original.finding, policyVersion: "another-policy" } },
+  ];
+  const result = analyzeTrialEvidence(pairedEvidence(evidenceSample("pair", 10, { events })));
+  const groups = result.baseline?.audit.findings;
+  assert.ok(groups);
+  assert.deepEqual(groups.map(group => group.count), [2, 1, 1]);
+  const [originalGroup, otherScope, otherPolicy] = groups;
+  assert.ok(originalGroup && otherScope && otherPolicy);
+  assert.notEqual(originalGroup.scope, otherScope.scope);
+  assert.equal(originalGroup.policyVersion, otherScope.policyVersion);
+  assert.equal(originalGroup.scope, otherPolicy.scope);
+  assert.notEqual(originalGroup.policyVersion, otherPolicy.policyVersion);
+});
+
 test("AC-1 离线分析标记身份冲突、缺失关联、倒置时间及未确认的等待端点", () => {
   const conflict = evidenceEvent(1, 10, "validation.failed");
   const events: EvidenceEvent[] = [conflict, evidenceEvent(1, 11, "validation.failed"),
@@ -181,7 +202,6 @@ test("AC-1 离线分析将保存中、运行中、缺失及冲突用量与已知
   assert.equal(usage.known?.totalTokens, 8);
   assert.equal(usage.total, null);
   assert.equal(result.evidenceComplete, false);
-  assert.equal(result.comparison.comparable, false);
 });
 
 test("AC-1 离线分析使用显式完整历史，原审计报告仍只展示最近 60 条业务事件", t => {
@@ -390,6 +410,32 @@ test("AC-2 离线分析逐项检查指标定义、单位和质量方向，错配
   assert.ok(result.comparison.metrics.quality.problems.includes("mismatched-direction"));
   assert.equal(result.comparison.reductionPercent, null);
   assert.equal(result.comparison.metrics.quality.degraded, null);
+});
+
+test("AC-2 用量冲突时，新增失败和指标退化仍各自触发回滚复核", () => {
+  const before = recordedZeroSample("pair", 10);
+  const after: EvidenceSample = { ...recordedZeroSample("pair", 3),
+    usage: [{ issue: 386, direct: { attempts: [evidenceAttempt("same-attempt", 1), evidenceAttempt("same-attempt", 2)] } }],
+  };
+  const failure = analyzeTrialEvidence(pairedEvidence(before, { ...after, outcome: "failed" }));
+  assert.equal(failure.trial?.modelUsage.counts.conflict, 1);
+  assert.equal(failure.trial?.modelUsage.total, null);
+  assert.equal(failure.evidenceComplete, false);
+  assert.equal(failure.comparison.comparable, true);
+  assert.deepEqual(failure.comparison.newlyFailed, [failure.trial?.samples[0]?.pair]);
+  assert.deepEqual(failure.comparison.regressions, []);
+  assert.equal(failure.rollback.status, "unconfirmed");
+
+  const rework = after.metrics.rework;
+  assert.ok(rework);
+  const regression = analyzeTrialEvidence(pairedEvidence(before, {
+    ...after, metrics: { ...after.metrics, rework: { ...rework, value: rework.value + 1 } },
+  }));
+  assert.equal(regression.trial?.modelUsage.counts.conflict, 1);
+  assert.deepEqual(regression.comparison.newlyFailed, []);
+  assert.equal(regression.comparison.metrics.rework.delta, 1);
+  assert.deepEqual(regression.comparison.regressions, ["rework"]);
+  assert.equal(regression.rollback.status, "unconfirmed");
 });
 
 test("AC-2 离线分析达到干预目标仍提示质量、返工和成本退化，仅列出当前合规且有验证依据的版本", () => {
