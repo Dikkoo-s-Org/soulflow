@@ -21,14 +21,14 @@ function duplicatePath(endpoint: unknown): string | undefined {
 // 两端是一个不可拆分的诊断。缺失的一侧只能显式标记，不能跨派发补齐。
 export function validIsolationDiagnostics(evidence: IsolationEvidence, approvedFiles?: readonly string[]) {
   const lines = evidence.diagnostics ?? [];
-  if (!lines.some(line => line.includes(duplicateCode))) return lines.every(validDiagnostic);
+  if (!lines.some(line => line.includes(duplicateCode))) return lines.every(line => validDiagnostic(line, approvedFiles));
   return lines.every(line => {
     const endpoints = line.split(duplicateCode);
     if (evidence.step !== "quality" || evidence.outcome !== "exit" || evidence.exitCode !== 1 || endpoints.length !== 2) return false;
     return endpoints.every((endpoint, index) => {
       if (index === 1 && endpoint === "?") return evidence.diagnosticsIncomplete === true;
       const path = duplicatePath(endpoint);
-      return !!path && deliveryPath.test(path) && (!approvedFiles || approvedFiles.includes(path));
+      return !!path && approvedDiagnosticPath(path, approvedFiles);
     });
   });
 }
@@ -46,7 +46,7 @@ function duplicateDiagnostics(json: string, files: readonly string[]) {
       for (const endpoint of pair) {
         const path = duplicatePath(endpoint);
         if (!path) return;
-        if (deliveryPath.test(path) && files.includes(path)) visible.push(endpoint);
+        if (approvedDiagnosticPath(path, files)) visible.push(endpoint);
       }
       if (visible.length !== 2) incomplete = true;
       if (visible.length) lines.push(`${visible[0]}${duplicateCode}${visible[1] ?? "?"}`);
@@ -63,20 +63,25 @@ export function blockingTestDiagnostic(value: string) {
     && !value.includes(" BIOME:info:") ? { path: match[1] as string, key: `${match[1]} ${match[4]}` } : undefined;
 }
 
-function normalizedDiagnostic(value: string) {
+// 结构回读允许省略名单；显式空名单表示本次没有可披露的位置。
+function approvedDiagnosticPath(path: string, approvedFiles?: readonly string[]) {
+  return deliveryPath.test(path) && (approvedFiles === undefined || approvedFiles.includes(path));
+}
+
+function normalizedDiagnostic(value: string, approvedFiles?: readonly string[]) {
   if (value.includes("\n") || value.includes("\r")) return;
   const match = /^((?:src|tests)\/[^\s(]+)\((\d+),(\d+)\): error (TS\d{4,5}):/.exec(value);
-  if (!match?.[1] || !match[2] || !match[3] || !match[4] || !deliveryPath.test(match[1])) return;
+  if (!match?.[1] || !match[2] || !match[3] || !match[4] || !approvedDiagnosticPath(match[1], approvedFiles)) return;
   const line = Number(match[2]);
   const column = Number(match[3]);
   if (!Number.isSafeInteger(line) || line < 1 || !Number.isSafeInteger(column) || column < 1) return;
   return `${match[1]}:${line}:${column} ${match[4]}`;
 }
 
-function validDiagnostic(value: unknown): value is string {
+function validDiagnostic(value: unknown, approvedFiles?: readonly string[]): value is string {
   if (typeof value !== "string" || value.includes("\n") || value.includes("\r")) return false;
   const match = diagnosticCode.exec(value);
-  if (!match?.[1] || !match[2] || !match[3] || !match[4] || !deliveryPath.test(match[1])) return false;
+  if (!match?.[1] || !match[2] || !match[3] || !match[4] || !approvedDiagnosticPath(match[1], approvedFiles)) return false;
   return Number.isSafeInteger(Number(match[2])) && Number(match[2]) > 0
     && Number.isSafeInteger(Number(match[3])) && Number(match[3]) > 0;
 }
@@ -135,7 +140,7 @@ export function readIsolationEvidence(value: unknown, maxBytes = readCodeWorkerC
 }
 
 export function diagnoseIsolationFailure(error: unknown, install: boolean, signal: AbortSignal,
-  maxBytes = readCodeWorkerConfig().diagnosticMaxBytes, approvedFiles: readonly string[] = []): IsolationEvidence {
+  maxBytes = readCodeWorkerConfig().diagnosticMaxBytes, approvedFiles?: readonly string[]): IsolationEvidence {
   const { code, killed, stdout, stderr } = record(error);
   const step = install ? "dependencies" : "quality";
   if (signal.aborted) return { step, outcome: signal.reason?.name === "TimeoutError" ? "timeout" : "cancelled" };
@@ -164,9 +169,9 @@ export function diagnoseIsolationFailure(error: unknown, install: boolean, signa
       }
       if (raw === "SOUFLOW_DIAGNOSTICS_INCOMPLETE") incomplete = true;
       const text = raw.trim();
-      const safe = normalizedDiagnostic(text);
+      const safe = normalizedDiagnostic(text, approvedFiles);
       const structured = raw.startsWith("SOUFLOW_DIAGNOSTIC ") ? raw.slice("SOUFLOW_DIAGNOSTIC ".length) : undefined;
-      const selected = safe ?? (structured && validDiagnostic(structured) && !structured.includes(" BIOME:info:")
+      const selected = safe ?? (structured && validDiagnostic(structured, approvedFiles) && !structured.includes(" BIOME:info:")
         && !structured.endsWith(` ${assertionCode}`) ? structured : undefined);
       if (!selected) {
         // 全局类型错误和无法安全定位的诊断仍会影响检查结论。
@@ -179,7 +184,7 @@ export function diagnoseIsolationFailure(error: unknown, install: boolean, signa
     }
   }
   if (duplicates !== undefined) {
-    const report = !incomplete && !mixedAssertions && !lines.size && exitCode === 1 && duplicateDiagnostics(duplicates, approvedFiles);
+    const report = !incomplete && !mixedAssertions && !lines.size && exitCode === 1 && duplicateDiagnostics(duplicates, approvedFiles ?? []);
     if (!report || Buffer.byteLength(JSON.stringify(report.lines)) > maxBytes) incomplete = true;
     else {
       incomplete = report.incomplete;
