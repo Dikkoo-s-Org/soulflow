@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { runJscpd } from "jscpd";
+import { reportNewClones } from "./quality/duplicates.mjs";
 import { inspectSources, regressions } from "./quality/regressions.mjs";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
@@ -51,9 +52,14 @@ try {
   if (snapshot.error) throw snapshot.error;
   if (snapshot.status !== 0) throw Error("无法生成重复代码检查基准。");
   const copies = runJscpd(["src", "--config", config, "--baseline", baselineFile,
-    "--fail-on-new-clones", "0"], { cwd: root, stdio: "inherit" });
+    "--fail-on-new-clones", "0", "--reporters", "console,json", "--output", scratch], { cwd: root, stdio: "inherit" });
   if (copies.error) throw copies.error;
-  if (copies.status !== 0) process.exitCode = 1;
+  if (copies.status !== 0) {
+    const mixed = process.exitCode === 1;
+    process.exitCode = 1;
+    if (copies.status === 1 && !mixed) reportNewClones(join(scratch, "jscpd-report.json"), files);
+    else process.stdout.write("SOUFLOW_DIAGNOSTICS_INCOMPLETE\n");
+  }
 } finally {
   rmSync(scratch, { recursive: true, force: true });
 }

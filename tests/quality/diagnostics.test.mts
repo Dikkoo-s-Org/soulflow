@@ -293,19 +293,7 @@ test("AC-1 · TODO 或主动跳过后抛错仍保留普通通过回执及原生�
   assert.doesNotMatch(result.output, /SENSITIVE|ERR_ASSERTION|stack/);
 });
 
-test("AC-2 · 专项失败入口只安全补充完整报告，保留原失败分类及重试诊断形式", async t => {
-  const result = await acceptanceFixture(t, ordinaryAssertion);
-  const signal = new AbortController().signal;
-  const error = { code: 1, killed: false, signal: null, stdout: result.output };
-  const valid = focusedIssueCheckFailure(error, signal, [result.path]);
-  assert.ok(valid instanceof IssueDeliveryFailed);
-  assert.equal(valid.failure.stage, "tests");
-  assert.equal(valid.failure.reason, "check-failed");
-  const diagnostics = [`${result.path}:6:10 TEST:ERR_ASSERTION`];
-  assert.deepEqual(valid.failure.isolation, {
-    step: "quality", outcome: "exit", exitCode: 1, diagnostics,
-  });
-  assert.deepEqual(readIsolationEvidence(valid.failure.isolation), valid.failure.isolation);
+async function assertRetryDiagnostics(previousFailure: IssueDeliveryFailed["failure"], diagnostics: string[]) {
   // 截获真实任务入口的重试输入，不创建 Codex 会话。
   const stopped = new Error("已截获重试输入");
   let retryContext: string | undefined;
@@ -320,7 +308,7 @@ test("AC-2 · 专项失败入口只安全补充完整报告，保留原失败分
     workspace: process.cwd(),
     model: undefined,
     timeoutMs: 5000,
-    signal,
+    signal: new AbortController().signal,
     session: undefined,
     connected() {},
     instructions: "修正专项断言。",
@@ -334,7 +322,7 @@ test("AC-2 · 专项失败入口只安全补充完整报告，保留原失败分
     diagnostic: undefined,
     untrustedContext: {},
     previousCandidate: undefined,
-    previousFailure: valid.failure,
+    previousFailure,
     reviewFix: false,
     hasFailedReviewDraft: false,
     ensureCurrent: undefined,
@@ -343,6 +331,28 @@ test("AC-2 · 专项失败入口只安全补充完整报告，保留原失败分
   }), (error: unknown) => error === stopped);
   assert.ok(retryContext);
   assert.deepEqual(JSON.parse(retryContext), { previousFailureDiagnostics: diagnostics });
+}
+
+test("[AC-3] [Issue #451] 重试输入保留获批的重复代码范围，舍弃另一端的路径和原始检查输出", async () => {
+  const stdout = 'private source\nSOUFLOW_JSCPD [["src/b.mts:2-8","src/private.mts:10-16"]]';
+  const isolation = diagnoseIsolationFailure({ code: 1, stdout }, false, new AbortController().signal, 512, ["src/b.mts"]);
+  await assertRetryDiagnostics({ stage: "tests", reason: "check-failed", isolation }, ["src/b.mts:2-8 JSCPD:NEW ?"]);
+});
+
+test("AC-2 · 专项失败入口只安全补充完整报告，保留原失败分类及重试诊断形式", async t => {
+  const result = await acceptanceFixture(t, ordinaryAssertion);
+  const signal = new AbortController().signal;
+  const error = { code: 1, killed: false, signal: null, stdout: result.output };
+  const valid = focusedIssueCheckFailure(error, signal, [result.path]);
+  assert.ok(valid instanceof IssueDeliveryFailed);
+  assert.equal(valid.failure.stage, "tests");
+  assert.equal(valid.failure.reason, "check-failed");
+  const diagnostics = [`${result.path}:6:10 TEST:ERR_ASSERTION`];
+  assert.deepEqual(valid.failure.isolation, {
+    step: "quality", outcome: "exit", exitCode: 1, diagnostics,
+  });
+  assert.deepEqual(readIsolationEvidence(valid.failure.isolation), valid.failure.isolation);
+  await assertRetryDiagnostics(valid.failure, diagnostics);
   assert.doesNotMatch(JSON.stringify(valid.failure),
     /SENSITIVE|普通|stack|actual|expected|console/);
   const row = { path: result.path, line: 6, column: 10 };

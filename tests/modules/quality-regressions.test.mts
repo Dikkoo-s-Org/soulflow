@@ -6,6 +6,7 @@ import { dirname, join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { sha256Hex } from "../../src/integrity/sha256.mts";
+import { diagnoseIsolationFailure } from "../../src/execution/isolation-evidence.mts";
 
 const root = fileURLToPath(new URL("../../", import.meta.url));
 const baselinePath = "scripts/quality/baseline.json";
@@ -87,7 +88,7 @@ test("临时基准签出不受调用方指定的 Git 目录和暂存区影响", 
   assert.deepEqual(readFileSync(indexFile), index);
 });
 
-test("查重拦截跨 TS 和 JS 的改名片段及历史片段的新副本", t => {
+test("[AC-1] [Issue #451] 查重拦截跨 TS 和 JS 的改名片段，只定位历史片段的新副本", t => {
   const { run, write, commit, base } = fixture(t);
   write("src/distinct.mjs", `export function first(value) {
     const trimmed = value.trim();
@@ -111,11 +112,22 @@ test("查重拦截跨 TS 和 JS 的改名片段及历史片段的新副本", t =
   assert.match(rejected.stderr, /1 new clones not in the baseline/);
 
   const historical = commit("historical duplication");
-  assert.equal(run(historical).status, 0);
+  const historicalResult = run(historical);
+  assert.equal(historicalResult.status, 0);
+  assert.doesNotMatch(historicalResult.stdout, /SOUFLOW_JSCPD/);
   write("src/third.mts", original);
   const additional = run(historical);
   assert.equal(additional.status, 1, additional.stdout + additional.stderr);
   assert.match(additional.stdout, /third\.mts/);
+  const evidence = diagnoseIsolationFailure({ ...additional, code: additional.status }, false, new AbortController().signal,
+    1024, ["src/third.mts", "src/copy.mjs", "src/original.mts"]);
+  assert.equal(evidence.exitCode, 1);
+  assert.equal(evidence.diagnosticsIncomplete, undefined);
+  assert.equal(evidence.diagnostics?.length, 1);
+  assert.match(evidence.diagnostics[0] ?? "", /src\/third\.mts:\d+-\d+/);
+  assert.match(evidence.diagnostics[0] ?? "", /src\/(?:original\.mts|copy\.mjs):\d+-\d+/);
+  assert.match(evidence.diagnostics[0] ?? "", / JSCPD:NEW /);
+  assert.doesNotMatch(JSON.stringify(evidence), /summarize|normalize|trimmed/);
 
   write("src/copy.mjs", "export { summarize as normalize } from './original.mts';");
   write("src/third.mts", "export {};");

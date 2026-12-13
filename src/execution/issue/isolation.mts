@@ -55,8 +55,8 @@ async function runIssueContainer(workspace: string, image: string, signal: Abort
   } finally { await exec("docker", ["rm", "-f", name], { timeout: cleanupTimeout }).catch(() => undefined); }
 }
 
-function issueCheckFailure(error: unknown, install: boolean, deadline: AbortSignal) {
-  const isolation = diagnoseIsolationFailure(error, install, deadline);
+function issueCheckFailure(error: unknown, install: boolean, deadline: AbortSignal, files?: readonly string[]) {
+  const isolation = diagnoseIsolationFailure(error, install, deadline, undefined, files);
   return new IssueDeliveryFailed({
     stage: install ? "dependencies" : "tests",
     reason: !install && isolation.outcome === "exit" ? "check-failed" : "unavailable",
@@ -67,7 +67,7 @@ function issueCheckFailure(error: unknown, install: boolean, deadline: AbortSign
 type AssertionCheck = { revision: string; approvedFiles: readonly string[] };
 
 async function isolatedCheckOutput(workspace: string, image: string, timeoutMs: number, signal: AbortSignal, install: boolean,
-  hardcoding: boolean, assertions?: AssertionCheck) {
+  hardcoding: boolean, assertions?: AssertionCheck, approvedFiles = assertions?.approvedFiles) {
   const deadline = AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]);
   const runner = fileURLToPath(new URL("../isolated-issue-check.sh", import.meta.url));
   const standard = assertions && !install ? await standardIssueTest(workspace, assertions.revision, deadline) : undefined;
@@ -78,7 +78,7 @@ async function isolatedCheckOutput(workspace: string, image: string, timeoutMs: 
       ["--mount", `type=bind,source=${runner},target=${runnerPath},readonly`]);
     return stdout;
   } catch (error) {
-    const failure = issueCheckFailure(error, install, deadline);
+    const failure = issueCheckFailure(error, install, deadline, approvedFiles);
     const isolation = failure.failure.isolation;
     const stdout = (error as { stdout?: unknown } | null)?.stdout;
     if (assertions && standard && !deadline.aborted && isolation?.step === "quality" && isolation.outcome === "exit" && isolation.exitCode === 1
@@ -182,7 +182,8 @@ export function focusedIssueCheckFailure(error: unknown, deadline: AbortSignal, 
 }
 
 export async function isolatedDeliveryCheck(workspace: string, image: string, timeoutMs: number, signal: AbortSignal,
-  revision: string, changedFiles: readonly string[], legacyHardcoding = false): Promise<{ passingTests: string[]; validation?: DeliveryValidation }> {
+  revision: string, changedFiles: readonly string[], legacyHardcoding = false,
+  approvedFiles: readonly string[] = changedFiles): Promise<{ passingTests: string[]; validation?: DeliveryValidation }> {
   const deadline = AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]);
   const standard = await standardIssueTest(workspace, revision, deadline);
   deadline.throwIfAborted();
@@ -203,7 +204,7 @@ export async function isolatedDeliveryCheck(workspace: string, image: string, ti
     }
   }
   const hardcoding = !!standard?.hardcoding || legacyHardcoding;
-  const output = await isolatedCheckOutput(workspace, image, timeoutMs, deadline, false, hardcoding);
+  const output = await isolatedCheckOutput(workspace, image, timeoutMs, deadline, false, hardcoding, undefined, approvedFiles);
   if (hardcoding) commands.push({ step: "hardcoding", exitCode: 0 });
   commands.push({ step: "check", exitCode: 0 });
   return { passingTests: [], validation: { commands, testFiles, ...focused, ...readSkippedTests(output),
