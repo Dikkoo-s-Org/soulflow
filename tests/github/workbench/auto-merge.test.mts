@@ -568,6 +568,32 @@ test("AC-5 正式续修 B 的合并资格变化时不发出写入", async t => {
   });
 });
 
+test("AC-6 续修头首次预留前两轮资格检查重叠也只写入一次", async t => {
+  const run = formalRepairFixture(t);
+  run.start(false);
+  await run.repair();
+  await run.waitForReview(repairHead);
+  const controller = new AbortController();
+  const automation = createIssueAutoMerge(run.automation, repo, run.claims, () => run.reviewB, controller.signal, () => true);
+  let release!: () => void;
+  const paused = new Promise<void>(resolve => { release = resolve; });
+  run.controls.beforeChecks = () => paused;
+  run.allowChecks();
+  let polls = 0;
+  const sync = automation.afterSync(async () => { polls += 1; });
+  const first = sync();
+  await waitForDelivery("首次资格检查开始", () => run.checks.length === 1);
+  const second = sync();
+  try {
+    await waitForDelivery("另一轮轮询开始", () => polls === 2);
+    assert.equal(run.rows.size, 0);
+    assert.deepEqual(run.writes, []);
+  } finally { release(); }
+  await Promise.all([first, second]);
+  assert.deepEqual(run.writes, [repairWrite]);
+  assert.equal(run.rows.get(repairMergeKey)?.merge, merge);
+});
+
 test("AC-6 正式续修 B 就绪后保存合并意图、请求回执和实际操作者", async t => {
   const run = formalRepairFixture(t);
   run.start();
