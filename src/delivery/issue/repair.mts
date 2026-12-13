@@ -23,7 +23,8 @@ export type ReviewFix = {
 export type IssueRepairState = {
   observedIssueRevision?: string;
   observedReviewLink?: boolean;
-  deliveryReviews?: { observed: string; receipt: DeliveryReviewReceipt; recordedAt?: number }[];
+  deliveryReviews?: { observed: string; receipt: DeliveryReviewReceipt; recordedAt?: number;
+    evidencePolicy?: "issue-leaf-v1" }[];
   repairContinuation?: RepairContinuation;
   reviewFix?: ReviewFix;
   reviewTestFiles?: string[];
