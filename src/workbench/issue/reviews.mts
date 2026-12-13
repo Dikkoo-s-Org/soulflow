@@ -4,7 +4,7 @@ import { issuePublisher, issueRevision, type IssueTracker } from "../../connecti
 import type { Claim } from "../../delivery/issue/state.mts";
 import { readRepairDecision, repairDecisionCard, repairFromReceipt } from "./repair/proposal.mts";
 import type { IssueDeliveryOptions, SaveIssueClaim } from "./contracts.mts";
-import { acceptRepairDelivery, canManageRepairIssues, managedRepairRound,
+import { acceptRepairDelivery, canManageRepairIssues, repairPublication,
   repairAcceptanceTarget, reusableRepair, sameAcceptedPull, type RepairRound } from "./repair/lifecycle.mts";
 
 const evidencePolicy = "issue-leaf-v1";
@@ -146,7 +146,7 @@ export function createIssueDeliveryReviews({ claims, delivery, repo, signal, max
     if (!answer) return 422;
     const decision = answer === "declined" ? "declined" : "approved";
     const record: RepairRound = { id, head: repair.fix.head, decision, at: Date.now(),
-      ...(decision === "approved" && managed ? { publication: managedRepairRound(repair, answer === "approved" ? existing : undefined) } : {}) };
+      ...(decision === "approved" ? repairPublication(repair, managed, answer === "approved" ? existing : undefined) : {}) };
     try {
       save({ ...claim, reviewRepairs: [...(claim.reviewRepairs ?? []), record] }, `review-repair-${decision}`);
     } catch { return 503; }
