@@ -1,3 +1,4 @@
+import { TicketValidationError } from "./errors.mts";
 import { scrubAuditText } from "../../audit/redaction.mts";
 
 export type TicketDelivery = {
@@ -28,14 +29,14 @@ export function readTicketDelivery(raw: unknown, id: string, dependsOn: readonly
   const outcome = explanation(data?.outcome);
   const priorityReason = explanation(data?.priorityReason);
   if (!outcome || !priorityReason || !Array.isArray(data?.prerequisites) || data.prerequisites.length !== dependsOn.length) {
-    throw Error(`工单校验未通过：${id} 缺少可演示结果、优先理由或完整的前置说明。`);
+    throw new TicketValidationError(`工单校验未通过：${id} 缺少可演示结果、优先理由或完整的前置说明。`);
   }
   const remaining = new Set(dependsOn);
   const prerequisites = data.prerequisites.map(value => {
     const item = object(value);
     const reason = explanation(item?.reason);
     if (typeof item?.ticket !== "string" || !remaining.delete(item.ticket) || !reason) {
-      throw Error(`工单校验未通过：${id} 的前置工单和阻塞理由不匹配。`);
+      throw new TicketValidationError(`工单校验未通过：${id} 的前置工单和阻塞理由不匹配。`);
     }
     return { ticket: item.ticket, reason };
   });
@@ -46,7 +47,7 @@ export function validateDeliveryOrder(tickets: readonly { id: string; dependsOn:
   const earlier = new Set<string>();
   for (const ticket of tickets) {
     const invalid = ticket.dependsOn.find(id => !earlier.has(id));
-    if (invalid) throw Error(`工单校验未通过：${ticket.id} 的前置 ${invalid} 必须排在它之前。`);
+    if (invalid) throw new TicketValidationError(`工单校验未通过：${ticket.id} 的前置 ${invalid} 必须排在它之前。`);
     earlier.add(ticket.id);
   }
 }

@@ -15,6 +15,8 @@ import { connector } from "./device/connector.mts";
 import { doWork, type ReceiptContent } from "./device/execute.mts";
 import { openDeviceJournal, type Pending } from "./device/journal.mts";
 
+class DeviceJobInterrupted extends Error {}
+
 function retryRejectedTerminal(receipt: Extract<CodeReceipt, { phase: "tested" | "failed" }>): CodeReceipt {
   const { id, digest, at, phase } = receipt;
   const tokenTurns = readWorkerTokenTurns(receipt.tokenTurns);
@@ -131,7 +133,7 @@ async function main() {
         while (!stop.signal.aborted) {
           const result = await send("receipt", { instance, receipt }, stop.signal).catch(() => undefined);
           if (result?.status === 200) return receipt.phase;
-          if (result?.status === 410) throw Error("设备工单已中断。");
+          if (result?.status === 410) throw new DeviceJobInterrupted("设备工单已中断。");
           if (result && result.status < 500) {
             process.stderr.write(`设备回执未受理（HTTP ${result.status}，阶段 ${receipt.phase}，派发 ${receipt.id}）。\n`);
             if (result.status === 422 && (receipt.phase === "failed" || receipt.phase === "tested")) {
@@ -147,7 +149,7 @@ async function main() {
       // 进程重启后把遗留尝试交回主机核对。重新连接期间同一进程继续报告原任务。
       for (const job of journal.pending()) {
         await publish(job, { phase: "interrupted", ...(job.tokenTurns ? { tokenTurns: job.tokenTurns } : {}) }).catch(error => {
-          if (error.message !== "设备工单已中断。") throw error;
+          if (!(error instanceof DeviceJobInterrupted)) throw error;
         });
         journal.remove(job.id);
       }
@@ -205,7 +207,7 @@ async function main() {
           if (active.has(offer.id)) { await sleep(limits.retryMs, undefined, { signal: stop.signal }); continue; }
           const job = journal.register(offer);
           const task = run(offer, job).then(() => journal.remove(offer.id)).catch(error => {
-            if (error.message === "设备工单已中断。") journal.remove(offer.id);
+            if (error instanceof DeviceJobInterrupted) journal.remove(offer.id);
             else if (!stop.signal.aborted) { process.exitCode = 1; halt(); }
           }).finally(() => { active.delete(offer.id); });
           active.set(offer.id, task);

@@ -1,3 +1,4 @@
+import { QualityReviewError } from "../../../src/planning/tickets/errors.mts";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { setImmediate } from "node:timers/promises";
@@ -103,7 +104,7 @@ test("批次复核先读取逐单源码证据，技术拦截只在同版修订�
       assert.equal(packet.sourceChecks?.[0]?.revision, base);
       if (firstBatch && kind === "resume-after-batch-failure") {
         firstBatch = false;
-        throw Error("独立质量复核暂不可用");
+        throw new QualityReviewError("独立质量复核暂不可用");
       }
       const result = qualityReviewOutput(packet);
       if (kind === "scope-block") return JSON.stringify({ ...result, scope: { ...result.scope, status: "block", summary: "产品范围有冲突" } });

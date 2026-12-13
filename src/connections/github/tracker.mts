@@ -1,3 +1,4 @@
+import { gitSha1Pattern } from "../git/object-id.mts";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { runtimeTimeout } from "../../config/runtime.mts";
@@ -110,7 +111,6 @@ export function createGitHubIssues(workspace: string, repo: string, login?: stri
     const { data } = JSON.parse(raw);
     if (!data?.repository) throw Error("关联 GitHub 资料当前不可读取。");
     const references = new Map<number, PlanningReference>();
-    const commit = /^[a-f0-9]{40}$/;
     for (const number of fields) {
       const item = data.repository[`ref${number}`];
       if (item?.number !== number || typeof item.title !== "string" || typeof item.body !== "string") continue;
@@ -118,11 +118,11 @@ export function createGitHubIssues(workspace: string, repo: string, login?: stri
       if (item.__typename === "Issue" && (item.state === "OPEN" || item.state === "CLOSED") && Number.isInteger(item.assignees?.totalCount)) {
         references.set(number, { ...base, kind: "issue", state: item.state, assigned: item.assignees.totalCount > 0 });
       } else if (item.__typename === "PullRequest" && (item.state === "OPEN" || item.state === "CLOSED" || item.state === "MERGED")
-        && typeof item.headRefOid === "string" && commit.test(item.headRefOid)) {
+        && typeof item.headRefOid === "string" && gitSha1Pattern.test(item.headRefOid)) {
         const merge = item.mergeCommit?.oid;
-        if (item.state === "MERGED" && (typeof merge !== "string" || !commit.test(merge))) continue;
+        if (item.state === "MERGED" && (typeof merge !== "string" || !gitSha1Pattern.test(merge))) continue;
         references.set(number, { ...base, kind: "pull", state: item.state, head: item.headRefOid,
-          ...(typeof merge === "string" && commit.test(merge) ? { mergeCommit: merge } : {}) });
+          ...(typeof merge === "string" && gitSha1Pattern.test(merge) ? { mergeCommit: merge } : {}) });
       }
     }
     return references;
@@ -145,7 +145,7 @@ export function createGitHubIssues(workspace: string, repo: string, login?: stri
         await gh(["--method", "PATCH", `${apiRepo}/issues/${number}`, "-f", "state=closed", "-f", "state_reason=completed", "--silent"], account);
       },
       async containsCommit(head, ancestor) {
-        if (!/^[a-f0-9]{40}$/.test(head) || !/^[a-f0-9]{40}$/.test(ancestor)) return false;
+        if (!gitSha1Pattern.test(head) || !gitSha1Pattern.test(ancestor)) return false;
         const status = (await gh([`${apiRepo}/compare/${ancestor}...${head}`, "--jq", ".status"])).trim();
         return status === "ahead" || status === "identical";
       },

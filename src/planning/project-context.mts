@@ -1,3 +1,4 @@
+import { issueReferences } from "./issue-references.mts";
 import { scrubAuditText } from "../audit/redaction.mts";
 import { runtimeInteger } from "../config/runtime.mts";
 import { issueRevision, type IssueDetail, type IssueTracker, type PlanningReference } from "../connections/issue-tracker.mts";
@@ -41,25 +42,12 @@ export function snapshotIssueCandidates(issues: readonly IssueDetail[]): NonNull
   return issues.slice(0, historyLimit).map(snapshotIssueSource);
 }
 
-const dependencyLine = /^\s*(?:[-*+]\s+)?(?:依赖|depends on)(?=\s|[:：#]|$)/iu;
-function linkedReferences(text: string, repositories: ReadonlySet<string>) {
-  const urlsOrShorthand = /https:\/\/github\.com\/([a-z\d_.-]+\/[a-z\d_.-]+)\/(issues|pull)\/([1-9]\d*)\b|(?<![\w/#])#([1-9]\d*)\b/gi;
-  const links = text.replace(/\[[^\]\r\n]*\]\((https:\/\/github\.com\/[^)\s]+)\)/gi, "$1");
-  return [...links.matchAll(urlsOrShorthand)].flatMap(match => {
-    if (match[1] && !repositories.has(match[1].toLowerCase())) return [];
-    const number = Number(match[3] ?? match[4]);
-    const pull = match[2]?.toLowerCase() === "pull" || (!match[1] && /(?:\bPR|pull request)\s*$/i.test(links.slice(0, match.index)));
-    return Number.isSafeInteger(number) ? [{ number, pull }] : [];
-  });
-}
-
 export async function readRelatedIssues(tracker: Pick<IssueTracker, "repo" | "remoteRepo" | "read" | "readPlanningReferences">,
   candidates: readonly IssueDetail[], planText = "") {
   const known = new Set(candidates.map(issue => issue.number));
-  const lines = [planText, ...candidates.map(issue => issue.body)].flatMap(text => text.split(/\r?\n/));
-  const ordered = [...lines.filter(line => dependencyLine.test(line)), ...lines.filter(line => !dependencyLine.test(line))];
   const repositories = new Set([tracker.repo.toLowerCase(), (tracker.remoteRepo ?? tracker.repo).toLowerCase()]);
-  const links = ordered.flatMap(line => linkedReferences(line, repositories));
+  const references = [planText, ...candidates.map(issue => issue.body)].flatMap(text => issueReferences(text, repositories));
+  const links = [...references.filter(ref => ref.dependency), ...references.filter(ref => !ref.dependency)];
   if (tracker.readPlanningReferences) {
     const limit = runtimeInteger("SOULFLOW_PROJECT_GITHUB_REFERENCE_LIMIT", 1, 32);
     const numbers = [...new Set(links.map(link => link.number))].filter(number => !known.has(number));

@@ -1,3 +1,5 @@
+import { gitSha1Pattern } from "../git/object-id.mts";
+import { isIssueBranch } from "../git/issue-branch.mts";
 import { execFile } from "node:child_process";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -7,7 +9,7 @@ import { githubPrDiffMaxBytes, runtimeTimeout } from "../../config/runtime.mts";
 import type { IssuePublisher, IssuePull } from "../issue-tracker.mts";
 
 const exec = promisify(execFile);
-const revision = /^[a-f0-9]{40}$/;
+const revision = gitSha1Pattern;
 
 export const githubPullFields = "number state isDraft headRefOid baseRefName mergeable mergeStateStatus reviewDecision mergeCommit{oid} mergedBy{login} commits(last:1){nodes{commit{oid statusCheckRollup{state}}}}";
 type PullNode = {
@@ -270,14 +272,14 @@ export function createGitHubDelivery(repo: string, api: (args: string[]) => Prom
       }
     },
     async checkoutPublished(workspace, { branch, head }, signal) {
-      if (!/^feat\/\d+-[a-f0-9]{12}$/.test(branch) || !/^[a-f0-9]{40}$/.test(head)) throw Error("续修目标无效。");
+      if (!isIssueBranch(branch) || !revision.test(head)) throw Error("续修目标无效。");
       const run = (args: string[]) => git(["-C", workspace, ...args], signal);
       await run(["fetch", "--no-tags", url, `refs/heads/${branch}`]);
       if (await run(["rev-parse", "FETCH_HEAD"]) !== head) throw Error("续修分支已经变化。");
       await run(["switch", "--detach", head]);
     },
     async updatePublished({ workspace, branch, from, head, pull, base, integrationRevision }, signal) {
-      if (!/^feat\/\d+-[a-f0-9]{12}$/.test(branch) || ![from, head].every(sha => /^[a-f0-9]{40}$/.test(sha))) {
+      if (!isIssueBranch(branch) || ![from, head].every(sha => revision.test(sha))) {
         throw Error("续修提交目标无效。");
       }
       const previous = await find(branch, from, pull);
@@ -314,7 +316,7 @@ export function createGitHubDelivery(repo: string, api: (args: string[]) => Prom
       return { base, author, email: `${id}+${author}@users.noreply.github.com` };
     },
     async publish({ workspace, issue, branch, base, head, title }, signal) {
-      if (!/^feat\/\d+-[a-f0-9]{12}$/.test(branch) || !/^[a-f0-9]{40}$/.test(head)) throw Error("推送目标不符合工单分支约定。");
+      if (!isIssueBranch(branch) || !revision.test(head)) throw Error("推送目标不符合工单分支约定。");
       const prior = await find(branch, head);
       if (prior) return prior;
       const ref = `refs/heads/${branch}`;

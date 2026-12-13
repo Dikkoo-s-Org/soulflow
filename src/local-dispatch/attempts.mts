@@ -8,7 +8,9 @@ type Start = typeof startCodexReadOnlyTask;
 export type RunDispatchAttempt = (start: () => ReturnType<Start>, session?: ReturnType<DispatchMonitor["begin"]>) =>
   Promise<string | undefined>;
 
-export class DispatchTimeoutError extends Error {}
+export class LocalDispatchError extends Error {}
+
+export class DispatchTimeoutError extends LocalDispatchError {}
 
 export function createLocalDispatchAttempts() {
   const attempts = new Set<ReturnType<Start>>();
@@ -30,7 +32,7 @@ export function createLocalDispatchAttempts() {
       const outcome = await current.finished;
       session?.finish(outcome);
       if (timedOut) throw new DispatchTimeoutError("本机 Codex 未正常完成工单。");
-      if (outcome !== "completed") throw Error("本机 Codex 未正常完成工单。");
+      if (outcome !== "completed") throw new LocalDispatchError("本机 Codex 未正常完成工单。");
       return current.output();
     } finally {
       session?.finish("failed");

@@ -1,3 +1,4 @@
+import { gitSha1Pattern } from "../connections/git/object-id.mts";
 import { readCodeWorkerConfig } from "../config/runtime.mts";
 import { deliveryPath } from "../delivery/plan.mts";
 
@@ -58,7 +59,7 @@ export function readAssertionDiagnostics(output: string, approvedFiles: readonly
 
 function readReviewCheckout(value: unknown): IsolationEvidence["reviewCheckout"] {
   const { head, base, tree, integrationRevision, candidateHead } = record(value);
-  const sha = (value: unknown): value is string => typeof value === "string" && /^[a-f0-9]{40}$/.test(value);
+  const sha = (value: unknown): value is string => typeof value === "string" && gitSha1Pattern.test(value);
   if (!sha(head) || !sha(tree) || typeof base !== "string" || !base || base.length > 255 || /\s/.test(base)
     || (integrationRevision !== undefined && !sha(integrationRevision))
     || (candidateHead !== undefined && (!sha(candidateHead) || integrationRevision === undefined))) return;

@@ -109,6 +109,7 @@ test("AC-1 中文正文紧接 Markdown 链接时仍可选择独立声明的尾�
     return JSON.stringify({ issues: [{ ...row, files: [source] }] });
   });
   const bodies = [
+    `请修改\`${source}\`.`,
     `[参考](https://example.invalid)。请修改\`${source}\`。`,
     `[参考](https://example.invalid/version(v1)/\`${urlPath}\`)请修改\`${source}\`。`,
     `[参考](https://example.invalid/a(b(c)))请修改\`${source}\`。`,
@@ -168,6 +169,8 @@ test("AC-2 只有实际候选的有效声明优先，读取和编辑边界仍生
     `\`${readOnly}\``, wrongExtension, source, `\`${source}\``, tooLarge, link, outside, "tests/missing.test.mts",
     `/${tailTest}`, `../${tailTest}`, `./${tailTest}`, `tests/../${tailTest}`, `vendor/${tailTest}`,
     `prefix-${tailTest}`, `C:\\workspace\\${tailTest}`, `${tailTest}.bak`, `Update ${tailTest}.bak.`,
+    `https://example.invalid/a,${tailTest}`, `https://example.invalid/a;${tailTest}`,
+    `https://example.invalid/a(${tailTest})`, `https://example.invalid/a:${tailTest}`,
     `https://example.invalid/${tailTest}`, `\`https://example.invalid/${tailTest}\``,
     `https://example.invalid/?path=\`${tailTest}\``,
     `https://example.invalid/\`x\`/\`${tailTest}\``,

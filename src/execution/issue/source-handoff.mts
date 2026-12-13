@@ -1,3 +1,4 @@
+import { gitSha1Pattern } from "../../connections/git/object-id.mts";
 import type { SourceHandoff, SourceProducer } from "../../delivery/source-handoff.mts";
 import type { DeliverySpec } from "../../delivery/plan.mts";
 export type { SourceHandoff, SourceProducer } from "../../delivery/source-handoff.mts";
@@ -7,14 +8,13 @@ export { IssueDeliverySourcesChanged } from "../../delivery/execution-contracts.
 
 type Git = (args: string[]) => Promise<string>;
 
-const commit = /^[a-f0-9]{40}$/;
 const splitPaths = (value: string) => value.split("\0").filter(Boolean);
 
 export async function checkoutReviewedIssueBase(git: Git, spec: DeliverySpec, upstream: readonly string[],
   resolveProducers?: () => Promise<readonly SourceProducer[]>) {
   const commits = [...(spec.baseRevision ? [spec.baseRevision] : []), ...upstream];
   for (const sha of commits) {
-    if (!commit.test(sha)) throw Error("上游合并提交无效。");
+    if (!gitSha1Pattern.test(sha)) throw Error("上游合并提交无效。");
     await git(["merge-base", "--is-ancestor", sha, "HEAD"]);
   }
   if (!spec.baseRevision) return;
@@ -40,7 +40,7 @@ export async function checkoutReviewedIssueBase(git: Git, spec: DeliverySpec, up
 
 export async function checkoutApprovedRefresh(git: Git, execution: string): Promise<void> {
   // 仅恢复已有修订时固定旧授权提交；旁支祖先不能冒充默认分支的已批准版本。
-  if (!commit.test(execution)
+  if (!gitSha1Pattern.test(execution)
     || !(await git(["rev-list", "--first-parent", "HEAD"])).split("\n").includes(execution)) {
     throw new IssueDeliverySourcesChanged();
   }
@@ -50,7 +50,7 @@ export async function checkoutApprovedRefresh(git: Git, execution: string): Prom
 export async function proveRefreshedSources(git: Git, original: string, execution: string, paths: readonly string[],
   planPath: string | undefined, upstream: readonly string[], producers: readonly SourceProducer[]): Promise<SourceHandoff> {
   const changed = () => new IssueDeliverySourcesChanged();
-  if (![original, execution, ...upstream].every(sha => commit.test(sha))
+  if (![original, execution, ...upstream].every(sha => gitSha1Pattern.test(sha))
     || execution === original || !producers.length || await git(["rev-parse", "HEAD"]) !== execution) throw changed();
   const history = (await git(["rev-list", "--first-parent", "--parents", execution, `^${original}`]))
     .split("\n").filter(Boolean).map(line => line.split(" "));
@@ -85,9 +85,9 @@ export async function proveSourceHandoff(git: Git, original: string, execution: 
   const byPath = new Map<string, SourceProducer>();
   const fixed = new Set(fixedPaths);
   const input = new Set(sources);
-  if (!commit.test(original) || !commit.test(execution) || byMerge.size !== producers.length) throw changed();
+  if (!gitSha1Pattern.test(original) || !gitSha1Pattern.test(execution) || byMerge.size !== producers.length) throw changed();
   for (const producer of producers) {
-    if (!commit.test(producer.merge) || !commit.test(producer.head) || !producer.sources.length) throw changed();
+    if (!gitSha1Pattern.test(producer.merge) || !gitSha1Pattern.test(producer.head) || !producer.sources.length) throw changed();
     for (const path of producer.sources) {
       if (byPath.has(path) || !input.has(path) || fixed.has(path) || !producer.files.includes(path)) throw changed();
       byPath.set(path, producer);
@@ -102,7 +102,7 @@ export async function proveSourceHandoff(git: Git, original: string, execution: 
   const touched = new Set<string>();
   const verified = new Set<string>();
   for (const [sha, parent, second, ...additional] of history.slice(first)) {
-    if (!sha || !parent || !commit.test(sha) || !commit.test(parent)) throw changed();
+    if (!sha || !parent || !gitSha1Pattern.test(sha) || !gitSha1Pattern.test(parent)) throw changed();
     const producer = byMerge.get(sha);
     if (producer) {
       if (additional.length || (second && second !== producer.head) || sha === producer.head) throw changed();

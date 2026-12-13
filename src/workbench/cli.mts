@@ -1,3 +1,5 @@
+import { gitObjectIdPattern } from "../connections/git/object-id.mts";
+import { sha256HexPattern } from "../integrity/sha256.mts";
 import { X509Certificate } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
@@ -49,9 +51,9 @@ function replayText(value: unknown) {
 
 const replayFixedFields = new Map<string, (value: unknown) => boolean>([
   ["repository", replayText],
-  ["repoCommit", value => typeof value === "string" && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(value) && !/^0+$/.test(value)],
+  ["repoCommit", value => typeof value === "string" && gitObjectIdPattern.test(value) && !/^0+$/.test(value)],
   ["acceptanceVersion", value => replayText(value) || (typeof value === "number" && Number.isSafeInteger(value) && value > 0)],
-  ["inputDigest", value => typeof value === "string" && /^[a-f0-9]{64}$/.test(value)],
+  ["inputDigest", value => typeof value === "string" && sha256HexPattern.test(value)],
   ["model", replayText],
   ["budget", value => (typeof value === "number" && Number.isFinite(value) && value > 0)
     || (replayObject(value) && Object.keys(value).length > 0)],

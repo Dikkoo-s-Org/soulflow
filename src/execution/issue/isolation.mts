@@ -1,3 +1,4 @@
+import { gitSha1Pattern } from "../../connections/git/object-id.mts";
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { constants } from "node:fs";
@@ -106,7 +107,7 @@ export async function isolatedRepositoryJestCheck(workspace: string, options: {
   const dependencyWorkspace = await mkdtemp(join(tmpdir(), "souflow-jest-dependencies-"));
   let installing = true;
   try {
-    if (!/^[a-f0-9]{40}$/.test(revision)) throw Error("缺少固定检查提交。");
+    if (!gitSha1Pattern.test(revision)) throw Error("缺少固定检查提交。");
     const root = await realpath(workspace);
     // 安装只挂载两份已经从固定提交核对过的材料，仓库源码不给安装进程写权限。
     for (const name of ["package.json", "package-lock.json"]) {
@@ -149,7 +150,7 @@ export async function isolatedRepositoryJestCheck(workspace: string, options: {
 }
 
 async function standardIssueTest(workspace: string, revision: string, signal: AbortSignal) {
-  if (!/^[a-f0-9]{40}$/.test(revision)) return;
+  if (!gitSha1Pattern.test(revision)) return;
   try {
     const { stdout } = await exec("git", ["-C", workspace, "show", `${revision}:package.json`],
       { maxBuffer: 64 * 1024, signal, env: { ...process.env, GIT_NO_REPLACE_OBJECTS: "1" } });

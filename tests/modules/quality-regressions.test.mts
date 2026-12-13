@@ -171,3 +171,29 @@ test("PR 无法加大历史额度，清理后必须删去已失效的点位", t 
   baseline([]);
   assert.equal(run(base).status, 0);
 });
+
+test("AC-5 检查按文案分流、写死验收上限及重复格式，允许普通格式和共享策略", t => {
+  const { run, write } = fixture(t);
+  const source = "src/plan.mts";
+  write(source, [
+    "const expose = /^工单/.test(error.message);",
+    "const retry = failure.message.startsWith('重试');",
+    "const interrupted = error.message === '中断';",
+    "const unavailable = ['未完成'].includes(error.message);",
+    "const invalid = plan.criteria.length > 24;",
+    "const oversized = 25 <= criteria.length;",
+    "const sha = /^[a-f0-9]{40,64}$/;",
+    "const digest = /^[a-f0-9]{64}$/;",
+  ].join("\n"));
+  const rejected = run();
+  assert.equal(rejected.status, 1);
+  for (const [index, message] of ["异常类型", "异常类型", "异常类型", "异常类型", "maxAcceptanceCriteria", "maxAcceptanceCriteria", "共享格式", "共享格式"].entries()) {
+    assert.ok(rejected.stderr.split("\n").some(line => line.startsWith(`${source}:${index + 1} `) && line.includes(message)), rejected.stderr);
+  }
+  write(source, `const message = error instanceof InvalidPlan ? error.message : "重试";
+    const invalid = plan.criteria.length > maxAcceptanceCriteria;
+    const present = criteria.length > 0;
+    const valid = /^[0-9]+$/.test(text) && gitSha1Pattern.test(head);`);
+  const clean = run();
+  assert.equal(clean.status, 0, clean.stderr);
+});

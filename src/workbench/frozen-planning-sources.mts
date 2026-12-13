@@ -1,3 +1,4 @@
+import { gitObjectIdPattern } from "../connections/git/object-id.mts";
 import { sha256Hex } from "../integrity/sha256.mts";
 import { execFile } from "node:child_process";
 import { basename } from "node:path";
@@ -12,7 +13,7 @@ const sourceName = /(?<![\w./\\])(?:[a-z\d_.-]+\/)*(?:AGENTS\.md|[a-z\d_-][a-z\d
 export async function freezePlanningSources(workspace: string, revision: string, material: readonly string[],
   limit = runtimeInteger("SOULFLOW_PLANNING_SOURCE_MAX_FILES", 1, 12)) {
   const references = [...new Set(material.flatMap(text => [...text.matchAll(sourceName)].map(match => match[0])))];
-  if (!references.length || !/^[a-f0-9]{40,64}$/.test(revision)) return;
+  if (!references.length || !gitObjectIdPattern.test(revision)) return;
   const { stdout } = await git("git", ["-C", workspace, "ls-tree", "-r", "--name-only", revision], {
     timeout: localGitTimeoutMs(), env: { ...process.env, GIT_NO_REPLACE_OBJECTS: "1" },
   });

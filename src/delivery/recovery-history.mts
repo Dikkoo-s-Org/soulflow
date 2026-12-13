@@ -1,3 +1,5 @@
+import { gitSha1Pattern } from "../connections/git/object-id.mts";
+import { sha256HexPattern } from "../integrity/sha256.mts";
 import { isGitFileMode } from "../connections/git/file-mode.mts";
 import { isRecord, isText } from "../audit/checkpoint-validation.mts";
 import type { ReadBusinessDetails } from "../audit/contracts.mts";
@@ -16,18 +18,16 @@ const integrationActions = new Set([...repairActions, "review-fix-model-ready", 
   "review-fix-checked", "review-fix-published"]);
 
 const failedChecks = (event: RepairEvent | undefined) => event?.failure?.stage === "tests" && event.failure.reason === "check-failed";
-const commit = /^[a-f0-9]{40}$/;
-const digest = /^[a-f0-9]{64}$/;
 const matches = (value: unknown, pattern: RegExp): value is string => isText(value) && pattern.test(value);
 
 function validCandidateFile(value: unknown): value is Snapshot["files"][number] {
-  return isRecord(value) && isText(value.path) && value.path.trim().length > 0 && matches(value.before, digest)
-    && matches(value.after, digest) && value.before !== value.after && isGitFileMode(value.mode);
+  return isRecord(value) && isText(value.path) && value.path.trim().length > 0 && matches(value.before, sha256HexPattern)
+    && matches(value.after, sha256HexPattern) && value.before !== value.after && isGitFileMode(value.mode);
 }
 
 function readCandidateSnapshot(value: unknown, head: string): Snapshot | undefined {
   if (!isRecord(value) || value.version !== 1 || !isText(value.artifact) || !/^issue-\d+-[A-Za-z0-9]+$/.test(value.artifact)
-    || !matches(value.head, commit) || value.head !== head || !matches(value.sha256, digest) || !matches(value.digest, digest)
+    || !matches(value.head, gitSha1Pattern) || value.head !== head || !matches(value.sha256, sha256HexPattern) || !matches(value.digest, sha256HexPattern)
     || !Array.isArray(value.files) || value.files.length === 0 || !value.files.every(validCandidateFile)) return;
   return { version: 1, artifact: value.artifact, head: value.head, sha256: value.sha256, files: value.files, digest: value.digest };
 }
@@ -53,12 +53,12 @@ export function createDeliveryRecoveryHistory(readDetails: ReadBusinessDetails) 
       if (!isRecord(value) || !isText(value.action) || !value.action.trim()) return [];
       if (!actions.has(value.action)) continue;
       const { reviewFix, repairContinuation } = value;
-      if (!isRecord(reviewFix) || !matches(reviewFix.from, commit) || !matches(reviewFix.repairId, digest)) return [];
+      if (!isRecord(reviewFix) || !matches(reviewFix.from, gitSha1Pattern) || !matches(reviewFix.repairId, sha256HexPattern)) return [];
       if (reviewFix.from !== head || reviewFix.repairId !== repairId) continue;
       if (integrationRevision !== undefined) {
         if (repairContinuation !== undefined && !isRecord(repairContinuation)) return [];
         const revision = repairContinuation?.integrationRevision ?? null;
-        if (revision !== null && !matches(revision, commit)) return [];
+        if (revision !== null && !matches(revision, gitSha1Pattern)) return [];
         if (revision !== integrationRevision) continue;
       }
       const event = readRepairEvent(value, value.action, reviewFix);
