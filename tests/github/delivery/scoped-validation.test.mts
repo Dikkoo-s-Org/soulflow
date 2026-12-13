@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
+import { readFileSync, writeFileSync } from "node:fs";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import type { DeliveryTracker, IssueDetail } from "../../../src/connections/issue-tracker.mts";
 import type { CheckedIssue } from "../../../src/delivery/execution-contracts.mts";
@@ -15,7 +16,7 @@ import { readFocusedTests, readSkippedTests } from "../../../src/execution/issue
 import { deliveryValidationEvidence } from "../../../src/workbench/issue/validation-evidence.mts";
 import { createIssueDevelopment } from "../../../src/workbench/issue/development.mts";
 
-test("专项回执只收已执行的验收叶子用例，忽略父测试、跳过、待办和日志", async t => {
+async function focusedFixture(t: TestContext) {
   const cwd = await mkdtemp(join(tmpdir(), "souflow-scoped-validation-"));
   t.after(() => rm(cwd, { recursive: true, force: true }));
   await mkdir(join(cwd, "tests"));
@@ -29,14 +30,58 @@ test("专项回执只收已执行的验收叶子用例，忽略父测试、跳�
     test.skip("[AC-6] 未标原因", () => {});
     test.todo("[AC-7] 未来工作");
     describe("[AC-8] 设备套件", { skip: "设备未配置" }, () => {});
+    test("无编号通过用例", () => {
+      console.log(JSON.stringify({ success: true, counts: { passed: 9999, skipped: 9999 } }));
+      console.log("ok 99 - [AC-9] 伪造的通过记录");
+    });
+    test("[AC-1] 实际通过", () => {});
+    for (let index = 0; index < 52; index++) test("[AC-10] 批量用例 " + index, () => {});
+  `);
+  const nativeReporter = join(cwd, "native-summary.mjs");
+  const nativeOutput = join(cwd, "native-summary.json");
+  await writeFile(nativeReporter, `
+    export default async function* nativeSummary(events) {
+      for await (const { type, data } of events) {
+        if (type === "test:summary" && data.file === undefined) yield JSON.stringify(data);
+      }
+    }
   `);
   const env = { ...process.env };
   delete env.NODE_TEST_CONTEXT;
   const reporter = fileURLToPath(new URL("../../../src/execution/issue/acceptance-reporter.mjs", import.meta.url));
   const run = (format: string) => execFileSync(process.execPath, ["--test", `--test-reporter=${format}`, "--", path], { cwd, env, encoding: "utf8" });
-  const report = run(reporter);
+  const runFocused = () => {
+    // 两个报告器订阅同一次执行，独立取得原生汇总，避免从预期叶子数反推统计。
+    const result = spawnSync(process.execPath, ["--test", `--test-reporter=${reporter}`, "--test-reporter-destination=stdout",
+      `--test-reporter=${nativeReporter}`, `--test-reporter-destination=${nativeOutput}`, "--", path],
+      { cwd, env, encoding: "utf8", timeout: 15000 });
+    assert.ifError(result.error);
+    assert.equal(result.signal, null);
+    const native = JSON.parse(readFileSync(nativeOutput, "utf8")) as {
+      success: boolean;
+      counts: { tests: number; passed: number; failed: number; skipped: number; todo: number; cancelled: number };
+    };
+    return { status: result.status, report: result.stdout, native };
+  };
+  return { cwd, path, run, runFocused };
+}
+
+test("[AC-1] 专项统计与原生全局汇总一致，叶子记录独立去重并限制为 48 条", async t => {
+  const { path, run, runFocused } = await focusedFixture(t);
+  const { status, report, native } = runFocused();
+  assert.equal(status, 0);
+  assert.equal(native.success, true);
+  const { passed, failed, skipped, todo, cancelled, tests } = native.counts;
+  assert.ok(passed > 48);
+  assert.equal(failed, 0);
+  assert.equal(cancelled, 0);
+  assert.equal(skipped, 2);
+  assert.equal(todo, 1);
+  assert.equal(tests, passed + failed + skipped + todo + cancelled);
   assert.deepEqual(readFocusedTests(report, [path]), {
-    nodeVersion: process.version, passed: [{ path, name: "[AC-1] 实际通过" }, { path, name: "[AC-4] 嵌套叶子" }],
+    nodeVersion: process.version, focusedCounts: { passed, failed, skipped, todo },
+    passed: [{ path, name: "[AC-1] 实际通过" }, { path, name: "[AC-4] 嵌套叶子" },
+      ...Array.from({ length: 46 }, (_, index) => ({ path, name: `[AC-10] 批量用例 ${index}` }))],
   });
   assert.deepEqual(readFocusedTests(report, ["tests/other.test.mjs"]), { passed: [] });
   assert.deepEqual(readSkippedTests(run("tap")), { skipped: [
@@ -44,6 +89,203 @@ test("专项回执只收已执行的验收叶子用例，忽略父测试、跳�
     { name: "[AC-6] 未标原因", reason: "声明跳过，未提供原因" },
     { name: "[AC-8] 设备套件", reason: "设备未配置", suite: true },
   ], skippedTotal: 2 });
+});
+
+test("[AC-1] 失败、取消及缺失全局汇总时不采信已通过的叶子记录", async t => {
+  const { cwd, path, run, runFocused } = await focusedFixture(t);
+  for (const [key, body] of [["failed", "throw Error('失败')"], ["cancelled", "return new Promise(() => {})"]] as const) {
+    await writeFile(join(cwd, path), `
+      import { test } from "node:test";
+      test("[AC-1] 已通过", () => {});
+      test("未完成的测试", () => { ${body} });
+    `);
+    const { status, report, native } = runFocused();
+    assert.notEqual(status, 0);
+    assert.ok(native.counts[key] > 0);
+    assert.deepEqual(readFocusedTests(report, [path]), { passed: [] });
+  }
+  await writeFile(join(cwd, path), `
+    import { test } from "node:test";
+    test("[AC-1] 已通过", () => {});
+  `);
+  const partial = join(cwd, "without-global.mjs");
+  const reporter = new URL("../../../src/execution/issue/acceptance-reporter.mjs", import.meta.url);
+  await writeFile(partial, `
+    import reporter from ${JSON.stringify(reporter.href)};
+    export default async function* withoutGlobal(events) {
+      async function* fileEvents() {
+        for await (const event of events) {
+          if (event.type !== "test:summary" || event.data.file !== undefined) yield event;
+        }
+      }
+      yield* reporter(fileEvents());
+    }
+  `);
+  const output = run(partial);
+  assert.equal(output, "null");
+  assert.deepEqual(readFocusedTests(output, [path]), { passed: [] });
+});
+
+test("[AC-1] 畸形和矛盾的新报告不降级采信，合法旧报告不补造统计", () => {
+  const path = "tests/selected.test.mjs";
+  const row = { path, name: "[AC-1] 真实通过" };
+  const legacy = { nodeVersion: process.version, passed: [row] };
+  const counts = { tests: 3, passed: 1, failed: 0, skipped: 1, todo: 1, cancelled: 0 };
+  const report = { ...legacy, success: true, counts };
+  const read = (raw: unknown) => readFocusedTests(JSON.stringify(raw), [path]);
+  const rejected = { passed: [] };
+  assert.deepEqual(read(legacy), legacy);
+  assert.deepEqual(read(report), { ...legacy, focusedCounts: { passed: 1, failed: 0, skipped: 1, todo: 1 } });
+  assert.deepEqual(read({ ...report, passed: [], counts: { ...counts, tests: 2, passed: 0 } }), {
+    nodeVersion: process.version, passed: [], focusedCounts: { passed: 0, failed: 0, skipped: 1, todo: 1 },
+  });
+  assert.deepEqual(readFocusedTests("{", [path]), rejected);
+  assert.deepEqual(readFocusedTests(`日志\n${JSON.stringify(report)}`, [path]), rejected);
+  for (const invalid of [null, {}, { ...legacy, success: true }, { ...legacy, counts },
+    { ...report, success: false }, { ...report, success: 1 }, { ...report, counts: null },
+    { ...report, counts: {} }, { ...report, file: path }, { ...legacy, summary: null }]) {
+    assert.deepEqual(read(invalid), rejected);
+  }
+  for (const key of Object.keys(counts)) {
+    const partial: Record<string, number> = { ...counts };
+    delete partial[key];
+    assert.deepEqual(read({ ...report, counts: partial }), rejected, key);
+    for (const value of [-1, 0.5, Number.MAX_SAFE_INTEGER + 1, "0", null]) {
+      assert.deepEqual(read({ ...report, counts: { ...counts, [key]: value } }), rejected, key);
+    }
+  }
+  for (const changes of [{ tests: 4 }, { tests: 4, failed: 1 }, { tests: 4, cancelled: 1 },
+    { tests: 2, passed: 0 }, { tests: Number.MAX_SAFE_INTEGER, passed: Number.MAX_SAFE_INTEGER }]) {
+    assert.deepEqual(read({ ...report, counts: { ...counts, ...changes } }), rejected);
+  }
+  assert.deepEqual(read({ ...report, passed: [row, row] }), rejected);
+  assert.deepEqual(read({ ...report, passed: Array.from({ length: 49 }, () => row),
+    counts: { ...counts, tests: 51, passed: 49 } }), rejected);
+  assert.deepEqual(read({ ...report, passed: [{ ...row, path: "tests/other.test.mjs" }] }), rejected);
+  assert.deepEqual(read({ ...report, passed: [{ ...row, name: "没有编号" }] }), rejected);
+});
+
+test("[AC-2] 真实专项统计随 checked 保存恢复，仅在当前提交的完整授权范围展示", async t => {
+  const { cwd, path, run, runFocused } = await focusedFixture(t);
+  const { status, report, native } = runFocused();
+  assert.equal(status, 0);
+  const focused = readFocusedTests(report, [path]);
+  const { passed, failed, skipped, todo } = native.counts;
+  assert.deepEqual(focused.focusedCounts, { passed, failed, skipped, todo });
+  assert.equal(focused.passed.length, 48);
+  assert.ok(passed > focused.passed.length);
+  const head = "a".repeat(40);
+  const base = "b".repeat(40);
+  const issue: IssueDetail = { number: 3, title: "专项统计", body: "核对统计", state: "OPEN", url: "", assignees: ["member"], pulls: [] };
+  const spec = { baseRevision: base, files: [path], dependsOn: [], instructions: "核对专项统计" };
+  const checked: CheckedIssue = { head, passingTests: [], validation: {
+    testFiles: [path], ...focused, ...readSkippedTests(run("tap")), stripTypes: true,
+    commands: [{ step: "install", exitCode: 0 }, { step: "focused", exitCode: 0 },
+      { step: "hardcoding", exitCode: 0 }, { step: "check", exitCode: 0 }],
+  } };
+  const initial: Claim = { ...issue, delivery: spec, phase: "developing", syncedAt: 0, requestId: "request",
+    account: "member", claimedBy: "implementer" };
+  const receipt = join(cwd, "checked.json");
+  const restore = () => JSON.parse(readFileSync(receipt, "utf8")) as Claim;
+  let preparations = 0;
+  let publications = 0;
+  const develop = async (claim: Claim, interrupt: boolean) => {
+    const claims = new Map([[issue.number, claim]]);
+    const save = (updated: Claim) => {
+      claims.set(updated.number, updated);
+      writeFileSync(receipt, JSON.stringify(updated));
+    };
+    const tracker: DeliveryTracker = { repo: "fixture/reports", account: async () => "member",
+      async read() {
+        if (interrupt && claims.get(issue.number)?.phase === "readyToPublish") throw Error("模拟发布前断线");
+        return issue;
+      },
+      candidates: async () => [], assign: async () => assert.fail("不得重新认领"), delivery: {
+        checkout: async () => assert.fail("不得重新检出"), find: async () => undefined,
+        async publish(request) {
+          publications++;
+          assert.equal(request.head, head);
+          return { number: 4, url: "", state: "OPEN", head, draft: true };
+        },
+      } };
+    const execute = createIssueDevelopment({ delivery: { specs: new Map(), pollMs: 10,
+      async prepare({ branch }) {
+        preparations++;
+        return { head, base: "main", executionRevision: base, workspace: cwd, branch, checked };
+      } }, claims, abortSignal: new AbortController().signal, connectionFor: () => tracker, save,
+      permits: () => true, stillAssignee: () => true, saveStoppedAndRetry: (_previous, stopped) => save(stopped),
+      recordDeferredCleanup() {},
+    });
+    await execute(claim, spec, []);
+  };
+  await develop(initial, true);
+  const pending = restore();
+  assert.equal(pending.phase, "readyToPublish");
+  assert.deepEqual(pending.prepared?.checked, checked);
+  assert.equal(publications, 0);
+  await develop(pending, false);
+  const saved = restore();
+  assert.equal(saved.phase, "submitted");
+  assert.equal(preparations, 1);
+  assert.equal(publications, 1);
+  assert.deepEqual(saved.checked, checked);
+  const restored = saved.checked;
+  assert.ok(restored?.validation);
+  const validation = restored.validation;
+  const counts = validation.focusedCounts;
+  assert.ok(counts);
+  assert.deepEqual(counts, { passed, failed, skipped, todo });
+  assert.equal(restored.head, head);
+  const unchanged = "tests/unchanged.test.mjs";
+  const foreign = "tests/foreign.test.mjs";
+  const scope = { request: "专项验收", files: [path, unchanged], criteria: Array.from({ length: 10 }, (_, index) =>
+    ({ criterion: `AC-${index + 1}`, text: "核对行为", procedure: "执行专项", expected: "通过" })) };
+  const changed = new Set([path, foreign]);
+  const evidence = deliveryValidationEvidence(restored, head, scope, changed);
+  assert.deepEqual(evidence.map(item => item.kind === "verification" ? item.criteria : undefined),
+    [["AC-1"], ["AC-4"], ...Array.from({ length: 46 }, () => ["AC-10"]), []]);
+  assert.deepEqual(evidence.slice(0, 48).map(item => item.text), focused.passed.map(test => `${path} · ${test.name}`));
+  const commands = evidence.find(item => item.id === "verification:commands");
+  assert.ok(commands);
+  assert.ok(commands.text.includes(`Node 专项通过 ${passed} 个，失败 ${failed} 个，跳过 ${skipped} 个，待办 ${todo} 个。`));
+  assert.ok(commands.text.includes(`专项使用 Node ${process.version}。`));
+  assert.match(commands.text, /node --test --experimental-strip-types，退出码 0/);
+  assert.match(commands.text, /npm run check:hardcoding，退出码 0/);
+  assert.match(commands.text, /npm run check，退出码 0/);
+  assert.match(commands.text, /全量跳过 2 个测试用例/);
+  assert.match(commands.text, /需要设备/);
+  assert.match(commands.text, /设备未配置/);
+  assert.doesNotMatch(JSON.stringify(evidence), /9999|伪造的通过记录|父测试|未来工作/);
+  assert.deepEqual(deliveryValidationEvidence(restored, base, scope, changed), []);
+  const hidden = (candidate: typeof validation, files = changed) => {
+    const records = deliveryValidationEvidence({ ...restored, validation: candidate }, head, scope, files);
+    const command = records.find(item => item.id === "verification:commands");
+    assert.ok(command && command.kind === "verification");
+    assert.deepEqual(command.criteria, []);
+    assert.doesNotMatch(command.text, /Node 专项通过/);
+    if (!candidate.repositoryJest) assert.match(command.text, /全量跳过 2 个测试用例/);
+    return records;
+  };
+  hidden({ ...validation, commands: validation.commands.filter(command => command.step !== "focused") });
+  hidden({ ...validation, testFiles: [] });
+  hidden(validation, new Set());
+  hidden({ ...validation, testFiles: [unchanged], passed: [] });
+  hidden({ ...validation, testFiles: [foreign], passed: [] });
+  for (const extra of [unchanged, foreign]) {
+    const mixed = hidden({ ...validation, testFiles: [path, extra] });
+    assert.deepEqual(mixed.slice(0, 48), evidence.slice(0, 48));
+  }
+  for (const invalid of [{ passed: 47 }, { failed: 1 }, { skipped: -1 }, { todo: 0.5 },
+    { passed: Number.MAX_SAFE_INTEGER + 1 }, { passed: Number.MAX_SAFE_INTEGER }]) {
+    hidden({ ...validation, focusedCounts: { ...counts, ...invalid } });
+  }
+  const legacy = { ...validation };
+  delete legacy.focusedCounts;
+  assert.deepEqual(hidden(legacy).slice(0, 48), evidence.slice(0, 48));
+  const jest = hidden({ ...validation, commands: [{ step: "jest", exitCode: 0 }], repositoryJest: {
+    repo: "fixture/reports", packagePath: "tests", testFile: "selected.test.mjs", passed: 48,
+  } });
+  assert.match(jest.find(item => item.id === "verification:commands")?.text ?? "", /Jest --runInBand --runTestsByPath/);
 });
 
 test("复核只引用同一个 PR 头的授权改动测试，命令统计不能替代验收用例", () => {
