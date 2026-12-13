@@ -8,7 +8,6 @@ import { type DeliveryEvidence, type DeliveryReviewer, type DeliveryReviewScope,
 import type { Claim } from "../../delivery/issue/state.mts";
 import { loadTrustedVerifications, type TrustedVerification, type TrustedVerificationConfigs } from "../trusted-verification.mts";
 import { deliveryValidationEvidence } from "./validation-evidence.mts";
-import type { CheckedIssue } from "../../delivery/execution-contracts.mts";
 
 function publicCriterion(text: string) {
   const value = scrubAuditText(text).trim().replace(/\s+/gu, " ");
@@ -20,26 +19,9 @@ function publicCriterion(text: string) {
   return value.length > 100 ? `${value.slice(0, 100)}…` : value;
 }
 
-function summarizeEvidence(issue: number, scope: DeliveryReviewScope, checked: CheckedIssue | undefined,
-  changedFiles: ReadonlySet<string>, trustedEvidence: readonly DeliveryEvidence[]) {
-  const validation = checked?.validation;
-  const ids = scope.criteria.map(item => item.criterion);
-  const identifiableIds = new Set(ids.filter(id => /^AC-\d+$/.test(id) && ids.indexOf(id) === ids.lastIndexOf(id)));
-  const testedFiles = new Set(validation?.testFiles);
-  const tests = new Map<string, Set<string>>();
-  let unattributed = !validation && !!checked?.passingTests.length;
-  // 验收编号可以在不同工单复用，专项计数要求回执中的用例名称同时绑定工单。
-  for (const { path, name } of validation?.passed ?? []) {
-    const [, criterion, taggedIssue] = /^\[(AC-\d+)\]\s+\[Issue #([1-9]\d*)\](?=\s|$)/u.exec(name) ?? [];
-    if (!criterion || !identifiableIds.has(criterion) || taggedIssue !== String(issue)
-      || !changedFiles.has(path) || !testedFiles.has(path)) {
-      unattributed = true;
-      continue;
-    }
-    const matched = tests.get(criterion) ?? new Set<string>();
-    matched.add(JSON.stringify([path, name]));
-    tests.set(criterion, matched);
-  }
+function summarizeEvidence(scope: DeliveryReviewScope, tests: ReturnType<typeof deliveryValidationEvidence>,
+  trustedEvidence: readonly DeliveryEvidence[]) {
+  const { identifiableIds, counts, validation, unattributed } = tests;
   const criteria = scope.criteria.map(({ criterion, text }) => {
     const identifiable = identifiableIds.has(criterion);
     const outcomes = trustedEvidence.flatMap(item => item.kind === "verification" && item.criteria.includes(criterion)
@@ -48,7 +30,7 @@ function summarizeEvidence(issue: number, scope: DeliveryReviewScope, checked: C
     return {
       criterion: identifiable ? criterion : "编号待核对",
       description: publicCriterion(text),
-      passedTests: tests.get(criterion)?.size ?? 0,
+      passedTests: counts.get(criterion) ?? 0,
       ...(outcome ? { outcome } : {}),
       ...(!identifiable || outcomes.length > 0 && !outcome ? { uncertain: true } : {}),
     };
@@ -92,9 +74,9 @@ export function createGitHubDeliveryReviewer(workspace: string, getScope: (claim
     for (const [path, text] of Object.entries(rules)) evidence.push({ id: `rule:${path}`, kind: "rule", text });
     if (external?.evidence) evidence.push(...external.evidence);
     const changedFiles = new Set(files.map(file => file.path));
-    evidence.push(...deliveryValidationEvidence(claim.checked, pull.head, scope, changedFiles));
-    const evidenceSummary = summarizeEvidence(claim.number, scope, claim.checked?.head === pull.head ? claim.checked : undefined,
-      changedFiles, external?.verification ? external.evidence ?? [] : []);
+    const tests = deliveryValidationEvidence(claim.checked, pull.head, scope, changedFiles, claim.number);
+    evidence.push(...tests.evidence);
+    const evidenceSummary = summarizeEvidence(scope, tests, external?.verification ? external.evidence ?? [] : []);
     const receipt = await reviewDelivery({
       key: { repo: connection.repo, issue: claim.number, issueRevision: approval.issueRevision, pull: pull.number,
         head: pull.head, mergeBase, plan: { id: approval.planId, version: approval.version, quality: approval.quality },

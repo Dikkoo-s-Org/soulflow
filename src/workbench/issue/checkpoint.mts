@@ -52,7 +52,7 @@ export function storedClaimField(value: unknown, { id }: CheckpointRow): string 
     || (delivery.createFiles !== undefined && !isListOf(delivery.createFiles, isText))
     || (delivery.sourceFrom !== undefined && !isListOf(delivery.sourceFrom, source => isRecord(source)
       && isText(source.path) && isPositiveInteger(source.issue))))) return "delivery";
-  for (const field of ["prePrAmendments", "reviewRepairs", "deliveryReviews"] as const) {
+  for (const field of ["prePrAmendments", "reviewRepairs", "deliveryReviews", "issueCandidates"] as const) {
     if (value[field] !== undefined && !isListOf(value[field], isRecord)) return field;
   }
   if (value.sourceHandoff !== undefined && !isStoredSourceHandoff(value.sourceHandoff)) return "sourceHandoff";

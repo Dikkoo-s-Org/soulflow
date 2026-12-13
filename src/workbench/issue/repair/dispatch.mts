@@ -11,7 +11,7 @@ import { selectApprovedRepairReplay } from "./replay.mts";
 import { approvedRepairFiles, repairFromApproval, type ReviewRepair } from "./proposal.mts";
 import type { IssueDeliveryOptions, SaveIssueClaim } from "../contracts.mts";
 import { continuationBinding, createRepairContinuation, failureFingerprint, type PreparedRepairContinuation } from "./continuation.mts";
-import { canManageRepairIssues, linkRepairRound, managedRepairRound, readLinkedRepair } from "./lifecycle.mts";
+import { canManageRepairIssues, linkRepairRound, repairPublication, readLinkedRepair } from "./lifecycle.mts";
 
 type RepairDispatchOptions = {
   delivery: IssueDeliveryOptions | undefined;
@@ -160,7 +160,7 @@ export function createIssueReviewRepairs({ delivery, claims, jobs, maxActive, si
       ...(replayDraft ? { replayedDraft: replayDraft } : {}) };
     if (supplemental && !recorded) save({ ...c, reviewRepairs: [...(c.reviewRepairs ?? []),
       { id: supplemental.id, head: fix.head, decision: "approved", at: Date.now(),
-        ...(canManageRepairIssues(c, connection) ? { publication: managedRepairRound(supplemental) } : {}) }] }, "review-repair-maintainer-approved");
+        ...repairPublication(supplemental, canManageRepairIssues(c, connection)) }] }, "review-repair-maintainer-approved");
     const markStarted = () => save({ ...(claims.get(c.number) ?? c), reviewFix: state,
       ...(integration?.checkoutFailure ? { failure: integration.checkoutFailure } : {}),
       ...(integration ? { repairContinuation: { repairId: integration.repair.id, head: fix.head, rounds: [],

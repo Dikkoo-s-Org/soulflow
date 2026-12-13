@@ -20,12 +20,14 @@ export async function deviceTicketPlan() {
   await service.settled();
   if (!flow) throw Error("无法构造设备接入规划样例。");
   const tickets: PlannedTicket[] = [
-    { id: "T1", title: "列出成员自己的设备", instructions: "从个人主页读取并显示自己的设备，在入口及查询处使用当前身份。",
+    { id: "T1", title: "feat(devices): 列出成员自己的设备",
+      instructions: "问题：成员在个人主页无法找到自己的设备。\n\n改动：在主页入口及查询处使用当前身份读取并显示设备。\n\n不做什么：仅提供设备列表，沿用已有登录与登记结果。",
       paths: ["src/workbench/device-list.mts", "tests/device-list.test.mts"], criteria: ["AC-1"], dependsOn: [],
       delivery: { outcome: "两位成员分别登录个人主页，每人只看到自己的设备", priorityReason: "已确认先交付主页列表", prerequisites: [] },
       validation: [{ criterion: "AC-1", procedure: "以两位成员登录，各登记一台设备并打开个人主页",
         expected: "每位成员仅能看到自己的设备，另一成员的设备不出现在列表" }] },
-    { id: "T2", title: "只撤销自己绑定的设备", instructions: "在已有设备详情提交撤销，服务端检查当前成员是否拥有该设备。",
+    { id: "T2", title: "fix(devices): 限制设备撤销范围",
+      instructions: "问题：设备撤销需要遵守成员归属边界。\n\n改动：在已有详情提交撤销，服务端检查当前成员是否拥有设备。\n\n不做什么：仅调整已有撤销流程，沿用设备详情入口。",
       paths: ["src/workbench/device-revoke.mts", "tests/device-revoke.test.mts"], criteria: ["AC-2"], dependsOn: [],
       delivery: { outcome: "成员撤销自己的设备后重连失败，尝试撤销他人设备时被拒绝", priorityReason: "已有详情可独立验证，按计划排在列表之后", prerequisites: [] },
       validation: [{ criterion: "AC-2", procedure: "先尝试撤销另一成员设备，再撤销自己的绑定并尝试重连",

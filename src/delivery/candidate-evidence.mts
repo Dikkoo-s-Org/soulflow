@@ -2,6 +2,13 @@ import type { GitFileMode } from "../connections/git/file-mode.mts";
 
 export type CandidateFile = { path: string; before: string; after: string; mode: GitFileMode };
 
+// 普通工单可含新建文件。null 表示基线无此路径，区别于修改一个空文件。
+export type IssueCandidate = {
+  version: 1; artifact: string; head: string; tree: string; round: number;
+  binding: string; sha256: string; digest: string;
+  files: { path: string; before: string | null; after: string; mode: GitFileMode }[];
+};
+
 export type CandidateSnapshot = { version: 1; artifact: string; head: string; sha256: string; files: CandidateFile[]; digest: string };
 export type FailedReviewDraft = { artifact: string; sha256: string };
 export type FailedReviewDraftEvidence = { files: CandidateFile[]; patch: string; sha256: string; digest: string };

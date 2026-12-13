@@ -30,6 +30,60 @@ test("部分或失败材料不能被模型或普通 passingTests 报成完整通
   assert.equal((await reviewer(f.claim, f.tracker, f.tracker.delivery, new AbortController().signal))?.status, "block");
 });
 
+test("[AC-1] [Issue #436] 重复叶子只归属一次，复核与摘要仅认可当前工单的首个验收编号", async t => {
+  const f = await fixture(t);
+  const path = "tests/device.test.mts";
+  const name = `[AC-2] [Issue #${f.claim.number}] 撤销检查（参考 AC-1）`;
+  const reviewer = createGitHubDeliveryReviewer(f.root, () => ({ ...scope, files: [...scope.files, path] }),
+    async (axis, packet, signal) => {
+      if (axis === "implementation") return mockReview(axis, packet, signal);
+      const tests = packet.evidence.filter(item => item.kind === "verification" && item.id !== "verification:commands");
+      assert.deepEqual(tests.map(item => item.kind === "verification" && item.criteria), [["AC-2"]]);
+      return JSON.stringify({ criteria: packet.criteria.map(({ criterion, text }) => ({
+        criterion, status: criterion === "AC-2" ? "pass" : "block", summary: "按项核对",
+        evidence: [{ ref: `criterion:${criterion}`, quote: text },
+          ...(criterion === "AC-2" ? [{ ref: "verification:1", quote: name }] : [])],
+      })) });
+    });
+  const checked: NonNullable<Claim["checked"]> = { head: f.head, passingTests: [], validation: {
+    commands: [{ step: "focused", exitCode: 0 }], testFiles: [path], passed: [{ path, name }, { path, name }], skipped: [],
+  } };
+  const receipt = await reviewer({ ...f.claim, checked }, f.tracker, { ...f.tracker.delivery,
+    reviewChanges: async () => ({ mergeBase: f.head, files: [{ path, diff: "+test" }, { path: "src/device.mts", diff: "+guarded" }] }),
+  }, new AbortController().signal);
+  assert.ok(receipt && "evidenceSummary" in receipt);
+  assert.partialDeepStrictEqual(receipt.evidenceSummary, { criteria: [{ passedTests: 0 }, { passedTests: 1 }] });
+  assert.deepEqual(receipt.requirements?.criteria.map(item => item.status), ["block", "pass"]);
+});
+
+test("[AC-2] [Issue #436] 模型坚持引用单条测试也不能放行未归属的证据", async t => {
+  const f = await fixture(t);
+  const path = "tests/device.test.mts";
+  const correct = `[AC-2] [Issue #${f.claim.number}] 撤销检查`;
+  const reviewer = createGitHubDeliveryReviewer(f.root, () => ({ ...scope, files: [...scope.files, path], criteria: scope.criteria.slice(1) }),
+    async (axis, packet, signal) => axis === "implementation" ? mockReview(axis, packet, signal) : JSON.stringify({
+      criteria: [{ criterion: "AC-2", status: "pass", summary: "声称通过", evidence: [
+        { ref: "criterion:AC-2", quote: "撤销后拒绝" }, { ref: "verification:1", quote: "撤销检查" },
+      ] }],
+    }));
+  const publisher = { ...f.tracker.delivery, reviewChanges: async () => ({ mergeBase: f.head,
+    files: [{ path, diff: "+test" }, { path: "src/device.mts", diff: "+guarded" }] }) };
+  const cases = { current: correct, foreign: "[AC-2] [Issue #999] 撤销检查", missing: "[AC-2] 撤销检查",
+    wrong: correct.replace("AC-2", "AC-1"), stale: correct, outside: correct, untested: correct, legacy: correct, jest: correct };
+  for (const [scenario, name] of Object.entries(cases)) {
+    const testedPath = scenario === "outside" ? "tests/other.test.mts" : path;
+    const checked: NonNullable<Claim["checked"]> = { head: scenario === "stale" ? f.integration : f.head, passingTests: [name] };
+    if (scenario !== "legacy") checked.validation = {
+      commands: [{ step: scenario === "jest" ? "jest" : "focused", exitCode: 0 }],
+      testFiles: scenario === "untested" ? [] : [testedPath], passed: [{ path: testedPath, name }], skipped: [],
+    };
+    const receipt = await reviewer({ ...f.claim, checked }, f.tracker, publisher, new AbortController().signal);
+    assert.ok(receipt && "evidenceSummary" in receipt);
+    assert.partialDeepStrictEqual(receipt.evidenceSummary, { criteria: [{ passedTests: scenario === "current" ? 1 : 0 }] }, scenario);
+    assert.equal(receipt.status, scenario === "current" ? "pass" : "incomplete", scenario);
+  }
+});
+
 test("[AC-1] [Issue #383] 专项计数区分同文件的其他工单用例并保留全角冒号和独立集成结果", async t => {
   const f = await fixture(t);
   const config = await f.write({ ...f.bundle, results: f.bundle.results.map((row, index) => ({ ...row,
@@ -45,7 +99,7 @@ test("[AC-1] [Issue #383] 专项计数区分同文件的其他工单用例并保
     { criterion: "AC-3", text: "核对 /private/fixture/manifest.json", procedure: "检查", expected: "尚未运行" },
     { criterion: "AC-4", text: "显示状态：设备在线", procedure: "查看设备", expected: "显示在线" }] };
   const checked = { head: f.head, passingTests: ["[AC-2] 旧名称不能补勾"], validation: {
-    commands: [{ step: "check", exitCode: 0 }], testFiles: [testPath, unchanged, other],
+    commands: [{ step: "focused", exitCode: 0 }, { step: "check", exitCode: 0 }], testFiles: [testPath, unchanged, other],
     passed: [{ path: testPath, name: "[AC-1] 旧工单保留离线设备" },
       { path: testPath, name: otherTest }, { path: testPath, name: currentTest },
       { path: unchecked, name: currentTest }, { path: unchanged, name: currentTest },
@@ -85,7 +139,7 @@ test("[AC-1] [Issue #383] 专项计数区分同文件的其他工单用例并保
     { criterion: "AC-4", description: "显示状态：设备在线", passedTests: 0 }];
   const testAttribution = "issue-and-criterion-id";
   const summary = await review(checked);
-  assert.deepEqual(summary, { testAttribution, commands: [{ step: "check", exitCode: 0 }], unattributed: true, skipped: 2, criteria });
+  assert.deepEqual(summary, { testAttribution, commands: checked.validation?.commands, unattributed: true, skipped: 2, criteria });
   assert.deepEqual(testEvidence, [[`${testPath} · [AC-1] 旧工单保留离线设备`, `${testPath} · ${otherTest}`, `${testPath} · ${currentTest}`]]);
   assert.doesNotMatch(JSON.stringify(summary), /PRIVATE_FACT|fixture\.png|manifest\.json|模型声称|tests\/|旧名称|旧工单保留离线设备|本工单撤销后拒绝|private/);
   assert.ok(!JSON.stringify(summary).includes(f.root));

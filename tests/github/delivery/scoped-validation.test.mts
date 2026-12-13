@@ -248,9 +248,9 @@ test("[AC-2] 真实专项统计随 checked 保存恢复，仅在当前提交的�
   const scope = { request: "专项验收", files: [path, unchanged], criteria: Array.from({ length: 10 }, (_, index) =>
     ({ criterion: `AC-${index + 1}`, text: "核对行为", procedure: "执行专项", expected: "通过" })) };
   const changed = new Set([path, foreign]);
-  const evidence = deliveryValidationEvidence(restored, head, scope, changed);
+  const evidence = deliveryValidationEvidence(restored, head, scope, changed, 3).evidence;
   assert.deepEqual(evidence.map(item => item.kind === "verification" ? item.criteria : undefined),
-    [["AC-1"], ["AC-4"], ...Array.from({ length: 46 }, () => ["AC-10"]), []]);
+    Array.from({ length: 49 }, () => []));
   assert.deepEqual(evidence.slice(0, 48).map(item => item.text), focused.passed.map(test => `${path} · ${test.name}`));
   const commands = evidence.find(item => item.id === "verification:commands");
   assert.ok(commands);
@@ -263,9 +263,9 @@ test("[AC-2] 真实专项统计随 checked 保存恢复，仅在当前提交的�
   assert.match(commands.text, /需要设备/);
   assert.match(commands.text, /设备未配置/);
   assert.doesNotMatch(JSON.stringify(evidence), /9999|伪造的通过记录|父测试|未来工作/);
-  assert.deepEqual(deliveryValidationEvidence(restored, base, scope, changed), []);
+  assert.deepEqual(deliveryValidationEvidence(restored, base, scope, changed, 3).evidence, []);
   const hidden = (candidate: typeof validation, files = changed) => {
-    const records = deliveryValidationEvidence({ ...restored, validation: candidate }, head, scope, files);
+    const records = deliveryValidationEvidence({ ...restored, validation: candidate }, head, scope, files, 3).evidence;
     const command = records.find(item => item.id === "verification:commands");
     assert.ok(command && command.kind === "verification");
     assert.deepEqual(command.criteria, []);
@@ -364,19 +364,19 @@ test("复核只引用同一个 PR 头的授权改动测试，命令统计不能�
     ({ criterion, text: "验收行为", procedure: "运行用例", expected: "通过" })) };
   const checked: CheckedIssue = { head, passingTests: ["AC-9 无关回执"], validation: {
     testFiles: [selected, unchanged, foreign],
-    passed: [{ path: selected, name: "AC-1 相关用例" }, { path: unchanged, name: "AC-9 未改文件" },
+    passed: [{ path: selected, name: "[AC-1] [Issue #3] 相关用例" }, { path: unchanged, name: "AC-9 未改文件" },
       { path: foreign, name: "AC-9 他单用例" }],
     commands: [{ step: "focused", exitCode: 0 }, { step: "hardcoding", exitCode: 0 }, { step: "check", exitCode: 0 }],
     skipped: [{ name: "依赖设备的测试", reason: "设备未连接" }], skippedTotal: 1,
   } };
   const changed = new Set([selected, foreign]);
-  const evidence = deliveryValidationEvidence(checked, head, scope, changed);
+  const evidence = deliveryValidationEvidence(checked, head, scope, changed, 3).evidence;
   assert.deepEqual(evidence.map(record => record.kind === "verification" ? record.criteria : undefined), [["AC-1"], []]);
   assert.match(evidence[1]?.text ?? "", /npm run check:hardcoding，退出码 0/);
   assert.match(evidence[1]?.text ?? "", /设备未连接/);
   assert.doesNotMatch(JSON.stringify(evidence), /无关回执|未改文件|他单用例/);
-  assert.deepEqual(deliveryValidationEvidence(checked, "b".repeat(40), scope, changed), []);
-  assert.equal(deliveryValidationEvidence({ head, passingTests: ["AC-1 旧回执"] }, head, scope, changed)[0]?.text, "AC-1 旧回执");
+  assert.deepEqual(deliveryValidationEvidence(checked, "b".repeat(40), scope, changed, 3).evidence, []);
+  assert.equal(deliveryValidationEvidence({ head, passingTests: ["AC-1 旧回执"] }, head, scope, changed, 3).evidence[0]?.text, "AC-1 旧回执");
 });
 
 test("仓库 Jest 专项只接受两个仓内相对路径，命令和测试结果绑定当前头", () => {
@@ -395,15 +395,16 @@ test("仓库 Jest 专项只接受两个仓内相对路径，命令和测试结�
     { criterion: "AC-1", text: "忽略注释", procedure: "运行专项", expected: "通过" },
   ] };
   const checked: CheckedIssue = { head, passingTests: [], validation: {
-    testFiles: [path], passed: [{ path, name: "AC-1 读取真实负载参数" }], skipped: [],
+    testFiles: [path], passed: [{ path, name: "[AC-1] [Issue #3] 读取真实负载参数" }], skipped: [],
     commands: [{ step: "install", exitCode: 0 }, { step: "jest", exitCode: 0 }], repositoryJest: { ...profile, passed: 1 },
   } };
-  const evidence = deliveryValidationEvidence(checked, head, scope, new Set([path]));
-  assert.equal(evidence[0]?.text, `${path} · AC-1 读取真实负载参数`);
+  const evidence = deliveryValidationEvidence(checked, head, scope, new Set([path]), 3).evidence;
+  assert.equal(evidence[0]?.text, `${path} · [AC-1] [Issue #3] 读取真实负载参数`);
+  assert.deepEqual(evidence[0]?.kind === "verification" && evidence[0].criteria, []);
   assert.match(evidence[1]?.text ?? "", /tests\/e2e 执行 report_utils\.test\.js，1 个用例通过/);
   assert.match(evidence[1]?.text ?? "", /Jest --runInBand --runTestsByPath/);
   assert.doesNotMatch(evidence[1]?.text ?? "", /npm run check/);
-  assert.deepEqual(deliveryValidationEvidence(checked, "b".repeat(40), scope, new Set([path])), []);
+  assert.deepEqual(deliveryValidationEvidence(checked, "b".repeat(40), scope, new Set([path]), 3).evidence, []);
 });
 
 test("恢复待发布提交会重新核对仓库、头和仍在生效的 Jest 配置", async t => {
