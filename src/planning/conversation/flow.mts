@@ -6,12 +6,12 @@ import type { ConversationEvent, PhaseFailureReason } from "./events.mts";
 import { scrubAuditText } from "../../audit/redaction.mts";
 import type { ProjectContext } from "../project-context.mts";
 import { storedFlowField } from "./checkpoint.mts";
-import { buildPhaseOutput, nextTargets } from "./artifacts.mts";
+import { buildPhaseOutput, nextTargets } from "./phase-output.mts";
 import { definitions, maxArtifactTextLength, phases } from "./phases.mts";
 import { createConversationQueue } from "./queue.mts";
 import { validatePhaseValues } from "./phase-io.mts";
 
-export { clarificationOrigin } from "./artifacts.mts";
+export { clarificationOrigin } from "./phase-output.mts";
 export { isWorkflowRequestId } from "./checkpoint.mts";
 export { maxArtifactTextLength, phases } from "./phases.mts";
 export { makePhasePrompt, readPhaseOutput } from "./phase-io.mts";
