@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { sha256Hex } from "../integrity/sha256.mts";
 import { Ajv } from "ajv";
 import { scrubAuditText } from "../audit/redaction.mts";
 import type { QualityBinding, Verification } from "./tickets/quality.mts";
@@ -186,7 +186,7 @@ export function deliveryReviewEligibility(target: Pick<DeliveryReviewKey, "repo"
 }
 
 export function deliveryReviewPacketId(packet: DeliveryReviewPacket) {
-  return createHash("sha256").update(JSON.stringify(packet)).digest("hex");
+  return sha256Hex(JSON.stringify(packet));
 }
 
 export async function reviewDelivery(packet: DeliveryReviewPacket, run: DeliveryReviewer, signal: AbortSignal,

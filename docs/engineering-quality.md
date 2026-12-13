@@ -86,7 +86,7 @@ npm run check
 
 GitHub CI 用合并结果的第一父提交建立查重基准，新增匹配会令检查失败。本地默认用 `HEAD` 比较工作树。检查已经提交的分支时，可以先获取目标提交，再运行 `SOULFLOW_QUALITY_BASE_REVISION=<目标提交> npm run check:quality-regressions`。修复复制并合入主干后，后续 PR 自动基于已清理的版本检查。 [jscpd 基准说明](https://jscpd.dev/guides/baseline)
 
-摘要和字段校验的历史点位按规则、文件、代码指纹和次数登记在 `scripts/quality/baseline.json`。PR 的清单只允许减少，修复后同时删去失效的记录。短逻辑、不同写法的语义重复、模块职责以及前后端状态的含义仍由评审和行为测试核对。
+摘要和字段校验的历史点位按规则、文件、代码指纹和次数登记在 `scripts/quality/baseline.json`。独立下载的 `souflow-worker.mjs` 只依赖 Node 内置模块，保留其本地摘要。PR 的清单只允许减少，修复后同时删去失效的记录。短逻辑、不同写法的语义重复、模块职责以及前后端状态的含义仍由评审和行为测试核对。
 
 ## 撰写技术文档
 
