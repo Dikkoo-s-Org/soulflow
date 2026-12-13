@@ -257,6 +257,8 @@ test("要求追加授权的源码恢复仍显式绑定失败尝试，原格式�
   assert.deepEqual(readApprovedSourceRefresh(JSON.stringify({ ...config, requireAmendment: true })), { ...config, requireAmendment: true });
   assert.throws(() => readApprovedSourceRefresh(JSON.stringify({ ...config, attemptId: undefined, requireAmendment: true })));
   assert.throws(() => readApprovedSourceRefresh(JSON.stringify({ ...config, requireAmendment: false })));
+  assert.throws(() => readApprovedSourceRefresh(JSON.stringify({ ...config, extra: true })), /源码复核续派/);
+  assert.throws(() => readApprovedSourceRefresh(JSON.stringify({ ...config, issueRevision: undefined })), /源码复核续派/);
   const c: Claim = { number: 2, title: "原工单", url: "fixture", state: "OPEN", assignees: ["member"], pulls: [],
     requestId, claimedBy: "member", account: "member", phase: "uncertain", syncedAt: 0, pendingWorkerAttempt: attemptId,
     sourceRefresh: { revision: blocked, state: "blocked" }, failure: { stage: "device", reason: "device-failed", workerStage: "tests" },

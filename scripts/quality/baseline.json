@@ -1,9 +1,3 @@
 [
-  "fieldSet src/delivery/device-wait.mts 3b6cf8191165fc9c5580523f11374a9294c418a9272d1282acda88e23d3b5500",
-  "fieldSet src/workbench/issue/amendment/record.mts 9675be3fbbf014177a2ca85e17af46050dc20c4e845cb945501cbf537642448b",
-  "fieldSet src/workbench/issue/amendment/record.mts eac61e6de7256cfe6552f90350330261934ba34cd6ae3813a27482a57112b564",
-  "fieldSet src/workbench/issue/recovery/local-candidate.mts 9675be3fbbf014177a2ca85e17af46050dc20c4e845cb945501cbf537642448b",
-  "fieldSet src/workbench/issue/recovery/source-refresh.mts fc6fddea251b1818685d1cc8f41184282afc5c2704a1c98d6ae6a109e97ec6a3",
-  "fieldSet src/workbench/issue/repair/approval.mts 10c23cf2e0dde73c792afded233c9fdc310a831465b3ddc47655f1b422801841",
   "sha256 src/workbench/public/souflow-worker.mjs 5eae58b7f6d98893408b5a1650144dd0946b849b94b7bd76fdc6d67da7f82e59"
 ]

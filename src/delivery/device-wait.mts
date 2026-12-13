@@ -1,8 +1,9 @@
+import { exactKeys } from "../integrity/fields.mts";
 import { sha256Hex, sha256HexPattern } from "../integrity/sha256.mts";
 import type { Claim } from "./issue/state.mts";
 import { qualityBindingCurrent } from "./quality-receipt.mts";
 
-export type LegacyDeviceWait = { issue: number; claimDigest: string; originalMode: "device" };
+type LegacyDeviceWait = { issue: number; claimDigest: string; originalMode: "device" };
 export type DeviceWaitPolicy = {
   executionMode?: "device" | "local";
   conversation?: boolean;
@@ -13,7 +14,7 @@ export type DeviceWaitPolicy = {
 
 export function readLegacyDeviceWait(raw: string): LegacyDeviceWait {
   const value = JSON.parse(raw);
-  if (!value || Object.keys(value).sort().join() !== "claimDigest,issue,originalMode"
+  if (!exactKeys(value, ["claimDigest", "issue", "originalMode"])
     || !Number.isSafeInteger(value.issue) || value.issue < 1 || value.originalMode !== "device"
     || typeof value.claimDigest !== "string" || !sha256HexPattern.test(value.claimDigest)) throw Error("旧设备等待恢复需要精确工单、记录摘要及原设备执行模式。");
   return value;
@@ -25,7 +26,7 @@ export const deviceWaitBinding = (repo: string, claim: Claim) => sha256Hex(JSON.
   repo.toLowerCase(), claim.number, claim.requestId, claim.claimedBy, claim.account, claim.approval, claim.delivery,
 ]));
 
-export function unstartedDeviceClaim(claim: Claim) {
+function unstartedDeviceClaim(claim: Claim) {
   return !claim.sessionId && !claim.accountAssignment && !claim.report && !claim.target && !claim.pull && !claim.pulls.length
     && !claim.prepared && !claim.checked && !claim.claimUncertain && !claim.retryCount && !claim.retriedWorkerAttempt
     && !claim.pendingWorkerAttempt && !claim.recoveryDispatchAttempt && !claim.recoveredWorkerAttempts?.length

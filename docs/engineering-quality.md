@@ -81,7 +81,7 @@ npm run check
 
 - 通用查重由 `jscpd` 执行。JavaScript 和 TypeScript 中至少覆盖 6 行和 45 个词元的复制片段可以匹配，支持标识符一致改名和跨语言匹配。报告给出两处代码位置。 [jscpd 检测方式](https://jscpd.dev/concepts/how-detection-works)
 - 常规的 SHA-256 十六进制摘要使用 `sha256Hex`。二进制摘要和显式编码走各自的协议。
-- 校验必需和可选字段时直接检查字段集合。检查识别把排序后的字段名拼接为逗号分隔字符串，再与准许字段对比的写法。
+- 校验严格对象的必需和可选字段时可复用 [exactKeys](../src/integrity/fields.mts)，字段值仍由各入口校验。检查识别把排序后的字段名拼接为逗号分隔字符串，再与准许字段对比的写法。
 - 模块边界测试检查 Git 适配层到交付层的反向导入，复用 #356 补入的边界规则。
 
 GitHub CI 用合并结果的第一父提交建立查重基准，新增匹配会令检查失败。本地默认用 `HEAD` 比较工作树。检查已经提交的分支时，可以先获取目标提交，再运行 `SOULFLOW_QUALITY_BASE_REVISION=<目标提交> npm run check:quality-regressions`。修复复制并合入主干后，后续 PR 自动基于已清理的版本检查。 [jscpd 基准说明](https://jscpd.dev/guides/baseline)

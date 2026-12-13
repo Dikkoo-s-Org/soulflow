@@ -1,3 +1,4 @@
+import { exactKeys } from "../integrity/fields.mts";
 import { sha256Hex } from "../integrity/sha256.mts";
 import { execFileSync } from "node:child_process";
 import { lstatSync, readFileSync, realpathSync } from "node:fs";
@@ -18,8 +19,6 @@ export type VerificationBundle = {
   files: { path: string; sha256: string }[];
   results: { criterion: string; criterionDigest: string; outcome: "pass" | "partial" | "fail"; facts: string; files: string[] }[];
 };
-const exactKeys = (value: object, keys: string[]) => Reflect.ownKeys(value).length === keys.length
-  && keys.every(key => Object.hasOwn(value, key));
 const text = (value: unknown, max: number): value is string => typeof value === "string" && !!value.trim() && value.length <= max;
 const positive = (value: unknown) => Number.isSafeInteger(value) && Number(value) > 0;
 const safePath = /^(?:[A-Za-z0-9_-]+\/)*[A-Za-z0-9][A-Za-z0-9_.-]*\.(?:md|txt|json|png|jpg|jpeg|webp)$/;
