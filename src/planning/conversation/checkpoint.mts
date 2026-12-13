@@ -1,4 +1,5 @@
-import { isListOf, isPositiveInteger, isRecord, isText } from "../../audit/checkpoint-validation.mts";
+import { gitSha1Pattern } from "../../connections/git/object-id.mts";
+import { uuidPattern, isListOf, isPositiveInteger, isRecord, isText } from "../../audit/checkpoint-validation.mts";
 import type { CheckpointRow } from "../../audit/contracts.mts";
 import { sha256HexPattern } from "../../integrity/sha256.mts";
 import type { Artifact } from "./state.mts";
@@ -6,7 +7,7 @@ import { definitions, phases } from "./phases.mts";
 
 export function isWorkflowRequestId(value: unknown): value is string {
   return typeof value === "string" && value.length === 36
-    && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(value);
+    && uuidPattern.test(value);
 }
 
 function optionalText(value: unknown) {
@@ -33,7 +34,7 @@ function isStoredArtifact(value: unknown) {
 export function isRepositorySource(value: unknown): value is NonNullable<Artifact["repositorySource"]> {
   return isRecord(value) && isText(value.repo) && /^[a-z\d][a-z\d-]{0,38}\/[a-z\d_.-]{1,100}$/i.test(value.repo)
     && !value.repo.endsWith("/.") && !value.repo.endsWith("/..")
-    && isText(value.revision) && /^[a-f\d]{40}$/.test(value.revision);
+    && isText(value.revision) && gitSha1Pattern.test(value.revision);
 }
 
 function isStoredClarification(value: unknown) {
@@ -93,7 +94,7 @@ export function storedFlowField(payload: unknown, row: CheckpointRow): string | 
   if (flow.status === "queued" && admission === undefined) return "admission";
   if (admission !== undefined && (!isRecord(admission) || !isText(admission.memberId) || !admission.memberId.trim()
     || admission.memberId !== flow.requestedBy || !isWorkflowRequestId(admission.requestId) || !isText(admission.promptSha256)
-    || !/^[a-f0-9]{64}$/.test(admission.promptSha256))) return "admission";
+    || !sha256HexPattern.test(admission.promptSha256))) return "admission";
   const source = flow.source;
   if (!isRecord(source) || source.kind !== "request" || !isVersionRef(source) || !isListOf(source.upstream, isVersionRef)) return "flow.source";
   const outputs = flow.outputs;

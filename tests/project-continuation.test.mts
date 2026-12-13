@@ -33,6 +33,9 @@ test("先读明确前置和已关闭的关联工单，保持候选边界与来�
   await readRelatedIssues({ ...tracker, remoteRepo: "organization/renamed" }, [],
     "依赖：https://github.com/a/b/issues/64、https://github.com/organization/renamed/issues/66、https://github.com/other/repo/issues/68");
   assert.deepEqual(observed, [64, 66]);
+  observed.length = 0;
+  await readRelatedIssues(tracker, [issue(67, "> 依赖 #43\n> 关联 Issue #42\n> 原交付 PR #44\n\n前置工单：#64")]);
+  assert.deepEqual(observed, [64, 43, 42]);
   const [closed, , assigned] = related.issues;
   assert.ok(closed?.status === "read" && assigned?.status === "read");
   assert.equal(closed.state, "CLOSED");

@@ -1,3 +1,4 @@
+import { QualityReviewError } from "../errors.mts";
 import { scrubAuditText } from "../../../audit/redaction.mts";
 import { qualityReviewLimits } from "./policy.mts";
 
@@ -14,7 +15,7 @@ export function reviewObject(value: unknown): Record<string, unknown> | undefine
   if (value && typeof value === "object" && !Array.isArray(value)) return value as Record<string, unknown>;
 }
 
-export class ReviewFindingFormatError extends Error {}
+export class ReviewFindingFormatError extends QualityReviewError {}
 
 export class ReviewQuoteMismatchError extends ReviewFindingFormatError {
   readonly field: string;

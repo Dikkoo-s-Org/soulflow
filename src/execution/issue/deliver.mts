@@ -1,3 +1,4 @@
+import { gitSha1Pattern } from "../../connections/git/object-id.mts";
 import { gitFileMode } from "../../connections/git/file-mode.mts";
 import { execFile } from "node:child_process";
 import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
@@ -100,14 +101,14 @@ export function createIssueDeveloper(monitor: DispatchMonitor, options: {
       let comparisonBase: string | undefined;
       if (reviewTarget) {
         if (reviewTarget.integrationTree !== undefined && (!reviewTarget.integrationRevision
-          || !/^[a-f0-9]{40}$/.test(reviewTarget.integrationTree))) throw new IssueDeliverySourcesChanged();
-        if (!publisher.checkoutPublished || !spec.baseRevision || !/^[a-f0-9]{40}$/.test(spec.baseRevision)) throw new IssueDeliverySourcesChanged();
+          || !gitSha1Pattern.test(reviewTarget.integrationTree))) throw new IssueDeliverySourcesChanged();
+        if (!publisher.checkoutPublished || !spec.baseRevision || !gitSha1Pattern.test(spec.baseRevision)) throw new IssueDeliverySourcesChanged();
         const checkedBase = await git(["rev-parse", "HEAD"]);
         await publisher.checkoutPublished(workspace, reviewTarget, signal);
         await git(["merge-base", "--is-ancestor", spec.baseRevision, "HEAD"]);
         comparisonBase = await git(["merge-base", checkedBase, "HEAD"]);
         if (reviewTarget.integrationRevision) {
-          if (!/^[a-f0-9]{40}$/.test(reviewTarget.integrationRevision) || base !== reviewTarget.base
+          if (!gitSha1Pattern.test(reviewTarget.integrationRevision) || base !== reviewTarget.base
             || checkedBase !== reviewTarget.integrationRevision) throw new IssueDeliverySourcesChanged();
           // 只在隔离工作区整合固定目标分支；冲突时不由模型解决。
           await git(["-c", `user.name=${author}`, "-c", `user.email=${email}`, "-c", "commit.gpgsign=false",

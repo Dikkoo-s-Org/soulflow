@@ -1,3 +1,5 @@
+import { GitSourceError } from "../../connections/git/errors.mts";
+import { TicketValidationError, QualityReviewError } from "../tickets/errors.mts";
 import { issueRevision } from "../../connections/issue-tracker.mts";
 import { sha256Hex } from "../../integrity/sha256.mts";
 import type { SelectGitHubIssues, Selection } from "../github-selection.mts";
@@ -40,12 +42,12 @@ export function creationProofCurrent(p: IssueProposal) {
   if (!tickets.length) return p.creationProof === undefined;
   return p.creationProof?.revision === p.base && JSON.stringify(p.creationProof.tickets) === JSON.stringify(tickets);
 }
-export class MissingBatchSources extends Error {
+export class MissingBatchSources extends TicketValidationError {
   constructor() {
     super("工单校验未通过：部分源码无法装入复核资料，请缩小范围后重新选单。");
   }
 }
-export const reviewError = (error: unknown, fallback: string) => error instanceof Error && /^(工单校验|质量复核|独立质量复核)/.test(error.message)
+export const reviewError = (error: unknown, fallback: string) => (error instanceof TicketValidationError || error instanceof QualityReviewError || error instanceof GitSourceError)
   ? error.message : fallback;
 
 export type ConversationDeliveryPlanner = {
@@ -79,7 +81,7 @@ export async function planConversationDelivery({
     const scope = creationScope(tickets);
     if (!scope.length) return;
     const verify = planned?.verifyCreatePath;
-    if (!verify) throw Error("工单校验未通过：无法校验冻结提交中的新建路径。");
+    if (!verify) throw new TicketValidationError("工单校验未通过：无法校验冻结提交中的新建路径。");
     for (const { ticket, paths } of scope) {
       for (const path of paths) {
         signal.throwIfAborted();
@@ -87,7 +89,7 @@ export async function planConversationDelivery({
           await verify(p.base, path, signal);
         } catch {
           signal.throwIfAborted();
-          throw Error(`工单校验未通过：${ticket} 的新建路径 ${path} 未能在冻结提交中确认缺失。`);
+          throw new TicketValidationError(`工单校验未通过：${ticket} 的新建路径 ${path} 未能在冻结提交中确认缺失。`);
         }
       }
     }
@@ -115,7 +117,7 @@ export async function planConversationDelivery({
     let sourceFailure: PromiseRejectedResult | undefined;
     if (sourceReview) {
       const { concurrency, reviewer } = sourceReview;
-      if (!Number.isSafeInteger(concurrency) || concurrency < 1) throw Error("工单校验未通过：源码复核并发配置无效。");
+      if (!Number.isSafeInteger(concurrency) || concurrency < 1) throw new TicketValidationError("工单校验未通过：源码复核并发配置无效。");
       for (let offset = 0; offset < packet.tickets.length; offset += concurrency) {
         signal.throwIfAborted();
         const findings = await Promise.allSettled(packet.tickets.slice(offset, offset + concurrency).map(async ticket =>
@@ -132,10 +134,10 @@ export async function planConversationDelivery({
     return { quality: sourceReview ? { ...quality, sourceChecks } : quality, sourceFailure };
   }
 
-  if (!planningDigest(snapshot)) throw Error("工单校验未通过：规划产物或上游版本不完整。");
+  if (!planningDigest(snapshot)) throw new TicketValidationError("工单校验未通过：规划产物或上游版本不完整。");
   const binding = snapshot.discoveredIssue;
   if (binding && snapshot.project?.github.repo?.toLowerCase() !== binding.repo.toLowerCase()) {
-    throw Error("工单校验未通过：自动规划所绑定的 GitHub 仓库已变化。");
+    throw new TicketValidationError("工单校验未通过：自动规划所绑定的 GitHub 仓库已变化。");
   }
   const eligible = reuse ? [] : (await suggest(binding?.number)).filter(issue => !binding || issue.number === binding.number);
   const candidates = snapshot.project?.issueCandidates;
@@ -149,14 +151,14 @@ export async function planConversationDelivery({
   }
   const selection = reuse && p.drafts ? "new" : issues.length || (!binding && planned) ? await select(snapshot, planText, issues, signal) : [];
   if (binding && (selection === "new" || selection.some(item => item.number !== binding.number))) {
-    throw Error("工单校验未通过：自动规划只能选定发现时绑定的 Issue。");
+    throw new TicketValidationError("工单校验未通过：自动规划只能选定发现时绑定的 Issue。");
   }
   const newBatch = !reuse && selection === "new" ? await planned?.draft(snapshot, p.id) : undefined;
   const drafts = (reuse ? p.drafts : undefined) ?? newBatch?.tickets;
   const batchAcceptance = (reuse ? p.batchAcceptance : undefined) ?? newBatch?.batchAcceptance;
   const items = selection === "new" ? [] : selection;
   if (!drafts && frozen && !issues.length && eligible.length) {
-    throw Error("工单校验未通过：候选 Issue 已变化，请按最新资料开启新一轮规划。");
+    throw new TicketValidationError("工单校验未通过：候选 Issue 已变化，请按最新资料开启新一轮规划。");
   }
   signal.throwIfAborted();
   if (!(drafts?.length || items.length)) {
@@ -176,7 +178,7 @@ export async function planConversationDelivery({
     const { sourceFindings: _complete, ...reviewed } = draft;
     update({ ...reviewed, quality });
     if (sourceFailure) throw sourceFailure.reason;
-    if (quality.flowDigest !== planningDigest(flow)) throw Error("工单校验未通过：规划版本已变化，请重新选单。");
+    if (quality.flowDigest !== planningDigest(flow)) throw new TicketValidationError("工单校验未通过：规划版本已变化，请重新选单。");
     const error = qualityBlock(quality);
     if (!error || !draft.drafts || !sourceReview || !planned || draft.corrected || quality.checks.scope.status === "block") {
       if (!save(error ? { ...draft, status: "blocked", error } : { ...draft, status: "pending" })) throw Error("无法保存质量复核结果。");

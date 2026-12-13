@@ -1,3 +1,5 @@
+import { gitSha1Pattern } from "../../../connections/git/object-id.mts";
+import { sha256HexPattern } from "../../../integrity/sha256.mts";
 import { exactKeys } from "../../../integrity/fields.mts";
 import { isDeepStrictEqual } from "node:util";
 import { scrubAuditText } from "../../../audit/redaction.mts";
@@ -52,9 +54,9 @@ function readAmendment(input: unknown, flowId: string, actor: string): PrePrAmen
   if (!exactKeys(v, ["attemptId", "blockedRevision", "id", "issue", "issueRevision", "requestId", "revision", "testFiles", "validation", "version"])
     || ![v.id, v.requestId, v.attemptId].every(id => typeof id === "string" && workerId.test(id))
     || !Number.isSafeInteger(v.issue) || v.issue < 1 || !Number.isSafeInteger(v.version) || v.version < 1
-    || typeof v.issueRevision !== "string" || !/^[a-f0-9]{64}$/.test(v.issueRevision)
-    || typeof v.revision !== "string" || !/^[a-f0-9]{40}$/.test(v.revision)
-    || typeof v.blockedRevision !== "string" || !/^[a-f0-9]{40}$/.test(v.blockedRevision)
+    || typeof v.issueRevision !== "string" || !sha256HexPattern.test(v.issueRevision)
+    || typeof v.revision !== "string" || !gitSha1Pattern.test(v.revision)
+    || typeof v.blockedRevision !== "string" || !gitSha1Pattern.test(v.blockedRevision)
     || !Array.isArray(v.testFiles) || !v.testFiles.length || v.testFiles.length > 8
     || v.testFiles.some(path => typeof path !== "string" || !/^tests\/(?:[a-zA-Z0-9_-]+\/)*[a-zA-Z0-9_-]+\.test\.mts$/.test(path))
     || new Set(v.testFiles).size !== v.testFiles.length

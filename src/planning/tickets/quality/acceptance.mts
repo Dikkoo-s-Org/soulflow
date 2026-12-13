@@ -1,3 +1,5 @@
+import { sha256HexPattern } from "../../../integrity/sha256.mts";
+import { TicketValidationError } from "../errors.mts";
 import { scrubAuditText } from "../../../audit/redaction.mts";
 import type { Flow } from "../../conversation/state.mts";
 import { qualityReviewLimits } from "./policy.mts";
@@ -27,7 +29,7 @@ export function acceptanceCriteria(flow: Flow) {
   return text.split(/\r?\n/).map(line => line.trim()).filter(Boolean).map((text, i) => ({ id: `AC-${i + 1}`, text }));
 }
 
-class VerificationMappingError extends Error {}
+class VerificationMappingError extends TicketValidationError {}
 
 export function readVerification(raw: unknown, criteria: readonly string[], ticket?: string, allowed?: readonly string[]) {
   const subject = ticket ? `工单 ${ticket} ` : "";
@@ -64,7 +66,7 @@ export function readBatchAcceptance(raw: unknown, flow: Flow, criteria: readonly
     if (owner !== "related-issue" || typeof issue !== "number" || !Number.isSafeInteger(issue)
       || typeof basis !== "string" || basis.trim().length < qualityReviewLimits.quoteMinCharacters || basis.length > qualityReviewLimits.quoteCharacters
       || !flow.project?.relatedIssues?.some(source => source.number === issue && source.status === "read"
-        && source.source.body?.includes(basis) && /^[a-f0-9]{64}$/.test(source.source.revision ?? ""))) throw invalid();
+        && source.source.body?.includes(basis) && sha256HexPattern.test(source.source.revision ?? ""))) throw invalid();
     return { ...verification, owner, issue, basis };
   });
 }

@@ -1,3 +1,4 @@
+import { QualityReviewError } from "../../planning/tickets/errors.mts";
 import { runtimeTimeout } from "../../config/runtime.mts";
 import { qualityReviewOutputBytes, qualityReviewSchema, type QualityReviewer } from "../../planning/tickets/quality.mts";
 import { ReviewFindingFormatError } from "../../planning/tickets/quality/finding.mts";
@@ -56,8 +57,8 @@ export function createCodexQualityReviewer(workspace: string, model?: string, ti
       untrustedContext: JSON.stringify(designContext ? { ...packet, designContext } : packet),
     });
     return finishCodexTask(attempt, signal, timeoutMs, outcome => {
-      if (outcome !== "completed") throw Error("独立质量复核未完成，可以重试。");
-      if (overflow) throw Error("独立质量复核输出超过本轮引用和结论的预算，可以重试。");
+      if (outcome !== "completed") throw new QualityReviewError("独立质量复核未完成，可以重试。");
+      if (overflow) throw new QualityReviewError("独立质量复核输出超过本轮引用和结论的预算，可以重试。");
       return attempt.output();
     });
   };
@@ -102,7 +103,7 @@ export function createCodexTicketSourceReviewer(workspace: string, model: string
       ].join("\n"), untrustedContext: JSON.stringify(designContext ? { ...packet, designContext } : packet),
     });
     return finishCodexTask(attempt, signal, timeoutMs, outcome => {
-      if (outcome !== "completed") throw Error(`独立质量复核未完成：${packet.ticket.id} 的源码结论待重试。`);
+      if (outcome !== "completed") throw new QualityReviewError(`独立质量复核未完成：${packet.ticket.id} 的源码结论待重试。`);
       if (overflowBytes !== undefined) {
         throw new ReviewFindingFormatError(`质量复核输出超过字节预算（${overflowBytes} / ${outputMaxBytes} 字节）。`);
       }

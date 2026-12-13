@@ -1,3 +1,4 @@
+import { uuidPattern } from "../../audit/checkpoint-validation.mts";
 import { IssueActionError } from "../issue/contracts.mts";
 import type { WorkbenchHttpOptions } from "./options.mts";
 import { readJson, type WorkbenchRequest } from "./request.mts";
@@ -15,7 +16,7 @@ export async function routeGitHubPost({ request, path, githubActor, allowed, sen
       return send(403, { error: "工单仓库与当前请求选择的仓库不一致。" });
     }
     const id = input?.requestId;
-    if (claim && (typeof id !== "string" || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(id))) {
+    if (claim && (typeof id !== "string" || !uuidPattern.test(id))) {
       return send(422, { error: "认领请求缺少有效标识。" });
     }
     try {

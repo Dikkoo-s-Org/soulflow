@@ -1,13 +1,12 @@
+import { uuidPattern } from "../../audit/checkpoint-validation.mts";
 import type { RemoteDevice, RemoteFile, RemoteFileReceipt, RemoteJob } from "./state.mts";
 export type { RemoteDevice, RemoteFile, RemoteJob } from "./state.mts";
-import { sha256Hex } from "../../integrity/sha256.mts";
+import { sha256HexPattern, sha256Hex } from "../../integrity/sha256.mts";
 import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import type { Checkpoint } from "../../audit/contracts.mts";
 import type { RemoteHandoffEvent, RemoteWorkerDetails } from "./events.mts";
 
-const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
-const sha256 = /^[0-9a-f]{64}$/;
 const keyFormat = /^[a-f0-9]{64}$/;
 export const remotePath = /^docs\/(?:[a-zA-Z0-9_-]+\/)*[a-zA-Z0-9_-]+\.md$/;
 export const remoteMaxFiles = 4;
@@ -25,7 +24,7 @@ function readReceipts(value: unknown): RemoteFileReceipt[] | undefined {
   const records: RemoteFileReceipt[] = [];
   for (const raw of value) {
     const { sha256: hash, bytes, headings } = object(raw);
-    if (typeof hash !== "string" || !sha256.test(hash) || typeof bytes !== "number" || !Number.isSafeInteger(bytes)
+    if (typeof hash !== "string" || !sha256HexPattern.test(hash) || typeof bytes !== "number" || !Number.isSafeInteger(bytes)
       || bytes < 0 || bytes > remoteMaxFileBytes || typeof headings !== "number" || !Number.isSafeInteger(headings)
       || headings < 0 || headings > bytes) return;
     records.push({ sha256: hash, bytes, headings });
@@ -104,7 +103,7 @@ export function createRemoteHandoff(deviceStore: Store<RemoteDevice>, jobStore: 
     identifyCodeDevice(id: string, authorization: string | undefined, instance: string) {
       const device = authenticate(id, authorization);
       if (!device) return { status: 401 } as const;
-      if (!uuid.test(instance) || (device.instance && device.instance !== instance)) return { status: 409 } as const;
+      if (!uuidPattern.test(instance) || (device.instance && device.instance !== instance)) return { status: 409 } as const;
       if (!device.instance) {
         const bound = { ...device, instance };
         if (!deviceStore.save(id, bound)) return { status: 503 } as const;
@@ -141,7 +140,7 @@ export function createRemoteHandoff(deviceStore: Store<RemoteDevice>, jobStore: 
       const device = authenticate(id, authorization);
       if (!device) return { status: 401 } as const;
       const { instance, update } = object(input);
-      if (typeof instance !== "string" || !uuid.test(instance)) return { status: 422 } as const;
+      if (typeof instance !== "string" || !uuidPattern.test(instance)) return { status: 422 } as const;
       if (device.instance && device.instance !== instance) return { status: 409 } as const;
       const at = now();
       let progress: RemoteJob | undefined;

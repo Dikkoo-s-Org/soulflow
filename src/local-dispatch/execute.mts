@@ -8,7 +8,7 @@ import { scrubAuditText } from "../audit/redaction.mts";
 import { withCodexAccount, type CodexAccountDispatch } from "../execution/codex/accounts/dispatch.mts";
 import type { startCodexReadOnlyTask } from "../execution/codex/attempt.mts";
 import type { DispatchMonitor } from "../execution/dispatch-monitor.mts";
-import { applyLocalCodeChanges, codeResultSchema, readEditableFile, readEditableFiles, replayLocalCodePatch } from "../execution/local-code-changes.mts";
+import { PatchRejection, applyLocalCodeChanges, codeResultSchema, readEditableFile, readEditableFiles, replayLocalCodePatch } from "../execution/local-code-changes.mts";
 import { DispatchTimeoutError, readDispatchReply, type RunDispatchAttempt } from "./attempts.mts";
 import type { LocalDispatchEvent } from "./events.mts";
 import { evidenceCatalog } from "./sources.mts";
@@ -141,7 +141,7 @@ export function createLocalDispatchExecution({ workspace, concurrency, execute, 
             job.patchPath = patchPath;
             job.artifact = { id: randomUUID(), ...patch, upstream };
           } catch (error) {
-            job.error = error instanceof Error && /^(未收到|改动|工作区内容)/.test(error.message) ? error.message : "无法生成代码补丁。";
+            job.error = error instanceof PatchRejection ? error.message : "无法生成代码补丁。";
             throw error;
           }
         }

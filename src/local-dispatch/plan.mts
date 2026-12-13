@@ -1,3 +1,6 @@
+import { maxAcceptanceCriteria } from "../planning/tickets/quality/policy.mts";
+import { gitObjectIdPattern } from "../connections/git/object-id.mts";
+import { TicketValidationError } from "../planning/tickets/errors.mts";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { qualitySources } from "../connections/git/sources.mts";
@@ -10,7 +13,7 @@ import { assertTicketOutputSize, maxEditPaths, minEditPaths, planFor, qualityTic
 import { readTicketDelivery } from "../planning/tickets/delivery.mts";
 import type { startCodexQuestionAttempt } from "../execution/codex/attempt.mts";
 import type { DispatchMonitor } from "../execution/dispatch-monitor.mts";
-import { readDispatchReply, type RunDispatchAttempt } from "./attempts.mts";
+import { LocalDispatchError, readDispatchReply, type RunDispatchAttempt } from "./attempts.mts";
 import { evidenceCatalog } from "./sources.mts";
 import type { Run } from "./state.mts";
 
@@ -39,10 +42,10 @@ export function createLocalDispatchPlanner({ workspace, split, routing, monitor,
       ? { maxFiles: availableCreatePaths.length, isAllowed: path => availableCreatePaths.includes(path) } : undefined;
     const context = planFor(flow);
     const reviewer = run.kind === "code" ? qualityReviewer : undefined;
-    if (!context || (reviewer && !planningDigest(flow))) throw Error("工单校验未通过：规划产物或上游版本不完整。");
+    if (!context || (reviewer && !planningDigest(flow))) throw new TicketValidationError("工单校验未通过：规划产物或上游版本不完整。");
     const revision = flow.project?.repository?.revision ??
       (await exec("git", ["-C", workspace, "rev-parse", "--verify", "HEAD"])).stdout.trim();
-    if (!/^[a-f0-9]{40,64}$/.test(revision) || signal.aborted) throw Error("无法取得仓库版本。");
+    if (!gitObjectIdPattern.test(revision) || signal.aborted) throw new LocalDispatchError("无法取得仓库版本。");
     run.revision = revision;
     const catalog = await evidenceCatalog(workspace, revision, github);
     const sources = new Set(catalog.keys());
@@ -50,7 +53,7 @@ export function createLocalDispatchPlanner({ workspace, split, routing, monitor,
     if (signal.aborted) throw Error("本地工作台已关闭。");
     // 按完整验收文本约束拆分，模型不得自行修改本轮目标。
     const criteria = acceptanceCriteria(flow);
-    if (criteria.length > 24) throw Error("工单校验未通过（验收项过多，请缩小本轮范围）。");
+    if (criteria.length > maxAcceptanceCriteria) throw new TicketValidationError("工单校验未通过（验收项过多，请缩小本轮范围）。");
     const prompt = [
       github ? "把开发计划拆成新 GitHub Issue，每张首先交付一个可向用户独立演示和验证的行为。跨界面、接口、存储只做达成该行为的改动。不要把同一行为按技术层拆成几张无法单独验证的工单。"
         : run.kind === "code"
@@ -135,7 +138,7 @@ export function createLocalDispatchPlanner({ workspace, split, routing, monitor,
 
   async function planGitHub(flow: Flow, id: string, correction?: DraftCorrection, availableCreatePaths?: readonly string[]): Promise<PlannedTicketBatch> {
     const plan = currentDevelopmentPlan(flow);
-    if (!plan || !qualityReviewer) throw Error("工单校验未通过：GitHub 建单需要有效的开发计划和质量复核。");
+    if (!plan || !qualityReviewer) throw new TicketValidationError("工单校验未通过：GitHub 建单需要有效的开发计划和质量复核。");
     const run: Run = { id, flowId: flow.id, plan, kind: "code", status: "preparing", jobs: [] };
     const { batchAcceptance } = await planTickets(flow, run, true, correction, availableCreatePaths);
     const tickets = qualityTickets(run.jobs);

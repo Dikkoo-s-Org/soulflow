@@ -1,5 +1,5 @@
 import { narrowClaim } from "../../../delivery/issue/phase-narrow.mts";
-import { sha256Hex } from "../../../integrity/sha256.mts";
+import { sha256HexPattern, sha256Hex } from "../../../integrity/sha256.mts";
 import { isDeepStrictEqual } from "node:util";
 import { scrubAuditText } from "../../../audit/redaction.mts";
 import { readDecisionAnswers } from "../../../decisions/questions.mts";
@@ -54,7 +54,7 @@ export function repairFromReceipt(repo: string, claim: Claim, receipt: DeliveryR
   const { pull, target } = submission;
   const { approval, delivery } = claim;
   const key = receipt.key;
-  if (receipt.status !== "block" || !receipt.implementation || !receipt.requirements || !/^[a-f0-9]{64}$/.test(receipt.packetId)
+  if (receipt.status !== "block" || !receipt.implementation || !receipt.requirements || !sha256HexPattern.test(receipt.packetId)
     || claim.state !== "OPEN" || !approval?.quality || !delivery?.baseRevision || !delivery.files.length
     || pull.state !== "OPEN" || !pull.baseName || target.head !== pull.head
     || repo.toLowerCase() !== key.repo.toLowerCase() || claim.number !== key.issue || pull.number !== key.pull || pull.head !== key.head

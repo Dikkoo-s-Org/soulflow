@@ -1,3 +1,5 @@
+import { gitSha1Pattern } from "../../connections/git/object-id.mts";
+import { uuidPattern } from "../../audit/checkpoint-validation.mts";
 import { isGitFileMode } from "../../connections/git/file-mode.mts";
 import { sha256Hex as contentDigest, sha256HexPattern as workerDigest } from "../../integrity/sha256.mts";
 import { codeEditFileHardLimit, type CodeWorkerConfig, readCodeWorkerConfig } from "../../config/runtime.mts";
@@ -11,8 +13,8 @@ import type { CandidateFile } from "../../delivery/candidate-evidence.mts";
 import type { WorkerFailureStage, WorkerProof } from "../../delivery/execution-contracts.mts";
 
 export const workerProtocolVersion = 1;
-export const workerId = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
-export const workerCommit = /^[a-f0-9]{40}$/;
+export const workerId = uuidPattern;
+export const workerCommit = gitSha1Pattern;
 export { contentDigest, workerDigest };
 export type { CandidateFile } from "../../delivery/candidate-evidence.mts";
 export type { WorkerFailureStage } from "../../delivery/execution-contracts.mts";

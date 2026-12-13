@@ -1,3 +1,5 @@
+import { GitSourceError } from "../connections/git/errors.mts";
+import { TicketValidationError, QualityReviewError } from "../planning/tickets/errors.mts";
 import { randomUUID } from "node:crypto";
 import type { Checkpoint } from "../audit/contracts.mts";
 import { dispatchTicketOutputBytes, qualitySourceInputBytes } from "../config/runtime.mts";
@@ -8,7 +10,7 @@ import { planFor, type DispatchKind, type ModelRouting } from "../planning/ticke
 import type { CodexAccountDispatch } from "../execution/codex/accounts/dispatch.mts";
 import { startCodexQuestionAttempt, startCodexReadOnlyTask } from "../execution/codex/attempt.mts";
 import type { DispatchMonitor } from "../execution/dispatch-monitor.mts";
-import { createLocalDispatchAttempts } from "./attempts.mts";
+import { LocalDispatchError, createLocalDispatchAttempts } from "./attempts.mts";
 import type { LocalDispatchEvent } from "./events.mts";
 import { createLocalDispatchExecution } from "./execute.mts";
 import { createDirectIntake } from "./intake.mts";
@@ -114,10 +116,10 @@ export function createLocalDispatch(workspace: string, concurrency: number, {
       const { revision, reviewer } = await planner.planTickets(flow, run);
       if (reviewer) {
         const receipt = await planner.review(flow, run, revision, reviewer);
-        if (receipt.flowDigest !== planningDigest(current)) throw Error("工单校验未通过：规划版本已变化，请重新准备。");
+        if (receipt.flowDigest !== planningDigest(current)) throw new TicketValidationError("工单校验未通过：规划版本已变化，请重新准备。");
         run.quality = receipt;
         const problem = qualityBlock(receipt);
-        if (problem) throw Error(`质量复核未通过。\n${problem}`);
+        if (problem) throw new QualityReviewError(`质量复核未通过。\n${problem}`);
       }
       run.status = "ready";
       if (!save(run, { kind: "dispatch.prepared", flowId: run.flowId, subject: run.id,
@@ -127,7 +129,7 @@ export function createLocalDispatch(workspace: string, concurrency: number, {
       }
     } catch (error) {
       run.status = "failed";
-      run.error = error instanceof Error && /^(返回的工单|工单校验|本机 Codex|无法取得|质量复核|独立质量复核)/.test(error.message)
+      run.error = (error instanceof TicketValidationError || error instanceof QualityReviewError || error instanceof LocalDispatchError || error instanceof GitSourceError)
         ? error.message : "无法准备本地工单。";
       save(run, { kind: "dispatch.quality", flowId: run.flowId, subject: run.id,
         details: { status: "blocked", plan: run.plan, revision: run.revision, reason: run.error, quality: run.quality } });
