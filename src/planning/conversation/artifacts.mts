@@ -1,3 +1,4 @@
+import { posix } from "node:path";
 import { scrubAuditText } from "../../audit/redaction.mts";
 import { isRepositorySource } from "./checkpoint.mts";
 import { readPhaseOutput } from "./phase-io.mts";
@@ -140,7 +141,7 @@ function replayCriterionContradictsConfirmation(criterion: string) {
     .replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, "")
     .replace(/^(?:(?:验收条件|验收标准|预期结果|结果)\s*[：:]?\s*|(?:acceptance criteria|expected result)\s*:\s*)/iu, "");
   return !/\p{L}/u.test(description) || /^\p{L}$/u.test(description)
-    || /(?:^|(?:验收(?:条件|标准)|预期(?:结果|行为)?|结果|返回值|输出值)\s*[：:]?\s*|[（(]\s*)(?:(?:仍|尚|有)\s*)?(?:待定|待明确|待补充|待(?:产品)?确认|未(?:定|确定|明确)|未知|暂无)(?:$|[\s，。；、：:（）()])/u.test(description)
+    || /(?:^|(?:验收(?:条件|标准)|预期(?:结果|行为)?|结果|返回值|输出值)\s*[：:]?\s*|[（(]\s*)(?:(?:仍|尚|有)\s*)?(?:(?:是|为)\s*)?(?:待定|待明确|待补充|待(?:产品)?确认|未(?:定|确定|明确)|未知|暂无|tbd|tbc|todo|pending|unknown|unspecified|to be (?:determined|confirmed|defined))(?:$|[\s，。；、：:（）(),.;!?！？])/iu.test(description)
     || /^(?:正常|通过|完成|tbd|tbc|todo|pending|unknown|unspecified|to be (?:determined|confirmed|defined)|n\/a)(?:$|\s*[:（(])/iu.test(description)
     || /\b(?:acceptance criteria|expected (?:result|behaviou?r|output)|return value)\s*:?\s*(?:(?:is|are|still)\s+)*(?:tbd|tbc|todo|pending|unknown|unspecified|to be (?:determined|confirmed|defined))\b/iu.test(description);
 }
@@ -153,7 +154,8 @@ function replayAdmission(sample: ReplaySample) {
   const project = sample.flow.project;
   const repository = project?.github.status === "read"
     ? { repo: project.github.repo, revision: project.repository?.revision } : undefined;
-  const conflict = paths.some(path => Object.hasOwn(sample.readOnlySources, path));
+  const readOnlyPaths = new Set(Object.keys(sample.readOnlySources).map(path => posix.normalize(path)));
+  const conflict = paths.some(path => readOnlyPaths.has(posix.normalize(path)));
   const complete = sample.inputComplete === true && !!sample.flow.prompt.trim() && isRepositorySource(repository)
     && Object.values(sample.readOnlySources).every(text => typeof text === "string");
   if (!complete) reasons.push("冻结输入或仓库来源不完整");

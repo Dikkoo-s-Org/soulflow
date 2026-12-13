@@ -178,6 +178,25 @@ test("AC-1 不完整输入、非测试编辑、依赖、风险及范围冲突均
   assert.match(result.pairs[0]?.experiment.attempts[0]?.failure ?? "", /依据不完整/);
 });
 
+test("AC-1 等价的编辑路径和只读路径禁止简版并阻塞两组复核", async () => {
+  const sample = await replaySample();
+  const samples = ["./tests/format.test.mts", "tests//format.test.mts", "tests/helpers/../format.test.mts"]
+    .map(path => ({ ...sample, readOnlySources: { ...sample.readOnlySources, [path]: "export {};" } }));
+  const callbacks = replayCallbacks();
+  const { pairs, statistics } = await replayPlanning(samples, callbacks.run, callbacks.review);
+  assert.equal(pairs.length, samples.length);
+  assert.equal(statistics.eligible, 0);
+  assert.deepEqual(callbacks.counts(), { planning: samples.length * 10, reviews: 0 });
+  for (const pair of pairs) {
+    assert.deepEqual(pair.reasons, ["编辑与只读范围冲突"]);
+    for (const group of [pair.baseline, pair.experiment]) {
+      assert.deepEqual(group.attempts.map(attempt => attempt.strategy), ["full"]);
+      assert.equal(group.completed, false);
+      assert.match(group.attempts[0]?.failure ?? "", /阻塞复核/);
+    }
+  }
+});
+
 test("AC-1 调用方未确认时，内容具体的验收条件仍走完整流程", async () => {
   const legacy = await replaySample();
   delete legacy.acceptanceConfirmed;
@@ -199,7 +218,8 @@ test("AC-1 已标为确认的验收条件缺少说明、结果待定或仍在提
     ["AC-1 TBD"], ["AC-1 空字符串的预期结果待确认"], ["AC-1 空字符串的返回值仍待确认，需产品答复"],
     ["AC-1 空字符串返回空结果（待确认）"], ["AC-1 For empty input, expected result is TBD"],
     ["AC-1 空字符串的预期结果尚未确定"], ["AC-1 空字符串应该返回什么？"],
-    ["AC-1 空字符串返回空结果", "AC-2 待补充"]]
+    ["AC-1 空字符串的预期结果：TBD"], ["AC-1 空字符串的返回值仍为 tbc，需产品答复"],
+    ["AC-1 空字符串返回空结果", "AC-2 非法输入的预期结果：TBD"]]
     .map(criteria => ({ ...sample, acceptanceConfirmed: true, scope: { ...sample.scope, criteria } }));
   const callbacks = replayCallbacks();
   const { pairs, statistics } = await replayPlanning(samples, callbacks.run, callbacks.review);
@@ -212,9 +232,9 @@ test("AC-1 已标为确认的验收条件缺少说明、结果待定或仍在提
   }
 });
 
-test("AC-1 调用方确认界面应显示“待确认”字样时允许简版", async () => {
+test("AC-1 调用方确认界面应显示“待确认”或“TBD”字样时允许简版", async () => {
   const sample = await replaySample();
-  sample.scope.criteria = ["AC-1 空字符串时，界面显示“待确认”字样"];
+  sample.scope.criteria = ["AC-1 空字符串时，界面显示“待确认”字样", "AC-2 切换到英文后，预期结果为显示“TBD”字样"];
   const callbacks = replayCallbacks();
   const { pairs } = await replayPlanning([sample], callbacks.run, callbacks.review);
   assert.equal(pairs[0]?.eligible, true);
