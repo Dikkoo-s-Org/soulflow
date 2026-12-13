@@ -149,7 +149,9 @@ export function openActivityStore(path = ":memory:", now = Date.now, thresholds 
   let missed = 0;
   let closed = false;
 
-  const load = db.prepare("SELECT version, payload FROM workbench_checkpoints WHERE area = ? ORDER BY rowid");
+  const load = db.prepare("SELECT id, version, payload FROM workbench_checkpoints WHERE area = ? ORDER BY rowid");
+  // 不支持的 SQLite 整数版本也要能定位到原行，避免转换为 number 时提前抛错。
+  load.setReadBigInts(true);
   const exactDetails = db.prepare("SELECT details FROM activity_events WHERE kind = ? AND subject = ? ORDER BY seq DESC");
   const foldedDetails = db.prepare("SELECT details FROM activity_events WHERE kind = ? AND lower(subject) = lower(?) ORDER BY seq DESC");
   const save = db.prepare(`
@@ -172,11 +174,30 @@ export function openActivityStore(path = ":memory:", now = Date.now, thresholds 
   return {
     checkpoint<T extends object>(area: string): Checkpoint<T> {
       return {
-        load() {
-          return load.all(area).map(({ version, payload }) => {
-            if (version !== 1 || typeof payload !== "string") throw Error("工作台状态版本不兼容。");
-            const item: unknown = JSON.parse(payload);
-            if (!item || typeof item !== "object" || Array.isArray(item)) throw Error("无法读取工作台状态。");
+        load(validate) {
+          return load.all(area).map(({ id, version, payload }) => {
+            const invalid = (field: string) => {
+              const reason = field === "version" ? "工作台状态版本不兼容。" : "无法读取工作台状态。";
+              return Error(`${reason} area=${JSON.stringify(area)} id=${JSON.stringify(id)} version=${String(version)} field=${field}`);
+            };
+            if (typeof id !== "string") throw invalid("id");
+            if (version !== 1n) throw invalid("version");
+            if (typeof payload !== "string") throw invalid("payload");
+            let item: unknown;
+            try {
+              item = JSON.parse(payload);
+            } catch {
+              // JSON 解析异常可能包含原文片段，不能透传给启动日志。
+              throw invalid("payload");
+            }
+            if (!item || typeof item !== "object" || Array.isArray(item)) throw invalid("payload");
+            let field: string | undefined;
+            try {
+              field = validate?.(item, { area, id, version: Number(version) });
+            } catch {
+              throw invalid("payload");
+            }
+            if (field !== undefined) throw invalid(field);
             return item as T;
           });
         },

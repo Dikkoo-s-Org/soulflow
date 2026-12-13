@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import type { BusinessEvent, Checkpoint, RecordBusiness } from "../audit/contracts.mts";
+import type { BusinessEvent, Checkpoint, CheckpointRow, RecordBusiness } from "../audit/contracts.mts";
 import { scrubAuditText } from "../audit/redaction.mts";
 import type { ProjectContext, ProjectEvidence } from "./project-context.mts";
 
@@ -64,6 +64,77 @@ export type Flow = {
 };
 
 export type StoredFlow = { flow: Flow; planText?: string };
+
+function isObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function isList(value: unknown, valid: (entry: unknown) => boolean) {
+  return Array.isArray(value) && value.every(valid);
+}
+
+function isArtifactVersion(value: unknown): value is ArtifactVersion & Record<string, unknown> {
+  return isObject(value) && typeof value.id === "string" && !!value.id.trim()
+    && typeof value.version === "number" && Number.isSafeInteger(value.version) && value.version > 0;
+}
+
+function isClarificationLink(value: unknown): value is ClarificationLink & Record<string, unknown> {
+  return isObject(value) && typeof value.cardId === "string" && typeof value.questionId === "string";
+}
+
+function isStoredArtifact(value: unknown) {
+  return isArtifactVersion(value) && typeof value.kind === "string" && Object.hasOwn(definitions, value.kind)
+    && isList(value.upstream, isArtifactVersion)
+    && (value.replaces === undefined || isArtifactVersion(value.replaces))
+    && isList(value.sections, section => isObject(section) && typeof section.title === "string" && typeof section.text === "string")
+    && (value.clarificationInputs === undefined || isList(value.clarificationInputs, isClarificationLink));
+}
+
+function isStoredClarification(value: unknown) {
+  if (!isClarificationLink(value) || typeof value.question !== "string" || typeof value.answer !== "string") return false;
+  const origin = value.origin;
+  return origin === undefined || (isObject(origin) && typeof origin.phase === "string" && isArtifactVersion(origin.request)
+    && (origin.requirements === undefined || isArtifactVersion(origin.requirements))
+    && (origin.revision === undefined || typeof origin.revision === "string"));
+}
+
+function isStoredProject(value: unknown) {
+  if (!isObject(value)) return false;
+  const { repository, planningSources, issueCandidates, relatedIssues, relatedPullRequests } = value;
+  return (repository === undefined || (isObject(repository)
+    && (repository.revision === undefined || typeof repository.revision === "string")))
+    && (planningSources === undefined || (isObject(planningSources) && Array.isArray(planningSources.files)))
+    && (issueCandidates === undefined || Array.isArray(issueCandidates))
+    && (relatedIssues === undefined || Array.isArray(relatedIssues))
+    && (relatedPullRequests === undefined || Array.isArray(relatedPullRequests));
+}
+
+// 旧记录允许省略可选字段。只检查恢复所需的结构，不重建产物或改写历史版本。
+function invalidStoredFlowField(value: unknown, row: CheckpointRow): keyof StoredFlow | `flow.${keyof Flow}` | undefined {
+  if (!isObject(value) || !isObject(value.flow)) return "flow";
+  const { flow, planText } = value;
+  if (!row.id.trim() || flow.id !== row.id) return "flow.id";
+  if (typeof flow.prompt !== "string") return "flow.prompt";
+  if (typeof flow.title !== "string") return "flow.title";
+  if (flow.requestedBy !== undefined && typeof flow.requestedBy !== "string") return "flow.requestedBy";
+  if (flow.status !== "running" && flow.status !== "ready" && flow.status !== "failed" && flow.status !== "interrupted") {
+    return "flow.status";
+  }
+  if (!isArtifactVersion(flow.source) || flow.source.kind !== "request" || !isList(flow.source.upstream, isArtifactVersion)) {
+    return "flow.source";
+  }
+  if (!isList(flow.outputs, output => isObject(output) && typeof output.title === "string"
+    && isList(output.artifacts, isStoredArtifact))) return "flow.outputs";
+  if (flow.planHistory !== undefined && !isList(flow.planHistory, isStoredArtifact)) return "flow.planHistory";
+  if (flow.clarifications !== undefined && !isList(flow.clarifications, isStoredClarification)) return "flow.clarifications";
+  if (flow.project !== undefined && !isStoredProject(flow.project)) return "flow.project";
+  const { replan } = flow;
+  if (replan !== undefined && (!isObject(replan) || typeof replan.batchId !== "string" || typeof replan.findings !== "string"
+    || (replan.previousRevision !== undefined && typeof replan.previousRevision !== "string")
+    || (replan.sourcePaths !== undefined && !isList(replan.sourcePaths, path => typeof path === "string")))) return "flow.replan";
+  if (planText !== undefined && typeof planText !== "string") return "planText";
+  return undefined;
+}
 
 type RunPhase = (flow: Flow, phase: Phase, targets: readonly PhaseTarget[], planText?: string) => Promise<readonly string[] | "interrupted" | undefined>;
 
@@ -138,7 +209,9 @@ export function createConversationFlows(runPhase: RunPhase, limit: number, recor
     return true;
   }
 
-  for (const { flow, planText } of store?.load() ?? []) {
+  // 整区校验完成后才能写入中断状态，避免后面的坏行导致部分对话已被恢复。
+  const restored = store?.load(invalidStoredFlowField) ?? [];
+  for (const { flow, planText } of restored) {
     if (planText) planTexts.set(flow.id, planText);
     if (flow.status === "running") {
       flow.status = "interrupted";
