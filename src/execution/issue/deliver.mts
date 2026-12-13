@@ -18,7 +18,7 @@ import { checkoutApprovedRefresh, checkoutReviewedIssueBase, IssueDeliverySource
 import { isolatedDeliveryCheck, isolatedIssueCheck, isolatedRepositoryJestCheck, isolatedTestAssertionDiagnostics } from "./isolation.mts";
 import type { RepositoryJestCheck } from "../../delivery/validation.mts";
 import { verifyCandidatePatch } from "../candidate/patch.mts";
-import { captureIssueCandidate, issueRunReceipt, resumeIssueFiles } from "../candidate/issue.mts";
+import { captureIssueCandidate, deviceRunReceipt, issueRunReceipt, resumeIssueFiles, verifyPreparedCommit } from "../candidate/issue.mts";
 import { validIsolationDiagnostics } from "../isolation-evidence.mts";
 import { readCandidateSnapshot } from "../candidate/snapshot.mts";
 import type { DispatchMonitor } from "../dispatch-monitor.mts";
@@ -30,7 +30,8 @@ import type { PatchDiagnostic } from "../patch-diagnostics.mts";
 import { validateCreateFiles } from "../../delivery/plan.mts";
 import { assertCreationTree, checkCreationWorkspace, stageCreationTree } from "./creation.mts";
 
-import { IssueDeliveryFailed, IssueDeviceUnavailable, IssueVerificationUncertain, type DeliveryFailure, type PrepareIssue } from "../../delivery/execution-contracts.mts";
+import { IssueDeliveryFailed, IssueDeviceUnavailable, IssueVerificationUncertain, type DeliveryFailure, type PrepareIssue,
+  type TestedDeviceAttempt } from "../../delivery/execution-contracts.mts";
 
 export { parseDeliveryPlan, type DeliverySpec } from "../../delivery/plan.mts";
 export { IssueDeliveryFailed, type CheckedIssue, type DeliveryFailure, type DeliveryTarget, type PrepareIssue,
@@ -147,6 +148,9 @@ export function createIssueDeveloper(monitor: DispatchMonitor, options: {
         if (creation.size && spec.baseRevision) await checkCreationWorkspace(workspace, spec.baseRevision, revision, creation, signal);
       };
       await verifyCreation();
+      const authorization = candidateCheckpoint?.authorization;
+      const deviceScope = workerProof && authorization ? { issue: number, proof: workerProof, spec, authorization } : undefined;
+      let deviceAttempt: TestedDeviceAttempt | undefined;
       const validate = async (legacyHardcoding = false) => {
         if (repositoryJest) return isolatedRepositoryJestCheck(workspace, { image, timeoutMs, signal, revision, profile: repositoryJest });
         // 续修同一个 PR 时，上一轮已提交的验收测试仍属于本工单改动。
@@ -167,9 +171,12 @@ export function createIssueDeveloper(monitor: DispatchMonitor, options: {
           || await git(["show", "-s", "--format=%P", head]) !== revision)) throw new IssueDeliverySourcesChanged();
         const checked = { head, ...validation };
         const runReceipt = testedTree && candidateDigest ? issueRunReceipt(checked, candidateDigest, testedTree, revision) : undefined;
+        if (deviceAttempt && (!testedTree || !deviceScope)) throw new IssueDeliverySourcesChanged();
+        const deviceReceipt = deviceAttempt && testedTree && deviceScope
+          ? deviceRunReceipt(checked, deviceAttempt, testedTree, deviceScope) : undefined;
         session?.finish("completed");
         return { workspace, base: reviewTarget?.base ?? base, executionRevision: revision, branch, head,
-          checked: runReceipt ? { ...checked, runReceipt } : checked };
+          checked: { ...checked, ...(runReceipt ? { runReceipt } : {}), ...(deviceReceipt ? { deviceRunReceipt: deviceReceipt } : {}) } };
       }
       if (localCandidate) {
         stage = "patch";
@@ -194,16 +201,29 @@ export function createIssueDeveloper(monitor: DispatchMonitor, options: {
           throw new IssueDeliverySourcesChanged();
         }) : baseline;
       if (recoverCheckedHead) {
-        const receipt = workerProof && workers?.testedPatch({ ...workerProof, issue: number });
-        if (!receipt || receipt.revision !== revision || upstream.length || !revalidateWorker) throw new IssueDeliverySourcesChanged();
-        await recoverCheckedWorkspace(root, workspace, number, recoverCheckedHead, revision, receipt.patch, spec.files, timeoutMs, signal);
+        const attempt = workerProof && workers?.testedPatch({ ...workerProof, issue: number });
+        if (!attempt || attempt.revision !== revision || upstream.length || !revalidateWorker || !deviceScope
+          || !gitSha1Pattern.test(recoverCheckedHead)) throw new IssueDeliverySourcesChanged();
+        await recoverCheckedWorkspace(root, workspace, number, recoverCheckedHead, revision, attempt.patch, spec.files, timeoutMs, signal);
+        const prepared = { workspace, base, executionRevision: revision, branch, head: recoverCheckedHead,
+          checked: { head: recoverCheckedHead, passingTests: [] as string[] } };
+        // 恢复时已检出原受检提交，不可以重新暂存或重新提交。
+        const checkout = recoverCheckedHead;
+        const tree = await git(["rev-parse", `${checkout}^{tree}`]);
+        await verifyPreparedCommit(prepared, { tree }, signal);
+        await assertCreationTree(git, checkout, tree);
         stage = "dependencies";
         if (!repositoryJest) await isolatedIssueCheck(workspace, image, timeoutMs, signal, true);
+        await assertCreationTree(git, checkout, tree);
         stage = "tests";
-        const validation = await validate();
+        const checked = { head: recoverCheckedHead, ...await validate() };
         await revalidateWorker(signal);
-        return { workspace, base, executionRevision: revision, branch, head: recoverCheckedHead,
-          checked: { head: recoverCheckedHead, ...validation } };
+        await assertCreationTree(git, checkout, tree);
+        const currentAttempt = workers?.testedPatch({ ...deviceScope.proof, issue: number });
+        if (currentAttempt?.id !== attempt.id || currentAttempt.revision !== attempt.revision || currentAttempt.patch !== attempt.patch) {
+          throw new IssueDeliverySourcesChanged();
+        }
+        return { ...prepared, checked: { ...checked, deviceRunReceipt: deviceRunReceipt(checked, attempt, tree, deviceScope) } };
       }
       const readOnlySources = spec.sourcePaths?.length
         ? await qualitySources(workspace, revision, spec.sourcePaths, signal, undefined,
@@ -236,7 +256,6 @@ export function createIssueDeveloper(monitor: DispatchMonitor, options: {
       })), readOnlySources, ...(recoveredSources ? { recoveredReadOnlySources: Object.fromEntries(
         [...recoveredSources].map(([path, file]) => [path, scrubAuditText(file.content)])) } : {}),
       ...(handoff ? { sourceHandoff: handoff } : {}) };
-      let remotePatch: string | undefined;
       async function prepareRemoteProposal() {
         if (!workers || !workerProof || !revalidateWorker) throw Error("缺少代码设备或已核对的工单授权。");
         stage = "codex";
@@ -261,9 +280,14 @@ export function createIssueDeveloper(monitor: DispatchMonitor, options: {
               && verifyCandidatePatch(editable, receipt.candidateFiles, receipt.candidatePatch),
           workerOffered, deferIfNoDevice, target, removeDeferredWorkspace,
         });
-        remotePatch = result.patch;
         stage = "patch";
-        return prepareCodeProposal(target, editable, async () => result.output);
+        if (!deviceScope) throw new IssueDeliverySourcesChanged();
+        const proposal = await prepareCodeProposal(target, editable, async () => result.output);
+        if (contentDigest(JSON.stringify(proposal.changes)) !== result.patch) {
+          throw new IssueVerificationUncertain("needs-reconciliation");
+        }
+        deviceAttempt = { id: result.id, patch: result.patch, revision };
+        return proposal;
       }
       let modelStarting = beforeIntegratedModel;
       const checked = runOnDevice
@@ -289,9 +313,6 @@ export function createIssueDeveloper(monitor: DispatchMonitor, options: {
         patchDiagnostics.push({ ...issue, attempt: 1 });
         repairing?.(issue);
       }, resume ? undefined : creation, resume ? baseline : undefined));
-      if (remotePatch && contentDigest(JSON.stringify(checked.changes)) !== remotePatch) {
-        throw new IssueVerificationUncertain("needs-reconciliation");
-      }
       signal.throwIfAborted();
       stage = "dependencies";
       if (!repositoryJest) await isolatedIssueCheck(workspace, image, timeoutMs, signal, true);
@@ -304,7 +325,7 @@ export function createIssueDeveloper(monitor: DispatchMonitor, options: {
       const { files } = applied;
       const changedFiles = [...new Set([...recoveredFiles, ...files])];
       const capture = workerProof && candidateCheckpoint && !runOnDevice && !reviewTarget && !localCandidate && !failedReviewDraft;
-      const testedTree = creation.size || capture ? await stageCreationTree(workspace, git, revision, checked.changes) : undefined;
+      const testedTree = creation.size || capture || runOnDevice ? await stageCreationTree(workspace, git, revision, checked.changes) : undefined;
       let issueCandidateDigest: string | undefined;
       if (capture) {
         try {

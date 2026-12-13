@@ -188,11 +188,13 @@ exec ${q(realGit)} "$@"
       } };
     const editOutput = JSON.stringify({ report: "修正样本", edits: [{ path: edit, before: "fixture = 1", after: "fixture = 2" }] });
     let deviceCalls = 0;
+    let tested: { id: string; patch: string; revision: string } | undefined;
     const prepare = createIssueDeveloper(createDispatchMonitor("fixture"), {
       root: join(root, "runs"), image: realIsolation || "fixture", timeoutMs: 20_000, createFilesAllowed: paths,
       ...(scenario === "device-execution" ? {
         workers: {
           ...createCodeWorkerPool(audit.checkpoint("fixture-workers"), new Set()),
+          testedPatch: () => tested,
           async execute(input, signal, _timeout, _started, revalidate) {
             deviceCalls++;
             assert.equal(input.issue, issueNumber);
@@ -201,8 +203,9 @@ exec ${q(realGit)} "$@"
             const editable = await readEditableFiles(repository, [edit]);
             const scratch = await mkdtemp(join(root, "device-proposal-"));
             const proposed = await prepareCodeProposal(scratch, editable, async () => editOutput);
-            return { phase: "tested" as const, id: "fixture", digest: sha256Hex(JSON.stringify(input)), at: Date.now(),
-              output: editOutput, patch: contentDigest(JSON.stringify(proposed.changes)) };
+            tested = { id: "a2fcda05-5819-4d65-989a-cc222e367b23", patch: contentDigest(JSON.stringify(proposed.changes)), revision: base };
+            return { phase: "tested" as const, id: tested.id, digest: sha256Hex(JSON.stringify(input)), at: Date.now(),
+              output: editOutput, patch: tested.patch };
           },
         },
       } : {}),
@@ -237,7 +240,7 @@ exec ${q(realGit)} "$@"
         git(repository, "branch", branch, head);
         reviewTarget = { branch, head, base: "main" };
       }
-      const prepared = await prepare({
+      const input: Parameters<typeof prepare>[0] = {
         number: issueNumber, branch, upstream: [],
         spec: { instructions: "修正样本值。", files: [edit], dependsOn: [], baseRevision: base },
         publisher: { ...adapter,
@@ -252,18 +255,43 @@ exec ${q(realGit)} "$@"
         workerProof: { repo, issueRevision: sha256Hex("fixture issue"), plan: {
           flowId: "fixture-flow", version: 1, flowDigest: sha256Hex("fixture flow"), batchDigest: sha256Hex("fixture batch"),
         } },
-        candidateCheckpoint: { round: 1, save: () => assert.fail("不应保存普通工单候选") },
+        candidateCheckpoint: { round: 1, authorization: sha256Hex("fixture approval"), save: () => assert.fail("不应保存普通工单候选") },
         async revalidateWorker(signal) { signal.throwIfAborted(); },
-      }, () => {}, new AbortController().signal);
+      };
+      const prepared = await prepare(input, () => {}, new AbortController().signal);
       const parent = reviewTarget?.head ?? base;
       assert.equal(prepared.executionRevision, parent);
       assert.equal(git(prepared.workspace, "show", "-s", "--format=%P", prepared.head), parent);
       assert.equal(git(prepared.workspace, "show", `${prepared.head}:${edit}`), "export const fixture = 2;");
-      assert.equal((await readFile(treeFile, "utf8")).trim(), baselineTree);
+      const testedTree = (await readFile(treeFile, "utf8")).trim();
       assert.ok(prepared.checked);
       assert.equal(prepared.checked.head, prepared.head);
       assert.equal(Object.hasOwn(prepared.checked, "runReceipt"), false);
       assert.deepEqual([deviceCalls, draftCalls], reviewTarget ? [0, 1] : [1, 0]);
+      if (reviewTarget) {
+        assert.equal(testedTree, baselineTree);
+        assert.equal(Object.hasOwn(prepared.checked, "deviceRunReceipt"), false);
+      } else await t.test("[AC-1] [Issue #462] 主机固定设备改动树并将该尝试绑定至受检提交", async () => {
+        const checked = prepared.checked;
+        const receipt = checked?.deviceRunReceipt;
+        assert.ok(checked && receipt && tested);
+        assert.equal(receipt.version, 1);
+        assert.equal(receipt.attemptId, tested.id);
+        assert.equal(receipt.patchDigest, tested.patch);
+        assert.equal(receipt.executionRevision, base);
+        assert.equal(receipt.head, prepared.head);
+        assert.notEqual(testedTree, baselineTree);
+        assert.equal(receipt.tree, testedTree);
+        assert.equal(git(prepared.workspace, "show", "-s", "--format=%P %T", prepared.head), `${base} ${testedTree}`);
+        assert.equal(receipt.resultDigest, sha256Hex(JSON.stringify({ passingTests: checked.passingTests,
+          ...(checked.validation === undefined ? {} : { validation: checked.validation }) })));
+        const recovery = { ...input, recoverCheckedHead: prepared.head };
+        const recovered = await prepare(recovery, () => assert.fail(), new AbortController().signal);
+        assert.deepEqual(recovered.checked?.deviceRunReceipt, receipt);
+        await assert.rejects(prepare({ ...recovery, revalidateWorker: async () => { tested = undefined; } },
+          () => assert.fail(), new AbortController().signal));
+        assert.deepEqual([deviceCalls, draftCalls], [1, 0]);
+      });
       return;
     }
     const flow = await readyQualityFlow("在隔离环境生成两份样本文件。");

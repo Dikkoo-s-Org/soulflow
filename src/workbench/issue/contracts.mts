@@ -36,6 +36,7 @@ export type IssueDeliveryOptions = DeviceWaitPolicy & { specs: ReadonlyMap<numbe
   reviewIntegrationRetry?: ReviewIntegrationRetry;
   sourceRefresh?: ApprovedSourceRefresh;
   hasWorkerAttempt?: (repo: string, issue: number) => boolean;
+  testedPatch?: import("../../delivery/execution-contracts.mts").TestedDevicePatch;
   publishRepair?: ReturnType<typeof createPlannedIssuePublication>;
   isStageBackfillIssue?: (key: string, number: number) => boolean;
   reviewScopeCurrent?: (claim: Claim) => boolean;

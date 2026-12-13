@@ -7,7 +7,7 @@ import { IssueDeliveryFailed, IssueDeliverySourcesChanged, IssueDeviceUnavailabl
 import type { Claim } from "../../delivery/issue/state.mts";
 import type { DeliverySpec } from "../../delivery/plan.mts";
 import type { LocalCandidate } from "../../execution/candidate/local-recovery.mts";
-import { verifyPreparedRetry, verifyPreparedRun } from "../../execution/candidate/issue.mts";
+import { verifyDeviceRun, verifyPreparedCommit, verifyPreparedRetry, verifyPreparedRun } from "../../execution/candidate/issue.mts";
 import type { SourceHandoff, SourceProducer } from "../../execution/issue/source-handoff.mts";
 import type { IssueDeliveryOptions, SaveIssueClaim } from "./contracts.mts";
 import { amendmentRecoveryBound } from "./amendment/record.mts";
@@ -270,6 +270,32 @@ export function createIssueDevelopment({ delivery, claims, abortSignal, connecti
         }
         if (abortSignal.aborted) return;
       }
+      const deviceClaim = current();
+      const hasDeviceReceipt = Object.hasOwn(prepared.checked ?? {}, "deviceRunReceipt");
+      const ordinaryDevice = !deviceClaim.localCandidateRecovery && !localCandidate && !deviceClaim.reviewFix
+        && !deviceClaim.issueCandidates?.length && !Object.hasOwn(prepared.checked ?? {}, "runReceipt");
+      // 旧适配器只提供发布目标或测试名。生产设备始终注入查询，缺证时须停止。
+      const priorAttempt = delivery.hasAnyWorkerAttempt?.(connection.repo, c.number);
+      const needsDevice = ordinaryDevice && (delivery.testedPatch || prepared.checked?.validation || c.prepared && priorAttempt)
+        && (priorAttempt || deviceClaim.deviceWait?.offered || deviceClaim.recoveryDispatchAttempt || deviceClaim.attemptedCheckedRecovery
+          || delivery.hasWorkerAttempt?.(connection.repo, c.number) || delivery.executionMode === "device");
+      const lookupDevice = hasDeviceReceipt || needsDevice;
+      const deviceProof = lookupDevice ? workerScope(connection.repo, deviceClaim) : undefined;
+      const deviceAttempt = deviceProof && delivery.testedPatch?.(deviceProof);
+      if (lookupDevice) {
+        if (!ordinaryDevice || !deviceProof || !deviceAttempt || !delivery.reviewScopeCurrent?.(deviceClaim)
+          || !isDeepStrictEqual(deviceClaim.prepared, prepared) || !isDeepStrictEqual(deviceClaim.delivery, c.delivery)
+          || candidateAuthorization(deviceClaim, upstream) !== candidateAuthorization(c, upstream)) throw new IssueDeliverySourcesChanged();
+        const authorization = candidateAuthorization(deviceClaim, upstream);
+        try {
+          const receipt = verifyDeviceRun(prepared.checked, prepared.head, prepared.executionRevision,
+            { issue: c.number, proof: deviceProof, spec, authorization }, deviceAttempt, deviceClaim);
+          await verifyPreparedCommit(prepared, receipt, abortSignal);
+        } catch {
+          if (abortSignal.aborted) return;
+          throw new IssueDeliverySourcesChanged();
+        }
+      }
       // 刷新摘要不包含正文，因此 Git 核验后仍要比对工单修订。
       // 网络读失败时保留已经测试过的提交。重试只重新读取，仍须先写入发布目标再推送。
       const observed = await Promise.all([connection.account(), connection.read(c.number)]).catch(() => undefined);
@@ -305,6 +331,12 @@ export function createIssueDevelopment({ delivery, claims, abortSignal, connecti
           return pull?.state !== "MERGED" || pull.mergeCommit !== upstream[index];
         }))) throw new IssueDeliverySourcesChanged();
       abortSignal.throwIfAborted();
+      if (deviceProof && deviceAttempt && (!isDeepStrictEqual({ ...deviceClaim, syncedAt: latest.syncedAt }, latest)
+        || !isDeepStrictEqual(delivery.testedPatch?.(deviceProof), deviceAttempt)
+        || upstream.length !== spec.dependsOn.length || spec.dependsOn.some((number, index) => {
+          const pull = claims.get(number)?.pull;
+          return pull?.state !== "MERGED" || pull.mergeCommit !== upstream[index];
+        }))) throw new IssueDeliverySourcesChanged();
       const target = { branch, head: prepared.head, base: prepared.base };
       const { prepared: _prepared, ...local } = latest;
       save({ ...local, target, ...(prepared.checked ? { checked: prepared.checked } : {}), phase: "publishing" }, "checked");
