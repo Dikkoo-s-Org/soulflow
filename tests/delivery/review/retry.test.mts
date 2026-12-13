@@ -242,3 +242,51 @@ test("AC-4 实际 Codex 适配器并行启动独立首轮，纠正沿用固定�
     await result.catch(() => {});
   }
 });
+
+test("[AC-1] [Issue #445] 合并前复核与引文纠正区分产品验证和附带交付记录", async () => {
+  const { attempts, reviewer } = controlledReviewer();
+  const snapshot = structuredClone(packet);
+  const criterion = snapshot.criteria[1];
+  assert.ok(criterion);
+  criterion.procedure += "。交付时取得本次双项复核、CI 终态、授权合并和成员签收记录。";
+  const controller = new AbortController();
+  try {
+    const result = reviewDelivery(snapshot, reviewer, controller.signal);
+    await nextTurn();
+    assert.equal(attempts.length, 2);
+    attempts[0]?.complete(code());
+    attempts[1]?.complete(mismatch(requirements(), 1));
+    await nextTurn();
+    assert.equal(attempts.length, 3);
+    attempts[2]?.complete(selectRows("AC-2"));
+    assert.equal((await result).status, "pass");
+    assert.doesNotMatch(attempts[0]?.options.prompt ?? "", /后续交付记录/);
+    for (const { options } of attempts.slice(1)) {
+      assert.equal(options.untrustedContext, JSON.stringify(snapshot));
+      assert.match(options.prompt, /合并前.*后续交付记录/);
+      assert.match(options.prompt, /本次复核.*CI.*授权合并.*成员签收.*不得.*提前/);
+      assert.match(options.prompt, /不推断 PR 当前状态/);
+      assert.match(options.prompt, /明确要求.*验证.*本次复核前取得.*不得.*豁免/);
+      assert.match(options.prompt, /无法区分.*阻塞/);
+    }
+  } finally { controller.abort(); }
+});
+
+test("[AC-2] [Issue #445] 审批是产品行为时，缺失、错项、部分和失败证明都不能放行", async () => {
+  for (const outcome of ["missing", "other", "partial", "fail"] as const) {
+    const snapshot = structuredClone(packet);
+    snapshot.request = "要求真实集成验收，撤销后设备不能重新登录并批准合并。";
+    const item = snapshot.criteria[1];
+    assert.ok(item);
+    item.procedure = "撤销后重新登录并审批合并，回读主干与审批记录。";
+    const evidence = snapshot.evidence.find(row => row.id === "revocation");
+    assert.ok(evidence?.kind === "verification");
+    if (outcome === "missing") snapshot.evidence = snapshot.evidence.filter(row => row !== evidence);
+    else if (outcome === "other") evidence.criteria = ["AC-1"];
+    else evidence.outcome = outcome;
+    const result = await reviewDelivery(snapshot, async axis => axis === "implementation" ? code() : requirements(),
+      new AbortController().signal);
+    assert.equal(result.status, "incomplete", outcome);
+    assert.equal(result.requirements, undefined);
+  }
+});

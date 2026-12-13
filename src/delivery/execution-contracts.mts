@@ -1,5 +1,5 @@
 import type { IssueCreation, IssueDetail, IssuePublisher } from "../connections/issue-tracker.mts";
-import type { CandidateFile, CandidateSnapshot, FailedReviewDraft, FailedReviewDraftEvidence, LocalCandidate, PatchDiagnostic, PatchIssue } from "./candidate-evidence.mts";
+import type { CandidateFile, CandidateSnapshot, IssueCandidate, FailedReviewDraft, FailedReviewDraftEvidence, LocalCandidate, PatchDiagnostic, PatchIssue } from "./candidate-evidence.mts";
 import type { SourceHandoff, SourceProducer } from "./source-handoff.mts";
 import type { DeliverySpec } from "./plan.mts";
 import type { DeliveryValidation } from "./validation.mts";
@@ -56,6 +56,7 @@ export type DeliveryFailure = {
   candidatePatch?: string;
   candidatePatchDigest?: string;
   candidateSnapshot?: CandidateSnapshot;
+  issueCandidateDigest?: string;
 };
 export type PrepareIssue = (input: {
   number: number; flowId?: string; planVersion?: number; spec: DeliverySpec; branch: string; upstream: string[]; publisher: IssuePublisher;
@@ -65,6 +66,7 @@ export type PrepareIssue = (input: {
   beforeIntegratedModel?: () => void;
   repairing?: (issue: PatchIssue) => void;
   workerProof?: WorkerProof;
+  candidateCheckpoint?: { round: number; authorization?: string; resume?: IssueCandidate; save: (candidate: IssueCandidate) => void };
   requireDevice?: true;
   deferIfNoDevice?: true;
   recoverCheckedHead?: string;

@@ -7,12 +7,14 @@ import { IssueDeliveryFailed, IssueDeliverySourcesChanged, IssueDeviceUnavailabl
 import type { Claim } from "../../delivery/issue/state.mts";
 import type { DeliverySpec } from "../../delivery/plan.mts";
 import type { LocalCandidate } from "../../execution/candidate/local-recovery.mts";
+import { verifyPreparedRetry } from "../../execution/candidate/issue.mts";
 import type { SourceHandoff, SourceProducer } from "../../execution/issue/source-handoff.mts";
 import type { IssueDeliveryOptions, SaveIssueClaim } from "./contracts.mts";
 import { amendmentRecoveryBound } from "./amendment/record.mts";
 import { retriesApprovedDeviceBase } from "./recovery/source-refresh.mts";
 import { describeIssuePull } from "./pull-description.mts";
 import { workerRecoveryAttemptId, workerScope } from "./recovery/worker.mts";
+import { assertRetryCurrent, candidateAuthorization, retryCandidate } from "./recovery/issue-candidate.mts";
 
 type IssueDevelopmentOptions = {
   delivery: IssueDeliveryOptions | undefined;
@@ -83,6 +85,12 @@ export function createIssueDevelopment({ delivery, claims, abortSignal, connecti
     };
     try {
       if (!remote || !delivery || !permits(c.claimedBy)) throw new IssueDeliverySourcesChanged();
+      if ((c.phase === "readyToPublish") !== !!c.prepared) throw new IssueDeliverySourcesChanged();
+      if (c.localCandidateRecovery && !localCandidate && !c.prepared) throw new IssueDeliverySourcesChanged();
+      const resume = retryCandidate(c, connection.repo, delivery, upstream);
+      const checkRetry = () => {
+        if (resume) assertRetryCurrent(c, current(), claims, upstream, connection.repo, delivery);
+      };
       if (spec.createFiles?.length && (delivery.executionMode !== "local" || !c.approval?.quality
         || !delivery.reviewScopeCurrent?.(current()))) throw new IssueDeliverySourcesChanged();
       if (!c.prepared) {
@@ -94,6 +102,12 @@ export function createIssueDevelopment({ delivery, claims, abortSignal, connecti
         throw new IssueDeliverySourcesChanged();
       }
       const scope = workerScope(connection.repo, c);
+      if (resume && c.prepared) {
+        const child = c.issueCandidates?.[1];
+        if (!scope || !child) throw new IssueDeliverySourcesChanged();
+        await verifyPreparedRetry(c.prepared, { issue: c.number, proof: scope, spec }, resume, child, abortSignal)
+          .catch(() => { throw new IssueDeliverySourcesChanged(); });
+      }
       const recoveryReady = (claim: Claim) => claim.sourceRefresh?.state === "passed"
         || retriesApprovedDeviceBase(claim, delivery.sourceRefresh);
       const branch = c.prepared?.branch ?? createIssueBranch(c.number);
@@ -167,6 +181,20 @@ export function createIssueDevelopment({ delivery, claims, abortSignal, connecti
         } } : {}),
         repairing: diagnostic => save(current(), "patch-repair", diagnostic),
         ...(scope ? { workerProof: scope,
+          candidateCheckpoint: {
+            round: (c.retryCount ?? 0) + 1,
+            authorization: candidateAuthorization(c, upstream),
+            ...(resume ? { resume } : {}),
+            save(candidate) {
+              abortSignal.throwIfAborted();
+              checkRetry();
+              const latest = current();
+              if (latest.phase !== "developing" || latest.requestId !== c.requestId || !permits(c.claimedBy)
+                || !isDeepStrictEqual(workerScope(connection.repo, latest), scope)
+                || !isDeepStrictEqual(latest.delivery, c.delivery)) throw new IssueDeliverySourcesChanged();
+              save({ ...latest, issueCandidates: [...(latest.issueCandidates ?? []), candidate] }, "candidate-saved");
+            },
+          },
           async revalidateWorker(signal: AbortSignal) {
             signal.throwIfAborted();
             const latest = await connection.read(c.number);
@@ -176,6 +204,7 @@ export function createIssueDevelopment({ delivery, claims, abortSignal, connecti
               throw new IssueVerificationUncertain("needs-reconciliation");
             }
             const claim = current();
+            checkRetry();
             if (claim.deviceWait && (delivery.executionMode !== "device"
               || !claim.deviceWait.offered && !canWaitForDevice(connection.repo, claim, delivery)
               || claim.deviceWait.binding !== deviceWaitBinding(connection.repo, claim))) throw new IssueDeliverySourcesChanged();
@@ -236,6 +265,7 @@ export function createIssueDevelopment({ delivery, claims, abortSignal, connecti
         || !isDeepStrictEqual(handoff.upstreamIssueRevisions, verifiedIssueRevisions())
         || !producerApprovalsCurrent())) throw new IssueDeliverySourcesChanged();
       const latest = current();
+      checkRetry();
       if (latest.phase !== "readyToPublish" || !isDeepStrictEqual(latest.sourceHandoff, handoff)
         || !permits(c.claimedBy) || (c.approval && delivery.reviewScopeCurrent && !delivery.reviewScopeCurrent(latest))) {
         throw new IssueDeliverySourcesChanged();
