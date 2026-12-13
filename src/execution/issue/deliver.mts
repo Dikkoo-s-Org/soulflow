@@ -18,7 +18,7 @@ import { checkoutApprovedRefresh, checkoutReviewedIssueBase, IssueDeliverySource
 import { isolatedDeliveryCheck, isolatedIssueCheck, isolatedRepositoryJestCheck, isolatedTestAssertionDiagnostics } from "./isolation.mts";
 import type { RepositoryJestCheck } from "../../delivery/validation.mts";
 import { verifyCandidatePatch } from "../candidate/patch.mts";
-import { captureIssueCandidate } from "../candidate/issue.mts";
+import { captureIssueCandidate, resumeIssueFiles } from "../candidate/issue.mts";
 import { readCandidateSnapshot } from "../candidate/snapshot.mts";
 import type { DispatchMonitor } from "../dispatch-monitor.mts";
 import type { CodeWorkerPool } from "../code-worker/pool.mts";
@@ -69,6 +69,14 @@ export function createIssueDeveloper(monitor: DispatchMonitor, options: {
     reviewTarget, beforeIntegratedModel, repairing, workerProof, candidateCheckpoint, requireDevice, deferIfNoDevice, revalidateWorker, workerOffered, sourceHandoff,
     recoverCheckedHead, failedReviewDraft, localCandidate }, connected, signal, assigned) => {
     const runOnDevice = !!(workers && workerProof && !reviewTarget && !localCandidate);
+    const resume = candidateCheckpoint?.resume;
+    if (resume || !localCandidate && previousFailure?.issueCandidateDigest !== undefined) {
+      if (!resume || workers || requireDevice || recoverCheckedHead || reviewTarget || failedReviewDraft || localCandidate
+        || previousCandidate || !workerProof || !revalidateWorker || candidateCheckpoint?.round !== 2 || resume.round !== 1
+        || resume.digest !== previousFailure?.issueCandidateDigest || previousFailure.stage !== "tests"
+        || previousFailure.reason !== "check-failed" || previousFailure.isolation?.step !== "quality"
+        || previousFailure.isolation.outcome !== "exit") throw new IssueDeliverySourcesChanged();
+    }
     const acceptanceTestInstruction = `${acceptanceTestGuidance} 本单叶子用例名称必须以 [AC-编号] [Issue #${number}] 开头，`
       + "将“编号”替换为实际验收项的数字，随后空一格写用例说明。";
     const creation = new Set(validateCreateFiles({ createFiles: spec.createFiles, files: spec.files,
@@ -167,7 +175,14 @@ export function createIssueDeveloper(monitor: DispatchMonitor, options: {
         ? await restoreFailedReviewDraft(root, target, workspace, number, revision, failedReviewDraft, spec.files, timeoutMs, signal,
           failedReviewDraft.evidence, reviewTarget?.integrationTree)
         : [];
-      const editable = await readEditableFiles(workspace, failedReviewDraft?.testFiles ?? spec.files);
+      const baseline = await readEditableFiles(workspace, failedReviewDraft?.testFiles ?? spec.files);
+      const editable = resume && workerProof ? await resumeIssueFiles(root, workspace,
+        { issue: number, proof: workerProof, spec, head: revision, round: 1,
+          authorization: resume.authorization === undefined ? undefined : candidateCheckpoint?.authorization },
+        resume, baseline, signal).catch(() => {
+          signal.throwIfAborted();
+          throw new IssueDeliverySourcesChanged();
+        }) : baseline;
       if (recoverCheckedHead) {
         const receipt = workerProof && workers?.testedPatch({ ...workerProof, issue: number });
         if (!receipt || receipt.revision !== revision || upstream.length || !revalidateWorker) throw new IssueDeliverySourcesChanged();
@@ -250,8 +265,8 @@ export function createIssueDeveloper(monitor: DispatchMonitor, options: {
         startTask, accountOptions, number, flowId, workspace, model, timeoutMs, signal, session, connected,
         instructions: spec.instructions, acceptanceTestInstruction, retryInstruction, diagnostic, untrustedContext,
         previousCandidate, previousFailure, reviewFix: !!reviewTarget, hasFailedReviewDraft: !!failedReviewDraft,
-        createFiles: [...creation],
-        ensureCurrent: handoff || creation.size ? async currentSignal => {
+        createFiles: resume ? [] : [...creation], resumedCandidate: !!resume,
+        ensureCurrent: handoff || creation.size || resume ? async currentSignal => {
           await ensureCurrent(currentSignal);
           await verifyCreation();
         } : undefined,
@@ -263,7 +278,7 @@ export function createIssueDeveloper(monitor: DispatchMonitor, options: {
       }), issue => {
         patchDiagnostics.push({ ...issue, attempt: 1 });
         repairing?.(issue);
-      }, creation));
+      }, resume ? undefined : creation, resume ? baseline : undefined));
       if (remotePatch && contentDigest(JSON.stringify(checked.changes)) !== remotePatch) {
         throw new IssueVerificationUncertain("needs-reconciliation");
       }
@@ -271,7 +286,11 @@ export function createIssueDeveloper(monitor: DispatchMonitor, options: {
       stage = "dependencies";
       if (!repositoryJest) await isolatedIssueCheck(workspace, image, timeoutMs, signal, true);
       stage = "patch";
-      const applied = await applyCheckedCodeChanges(target, workspace, editable, checked);
+      if (resume) {
+        await ensureCurrent(signal);
+        await verifyCreation();
+      }
+      const applied = await applyCheckedCodeChanges(target, workspace, baseline, checked);
       const { files } = applied;
       const changedFiles = [...new Set([...recoveredFiles, ...files])];
       const capture = workerProof && candidateCheckpoint && !runOnDevice && !reviewTarget && !localCandidate && !failedReviewDraft;
@@ -280,7 +299,8 @@ export function createIssueDeveloper(monitor: DispatchMonitor, options: {
       if (capture) {
         try {
           const candidate = await captureIssueCandidate(root, target, workspace,
-            { issue: number, proof: workerProof, spec, head: revision, round: candidateCheckpoint.round }, applied, signal);
+            { issue: number, proof: workerProof, spec, head: revision, round: candidateCheckpoint.round,
+              authorization: candidateCheckpoint.authorization, parentDigest: resume?.digest }, applied, signal);
           if (testedTree !== candidate.tree) throw new IssueDeliverySourcesChanged();
           candidateCheckpoint.save(candidate);
           issueCandidateDigest = candidate.digest;
@@ -316,6 +336,7 @@ export function createIssueDeveloper(monitor: DispatchMonitor, options: {
         }
         throw error;
       }
+      if (resume) await ensureCurrent(signal);
       return await commitChecked(changedFiles, validation, testedTree);
     } catch (error) {
       session?.finish(signal.aborted || error instanceof IssueVerificationUncertain ? "interrupted" : "failed");

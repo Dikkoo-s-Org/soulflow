@@ -66,7 +66,7 @@ export type PrepareIssue = (input: {
   beforeIntegratedModel?: () => void;
   repairing?: (issue: PatchIssue) => void;
   workerProof?: WorkerProof;
-  candidateCheckpoint?: { round: number; save: (candidate: IssueCandidate) => void };
+  candidateCheckpoint?: { round: number; authorization?: string; resume?: IssueCandidate; save: (candidate: IssueCandidate) => void };
   requireDevice?: true;
   deferIfNoDevice?: true;
   recoverCheckedHead?: string;

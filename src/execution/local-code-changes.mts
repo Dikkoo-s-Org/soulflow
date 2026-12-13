@@ -159,10 +159,20 @@ function checkEdits(sources: EditableSources, edits: unknown, strict = false, cr
 
 export async function prepareCodeProposal(target: string, sources: EditableSources,
   generate: (issue?: PatchIssue) => Promise<string | undefined>, repairing?: (issue: PatchIssue) => void,
-  creation?: ReadonlySet<string>) {
+  creation?: ReadonlySet<string>, baseline?: EditableSources) {
   const check = async (issue?: PatchIssue) => {
     const edits = codeEdits(await generate(issue), sources, creation);
-    return buildCodePatch(target, sources, checkEdits(sources, edits, true, creation));
+    const proposed = checkEdits(sources, edits, true, creation);
+    if (!baseline) return buildCodePatch(target, sources, proposed);
+    // 续修只在候选上匹配锚点，归档及落盘始终相对原始检出，保留本轮未触及的改动。
+    const combined = new Map<string, string>();
+    for (const [path, source] of sources) {
+      const content = proposed.get(path) ?? source.content;
+      if (content !== baseline.get(path)?.content) combined.set(path, content);
+    }
+    if (!combined.size) throw new PatchRejection("empty", { code: "no-change" }, "续修没有留下实际差异。");
+    if (combined.size > maxEdits) throw new PatchRejection("size", { code: "edit-count" }, "续修合并后的文件过多。");
+    return buildCodePatch(target, baseline, combined);
   };
   try { return await check(); }
   catch (error) {

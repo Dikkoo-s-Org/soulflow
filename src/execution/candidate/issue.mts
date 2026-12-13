@@ -3,18 +3,20 @@ import { mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { isDeepStrictEqual, promisify } from "node:util";
-import { codeEditFileBytes, evidenceGitTimeoutMs } from "../../config/runtime.mts";
+import { codeEditFileBytes, codeEditFileHardLimit, evidenceGitTimeoutMs } from "../../config/runtime.mts";
+import { newFileMode } from "../create-file-path.mts";
 import { gitFileMode, isGitFileMode } from "../../connections/git/file-mode.mts";
 import { gitSha1Pattern } from "../../connections/git/object-id.mts";
 import { assertGitPathMissing } from "../../connections/git/sources.mts";
 import { isCandidateArtifactId, type IssueCandidate } from "../../delivery/candidate-evidence.mts";
-import type { WorkerProof } from "../../delivery/execution-contracts.mts";
+import type { PreparedDelivery, WorkerProof } from "../../delivery/execution-contracts.mts";
 import { deliveryPath, validateCreateFiles, type DeliverySpec } from "../../delivery/plan.mts";
 import { sha256Hex } from "../../integrity/sha256.mts";
 import { maxEdits, readEditableFile, readLocalCodePatch, type LocalCodePatch } from "../local-code-changes.mts";
 
 const exec = promisify(execFile);
-type Scope = { issue: number; proof: WorkerProof; spec: DeliverySpec; head: string; round: number };
+type Scope = { issue: number; proof: WorkerProof; spec: DeliverySpec; head: string; round: number;
+  authorization?: string | undefined; parentDigest?: string | undefined };
 const invalid = () => Error("普通工单候选与批准范围、基线或原始补丁不一致。");
 
 function binding({ issue, proof, spec, head, round }: Scope) {
@@ -76,7 +78,9 @@ async function reconstruct(root: string, workspace: string, scope: Scope, artifa
       files.push({ path, before, after: sha256Hex(bytes), mode });
     }
     if (created.size) throw invalid();
-    const record = { version: 1 as const, artifact, head, tree, round, binding: bound, sha256, files };
+    const record = { version: 1 as const, artifact, head, tree, round, binding: bound, sha256, files,
+      ...(scope.authorization ? { authorization: scope.authorization } : {}),
+      ...(scope.parentDigest ? { parentDigest: scope.parentDigest } : {}) };
     return { candidate: { ...record, digest: sha256Hex(JSON.stringify(record)) }, contents };
   } finally {
     await rm(temporary, { recursive: true, force: true });
@@ -101,4 +105,41 @@ export async function readIssueCandidate(root: string, workspace: string, scope:
   const restored = await reconstruct(root, workspace, scope, saved.artifact, saved.sha256, signal);
   if (!isDeepStrictEqual(saved, restored.candidate)) throw invalid();
   return restored.contents;
+}
+
+export async function resumeIssueFiles(root: string, workspace: string, scope: Scope, saved: IssueCandidate,
+  baseline: ReadonlyMap<string, { content: string; mode: number }>, signal: AbortSignal) {
+  const contents = await readIssueCandidate(root, workspace, scope, saved, signal);
+  const editable = new Map(baseline);
+  for (const { path, before, mode } of saved.files) {
+    const original = baseline.get(path);
+    const content = contents.get(path);
+    if (content === undefined || (before === null ? !!original
+      : !original || sha256Hex(original.content) !== before || gitFileMode(original.mode) !== mode)) throw invalid();
+    editable.set(path, { content, mode: original?.mode ?? newFileMode });
+  }
+  let remaining = codeEditFileHardLimit;
+  for (const file of editable.values()) {
+    remaining -= Buffer.byteLength(file.content);
+    if (remaining < 0) throw invalid();
+  }
+  return editable;
+}
+
+// 已经检查过的提交只需回读不可变 Git 对象，不重新运行模型或再次应用补丁。
+export async function verifyPreparedRetry(prepared: PreparedDelivery, scope: Omit<Scope, "round" | "head">,
+  parent: IssueCandidate, child: IssueCandidate, signal: AbortSignal) {
+  const { head, workspace, executionRevision } = prepared;
+  if (!executionRevision || !gitSha1Pattern.test(head) || prepared.checked?.head !== head
+    || !gitSha1Pattern.test(child.tree) || parent.head !== executionRevision || child.head !== executionRevision) throw invalid();
+  for (const { digest, ...record } of [parent, child]) {
+    if (record.version !== 1 || !isCandidateArtifactId(scope.issue, record.artifact)
+      || record.binding !== binding({ ...scope, round: record.round, head: executionRevision })
+      || sha256Hex(JSON.stringify(record)) !== digest) throw invalid();
+  }
+  const { stdout } = await exec("git", ["-C", workspace, "-c", "core.hooksPath=/dev/null",
+    "show", "--no-patch", "--format=%P %T", head], {
+    signal, timeout: evidenceGitTimeoutMs(), env: { ...process.env, GIT_NO_REPLACE_OBJECTS: "1", GIT_NO_LAZY_FETCH: "1" },
+  });
+  if (stdout.trim() !== `${executionRevision} ${child.tree}`) throw invalid();
 }

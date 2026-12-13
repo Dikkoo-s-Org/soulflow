@@ -259,7 +259,7 @@ function createSingleWorkbenchServer(receiptDelay?: number, live?: LiveOptions, 
           ...(issueDelivery.reviewIntegrationRetry ? { reviewIntegrationRetry: issueDelivery.reviewIntegrationRetry } : {}),
           ...(issueDelivery.sourceRefresh ? { sourceRefresh: issueDelivery.sourceRefresh } : {}),
           ...(remoteLink?.code ? { hasWorkerAttempt: remoteLink.code.hasAttempt, hasAnyWorkerAttempt: remoteLink.code.hasAnyAttempt }
-            : issueDelivery.localCandidates && offlineWorkerHistory ? { hasAnyWorkerAttempt: (repo, issue) => offlineWorkerHistory.some(attempt =>
+            : offlineWorkerHistory ? { hasAnyWorkerAttempt: (repo, issue) => offlineWorkerHistory.some(attempt =>
               attempt.repo.toLowerCase() === repo.toLowerCase() && attempt.issue === issue) } : {}),
           ...(publishIssues ? { publishRepair: publishIssues } : {}),
           isStageBackfillIssue: (key, number) => readStageBackfillIssue(issueTracker.repo, key, number)
