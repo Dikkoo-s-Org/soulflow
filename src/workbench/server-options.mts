@@ -1,5 +1,5 @@
 import type { Server } from "node:http";
-import type { defaultAuditThresholds } from "../audit/report.mts";
+import type { defaultAuditThresholds } from "../audit/activity-report.mts";
 import type { githubExecutionMode as readGitHubExecutionMode, inputLimits as readInputLimits, workbenchLimits } from "../config/workbench.mts";
 import type { IssueTracker } from "../connections/issue-tracker.mts";
 import type { CodexAccountDispatch } from "../execution/codex/accounts/dispatch.mts";
