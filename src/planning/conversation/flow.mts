@@ -2,20 +2,23 @@ import type { Artifact, Flow, Phase, PhaseTarget, StoredFlow, ReplanFeedback, Wo
 export type { Artifact, ArtifactVersion, ClarificationOrigin, DiscoveredIssue, Flow, Phase, PhaseTarget, StoredFlow } from "./state.mts";
 import { createHash, randomUUID } from "node:crypto";
 import type { Checkpoint, RecordEvents } from "../../audit/contracts.mts";
-import type { ConversationEvent } from "./events.mts";
+import type { ConversationEvent, PhaseFailureReason } from "./events.mts";
 import { scrubAuditText } from "../../audit/redaction.mts";
 import type { ProjectContext } from "../project-context.mts";
 import { storedFlowField } from "./checkpoint.mts";
 import { buildPhaseOutput, nextTargets } from "./artifacts.mts";
 import { definitions, maxArtifactTextLength, phases } from "./phases.mts";
 import { createConversationQueue } from "./queue.mts";
+import { validatePhaseValues } from "./phase-io.mts";
 
 export { clarificationOrigin } from "./artifacts.mts";
 export { isWorkflowRequestId } from "./checkpoint.mts";
 export { maxArtifactTextLength, phases } from "./phases.mts";
 export { makePhasePrompt, readPhaseOutput } from "./phase-io.mts";
 
-type RunPhase = (flow: Flow, phase: Phase, targets: readonly PhaseTarget[], planText?: string) => Promise<readonly string[] | "interrupted" | undefined>;
+export type PhaseRunResult = readonly string[] | PhaseFailureReason | "interrupted" | undefined;
+
+type RunPhase = (flow: Flow, phase: Phase, targets: readonly PhaseTarget[], planText?: string) => Promise<PhaseRunResult>;
 
 function documentVersion(flow: Flow, kind: "prd" | "development-plan") {
   return flow.outputs.flatMap(output => output.artifacts).find(artifact => artifact.kind === kind);
@@ -111,6 +114,7 @@ export function createConversationFlows(runPhase: RunPhase, limit: number, recor
 
   async function run(flow: Flow, admitted = false) {
     let phaseTitle: string | undefined;
+    let failureReason: PhaseFailureReason | undefined;
     try {
       if (loadProject && !flow.project) {
         const context = await loadProject(flow);
@@ -133,14 +137,18 @@ export function createConversationFlows(runPhase: RunPhase, limit: number, recor
           flow.status = "interrupted";
           return;
         }
-        if (!result || result.length !== phase.fields.length || result.some(text => !text.trim())) {
+        const values = typeof result === "string" || result === undefined
+          ? result ?? "missing-output"
+          : validatePhaseValues(phase, result);
+        if (typeof values === "string") {
           flow.status = "failed";
+          failureReason = values;
           return;
         }
         // 产物记录发给这一阶段的旧答案，以及本阶段在原会话内确认的新答复。
         const confirmed = readClarifications?.(flow.id) ?? flow.clarifications ?? [];
         if (confirmed.length) flow.clarifications = confirmed;
-        const { output, clarificationInputs } = buildPhaseOutput(flow, phase, targets, result, confirmed, !!store);
+        const { output, clarificationInputs } = buildPhaseOutput(flow, phase, targets, values, confirmed, !!store);
         const next = { ...flow, outputs: [...flow.outputs, output] };
         const admission = entry?.admission;
         if (admission) next.status = "queued";
@@ -164,6 +172,7 @@ export function createConversationFlows(runPhase: RunPhase, limit: number, recor
       if (flows.includes(flow) && flow.status !== "queued" && !save(flow, {
         kind: "flow.finished", flowId: flow.id, attemptId: attempt?.id,
         details: { status: flow.status, phase: phaseTitle,
+          ...(failureReason ? { reason: failureReason } : {}),
           ...(attempt && !attempt.started ? { reconciliation: "start-unconfirmed" } : {}) },
       })) flow.status = "interrupted";
       if (flow.status === "ready") onReady?.(flow, planTexts.get(flow.id));
