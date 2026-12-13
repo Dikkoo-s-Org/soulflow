@@ -279,7 +279,7 @@ test("只允许绑定设备领取，重启及断线后继续同一工单，重�
   assert.deepEqual(hub.poll(id, auth, finish), { status: 200, task: null });
   assert.deepEqual(hub.poll(id, auth, finish), { status: 200, task: null });
   assert.equal(hub.snapshot().jobs[0]?.status, "ready");
-  assert.ok(jobs.load()[0]?.files.every(file => file.text === undefined));
+  assert.deepEqual(jobs.load()[0]?.files, files.map(({ path, sha256, bytes }) => ({ path, sha256, bytes })));
   assert.ok(!JSON.stringify(events).includes(key) && !JSON.stringify(hub.snapshot()).includes(key));
   assert.deepEqual(events.filter(event => event.kind === "remote.job").map(event => (event.details as {action: string}).action),
     ["queued", "claimed", "progress", "finished"]);

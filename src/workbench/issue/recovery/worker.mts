@@ -1,5 +1,5 @@
 import { decideWorkerReceipt, workerRecoveryKind } from "../../../delivery/issue/recovery.mts";
-import type { WorkerFailureScope } from "../../../execution/code-worker/pool.mts";
+import { workerDeliveryFailure, type WorkerFailureScope } from "../../../execution/code-worker/attempt.mts";
 import type { DeliveryFailure } from "../../../delivery/execution-contracts.mts";
 import type { Claim } from "../../../delivery/issue/state.mts";
 import type { WorkerRecoveryCapabilities } from "../contracts.mts";
@@ -47,14 +47,8 @@ function readWorkerRecovery(repo: string, c: Claim, delivery: WorkerRecoveryCapa
   const failureAttempt = interrupted ? undefined : delivery.failedWorkerAttempt?.(scope);
   const attempt = interrupted ?? failureAttempt;
   if (!attempt) return;
-  const failure: DeliveryFailure = failureAttempt ? {
-    stage: "device", reason: failureAttempt.failureReason ?? "device-failed",
-    ...(failureAttempt.patchDiagnostics ? { patchDiagnostics: failureAttempt.patchDiagnostics } : {}),
-    ...(failureAttempt.failureStage ? { workerStage: failureAttempt.failureStage } : {}),
-    ...(failureAttempt.isolation ? { isolation: failureAttempt.isolation } : {}),
-    ...(failureAttempt.candidateDigest ? { candidateDigest: failureAttempt.candidateDigest, candidateFiles: failureAttempt.candidateFiles } : {}),
-    ...(failureAttempt.candidatePatch ? { candidatePatch: failureAttempt.candidatePatch, candidatePatchDigest: failureAttempt.candidatePatchDigest } : {}),
-  } : { stage: "device", reason: "device-interrupted" };
+  const failure: DeliveryFailure = failureAttempt ? workerDeliveryFailure(failureAttempt)
+    : { stage: "device", reason: "device-interrupted" };
   return decideWorkerReceipt(c, kind, attempt.id, failure, {
     requested, attemptAllowed: delivery.recoverDeviceTestAttempts?.has(attempt.id) === true,
     local: delivery.executionMode === "local", amendmentId: activePrePrAmendment(c)?.id,
