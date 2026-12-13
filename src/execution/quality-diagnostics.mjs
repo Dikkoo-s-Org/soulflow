@@ -36,9 +36,23 @@ function assertionLocation(file, cause) {
   }
 }
 
+// Node 按子测试先于父测试的顺序报告结果。同层失败的兄弟节点共用一个待核对的父级。
+function matchFailedSubtests(pending, type, data) {
+  const { nesting, file } = data;
+  const parentFailure = type === "test:fail" && data.details.error?.failureType === "subtestsFailed";
+  if (parentFailure !== pending.has(nesting)) return false;
+  for (const [level, source] of pending) {
+    if (level > nesting || source !== file) return false;
+  }
+  pending.delete(nesting);
+  if (type === "test:fail" && !data.skip && !data.todo && nesting > 0) pending.set(nesting - 1, file);
+  return true;
+}
+
 // 只保留最多 16 条定位及统计状态，不保留事件、错误对象或测试输出。
 export function createAssertionCollector() {
   const failures = [];
+  const pending = new Map();
   const observed = { tests: 0, passed: 0, failed: 0, skipped: 0, todo: 0, cancelled: 0, suites: 0, topLevel: 0 };
   let ambiguous = false;
   let summarized = false;
@@ -53,7 +67,7 @@ export function createAssertionCollector() {
         ambiguous = true;
       } else if (type === "test:summary" && data.file === undefined) {
         const counts = data.counts;
-        if (summarized || data.success !== (observed.failed === 0) || !counts
+        if (summarized || pending.size || data.success !== (observed.failed === 0) || !counts
           || !Object.keys(observed).every(key =>
             Number.isSafeInteger(counts[key]) && counts[key] === observed[key])) {
           invalid = true;
@@ -64,7 +78,8 @@ export function createAssertionCollector() {
         const details = data.details;
         const error = details?.error;
         if (summarized || !["test", "suite"].includes(details?.type)
-          || !Number.isSafeInteger(data.nesting) || data.nesting < 0) {
+          || !Number.isSafeInteger(data.nesting) || data.nesting < 0
+          || !matchFailedSubtests(pending, type, data)) {
           invalid = true;
           return;
         }

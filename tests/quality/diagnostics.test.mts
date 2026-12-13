@@ -210,6 +210,17 @@ test("AC-2 · 断言消息中的仿造行号和普通异常的同名错误码不
   assert.equal(mixed.output, "null");
 });
 
+test("AC-2 · 同一套件的多个失败子测试只需一个父级失败事件", async t => {
+  const result = await acceptanceFixture(t, [
+    'describe("父套件", () => {',
+    '  test("子一", () => assert.fail());',
+    '  test("子二", () => assert.fail());',
+    '});',
+  ]);
+  assert.equal(result.status, 1);
+  assert.deepEqual(JSON.parse(result.output).map((row: { line: number }) => row.line), [6, 7]);
+});
+
 test("AC-2 · 测试结束后的未捕获异常和拒绝也属于混合失败", async t => {
   for (const body of ['throw Error("SENSITIVE")', 'Promise.reject(Error("SENSITIVE"))']) {
     const mixed = await acceptanceFixture(t, [...ordinaryAssertion,
@@ -416,6 +427,11 @@ test("AC-2 · 共享收集器拒绝缺失重复矛盾汇总、取消、混合失
     assert.deepEqual(await read([failure, passed, skipped, { ...todo, type: "test:pass" },
       { ...summary, data: { success: false, counts: mixed } }]), [location]);
     const invalid = [
+      [failure, parent, { ...summary,
+        data: { success: false, counts: { ...counts, tests: 2, failed: 2, topLevel: 2 } } }],
+      [child, { ...summary, data: { success: false, counts: { ...counts, topLevel: 0 } } }],
+      [child, { ...parent, data: { ...parent.data, file: join(process.cwd(), "tests/foreign.test.mjs") } },
+        { ...summary, data: { success: false, counts: { ...counts, tests: 2, failed: 2 } } }],
       [failure, passed, skipped, todo, { ...summary, data: { success: false, counts: mixed } }],
       [child, suite, summary], [child, summary],
       [child, suite, { ...summary, data: { success: false, counts: { ...counts, suites: undefined } } }],
