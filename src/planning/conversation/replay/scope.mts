@@ -1,3 +1,4 @@
+import { contradictsConfirmation, hasRiskConflict } from "./confirmation.mts";
 import { posix } from "node:path";
 import { isRepositorySource } from "../checkpoint.mts";
 import type { ReplayScope, ReplaySample } from "./contracts.mts";
@@ -25,21 +26,6 @@ export function replayDifference(expected: ReplayScope, actual: ReplayScope | un
   return differences;
 }
 
-function replayCriterionContradictsConfirmation(criterion: string) {
-  // 确认来自调用方，这里只拦截空壳条件、显式待定项和未回答的问题。
-  const text = criterion
-    .replace(/(\*{1,3}|_{1,3})(?=\S)([^\r\n]*?\S)\1/gu, "$2")
-    .replace(/\bAC-\d+\b/gi, "").trim();
-  if (/[?？]$/u.test(text)) return true;
-  const description = text
-    .replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, "")
-    .replace(/^(?:(?:验收条件|验收标准|预期结果|结果)\s*[：:]?\s*|(?:acceptance criteria|expected result)\s*:\s*)/iu, "");
-  return !/\p{L}/u.test(description) || /^\p{L}$/u.test(description)
-    || /(?:^|(?:验收(?:条件|标准)|预期(?:结果|行为)?|结果|返回值|输出值)\s*[：:]?\s*|[（(]\s*)(?:(?:仍|尚|有)\s*)?(?:(?:是|为)\s*)?(?:待定|待明确|待补充|待(?:产品)?确认|未(?:定|确定|明确)|未知|暂无|tbd|tbc|todo|pending|unknown|unspecified|to be (?:determined|confirmed|defined))(?:$|[\s，。；、：:（）(),.;!?！？])/iu.test(description)
-    || /^(?:正常|通过|完成|tbd|tbc|todo|pending|unknown|unspecified|to be (?:determined|confirmed|defined)|n\/a)(?:$|\s*[:（(])/iu.test(description)
-    || /\b(?:acceptance criteria|expected (?:result|behaviou?r|output)|return value)\s*:?\s*(?:(?:is|are|still)\s+)*(?:tbd|tbc|todo|pending|unknown|unspecified|to be (?:determined|confirmed|defined))\b/iu.test(description);
-}
-
 export function replayAdmission(sample: ReplaySample) {
   const paths = sample.editableFiles.map(file => file.path);
   const expected = { ...sample.scope, paths };
@@ -55,7 +41,7 @@ export function replayAdmission(sample: ReplaySample) {
   if (!complete) reasons.push("冻结输入或仓库来源不完整");
   if (!replayScopeComplete(expected)) reasons.push("范围、风险、依赖或验收条件未明确");
   else if (sample.acceptanceConfirmed !== true) reasons.push("调用方尚未确认冻结的验收条件");
-  else if (expected.criteria.some(replayCriterionContradictsConfirmation)) {
+  else if (expected.criteria.some(contradictsConfirmation)) {
     reasons.push("验收条件缺少具体说明或仍待确认");
   }
   if (paths.length !== 1 || !file || typeof file.text !== "string"
@@ -67,8 +53,7 @@ export function replayAdmission(sample: ReplaySample) {
   if (expected.dependencies?.length !== 0) reasons.push("存在依赖或依赖未知");
   const task = [sample.flow.prompt, ...paths, ...(expected.criteria ?? []),
     ...(sample.flow.clarifications ?? []).map(item => item.answer)].join("\n");
-  if (expected.risk !== "low" || expected.risks?.length !== 0
-    || /权限|鉴权|授权|认证|并发|竞态|迁移|安全边界|沙箱|持久化|permission|auth(?:orization|entication)?\b|concurren|migration|race condition|sandbox/iu.test(task)) {
+  if (expected.risk !== "low" || expected.risks?.length !== 0 || hasRiskConflict(task)) {
     reasons.push("风险未知、存在冲突或涉及高风险事项");
   }
   return { expected, reasons, eligible: reasons.length === 0, complete: complete && !conflict };
