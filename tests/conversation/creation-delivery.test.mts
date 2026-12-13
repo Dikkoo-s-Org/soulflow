@@ -10,8 +10,10 @@ import { openActivityStore } from "../../src/audit/store.mts";
 import { assertGitPathMissing, qualitySources } from "../../src/connections/git/sources.mts";
 import { createGitHubDelivery } from "../../src/connections/github/delivery.mts";
 import type { DeliveryTracker, IssueDetail } from "../../src/connections/issue-tracker.mts";
+import { contentDigest } from "../../src/execution/code-worker/protocol.mts";
 import { createDispatchMonitor } from "../../src/execution/dispatch-monitor.mts";
 import { createIssueDeveloper } from "../../src/execution/issue/deliver.mts";
+import { prepareCodeProposal, readEditableFiles } from "../../src/execution/local-code-changes.mts";
 import { sha256Hex } from "../../src/integrity/sha256.mts";
 import { createLocalDispatchPlanner } from "../../src/local-dispatch/plan.mts";
 import { createConversationDelivery, type IssueProposal } from "../../src/workbench/conversation/delivery.mts";
@@ -60,8 +62,12 @@ test("历史待发布记录沿用原有恢复行为", async t => {
   await t.test("[AC-2] [Issue #457] 旧续修核对候选和提交后继续发布", child => exerciseCreation(child, "resume", true));
 });
 
+test("[AC-1] [Issue #457] 设备候选通过检查后不生成普通工单运行凭据", t => exerciseCreation(t, "device-execution"));
+test("[AC-1] [Issue #457] 无普通候选的 PR 续修通过检查后不生成运行凭据", t => exerciseCreation(t, "review-fix"));
+
 async function exerciseCreation(t: TestContext,
-  scenario: "publish" | "retry" | "tamper" | "device" | "switch" | "checkpoint" | "resume", legacy = false) {
+  scenario: "publish" | "retry" | "tamper" | "device" | "switch" | "checkpoint" | "resume" | "device-execution" | "review-fix",
+  legacy = false) {
   const root = await mkdtemp(join(tmpdir(), "souflow-local-creation-"));
   const audit = openActivityStore(":memory:");
   const priorPath = process.env.PATH;
@@ -100,12 +106,25 @@ test("AC-1 验证新建文件", () => {
     git(repository, "commit", "-qm", "freeze input");
     const base = git(repository, "rev-parse", "HEAD");
     const treeFile = join(root, "tested-tree");
+    const bin = join(root, "bin");
+    const pushLog = join(root, "pushes");
+    const realGit = execFileSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).trim();
+    await mkdir(bin);
+    await writeFile(pushLog, "");
+    await writeFile(join(bin, "git"), `#!/bin/sh
+set -eu
+for argument do
+  if [ "$argument" = push ]; then
+    printf '%s\\n' push >> ${q(pushLog)}
+    break
+  fi
+done
+exec ${q(realGit)} "$@"
+`, { mode: 0o700 });
     if (!realIsolation) {
-      const bin = join(root, "bin");
-      await mkdir(bin);
       await writeFile(join(bin, "docker"), dockerFixture(treeFile, scenario, paths[0]), { mode: 0o700 });
-      process.env.PATH = `${bin}:${priorPath}`;
     }
+    process.env.PATH = `${bin}:${priorPath}`;
 
     const issueNumber = 10;
     const pullNumber = 30;
@@ -157,10 +176,26 @@ test("AC-1 验证新建文件", () => {
           return checkout;
         },
       } };
+    const editOutput = JSON.stringify({ report: "修正样本", edits: [{ path: edit, before: "fixture = 1", after: "fixture = 2" }] });
+    let deviceCalls = 0;
     const prepare = createIssueDeveloper(createDispatchMonitor("fixture"), {
       root: join(root, "runs"), image: realIsolation || "fixture", timeoutMs: 20_000, createFilesAllowed: paths,
+      ...(scenario === "device-execution" ? {
+        async proposeOnDevice({ input, target, ensureCurrent, signal }) {
+          deviceCalls++;
+          assert.equal(input.issue, issueNumber);
+          assert.equal(input.revision, base);
+          await ensureCurrent(signal);
+          const editable = await readEditableFiles(join(target, "source"), [edit]);
+          const scratch = await mkdtemp(join(root, "device-proposal-"));
+          const proposed = await prepareCodeProposal(scratch, editable, async () => editOutput);
+          return { output: editOutput, patch: contentDigest(JSON.stringify(proposed.changes)) };
+        },
+      } : {}),
       startTask(options) {
         draftCalls++;
+        if (scenario === "device-execution") assert.fail("应由设备提供候选");
+        if (scenario === "review-fix") return { finished: Promise.resolve("completed"), close() {}, output: () => editOutput };
         if (scenario === "resume") {
           prompts.push({ prompt: options.prompt, context: options.untrustedContext ?? "" });
           return { finished: Promise.resolve("completed"), close() {}, output: () => JSON.stringify({
@@ -179,6 +214,44 @@ test("AC-1 验证新建文件", () => {
         }) };
       },
     });
+    if (scenario === "device-execution" || scenario === "review-fix") {
+      const branch = "fix/fixture-review";
+      const baselineTree = git(repository, "rev-parse", `${base}^{tree}`);
+      let reviewTarget: { branch: string; head: string; base: string } | undefined;
+      if (scenario === "review-fix") {
+        const head = git(repository, "commit-tree", baselineTree, "-p", base, "-m", "review head");
+        git(repository, "branch", branch, head);
+        reviewTarget = { branch, head, base: "main" };
+      }
+      const prepared = await prepare({
+        number: issueNumber, branch, upstream: [],
+        spec: { instructions: "修正样本值。", files: [edit], dependsOn: [], baseRevision: base },
+        publisher: { ...adapter,
+          async checkoutPublished(workspace, target, signal) {
+            signal.throwIfAborted();
+            assert.deepEqual(target, reviewTarget);
+            git(workspace, "fetch", repository, target.branch);
+            git(workspace, "checkout", "--detach", target.head);
+          },
+        },
+        ...(reviewTarget ? { reviewTarget } : { requireDevice: true as const }),
+        workerProof: { repo, issueRevision: sha256Hex("fixture issue"), plan: {
+          flowId: "fixture-flow", version: 1, flowDigest: sha256Hex("fixture flow"), batchDigest: sha256Hex("fixture batch"),
+        } },
+        candidateCheckpoint: { round: 1, save: () => assert.fail("不应保存普通工单候选") },
+        async revalidateWorker(signal) { signal.throwIfAborted(); },
+      }, () => {}, new AbortController().signal);
+      const parent = reviewTarget?.head ?? base;
+      assert.equal(prepared.executionRevision, parent);
+      assert.equal(git(prepared.workspace, "show", "-s", "--format=%P", prepared.head), parent);
+      assert.equal(git(prepared.workspace, "show", `${prepared.head}:${edit}`), "export const fixture = 2;");
+      assert.equal((await readFile(treeFile, "utf8")).trim(), baselineTree);
+      assert.ok(prepared.checked);
+      assert.equal(prepared.checked.head, prepared.head);
+      assert.equal(Object.hasOwn(prepared.checked, "runReceipt"), false);
+      assert.deepEqual([deviceCalls, draftCalls], reviewTarget ? [0, 1] : [1, 0]);
+      return;
+    }
     const flow = await readyQualityFlow("在隔离环境生成两份样本文件。");
     flow.project = { repository: { revision: base, commits: [] }, plan: { path: "docs/plan.md", status: "read" },
       github: { status: "read", repo } };
@@ -294,6 +367,7 @@ test("AC-1 验证新建文件", () => {
           assert.deepEqual(result.issueCandidates, seed.issueCandidates);
           if (expected === "uncertain") {
             assert.equal(result.target, undefined);
+            assert.equal(await readFile(pushLog, "utf8"), "");
             assert.equal(publishCalls, 0);
             assert.equal(git(repository, "for-each-ref", "refs/heads"), refsBefore);
           }
@@ -380,6 +454,8 @@ test("AC-1 验证新建文件", () => {
         const result = await replayPrepared(seed, "submitted");
         assert.deepEqual(result.target, { branch: prepared.branch, base: prepared.base, head: prepared.head });
         assert.deepEqual(result.checked, seed.prepared?.checked);
+        assert.equal(Object.hasOwn(result.checked ?? {}, "runReceipt"), !legacy);
+        assert.equal(await readFile(pushLog, "utf8"), "push\n");
         assert.equal(publishCalls, 1);
         assert.equal(git(repository, "rev-parse", headRef), prepared.head);
         assert.equal(git(repository, "show", "-s", "--format=%P %T", published), `${base} ${candidate.tree}`);
@@ -396,6 +472,17 @@ test("AC-1 验证新建文件", () => {
       await github.close();
       const pending = claims.load()[0];
       assert.ok(pending?.issueCandidates?.[0] && pending.failure?.isolation && pending.approval && pending.delivery);
+      if (!legacy) await t.test("[AC-1] [Issue #457] 首轮隔离检查失败时保存候选且无运行凭据", () => {
+        assert.equal(pending.failure?.stage, "tests");
+        assert.equal(pending.failure?.reason, "check-failed");
+        assert.equal(pending.failure?.isolation?.step, "quality");
+        assert.equal(pending.failure?.isolation?.outcome, "exit");
+        assert.equal(pending.issueCandidates?.length, 1);
+        assert.equal(pending.failure?.issueCandidateDigest, pending.issueCandidates?.[0]?.digest);
+        assert.equal(pending.prepared, undefined);
+        assert.equal(pending.checked, undefined);
+        assert.equal(pending.target, undefined);
+      });
       const replay = async (seed: Claim, expected: Claim["phase"], mode: "local" | "device" = "local", offered = false) => {
         const db = join(root, "replay.sqlite");
         const before = openActivityStore(db);
@@ -460,8 +547,7 @@ test("AC-1 验证新建文件", () => {
         const wrong = { ...record, tree: parent.tree };
         await replay({ ...ready, issueCandidates: [parent, { ...wrong, digest: sha256Hex(JSON.stringify(wrong)) }] }, "uncertain");
       });
-      dispatch = openDispatch("local", 1);
-      await dispatch.refresh();
+      await verifyReadyPublication();
     }
     try {
       while (!claims.load().some(value => value.phase === phase && (scenario !== "retry" || value.retryCount === 1 && workspaces.length === 2))) {
@@ -550,8 +636,9 @@ test("AC-1 验证新建文件", () => {
   }
 }
 
+const q = (value: string) => "'" + value.replaceAll("'", "'\"'\"'") + "'";
+
 function dockerFixture(treeFile: string, scenario: string, path: string) {
-  const q = (value: string) => "'" + value.replaceAll("'", "'\"'\"'") + "'";
   return `#!/bin/sh
 set -eu
 [ "$1" = run ] || exit 0
