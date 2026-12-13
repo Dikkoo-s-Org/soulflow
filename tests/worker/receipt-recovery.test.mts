@@ -36,7 +36,7 @@ const nestedAssertion = [
 
 type FailureScope = Parameters<ReturnType<typeof createCodeWorkerPool>["failedAttempt"]>[0];
 type FailureFixture = { body: string; testScript?: string; typecheck?: string; lint?: string; unapproved?: string };
-type CheckRun = { step: "install" | "check" | "reporter"; status: number; stdout: string };
+type CheckRun = { step: "install" | "check"; status: number; stdout: string };
 
 // 只替换 Docker 进程边界，质量脚本和诊断 reporter 仍由真实子进程执行。
 const dockerFixture = `#!/usr/bin/env node
@@ -63,13 +63,7 @@ if (tool === "npm" && command.join(" ") === "ci --ignore-scripts") {
   result = { status: 0, stdout: "", stderr: "" };
 } else if (tool === "sh" && command[0] === "/souflow-issue-check.sh" && mounts.has(command[0])) {
   step = "check";
-  result = spawnSync("npm", ["run", "check"], { cwd, env, encoding: "utf8" });
-} else if (tool === "node" && command.includes("--test-reporter=/quality-diagnostics.mjs")) {
-  step = "reporter";
-  const reporter = mounts.get("/quality-diagnostics.mjs");
-  if (!reporter) process.exit(125);
-  result = spawnSync(process.execPath, command.map(arg => arg === "--test-reporter=/quality-diagnostics.mjs"
-    ? "--test-reporter=" + reporter : arg), { cwd, env, encoding: "utf8" });
+  result = spawnSync("sh", [mounts.get(command[0]), ...command.slice(1)], { cwd, env, encoding: "utf8" });
 } else {
   process.exit(125);
 }
@@ -198,7 +192,7 @@ const diagnosticScope = { repo: "a/b", issue: 2, issueRevision: contentDigest("�
 
 test("AC-1 · 设备只从真实 Node 普通及嵌套断言中回传安全定位", async t => {
   const { attempt, trace, sourceText } = await runDeviceTestFailure(t, diagnosticScope, { body: `${ordinaryAssertion}\n${nestedAssertion}` });
-  assert.deepEqual(trace.map(({ step, status }) => [step, status]), [["install", 0], ["check", 1], ["reporter", 1]]);
+  assert.deepEqual(trace.map(({ step, status }) => [step, status]), [["install", 0], ["check", 1]]);
   assert.ok(trace[1]?.stdout.includes(`> ${standardTestScript}\n\nTAP version 13`));
   assert.match(trace[1]?.stdout ?? "", /fixture-private-test-log/);
   const lines = sourceText.split("\n");
@@ -212,7 +206,7 @@ test("AC-1 · 设备只从真实 Node 普通及嵌套断言中回传安全定位
     assert.ok(Number(location?.[2]) > 0);
     assert.ok(diagnostic?.endsWith(" TEST:ERR_ASSERTION"));
   }
-  assert.doesNotMatch(trace[2]?.stdout ?? "", /fixture-private|普通断言|嵌套断言/);
+  assert.doesNotMatch(trace[1]?.stdout.split("SOUFLOW_ASSERTIONS ")[1] ?? "", /fixture-private|普通断言|嵌套断言/);
 });
 
 test("AC-1 · 普通及嵌套混合失败和未授权测试不生成断言定位", async t => {
@@ -225,15 +219,17 @@ test("AC-1 · 普通及嵌套混合失败和未授权测试不生成断言定位
   ].join("\n");
   const unapproved = 'import assert from "node:assert/strict";\nimport test from "node:test";\ntest("共享断言", () => assert.fail());\n';
   const scenarios = [
+    { name: "仅原始检查出现运行错误，补跑会误判为断言",
+      body: `${ordinaryAssertion}\nif (process.env.npm_lifecycle_event === "test") ${error}`, reporter: null },
     { name: "普通断言与运行错误", body: `${ordinaryAssertion}\n${error}`, reporter: null },
     { name: "同一父测试包含断言和运行错误", body: nestedError, reporter: null },
     { name: "已授权断言与未授权共享测试同时失败", body: ordinaryAssertion, unapproved, reporter: "tests/shared.test.mts" },
   ];
   for (const { name, reporter, ...fixture } of scenarios) await t.test(name, async child => {
     const { attempt, trace } = await runDeviceTestFailure(child, diagnosticScope, fixture);
-    assert.deepEqual(trace.map(({ step, status }) => [step, status]), [["install", 0], ["check", 1], ["reporter", 1]]);
+    assert.deepEqual(trace.map(({ step, status }) => [step, status]), [["install", 0], ["check", 1]]);
     assert.equal(attempt.isolation?.diagnostics, undefined);
-    const output = JSON.parse(trace[2]?.stdout ?? "");
+    const output = JSON.parse(trace[1]?.stdout.split("SOUFLOW_ASSERTIONS ")[1] ?? "");
     if (reporter === null) assert.equal(output, null);
     else {
       assert.ok(Array.isArray(output));
@@ -241,6 +237,18 @@ test("AC-1 · 普通及嵌套混合失败和未授权测试不生成断言定位
       assert.ok(output.some(row => row.path === testFiles[0]));
     }
   });
+});
+
+test("前置 lint 打印历史 TAP 和断言报告时不采纳旧位置", async t => {
+  const historical = [`> ${standardTestScript}`, "", "TAP version 13", "1..1", "# tests 1", "# suites 0",
+    "# pass 0", "# fail 1", "# cancelled 0", "# skipped 0", "# todo 0", "# duration_ms 1",
+    `SOUFLOW_ASSERTIONS ${JSON.stringify([{ path: testFiles[0], line: 5, column: 1 }])}`].join("\n");
+  const { attempt, trace } = await runDeviceTestFailure(t, diagnosticScope, {
+    body: ordinaryAssertion, lint: `console.log(${JSON.stringify(historical)}); process.exitCode = 1;`,
+  });
+  assert.ok(trace[1]?.stdout.includes(historical));
+  assert.ok(trace[1]?.stdout.trimEnd().endsWith("SOUFLOW_ASSERTIONS null"));
+  assert.equal(attempt.isolation?.diagnostics, undefined);
 });
 
 test("AC-1 · 诊断不完整时保留可定位的类型错误，lint 失败及非标准脚本零诊断启动", async t => {

@@ -69,19 +69,23 @@ async function isolatedCheckOutput(workspace: string, image: string, timeoutMs: 
   hardcoding: boolean, assertions?: AssertionCheck) {
   const deadline = AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]);
   const runner = fileURLToPath(new URL("../isolated-issue-check.sh", import.meta.url));
+  const standard = assertions && !install ? await standardIssueTest(workspace, assertions.revision, deadline) : undefined;
   try {
     const { stdout } = await runIssueContainer(workspace, image, deadline, install,
-      install ? ["npm", "ci", "--ignore-scripts"] : ["sh", runnerPath, ...(hardcoding ? ["--hardcoding"] : [])],
+      install ? ["npm", "ci", "--ignore-scripts"] : ["sh", runnerPath, ...(hardcoding ? ["--hardcoding"] : []),
+        ...(standard ? ["--assertions"] : [])],
       ["--mount", `type=bind,source=${runner},target=${runnerPath},readonly`]);
     return stdout;
   } catch (error) {
     const failure = issueCheckFailure(error, install, deadline);
     const isolation = failure.failure.isolation;
     const stdout = (error as { stdout?: unknown } | null)?.stdout;
-    if (assertions && isolation?.step === "quality" && isolation.outcome === "exit" && isolation.exitCode === 1
+    if (assertions && standard && !deadline.aborted && isolation?.step === "quality" && isolation.outcome === "exit" && isolation.exitCode === 1
       && !isolation.diagnostics?.length && !isolation.diagnosticsIncomplete && typeof stdout === "string") {
-      const diagnostics = await isolatedTestAssertionDiagnostics(workspace, image, timeoutMs, deadline,
-        assertions.revision, assertions.approvedFiles, stdout);
+      const reports = stdout.match(/^SOUFLOW_ASSERTIONS [^\r\n]*$/gm);
+      const report = reports?.length === 1 && reports[0];
+      const diagnostics = report && stdout.trimEnd().endsWith(report) && observedNodeTestFailure(stdout, standard.script)
+        && readAssertionDiagnostics(report.slice("SOUFLOW_ASSERTIONS ".length), assertions.approvedFiles);
       if (diagnostics) throw new IssueDeliveryFailed({ ...failure.failure, isolation: { ...isolation, diagnostics } });
     }
     throw failure;
@@ -204,10 +208,10 @@ function observedNodeTestFailure(stdout: string, script: string) {
 }
 
 export async function isolatedTestAssertionDiagnostics(workspace: string, image: string, timeoutMs: number,
-  signal: AbortSignal, revision: string, approvedFiles: readonly string[], originalOutput?: string) {
+  signal: AbortSignal, revision: string, approvedFiles: readonly string[]) {
   const deadline = AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]);
   const standard = await standardIssueTest(workspace, revision, deadline);
-  if (!standard || deadline.aborted || (originalOutput !== undefined && !observedNodeTestFailure(originalOutput, standard.script))) return;
+  if (!standard || deadline.aborted) return;
   const argumentsForNode = [...standard.node, `--test-reporter=${diagnosticsPath}`, "--test-reporter-destination=stdout", standard.glob];
   try { await runIssueContainer(workspace, image, deadline, false, argumentsForNode); }
   catch (error) {
