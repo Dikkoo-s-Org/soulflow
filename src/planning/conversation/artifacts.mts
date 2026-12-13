@@ -130,6 +130,15 @@ function replayDifference(expected: ReplayScope, actual: ReplayScope | undefined
   return differences;
 }
 
+function replayCriterionExplicit(criterion: string) {
+  const description = criterion.replace(/\bAC-\d+\b/gi, "")
+    .replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, "")
+    .replace(/^(?:(?:验收条件|验收标准|预期结果|结果)\s*[：:]?\s*|(?:acceptance criteria|expected result)\s*:\s*)/iu, "");
+  return /\p{L}/u.test(description) && !/^\p{L}$/u.test(description)
+    && !/^(?:待定|待明确|待补充|待(?:产品)?确认|未定|未明确|未知|暂无)(?:$|[\s，。；、：:（(])/u.test(description)
+    && !/^(?:正常|通过|完成|tbd|tbc|todo|pending|unknown|unspecified|to be (?:determined|confirmed|defined)|n\/a)(?:$|\s*[:（(])/iu.test(description);
+}
+
 function replayAdmission(sample: ReplaySample) {
   const paths = sample.editableFiles.map(file => file.path);
   const expected = { ...sample.scope, paths };
@@ -143,8 +152,8 @@ function replayAdmission(sample: ReplaySample) {
     && Object.values(sample.readOnlySources).every(text => typeof text === "string");
   if (!complete) reasons.push("冻结输入或仓库来源不完整");
   if (!replayScopeComplete(expected)) reasons.push("范围、风险、依赖或验收条件未明确");
-  else if (expected.criteria.some(criterion => !/\p{L}/u.test(criterion.replace(/\bAC-\d+\b/gi, "")))) {
-    reasons.push("验收条件缺少编号之外的说明");
+  else if (!expected.criteria.every(replayCriterionExplicit)) {
+    reasons.push("验收条件缺少具体说明或仍待确认");
   }
   if (paths.length !== 1 || !file || typeof file.text !== "string"
     || !/^(?:[^/]+\/)*[^/]+\.(?:test|spec)\.[cm]?[jt]sx?$/.test(file.path)
@@ -232,6 +241,10 @@ async function replayAttempt(sample: ReplaySample, admission: ReturnType<typeof 
       const result = await run(structuredClone({ sample, flow, stages }), signal);
       if (result.receipt) call.receipt = structuredClone(result.receipt);
       if (result.scope) call.scope = structuredClone(result.scope);
+      if (call.scope && replayScopeComplete(expected)) {
+        const drift = replayDifference(expected, call.scope);
+        if (drift.length) attempt.drift = drift;
+      }
       signal.throwIfAborted();
       for (const { phase, targets } of stages) {
         const values = readPhaseOutput(phase, result.text);
@@ -242,10 +255,7 @@ async function replayAttempt(sample: ReplaySample, admission: ReturnType<typeof 
         }
         flow.outputs.push(output);
       }
-      if (call.scope && replayScopeComplete(expected)) {
-        const drift = replayDifference(expected, call.scope);
-        if (drift.length) { attempt.drift = drift; throw new Error(`生成后变化：${drift.join("、")}`); }
-      }
+      if (attempt.drift?.length) throw new Error(`生成后变化：${attempt.drift.join("、")}`);
     }
     if (!admission.complete || !replayScopeComplete(expected)
       || flow.outputs.some(output => output.artifacts.some(artifact => !artifact.repositorySource))) {
@@ -259,11 +269,12 @@ async function replayAttempt(sample: ReplaySample, admission: ReturnType<typeof 
     const elapsedMs = performance.now() - groupStart;
     if (result.receipt) call.receipt = structuredClone(result.receipt);
     if (result.scope) call.scope = structuredClone(result.scope);
+    const drift = replayDifference(expected, call.scope);
+    if (drift.length) attempt.drift = drift;
     if (!["pass", "revise", "block"].includes(result.verdict) || !result.reason?.trim()) throw new Error("缺少明确的首次复核结论");
     attempt.review = { verdict: result.verdict, reason: scrubAuditText(result.reason), elapsedMs };
     signal.throwIfAborted();
-    const drift = replayDifference(expected, call.scope);
-    if (drift.length) { attempt.drift = drift; throw new Error(`独立复核发现：${drift.join("、")}`); }
+    if (drift.length) throw new Error(`独立复核发现：${drift.join("、")}`);
   } catch (error) {
     attempt.failure = signal.aborted ? "已取消" : scrubAuditText(error instanceof Error ? error.message : String(error)) || "回放失败";
   } finally { attempt.elapsedMs = performance.now() - started; }

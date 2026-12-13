@@ -110,29 +110,34 @@ test("AC-1 合格样本合并前三阶段，保留六类产物、历史版本、
   assert.equal(currentDevelopmentPlan(sample.flow)?.version, currentDevelopmentPlan(original.flow)?.version);
 });
 
-test("AC-1 历史快照恢复后沿用最新版本，回放与复核不改变原会话及发起者", async () => {
+test("AC-1 回放沿用已生成的最新历史版本并保留原会话及发起者", async () => {
   const sample = await replaySample();
   const previous = sample.flow.outputs.flatMap(output => output.artifacts);
-  sample.flow.planHistory = previous.map(artifact => ({ ...artifact, version: artifact.version + 2 }));
+  const firstCallbacks = replayCallbacks();
+  const first = await replayPlanning([sample], firstCallbacks.run, firstCallbacks.review);
+  const baseline = first.pairs[0]?.baseline;
+  const generated = baseline?.attempts[0]?.outputs;
+  assert.ok(baseline?.completed && generated);
+  const archived = generated.flatMap(output => output.artifacts);
+  sample.flow.planHistory = [...previous, ...archived];
   sample.flow.requestedBy = "original-member";
-  const restored: ReplaySample = JSON.parse(JSON.stringify(sample));
-  const snapshot = structuredClone(restored);
+  const snapshot = structuredClone(sample);
   const callbacks = replayCallbacks();
-  const result = await replayPlanning([restored], callbacks.run, async (input, signal) => {
+  const result = await replayPlanning([sample], callbacks.run, async (input, signal) => {
     assert.equal(input.flow.requestedBy, "original-member");
     assert.equal(Object.hasOwn(input, "strategy"), false);
     assert.equal(Object.hasOwn(input, "calls"), false);
     assert.throws(() => Object.defineProperty(input.flow, "requestedBy", { value: "other" }));
     return callbacks.review(input, signal);
   });
-  assert.deepEqual(restored, snapshot);
+  assert.deepEqual(sample, snapshot);
   assert.equal(result.statistics.failed, 0);
   for (const group of [result.pairs[0]?.baseline, result.pairs[0]?.experiment]) {
     assert.ok(group?.completed);
     const attempt = group.attempts[0];
     assert.ok(attempt);
     for (const artifact of attempt.outputs.flatMap(output => output.artifacts)) {
-      const old = snapshot.flow.planHistory?.find(item => item.kind === artifact.kind);
+      const old = archived.find(item => item.kind === artifact.kind);
       assert.ok(old);
       assert.equal(artifact.version, old.version + 1);
       assert.deepEqual(artifact.replaces, { id: old.id, version: old.version });
@@ -172,16 +177,17 @@ test("AC-1 不完整输入、非测试编辑、依赖、风险及范围冲突均
   assert.match(result.pairs[0]?.experiment.attempts[0]?.failure ?? "", /依据不完整/);
 });
 
-test("AC-1 风险明确为低时，仅有编号的验收条件仍禁止简版", async () => {
+test("AC-1 风险明确为低时，缺少具体说明或待确认的验收条件仍采用完整流程", async () => {
   const sample = await replaySample();
-  const samples = [["AC-1"], ["**AC-1**、AC-2"], ["AC-1 空字符串返回空结果", "AC-2"]]
+  const samples = [["AC-1"], ["**AC-1**、AC-2"], ["AC-1 x"], ["AC-1 待定"], ["AC-1 预期结果：待确认"],
+    ["AC-1 TBD"], ["AC-1 空字符串返回空结果", "AC-2 待补充"]]
     .map(criteria => ({ ...sample, scope: { ...sample.scope, criteria, risk: "low" as const } }));
   const callbacks = replayCallbacks();
   const { pairs, statistics } = await replayPlanning(samples, callbacks.run, callbacks.review);
   assert.equal(statistics.eligible, 0);
   assert.equal(callbacks.counts().planning, samples.length * 10);
   for (const pair of pairs) {
-    assert.deepEqual(pair.reasons, ["验收条件缺少编号之外的说明"]);
+    assert.deepEqual(pair.reasons, ["验收条件缺少具体说明或仍待确认"]);
     assert.equal(pair.experiment.attempts[0]?.strategy, "full");
     assert.equal(pair.experiment.completed, true);
   }
@@ -229,6 +235,44 @@ test("AC-1 范围、依赖、风险或验收变化从冻结输入完整重跑一
   assert.match(failed.statistics.failures[0]?.reason ?? "", /编辑范围/);
   assert.match(failed.statistics.failures[1]?.reason ?? "", /完整重跑失败/);
   assert.equal(failed.statistics.validPairs, 0);
+});
+
+test("AC-1、AC-2 范围变化与无效响应同时出现时仅完整重跑一次，并保留原始失败与调用成本", async t => {
+  const sample = await replaySample();
+  const changed = { ...replayEvidence(sample), paths: ["tests/other.test.mts"] };
+  for (const role of ["planning", "review"] as const) {
+    await t.test(role === "planning" ? "产物字段无效" : "复核结论无效", async () => {
+      const callbacks = replayCallbacks();
+      const { pairs, statistics } = await replayPlanning([sample], async (input, signal) => {
+        const result = await callbacks.run(input, signal);
+        if (role === "planning" && input.stages.length === 3) return { ...result, text: "{}", scope: changed };
+        return result;
+      }, async (input, signal) => {
+        const result = await callbacks.review(input, signal);
+        if (role === "review" && callbacks.counts().reviews === 2) return { ...result, reason: " ", scope: changed };
+        return result;
+      });
+      const experiment = pairs[0]?.experiment;
+      assert.ok(experiment?.completed);
+      assert.deepEqual(experiment.attempts.map(attempt => attempt.strategy), ["compact", "full"]);
+      const [failed, fallback] = experiment.attempts;
+      assert.ok(failed && fallback);
+      const reason = role === "planning" ? "调研字段缺失、为空或超长" : "缺少明确的首次复核结论";
+      assert.equal(failed.failure, reason);
+      assert.deepEqual(failed.drift, ["编辑范围"]);
+      assert.deepEqual(statistics.failures, [{ id: sample.flow.id, arm: "experiment", attempt: 1, reason }]);
+      const invalidCall = failed.calls.find(call => call.role === role);
+      assert.deepEqual(invalidCall?.scope, changed);
+      assert.ok(invalidCall?.receipt?.id);
+      assert.deepEqual(invalidCall.receipt.usage, { inputTokens: 7, outputTokens: 3 });
+      assert.deepEqual(fallback.calls.filter(call => call.role === "planning").map(call => call.stages.length), [1, 1, 1, 1, 1]);
+      assert.equal(fallback.review?.verdict, "pass");
+      assert.deepEqual(callbacks.counts(), role === "planning" ? { planning: 11, reviews: 2 } : { planning: 13, reviews: 3 });
+      assert.equal(statistics.fallbackCount, 1);
+      assert.equal(statistics.usage.fallback.totalTokens, 60);
+      assert.equal(experiment.usage.totalTokens, role === "planning" ? 70 : 100);
+    });
+  }
 });
 
 test("AC-1 字段异常、复核缺证和取消均保留失败并停止相应调用", async () => {
