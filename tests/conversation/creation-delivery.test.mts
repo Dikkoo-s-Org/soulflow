@@ -29,8 +29,12 @@ test("本机授权新增经隔离检查随草稿 PR 发布，远端回读精确�
   await exerciseCreation(t, "publish");
 });
 
-test("隔离检查失败仅重试原工单，第二次检出发现占用即停止并保留冲突文件", async t => {
+test("[AC-1] [Issue #440] 首轮候选已保存，隔离检查失败仅重试原工单，第二次检出发现占用即停止并保留冲突文件", async t => {
   await exerciseCreation(t, "retry");
+});
+
+test("[AC-3] [Issue #440] 候选引用写入中断时不执行专项检查或发布", async t => {
+  await exerciseCreation(t, "checkpoint");
 });
 
 test("隔离检查后改动暂存内容会阻止推送和草稿 PR", async t => {
@@ -45,7 +49,7 @@ test("已获本机授权的工单在切换到设备模式后保留排队，恢�
   await exerciseCreation(t, "switch");
 });
 
-async function exerciseCreation(t: TestContext, scenario: "publish" | "retry" | "tamper" | "device" | "switch") {
+async function exerciseCreation(t: TestContext, scenario: "publish" | "retry" | "tamper" | "device" | "switch" | "checkpoint") {
   const root = await mkdtemp(join(tmpdir(), "souflow-local-creation-"));
   const audit = openActivityStore(":memory:");
   const priorPath = process.env.PATH;
@@ -148,6 +152,10 @@ test("AC-1 验证新建文件", () => {
       github: { status: "read", repo } };
     const proposals = audit.checkpoint<IssueProposal>("proposals");
     const claims = audit.checkpoint<Claim>("claims");
+    if (scenario === "checkpoint") {
+      const save = claims.save;
+      claims.save = (id, item, event) => item.issueCandidates?.length ? false : save(id, item, event);
+    }
     const openDispatch = (executionMode: "device" | "local", maxActive: number) =>
       createIssueDispatch(tracker, claims, async () => assert.fail("工单应进入代码派发"), () => true, maxActive, new Map(),
         { conversation: true, requireQuality: true, executionMode, specs: new Map(), hasAnyWorkerAttempt: () => false,
@@ -163,7 +171,8 @@ test("AC-1 验证新建文件", () => {
         assert.match(JSON.stringify(options.outputSchema), /createFiles/);
         return { finished: Promise.resolve("completed"), close() {}, answerQuestions: () => false,
           output: () => JSON.stringify({ tickets: [{
-            id: "T1", title: "生成研究样本", instructions: "写入两份研究样本并核对其内容。",
+            id: "T1", title: "feat(research): 新增研究样本清单",
+            instructions: "问题：研究流程缺少可读取的样本清单。\n\n改动：写入两份已授权的研究样本文件。\n\n不做什么：仅新增指定样本文件，沿用现有执行入口。",
             editPaths: [edit], createFiles: paths, sources: [], criteria: ["AC-1"], dependsOn: [], validation,
             delivery: { outcome: "查看两份新文件", priorityReason: "满足样本验收要求", prerequisites: [] },
           }], batchAcceptance: [] }) };
@@ -242,7 +251,20 @@ test("AC-1 验证新建文件", () => {
     } else {
       assert.equal(published, "");
       assert.equal(git(repository, "for-each-ref", "refs/heads/feat"), "");
+      if (scenario === "checkpoint") {
+        assert.equal(claim.issueCandidates, undefined);
+        assert.equal(claim.retryCount, undefined);
+        await assert.rejects(readFile(treeFile), { code: "ENOENT" });
+      }
       if (scenario === "retry") {
+        const candidate = claim.issueCandidates?.[0];
+        assert.ok(candidate);
+        assert.ok(!JSON.stringify(github.snapshot(false)).includes(candidate.artifact));
+        assert.equal(candidate.round, 1);
+        assert.equal(candidate.head, base);
+        assert.equal(candidate.tree, (await readFile(treeFile, "utf8")).trim());
+        assert.deepEqual(candidate.files.map(file => [file.path, file.before]), paths.map(path => [path, null]));
+        assert.equal(JSON.stringify(candidate).includes("Sample manifest"), false);
         const retryWorkspace = workspaces[1];
         assert.ok(retryWorkspace);
         assert.equal(await readFile(join(retryWorkspace, paths[0]), "utf8"), "占用文件原文");

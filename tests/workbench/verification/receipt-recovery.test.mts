@@ -5,6 +5,69 @@ import type { DeliveryTracker } from "../../../src/connections/issue-tracker.mts
 import { createGitHubDeliveryReviewer } from "../../../src/workbench/issue/pull-review.mts";
 import { createIssueDispatch, type Claim } from "../../../src/workbench/issue/dispatch.mts";
 import { scope, fixture, mockReview } from "./fixtures.mts";
+import { createIssueDeliveryReviews } from "../../../src/workbench/issue/reviews.mts";
+
+test("[AC-3] [Issue #436] 旧通过只留历史，开放任务补审一次，已合并任务和旧阻塞不重跑", async t => {
+  const f = await fixture(t);
+  const { pull, number } = f.claim;
+  assert.ok(pull);
+  const config = await f.write();
+  const tracker: DeliveryTracker = { ...f.tracker, repairIssues: {
+    comment: async () => assert.fail(), commentsWithMarker: async () => [], close: async () => assert.fail(),
+    containsCommit: async () => assert.fail(),
+  } };
+  const claims = new Map([[number, f.claim]]);
+  let calls = 0;
+  const open = () => createIssueDeliveryReviews({
+    claims, repo: f.tracker.repo, signal: new AbortController().signal, maxActive: 1,
+    delivery: { reviewScopeCurrent: () => true, review: createGitHubDeliveryReviewer(f.root, () => scope, (...args) => {
+      calls++;
+      return mockReview(...args);
+    }, { repo: f.tracker.repo, configs: [config], now: () => f.now }) },
+    connectionFor: () => tracker, log: () => true, permits: () => true, syncDelivery: async () => assert.fail(),
+    save: claim => { claims.set(number, structuredClone(claim)); return true; },
+  });
+  async function poll(claim: Claim, retry = true) {
+    claims.set(number, structuredClone(claim));
+    const service = open();
+    service.queueReview(claim, tracker, tracker.delivery, retry);
+    await Promise.all(service.pending());
+    const saved = claims.get(number);
+    assert.ok(saved);
+    return saved;
+  }
+  const fresh = await poll(f.claim);
+  const row = fresh.deliveryReviews?.[0];
+  assert.ok(row && row.receipt.status === "pass");
+  const legacy = { observed: row.observed, receipt: row.receipt };
+  const historical: Claim = { ...fresh, deliveryReviews: [legacy] };
+  const merged = await poll({ ...historical, pull: { ...pull, state: "MERGED", mergeCommit: f.integration } });
+  assert.equal(open().currentDeliveryReview(merged), undefined);
+  const summary = open().reviewStatus("flow", "member", true)[0];
+  assert.deepEqual(summary?.reviews.map(item => [item.status, item.current]), [["pass", false]]);
+  assert.equal(summary?.acceptRepairs, undefined);
+  await poll({ ...historical, state: "CLOSED" });
+  const blocked = await poll({ ...historical, deliveryReviews: [{ ...legacy, receipt: { ...row.receipt, status: "block" } }] });
+  assert.equal(open().currentDeliveryReview(blocked)?.status, "block");
+  assert.equal(calls, 2);
+  const reopened = await poll(historical);
+  const restored = await poll(reopened);
+  assert.equal(calls, 4);
+  assert.equal(open().currentDeliveryReview(restored)?.status, "pass");
+  assert.deepEqual(open().reviewStatus("flow", "member")[0]?.reviews.map(item => item.current), [false, true]);
+
+  const batch = { id: "repair", actor: "member", flowId: "flow", planId: "plan", version: 1, drafts: [] };
+  const pending: Claim = { ...merged, pull: { ...pull, state: "MERGED", ci: "SUCCESS", mergeCommit: f.integration },
+    reviewRepairs: [{ id: "repair", head: f.head, decision: "approved", at: 1, issue: 9, completedHead: f.head,
+      publication: { batch, root: "repair", pull: pull.number, files: [...scope.files] } }] };
+  await poll(pending, false);
+  assert.equal(calls, 4);
+  assert.equal(open().reviewStatus("flow", "member", true)[0]?.acceptRepairs, undefined);
+  const rechecked = await poll(pending);
+  await poll(rechecked);
+  assert.equal(calls, 6);
+  assert.equal(open().reviewStatus("flow", "member", true)[0]?.acceptRepairs?.head, f.head);
+});
 
 test("[AC-2] [Issue #383] 双包摘要随回执保存恢复，重启或调换顺序不重跑，换版只重跑对应工单", async t => {
   const a = await fixture(t), b = await fixture(t, 17);
