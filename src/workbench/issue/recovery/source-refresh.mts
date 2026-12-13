@@ -1,3 +1,4 @@
+import { exactKeys } from "../../../integrity/fields.mts";
 import type { ApprovedSourceRefresh } from "../contracts.mts";
 export type { ApprovedSourceRefresh } from "../contracts.mts";
 import { workerCommit, workerDigest, workerId } from "../../../execution/code-worker/protocol.mts";
@@ -7,8 +8,7 @@ import { activePrePrAmendment, amendmentRecoveryBound } from "../amendment/recor
 
 export function readApprovedSourceRefresh(raw: string): ApprovedSourceRefresh {
   const value = JSON.parse(raw);
-  const keys = value && typeof value === "object" ? Object.keys(value).filter(key => key !== "requireAmendment").sort().join(",") : "";
-  if (!value || !["issue,issueRevision,requestId,revision,version", "attemptId,issue,issueRevision,requestId,revision,version"].includes(keys)
+  if (!exactKeys(value, ["issue", "issueRevision", "requestId", "revision", "version"], ["attemptId", "requireAmendment"])
     || !Number.isSafeInteger(value.issue) || value.issue < 1
     || !Number.isSafeInteger(value.version) || value.version < 1 || typeof value.requestId !== "string" || !workerId.test(value.requestId)
     || typeof value.issueRevision !== "string" || !workerDigest.test(value.issueRevision)

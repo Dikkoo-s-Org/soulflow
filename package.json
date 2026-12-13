@@ -11,9 +11,9 @@
     "typecheck": "tsc --noEmit",
     "lint": "biome lint --error-on-warnings src tests",
     "check:hardcoding": "node scripts/check-hardcoding.mjs",
-    "check:quality-regressions": "node --experimental-strip-types scripts/check-quality-regressions.mjs",
-    "check:module-size": "node --experimental-strip-types --test tests/modules/size.test.mts",
-    "test": "node --experimental-strip-types --test \"tests/**/*.test.mts\"",
+    "check:quality-regressions": "npm run check:module-size && node --experimental-strip-types scripts/check-quality-regressions.mjs",
+    "check:module-size": "node scripts/quality/module-size.mjs",
+    "test": "node --experimental-strip-types --test --test-concurrency=2 \"tests/**/*.test.mts\"",
     "check": "npm run typecheck && npm run lint && npm run check:quality-regressions && npm test"
   },
   "devDependencies": {

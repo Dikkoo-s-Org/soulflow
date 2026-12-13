@@ -1,0 +1,155 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { setImmediate } from "node:timers/promises";
+import { issueRevision, type DeliveryTracker } from "../../../src/connections/issue-tracker.mts";
+import { snapshotIssueCandidates } from "../../../src/planning/project-context.mts";
+import { createConversationDelivery, type IssueProposal } from "../../../src/workbench/conversation/delivery.mts";
+import { type Claim, createIssueDispatch } from "../../../src/workbench/issue/dispatch.mts";
+import { passingQualityReview, qualityReviewOutput, readyQualityFlow, validation } from "../../fixtures/planning-quality.mts";
+import { makeIssue, up, down } from "../fixtures/batch.mts";
+
+test("Issue 正文在规划后变化时不进入选单或授权", async () => {
+  const flow = await readyQualityFlow();
+  const item = makeIssue(1);
+  flow.project = { repository: { revision: "a".repeat(40), commits: [] }, plan: { status: "read" },
+    github: { status: "read" }, issueCandidates: snapshotIssueCandidates([item]) };
+  const service = createConversationDelivery({
+    permits: () => true, suggest: async () => [{ ...item, body: "规划之后的不同范围。" }],
+    claimApproved: async () => assert.fail("不能认领已经变化的工单"),
+  }, { load: () => [], save: () => true }, async () => assert.fail("不能使用非本轮冻结候选"),
+  passingQualityReview, async () => ({}));
+  try {
+    assert.equal(service.begin(flow, "首版"), true);
+    await setImmediate();
+    assert.match(service.statuses([flow], "member")[0]?.error ?? "", /候选 Issue 已变化/);
+    assert.deepEqual(service.cards([flow], "member"), []);
+    flow.project.issueCandidates = [];
+    assert.equal(service.begin(flow, "首版", true), true);
+    await setImmediate();
+    assert.match(service.statuses([flow], "member")[0]?.error ?? "", /候选 Issue 已变化/);
+    assert.deepEqual(service.cards([flow], "member"), []);
+  } finally { await service.close(); }
+});
+
+test("一次授权批量认领后，只派发就绪工单，合并后接续下游", async () => {
+  const items = new Map([[1, makeIssue(1)], [2, makeIssue(2)]]);
+  const records = new Map<string, Claim>();
+  const started: number[] = [];
+  const merge = "b".repeat(40);
+  let upstreamMerged = false;
+  const getItem = (number: number) => {
+    const item = items.get(number);
+    assert.ok(item);
+    return item;
+  };
+  const tracker: DeliveryTracker = { repo: "a/b", account: async () => "login", read: async n => structuredClone(getItem(n)),
+    candidates: async () => [...items.values()].filter(item => !item.assignees.length),
+    assign: async (number, login) => { getItem(number).assignees = [login]; },
+    delivery: {
+      checkout: async () => assert.fail("由夹具提供工作区"),
+      find: async (_branch, _head, knownPull) => knownPull === 101 ? { number: 101, url: "https://github.com/a/b/pull/101",
+        state: upstreamMerged ? "MERGED" : "OPEN", ...(upstreamMerged ? { mergeCommit: merge } : {}) } : undefined,
+      publish: async ({ issue }) => ({ number: 100 + issue, url: `https://github.com/a/b/pull/${100 + issue}`, state: "OPEN" }),
+    } };
+  const github = createIssueDispatch(tracker, { load: () => [...records.values()],
+    save(id, c) { records.set(id, structuredClone(c)); return true; } }, async () => assert.fail("不得进入核验"),
+  () => true, 2, new Map(), {
+    specs: new Map(), conversation: true, pollMs: 60_000,
+    prepare: async ({ number, branch, upstream }) => {
+      assert.deepEqual(upstream, number === 2 ? [merge] : []);
+      started.push(number);
+      return { workspace: "fixture", branch, base: "main", head: "a".repeat(40) };
+    },
+  });
+  try {
+    const specs = new Map([up, down].map(({ number, instructions, files, dependsOn }) => [number, {
+      instructions, files, dependsOn, issueRevision: issueRevision(getItem(number)),
+    }]));
+    await github.claimApproved("id", "member", specs, { flowId: "flow", planId: "plan", version: 1 });
+    await setImmediate();
+    assert.deepEqual(started, [1]);
+    assert.equal(records.get("2")?.phase, "waiting");
+    upstreamMerged = true;
+    await github.refresh();
+    await setImmediate();
+    await github.refresh();
+    assert.deepEqual(started, [1, 2]);
+    assert.equal(records.get("2")?.pull?.number, 102);
+  } finally { await github.close(); }
+});
+
+test("批次复核先读取逐单源码证据，技术拦截只在同版修订一次", async t => {
+  for (const kind of ["pass-after-fix", "still-blocked", "scope-block", "resume-after-batch-failure"] as const) await t.test(kind, async () => {
+    const flow = await readyQualityFlow();
+    const base = "a".repeat(40);
+    flow.project = { repository: { revision: base, commits: [] }, plan: { status: "read" }, github: { status: "read" } };
+    const proposalRows = new Map<string, IssueProposal>();
+    const calls: string[] = [];
+    let firstBatch = true;
+    const fixture = { id: "T1", title: "核对独立验收", instructions: "查明发送时机", criteria: ["AC-1"], validation,
+      paths: ["src/main.mts"], dependsOn: [], delivery: { outcome: "用户只收到一条待办", priorityReason: "核心结果", prerequisites: [] } };
+    const tracker: DeliveryTracker = {
+      repo: "a/b", candidates: async () => [], account: async () => "member", read: async () => assert.fail(), assign: async () => assert.fail(),
+      creation: { create: async () => assert.fail("未授权不得创建"), findCreated: async () => [] },
+      delivery: { checkout: async () => assert.fail("未授权不得执行"), find: async () => undefined, publish: async () => assert.fail() },
+    };
+    const service = createConversationDelivery({
+      permits: () => true, suggest: async () => [], claimApproved: async () => assert.fail("未授权不得认领"),
+    }, { load: () => [], save(id, p) { proposalRows.set(id, structuredClone(p)); return true; } }, async () => "new",
+    async packet => {
+      const title = packet.tickets[0]?.title;
+      calls.push(`批次 ${title}`);
+      assert.match(packet.references["source-check:T1"] ?? "", /固定提交中的接口/);
+      assert.equal(packet.sourceChecks?.[0]?.revision, base);
+      if (firstBatch && kind === "resume-after-batch-failure") {
+        firstBatch = false;
+        throw Error("独立质量复核暂不可用");
+      }
+      const result = qualityReviewOutput(packet);
+      if (kind === "scope-block") return JSON.stringify({ ...result, scope: { ...result.scope, status: "block", summary: "产品范围有冲突" } });
+      if (title === fixture.title || kind === "still-blocked") return JSON.stringify({ ...result,
+        verification: { ...result.verification, status: "block", summary: "缺少并发确认验证" } });
+      return JSON.stringify(result);
+    }, async (revision, paths) => {
+      assert.equal(revision, base);
+      return Object.fromEntries(paths.map(path => [path, "固定提交中的接口"]));
+    }, {
+      async draft(snapshot, id, correction) {
+        assert.equal(snapshot.project?.repository?.revision, base);
+        assert.ok(proposalRows.has(id));
+        if (!correction) return { tickets: [fixture], batchAcceptance: [] };
+        assert.deepEqual(correction.tickets, [fixture]);
+        assert.match(correction.findings, /缺少并发确认验证/);
+        calls.push("修订");
+        return { tickets: [{ ...fixture, title: "核对并发确认" }], batchAcceptance: [] };
+      },
+      publish: async () => assert.fail("未授权不得发布"), connection: () => tracker,
+      sourceReview: { concurrency: 1, async reviewer(packet) {
+        calls.push(`源码 ${packet.ticket.title}`);
+        const ref = "repo:src/main.mts";
+        return JSON.stringify({ status: firstBatch && kind === "resume-after-batch-failure" ? "block" : "pass",
+          summary: "找到固定提交中的接口", evidence: [{ ref, quote: packet.references[ref] }] });
+      } },
+    });
+    try {
+      assert.equal(service.begin(flow, "首版"), true);
+      while (["selecting", "reviewing"].includes(service.statuses([flow], "member")[0]?.status ?? "")) await setImmediate();
+      if (kind === "resume-after-batch-failure") {
+        const stalled = service.statuses([flow], "member")[0];
+        assert.equal(stalled?.status, "uncertain");
+        assert.equal(stalled?.sourceFindings?.[0]?.status, "block");
+        assert.match(stalled?.error ?? "", /暂不可用/);
+        assert.equal(service.cards([flow], "member").length, 0);
+        assert.equal(service.begin(flow, "首版", true), true);
+        while (["selecting", "reviewing"].includes(service.statuses([flow], "member")[0]?.status ?? "")) await setImmediate();
+      }
+      const expected = ["源码 核对独立验收", "批次 核对独立验收"];
+      if (kind === "resume-after-batch-failure") expected.push("源码 核对独立验收", "批次 核对独立验收");
+      if (kind !== "scope-block") expected.push("修订", "源码 核对并发确认", "批次 核对并发确认");
+      assert.deepEqual(calls, expected);
+      const ready = kind === "pass-after-fix" || kind === "resume-after-batch-failure";
+      assert.equal(service.statuses([flow], "member")[0]?.status, ready ? "pending" : "blocked");
+      assert.equal(service.cards([flow], "member").length, ready ? 1 : 0);
+    } finally { await service.close(); }
+  });
+});

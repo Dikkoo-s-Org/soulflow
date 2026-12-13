@@ -1,3 +1,4 @@
+import { workerDeliveryFailure } from "../code-worker/attempt.mts";
 import { basename } from "node:path";
 import { IssueDeliveryFailed, IssueDeviceUnavailable, IssueVerificationUncertain } from "../../delivery/execution-contracts.mts";
 import type { CodeWorkerPool } from "../code-worker/pool.mts";
@@ -35,16 +36,7 @@ export async function remoteProposal({
       }
       throw error;
     });
-  if (result.phase === "failed") {
-    throw new IssueDeliveryFailed({
-      stage: "device", reason: result.failureReason ?? "device-failed",
-      ...(result.patchDiagnostics ? { patchDiagnostics: result.patchDiagnostics } : {}),
-      ...(result.failureStage ? { workerStage: result.failureStage } : {}),
-      ...(result.isolation ? { isolation: result.isolation } : {}),
-      ...(result.candidateDigest ? { candidateDigest: result.candidateDigest, candidateFiles: result.candidateFiles } : {}),
-      ...(result.candidatePatch ? { candidatePatch: result.candidatePatch, candidatePatchDigest: result.candidatePatchDigest } : {}),
-    });
-  }
+  if (result.phase === "failed") throw new IssueDeliveryFailed(workerDeliveryFailure(result));
   if (result.phase !== "tested") throw new IssueVerificationUncertain("needs-reconciliation");
   return { output: result.output, patch: result.patch };
 }

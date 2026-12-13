@@ -3,7 +3,7 @@ import { IssueVerificationUncertain, type DeliveryFailure, type PrepareIssue } f
 import { contentDigest } from "../code-worker/protocol.mts";
 import type { PatchIssue } from "../../delivery/candidate-evidence.mts";
 import type { AccountOptions } from "../codex/accounts/dispatch.mts";
-import { codexDeadline } from "../codex/admission.mts";
+import { finishCodexTask } from "../codex/admission.mts";
 import type { startCodexReadOnlyTask } from "../codex/attempt.mts";
 import type { DispatchMonitor } from "../dispatch-monitor.mts";
 import { codeResultSchema, maxCodeProposalBytes, maxEdits, PatchRejection } from "../local-code-changes.mts";
@@ -75,12 +75,7 @@ export async function runLocalProposal(options: {
         ? { previousFailureDiagnostics: previousFailure.isolation.diagnostics } : {}),
       ...(safePriorPatch ? { previousCandidatePatch: { sha256: contentDigest(safePriorPatch), patch: safePriorPatch } } : {}) }),
   });
-  const stop = () => attempt.close();
-  const cancelDeadline = codexDeadline(attempt, timeoutMs);
-  signal.addEventListener("abort", stop, { once: true });
-  if (signal.aborted) stop();
-  try {
-    const outcome = await attempt.finished;
+  return finishCodexTask(attempt, signal, timeoutMs, outcome => {
     if (outcome === "interrupted" || outcome === "needs-reconciliation") throw new IssueVerificationUncertain(outcome);
     if (outcome !== "completed") throw Error("Codex 未完成工单。");
     setStage("patch");
@@ -88,8 +83,5 @@ export async function runLocalProposal(options: {
       throw new PatchRejection("format", { code: "output-too-large", bytes: overflowBytes }, "补丁回复超过接收上限。");
     }
     return attempt.output();
-  } finally {
-    cancelDeadline();
-    signal.removeEventListener("abort", stop);
-  }
+  });
 }

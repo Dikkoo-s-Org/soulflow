@@ -14,6 +14,7 @@ import { routeTicketIntake } from "./ticket-intake.mts";
 const files = [
   ["/", "index.html", "text/html"],
   ["/style.css", "style.css", "text/css"],
+  ["/issue/reviews.mjs", "issue/reviews.mjs", "text/javascript"],
   ["/issue/usage.mjs", "issue/usage.mjs", "text/javascript"],
   ["/github-issues.mjs", "github-issues.mjs", "text/javascript"],
   ["/app.mjs", "app.mjs", "text/javascript"],

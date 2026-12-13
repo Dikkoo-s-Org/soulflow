@@ -4,7 +4,7 @@ import { ReviewFindingFormatError } from "../../planning/tickets/quality/finding
 import { qualityReviewLimits } from "../../planning/tickets/quality/policy.mts";
 import { ticketSourceReviewReferenceLimit, ticketSourceReviewSchema, type TicketSourceReviewer } from "../../planning/tickets/quality/source-review.mts";
 import { startCodexReadOnlyTask } from "../../execution/codex/attempt.mts";
-import { codexDeadline } from "../../execution/codex/admission.mts";
+import { finishCodexTask } from "../../execution/codex/admission.mts";
 
 export { qualitySourcePath, qualitySources } from "../../connections/git/sources.mts";
 
@@ -43,17 +43,11 @@ export function createCodexQualityReviewer(workspace: string, model?: string, ti
       ].join("\n"),
       untrustedContext: JSON.stringify(packet),
     });
-    const cancelDeadline = codexDeadline(attempt, timeoutMs);
-    signal.addEventListener("abort", attempt.close, { once: true });
-    if (signal.aborted) attempt.close();
-    try {
-      if (await attempt.finished !== "completed") throw Error("独立质量复核未完成，可以重试。");
+    return finishCodexTask(attempt, signal, timeoutMs, outcome => {
+      if (outcome !== "completed") throw Error("独立质量复核未完成，可以重试。");
       if (overflow) throw Error("独立质量复核输出超过本轮引用和结论的预算，可以重试。");
       return attempt.output();
-    } finally {
-      cancelDeadline();
-      signal.removeEventListener("abort", attempt.close);
-    }
+    });
   };
   return scope === "github" ? Object.assign(review, { correctQuoteMismatch: true }) : review;
 }
@@ -92,18 +86,12 @@ export function createCodexTicketSourceReviewer(workspace: string, model: string
         ...(correction ? [`上一份结论未通过格式或引文校验：${correction}。按同一份固定资料重新返回完整结论，继续按原标准判断是否阻塞。`] : []),
       ].join("\n"), untrustedContext: JSON.stringify(packet),
     });
-    const cancelDeadline = codexDeadline(attempt, timeoutMs);
-    signal.addEventListener("abort", attempt.close, { once: true });
-    if (signal.aborted) attempt.close();
-    try {
-      if (await attempt.finished !== "completed") throw Error(`独立质量复核未完成：${packet.ticket.id} 的源码结论待重试。`);
+    return finishCodexTask(attempt, signal, timeoutMs, outcome => {
+      if (outcome !== "completed") throw Error(`独立质量复核未完成：${packet.ticket.id} 的源码结论待重试。`);
       if (overflowBytes !== undefined) {
         throw new ReviewFindingFormatError(`质量复核输出超过字节预算（${overflowBytes} / ${outputMaxBytes} 字节）。`);
       }
       return attempt.output();
-    } finally {
-      cancelDeadline();
-      signal.removeEventListener("abort", attempt.close);
-    }
+    });
   };
 }

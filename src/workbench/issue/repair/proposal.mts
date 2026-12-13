@@ -1,5 +1,5 @@
 import { narrowClaim } from "../../../delivery/issue/phase-narrow.mts";
-import { createHash } from "node:crypto";
+import { sha256Hex } from "../../../integrity/sha256.mts";
 import { isDeepStrictEqual } from "node:util";
 import { scrubAuditText } from "../../../audit/redaction.mts";
 import { readDecisionAnswers } from "../../../decisions/questions.mts";
@@ -79,8 +79,7 @@ export function repairFromReceipt(repo: string, claim: Claim, receipt: DeliveryR
     "按原验收条件修复并执行测试。更新原 PR 后，重新做实现和需求两类复核。",
   ].join("\n");
   // 卡片 ID 绑定复核结论、原授权及确切公开正文。重启不重建编号或扩展范围。
-  const id = createHash("sha256").update(JSON.stringify([repo.toLowerCase(), claim.requestId, key, receipt.packetId, body]))
-    .digest("hex");
+  const id = sha256Hex(JSON.stringify([repo.toLowerCase(), claim.requestId, key, receipt.packetId, body]));
   const fix = { issue: claim.number, pull: pull.number, head: key.head, base: pull.baseName, files: scope, instructions };
   const batch: PlannedIssueBatch = { id, actor: claim.claimedBy, flowId: approval.flowId, planId: approval.planId, version: approval.version,
     drafts: [{ id: "REPAIR", title: `修复 #${claim.number} 的交付复核问题`, body, dependsOn: [] }] };
@@ -94,7 +93,7 @@ export function repairFromApproval(repo: string, claim: Claim, fix: ApprovedRevi
   const { flowId, planId, version } = claim.approval;
   // 隔离检查的诊断只用于纠正原修订，不改变已发布修订单的身份或正文。
   const { testFailureNote: _testFailureNote, failedDraft: _failedDraft, ...approved } = fix;
-  const id = createHash("sha256").update(JSON.stringify([repo.toLowerCase(), claim.requestId, claim.approval, approved])).digest("hex");
+  const id = sha256Hex(JSON.stringify([repo.toLowerCase(), claim.requestId, claim.approval, approved]));
   const batch: PlannedIssueBatch = { id, actor: claim.claimedBy, flowId, planId, version,
     drafts: [{ id: "REPAIR", title: `补充 #${fix.issue} 的已授权回归测试`, dependsOn: [], body: [
       `原工单 #${fix.issue} · 原 PR #${fix.pull}`,

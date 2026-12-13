@@ -1,3 +1,4 @@
+import { exactKeys } from "../../../integrity/fields.mts";
 import { isDeepStrictEqual } from "node:util";
 import { scrubAuditText } from "../../../audit/redaction.mts";
 import type { Checkpoint } from "../../../audit/contracts.mts";
@@ -48,8 +49,7 @@ export function amendedScope(c: AmendmentClaim, scope: DeliveryReviewScope): Del
 function readAmendment(input: unknown, flowId: string, actor: string): PrePrAmendment | undefined {
   if (!input || typeof input !== "object" || Array.isArray(input)) return;
   const v = input as PrePrAmendment;
-  const keys = Object.keys(v).sort().join(",");
-  if (keys !== "attemptId,blockedRevision,id,issue,issueRevision,requestId,revision,testFiles,validation,version"
+  if (!exactKeys(v, ["attemptId", "blockedRevision", "id", "issue", "issueRevision", "requestId", "revision", "testFiles", "validation", "version"])
     || ![v.id, v.requestId, v.attemptId].every(id => typeof id === "string" && workerId.test(id))
     || !Number.isSafeInteger(v.issue) || v.issue < 1 || !Number.isSafeInteger(v.version) || v.version < 1
     || typeof v.issueRevision !== "string" || !/^[a-f0-9]{64}$/.test(v.issueRevision)
@@ -59,7 +59,7 @@ function readAmendment(input: unknown, flowId: string, actor: string): PrePrAmen
     || v.testFiles.some(path => typeof path !== "string" || !/^tests\/(?:[a-zA-Z0-9_-]+\/)*[a-zA-Z0-9_-]+\.test\.mts$/.test(path))
     || new Set(v.testFiles).size !== v.testFiles.length
     || !Array.isArray(v.validation) || !v.validation.length || v.validation.length > 16
-    || v.validation.some(row => !row || Object.keys(row).sort().join(",") !== "criterion,expected,procedure"
+    || v.validation.some(row => !exactKeys(row, ["criterion", "expected", "procedure"])
       || typeof row.criterion !== "string" || !/^AC-\d+$/.test(row.criterion)
       || [row.procedure, row.expected].some(text => typeof text !== "string" || !text.trim() || text.length > 4000
         || scrubAuditText(text) !== text))

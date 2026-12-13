@@ -36,7 +36,9 @@ if [ -n "$test_mode" ]; then
   dir="${0%/*}"
   # 同一次执行产生 TAP 和结构化诊断，禁止用第二次运行的断言解释第一次失败。
   if [ -f "$dir/assertions.mjs" ] && [ "${npm_lifecycle_event:-}" = test ] &&
-      { [ "$*" = '--experimental-strip-types --test tests/**/*.test.mts' ] || [ "$*" = '--test tests/**/*.test.mts' ]; }; then
+      { [ "$*" = '--experimental-strip-types --test tests/**/*.test.mts' ] || [ "$*" = '--test tests/**/*.test.mts' ] ||
+        [ "$*" = '--experimental-strip-types --test --test-concurrency=2 tests/**/*.test.mts' ] ||
+        [ "$*" = '--test --test-concurrency=2 tests/**/*.test.mts' ]; }; then
     exec "$node_bin" --test-reporter=tap --test-reporter-destination=stdout \
       --test-reporter="$dir/assertions.mjs" --test-reporter-destination="$dir/assertions.json" "$@"
   fi

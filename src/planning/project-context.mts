@@ -1,4 +1,3 @@
-import { createHash } from "node:crypto";
 import { scrubAuditText } from "../audit/redaction.mts";
 import { runtimeInteger } from "../config/runtime.mts";
 import { issueRevision, type IssueDetail, type IssueTracker, type PlanningReference } from "../connections/issue-tracker.mts";
@@ -73,7 +72,7 @@ export async function readRelatedIssues(tracker: Pick<IssueTracker, "repo" | "re
       if (found?.number === number && found.kind === "pull") {
         const { head, mergeCommit, title, body, state } = found;
         const source = snapshotIssueSource(found);
-        source.revision = createHash("sha256").update(JSON.stringify([title, body, state, head, mergeCommit])).digest("hex");
+        source.revision = sha256Hex(JSON.stringify([title, body, state, head, mergeCommit]));
         pullRequests.push({ number, url: `https://github.com/${tracker.repo}/pull/${number}`,
           title: concise(title), state, head, ...(mergeCommit ? { mergeCommit } : {}), source });
         continue;

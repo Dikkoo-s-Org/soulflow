@@ -185,7 +185,9 @@ test("AC-2 当前标记、工单、PR 和完整提交必须同时匹配，历史
   assert.match(outerText(details), /等待复核/);
   assert.match(outerText(details), /暂无与当前工单、PR 和提交匹配的复核结论/);
   assert.doesNotMatch(outerText(details), /旧实现结论|旧验收通过|当前缺少验证/);
-  assert.ok(reviewRows(details).every(row => row.children[0]?.text.startsWith("历史 ·")));
+  const history = reviewRows(details);
+  assert.equal(history.length, invalid.length);
+  assert.ok(history.every(row => row.children[0]?.text.startsWith("历史 ·")));
 });
 
 test("AC-2 多工单分别展示缺失结论、整体证据不完整和复核进度", () => {

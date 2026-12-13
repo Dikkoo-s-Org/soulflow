@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { sha256Hex } from "../integrity/sha256.mts";
 
 // 连接层只公开工单事实与可用操作，供应商请求、凭据和模型输入分别留在各自边界。
 export type IssueSummary = { number: number; title: string; url: string; state: string; assignees: string[] };
@@ -68,5 +68,5 @@ export function issuePublisher(tracker: IssueTracker): IssuePublisher | undefine
 }
 
 export function issueRevision(issue: Pick<IssueDetail, "title" | "body">) {
-  return createHash("sha256").update(JSON.stringify([issue.title, issue.body])).digest("hex");
+  return sha256Hex(JSON.stringify([issue.title, issue.body]));
 }

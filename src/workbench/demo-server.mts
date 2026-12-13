@@ -30,7 +30,7 @@ import { dispatchConcurrency as readDispatchConcurrency,
   githubExecutionMode as readGitHubExecutionMode, inputLimits as readInputLimits, workbenchLimits } from "../config/workbench.mts";
 import { createLocalCodexRuntime } from "./local-codex-runtime.mts";
 import { createIssueUsage } from "./issue/usage.mts";
-import { codexDeadline } from "../execution/codex/admission.mts";
+import { finishCodexTask } from "../execution/codex/admission.mts";
 import { startCodexQuestionAttempt } from "../execution/codex/attempt.mts";
 import { createRemoteWorkerIngress, } from "./device/ingress.mts";
 import { createConversationFlows, type Flow, type StoredFlow } from "../planning/conversation/flow.mts";
@@ -281,18 +281,11 @@ function createSingleWorkbenchServer(receiptDelay?: number, live?: LiveOptions, 
             ...(issueDelivery.planningModel ? { model: issueDelivery.planningModel } : {}) }, createPlanningFileCatalog(live[0]), async (input, signal, timeoutMs) => {
             const attempt = readOnly({ ...input, issueUsage: { stage: "selection", flowId: input.admissionGroup },
               localLoginOnly: true, onEvent() {} });
-            const stop = () => attempt.close();
-            const cancelDeadline = codexDeadline(attempt, timeoutMs);
-            signal.addEventListener("abort", stop, { once: true });
-            if (signal.aborted) stop();
-            try {
-              if (await attempt.finished !== "completed") throw Error("Issue 选单未完成。");
+            return finishCodexTask(attempt, signal, timeoutMs, outcome => {
+              if (outcome !== "completed") throw Error("Issue 选单未完成。");
               signal.throwIfAborted();
               return attempt.output();
-            } finally {
-              cancelDeadline();
-              signal.removeEventListener("abort", stop);
-            }
+            });
           }), qualityReviewer ?? createCodexQualityReviewer(live[0], qualityModel ?? issueDelivery.planningModel, undefined, readOnly, "github"),
           (revision, paths, signal) => qualitySources(live[0], revision, paths, signal),
           dispatch && publishIssues ? {

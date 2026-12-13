@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { sha256Hex } from "../../integrity/sha256.mts";
 import { scrubAuditText } from "../../audit/redaction.mts";
 import { runtimeTimeout } from "../../config/runtime.mts";
 import { createGitHubIssues, validateGitHubRepo } from "../../connections/github/tracker.mts";
@@ -161,7 +161,7 @@ export function planDiscoveredIssues(tracker: Pick<IssueTracker, "repo" | "candi
     for (const { number, state, assignees } of candidates) {
       if (signal.aborted) return;
       if ((remaining && !remaining.has(number)) || admitted.has(number) || claims.has(number) || state !== "OPEN" || assignees.length) continue;
-      const key = createHash("sha256").update(`github-auto-plan:${canonicalRepo}#${number}`).digest("hex");
+      const key = sha256Hex(`github-auto-plan:${canonicalRepo}#${number}`);
       const requestId = [key.slice(0, 8), key.slice(8, 12), key.slice(12, 16), key.slice(16, 20), key.slice(20, 32)].join("-");
       const prompt = `规划 GitHub 工单 #${number}\n依据 ${canonicalRepo} 的原工单与当前主干，核对剩余验收条件，并为这张现有工单准备下一步。保留真实环境和人工验收要求。`;
       if (flows.admit(prompt, actor, requestId, { repo: canonicalRepo, number }).status === 202) admitted.add(number);

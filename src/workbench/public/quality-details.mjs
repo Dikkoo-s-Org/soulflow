@@ -1,3 +1,5 @@
+import { matchesCurrentReview } from "./issue/reviews.mjs";
+
 const labels = { scope: "范围", evidence: "依据", verification: "验证" };
 
 export function renderQualityDetails(details, node, quality, batchAcceptance = [], sourceFindings = []) {
@@ -60,8 +62,7 @@ export function renderDeliveryReviews(details, node, flowId, entries, acceptRepa
 
   details.append(node("summary", "", "交付复核"));
   for (const entry of entries) {
-    const current = entry.reviews.find(review => !entry.reviewFailed && review.current === true
-      && review.key.issue === entry.number && review.key.pull === entry.pull && review.key.head === entry.head);
+    const current = entry.reviews.find(review => !entry.reviewFailed && matchesCurrentReview(entry, review));
     const progress = entry.running ? "正在复核" : entry.reviewFailed ? "复核失败" : entry.unavailable ? "证据暂不可用" : "";
     const state = [progress, current && reviewStates[current.status]].filter(Boolean).join(" · ") || "等待复核";
     details.append(node("p", "", `Issue #${entry.number} · PR #${entry.pull} · ${entry.head.slice(0, 8)} · ${state}`));

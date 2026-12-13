@@ -1,3 +1,4 @@
+import { exactKeys } from "../../../integrity/fields.mts";
 import { isAbsolute } from "node:path";
 import type { Claim } from "../../../delivery/issue/state.mts";
 import { workerCommit, workerDigest, workerId } from "../../../execution/code-worker/protocol.mts";
@@ -16,8 +17,8 @@ export function readApprovedLocalCandidates(raw: string): ReadonlyMap<number, Ap
   if (!Array.isArray(input) || !input.length) throw invalid();
   const approvals = new Map<number, ApprovedLocalCandidate>();
   for (const row of input) {
-    if (!row || typeof row !== "object" || Array.isArray(row)
-      || Object.keys(row).sort().join(",") !== "flowId,issue,issueRevision,patchFile,planId,repo,requestId,revision,sessionId,sha256,version"
+    if (!exactKeys(row, ["flowId", "issue", "issueRevision", "patchFile", "planId", "repo", "requestId", "revision",
+      "sessionId", "sha256", "version"])
       || typeof row.repo !== "string" || !/^[\w.-]+\/[\w.-]+$/.test(row.repo)
       || !Number.isSafeInteger(row.issue) || row.issue < 1 || approvals.has(row.issue)
       || !Number.isSafeInteger(row.version) || row.version < 1

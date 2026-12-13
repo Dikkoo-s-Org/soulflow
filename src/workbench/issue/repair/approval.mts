@@ -1,3 +1,4 @@
+import { exactKeys } from "../../../integrity/fields.mts";
 import { deliveryPath } from "../../../delivery/plan.mts";
 import { isCandidateArtifactId, type FailedReviewDraft } from "../../../delivery/candidate-evidence.mts";
 import { workerDigest } from "../../../execution/code-worker/protocol.mts";
@@ -10,7 +11,7 @@ export type ReviewIntegrationRetry = { issue: number; repairId: string; revision
 
 export function readReviewIntegrationRetry(raw: string): ReviewIntegrationRetry {
   const value = JSON.parse(raw) as Partial<ReviewIntegrationRetry> | null;
-  if (!value || Object.keys(value).sort().join(",") !== `issue,note,repairId,revision${Object.hasOwn(value, "testFiles") ? ",testFiles" : ""}`
+  if (!value || !exactKeys(value, ["issue", "note", "repairId", "revision"], ["testFiles"])
     || !Number.isSafeInteger(value.issue) || (value.issue ?? 0) < 1
     || typeof value.repairId !== "string" || !workerDigest.test(value.repairId)
     || typeof value.revision !== "string" || !/^[a-f0-9]{40}$/.test(value.revision)
@@ -25,8 +26,8 @@ export function readReviewIntegrationRetry(raw: string): ReviewIntegrationRetry 
 
 export function readApprovedReviewFix(raw: string): ApprovedReviewFix {
   const value = JSON.parse(raw);
-  if (!value || typeof value !== "object" || Object.keys(value).length !== 6 + Number(Object.hasOwn(value, "testFiles"))
-      + Number(Object.hasOwn(value, "testFailureNote")) + Number(Object.hasOwn(value, "failedDraft")) + Number(Object.hasOwn(value, "repairId"))
+  if (!exactKeys(value, ["issue", "pull", "head", "base", "files", "instructions"],
+    ["testFiles", "testFailureNote", "failedDraft", "repairId"])
     || ![value.issue, value.pull].every(number => Number.isSafeInteger(number) && number > 0)
     || typeof value.head !== "string" || !/^[a-f0-9]{40}$/.test(value.head)
     || typeof value.base !== "string" || !/^[a-zA-Z0-9][a-zA-Z0-9_./-]{0,199}$/.test(value.base) || value.base.includes("..")
@@ -41,8 +42,7 @@ export function readApprovedReviewFix(raw: string): ApprovedReviewFix {
     || (value.testFailureNote !== undefined && (!value.testFiles || typeof value.testFailureNote !== "string"
       || !value.testFailureNote.trim() || value.testFailureNote.length > approvedReviewFixInstructionLimit))
     || (value.repairId !== undefined && (typeof value.repairId !== "string" || !workerDigest.test(value.repairId) || !value.failedDraft))
-    || (value.failedDraft !== undefined && (!value.testFailureNote || !value.failedDraft
-      || typeof value.failedDraft !== "object" || Object.keys(value.failedDraft).length !== 2
+    || (value.failedDraft !== undefined && (!value.testFailureNote || !exactKeys(value.failedDraft, ["artifact", "sha256"])
       || !isCandidateArtifactId(value.issue, value.failedDraft.artifact)
       || typeof value.failedDraft.sha256 !== "string" || !workerDigest.test(value.failedDraft.sha256)))) {
     throw Error("PR 续修需要指定 Issue、PR、提交、文件范围和维护者要求。");

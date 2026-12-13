@@ -191,9 +191,13 @@ const diagnosticScope = { repo: "a/b", issue: 2, issueRevision: contentDigest("�
   plan: { flowId: id(1), version: 1, flowDigest: contentDigest("方案"), batchDigest: contentDigest("工单批次") } } satisfies FailureScope;
 
 test("AC-1 · 设备只从真实 Node 普通及嵌套断言中回传安全定位", async t => {
-  const { attempt, trace, sourceText } = await runDeviceTestFailure(t, diagnosticScope, { body: `${ordinaryAssertion}\n${nestedAssertion}` });
+  const manifest = JSON.parse(await readFile(new URL("../../package.json", import.meta.url), "utf8"));
+  const testScript: string = manifest.scripts.test;
+  const { attempt, trace, sourceText } = await runDeviceTestFailure(t, diagnosticScope, {
+    body: `${ordinaryAssertion}\n${nestedAssertion}`, testScript,
+  });
   assert.deepEqual(trace.map(({ step, status }) => [step, status]), [["install", 0], ["check", 1]]);
-  assert.ok(trace[1]?.stdout.includes(`> ${standardTestScript}\n\nTAP version 13`));
+  assert.ok(trace[1]?.stdout.includes(`> ${testScript}\n\nTAP version 13`));
   assert.match(trace[1]?.stdout ?? "", /fixture-private-test-log/);
   const lines = sourceText.split("\n");
   const locations = [ordinaryAssertion, "嵌套断言"].map(text => lines.findIndex(line => line.includes(text)) + 1);

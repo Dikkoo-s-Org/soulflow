@@ -8,7 +8,7 @@ export type DecisionQuestion = Readonly<{
   allowCustom: boolean;
 }>;
 
-export const defaultAnswerMaxLength = inputLimits({}).answerMaxLength;
+const defaultAnswerMaxLength = inputLimits({}).answerMaxLength;
 export const maxQuestionsPerDecision = 3;
 
 export function readDecisionAnswers(questions: readonly DecisionQuestion[], input: unknown, maxLength = defaultAnswerMaxLength) {

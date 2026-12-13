@@ -3,7 +3,7 @@ import { isAbsolute, relative } from "node:path";
 import { pathToFileURL } from "node:url";
 
 // Biome JSON 含说明和源码片段；跨隔离边界只输出有限的结构化定位信息。
-export function biomeDiagnostics(report) {
+function biomeDiagnostics(report) {
   if (!report || !Array.isArray(report.diagnostics)) return [];
   return report.diagnostics.flatMap(({ category, severity, location }) => {
     if (!/^(lint|suspicious|correctness)\/[a-zA-Z0-9/]+$/.test(category ?? "")

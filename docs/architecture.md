@@ -20,8 +20,8 @@
 
 | 要改的行为 | 源码入口与依赖方向 |
 | --- | --- |
-| 事件、检查点与脱敏 | [审计契约](../src/audit/contracts.mts)定义通用事件和检查点。规划、执行、交付和工作台定义各自的载荷，[工作台](../src/workbench/business-events.mts)在装配时汇总事件类型。[SQLite 存储](../src/audit/store.mts)负责事务写入，[查询](../src/audit/report.mts)读取历史和报表数据，[工作台报表](../src/workbench/audit-report-view.mts)补充派发汇总。 |
-| 对话规划 | [流程](../src/planning/conversation/flow.mts)推进规划阶段并保存状态，[队列](../src/planning/conversation/queue.mts)负责并发名额、挂起、唤醒和重试计时，[产物](../src/planning/conversation/artifacts.mts)生成阶段版本、引用与正文。[检查点](../src/planning/conversation/checkpoint.mts)核对历史记录，[事件](../src/planning/conversation/events.mts)定义规划审计载荷。[交付规划流程](../src/planning/conversation/delivery-loop.mts)推进选单、逐单和整批复核及一次修订。[对话交付](../src/workbench/conversation/delivery.mts)持有检查点、授权和发布入口。 |
+| 事件、检查点与脱敏 | [审计契约](../src/audit/contracts.mts)定义通用事件和检查点。规划、执行、交付和工作台定义各自的载荷，[工作台](../src/workbench/business-events.mts)在装配时汇总事件类型。[SQLite 存储](../src/audit/store.mts)负责事务写入，[活动查询](../src/audit/activity-report.mts)读取历史和报表数据，[工作台报表](../src/workbench/audit-report-view.mts)补充派发汇总。 |
+| 对话规划 | [流程](../src/planning/conversation/flow.mts)推进规划阶段并保存状态，[队列](../src/planning/conversation/queue.mts)负责并发名额、挂起、唤醒和重试计时，[阶段产物](../src/planning/conversation/phase-output.mts)生成阶段版本、引用与正文。[检查点](../src/planning/conversation/checkpoint.mts)核对历史记录，[事件](../src/planning/conversation/events.mts)定义规划审计载荷。[交付规划流程](../src/planning/conversation/delivery-loop.mts)推进选单、逐单和整批复核及一次修订。[对话交付](../src/workbench/conversation/delivery.mts)持有检查点、授权和发布入口。 |
 | 选单与交付计划 | [GitHub 选单](../src/planning/github-selection.mts)与[交付执行器](../src/execution/issue/deliver.mts)共用[交付计划契约](../src/delivery/plan.mts)，其中定义可编辑路径、工单字段与无环依赖校验。工作台为选单注入只读模型调用，由执行层处理准入和单次调用超时。 |
 | 工单执行与隔离检查 | [交付执行器](../src/execution/issue/deliver.mts)协调工作区、隔离检查和候选提交。[本机提案](../src/execution/issue/local-proposal.mts)管理模型回合及取消，[设备提案](../src/execution/issue/remote-proposal.mts)处理设备结果和失败回执。[源码交接](../src/execution/issue/source-handoff.mts)只负责检出获准提交和核对上游源码证据。[隔离检查](../src/execution/issue/isolation.mts)负责依赖安装、容器验收和诊断回执，供交付执行器、设备端和修复复检共用。 |
 | 读取固定版本的源码 | [Git 源码读取器](../src/connections/git/sources.mts)从指定提交读取普通文件，执行路径、字节预算与脱敏检查。派发和复核共用它。[Codex 质量复核](../src/workbench/review-adapters/quality.mts)负责组装提示及解释复核结果。 |
@@ -44,6 +44,18 @@
 [模块依赖回归](../tests/modules/boundaries.test.mts)扫描生产源码内可静态解析的运行时和类型依赖。交付不引入执行，执行与规划互不直接依赖。本地派发及工作台装配使用两层提供的能力。发现循环会输出依赖链。回归还加载规划、交付规则和恢复策略，核对它们与 SQLite、交付执行器和 Codex 质量复核适配器的边界。
 
 [交付执行契约](../src/delivery/execution-contracts.mts)与[候选证据](../src/delivery/candidate-evidence.mts)定义交付需要保存和判断的执行事实。执行适配器使用这些契约上报结果。交付策略的运行时和类型依赖都留在执行实现之外，设备调度池可独立加载。
+
+### 在线流程与离线分析
+
+在线审计和规划可以独立运行。离线分析只处理调用方提供的试用证据，规划回放使用冻结样本的副本。两者都不修改原会话，也不决定是否上线。
+
+| 要改的行为 | 实现与测试 |
+| --- | --- |
+| 试用对照分析 | [比较入口](../src/audit/trial/comparison.mts)按轮次配对样本，在同一次分析中共用[脱敏别名和证据索引](../src/audit/trial/evidence.mts)。[事件](../src/audit/trial/events.mts)去重后交给[等待分析](../src/audit/trial/waits.mts)计算区间。[用量](../src/audit/trial/usage.mts)按尝试去重，[指标](../src/audit/trial/metrics.mts)统一处理金额精度和退化判断。[测试](../tests/audit/trial/)分开验证事件、指标和比较结论。 |
+| 对话规划回放 | [回放入口](../src/planning/conversation/replay/run.mts)按[范围与准入](../src/planning/conversation/replay/scope.mts)安排两组实验。[单次尝试](../src/planning/conversation/replay/attempt.mts)沿用在线阶段产物构造，[实验组](../src/planning/conversation/replay/group.mts)处理回退、首次复核及跨组凭据重复。[统计](../src/planning/conversation/replay/statistics.mts)区分可比较样本与全部调用成本。[测试](../tests/conversation/replay/)覆盖准入、执行和统计。 |
+| 交付复核展示 | [工单复核](../src/workbench/public/issue/reviews.mjs)核对工单、PR 和当前提交。[详情](../src/workbench/public/quality-details.mjs)保留历史记录，[对话视图](../src/workbench/public/conversation/view.mjs)仅展示汇总结果。整批通过数另需同仓库唯一匹配，附加证明留待核对。[汇总测试](../tests/workbench/delivery-summary.test.mts)覆盖证据差异和页面刷新。 |
+
+[原报表入口](../src/audit/report.mts)和[原规划产物入口](../src/planning/conversation/artifacts.mts)保留既有导出。在线调用方直接引用活动查询或阶段产物，避免加载离线依赖。[边界测试](../tests/modules/offline.test.mts)验证在线加载范围。[试用分析](../tests/audit/trial/comparison.test.mts)和[规划回放](../tests/conversation/replay/attempt.test.mts)从原入口验证行为。
 
 ### 复用现有实现
 

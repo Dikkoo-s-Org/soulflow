@@ -215,6 +215,7 @@ test("AC-2 未开放的入口和不完整策略拒绝新建，旧草稿缺省或
   }
   for (const createFiles of [undefined, []]) {
     const result = read([{ ...first, createFiles }, second], true, createPolicy);
+    assert.equal(result.length, 2);
     assert.ok(result.every(ticket => !("createFiles" in ticket)));
   }
   const zero = { ...createPolicy, maxFiles: 0 };

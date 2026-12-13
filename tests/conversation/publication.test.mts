@@ -21,6 +21,7 @@ import { createPlannedIssuePublication, type IssuePublication } from "../../src/
 import { passingQualityReview, readyQualityFlow, validation } from "../fixtures/planning-quality.mts";
 import { makeIssue, up, down } from "./fixtures/batch.mts";
 import { openPublicationWorkbench, preparePublicationRepository } from "./fixtures/environment.mts";
+import { publicationTracker } from "./fixtures/publication-tracker.mts";
 import { exercisePublicationDeviceDispatch } from "./fixtures/device-dispatch.mts";
 
 test("从新需求复核和授权，创建 Issue 后认领派发，重启后能找回丢失的建单回执", t => exerciseNewIssuePublication(t));
@@ -70,7 +71,6 @@ async function exerciseNewIssuePublication(t: TestContext, directory?: string) {
   let proposals = new Map<string, IssueProposal>();
   let receipts = new Map<string, IssuePublication>();
   let claims = new Map<string, Claim>();
-  let remote = new Map<number, IssueDetail>();
   function persist(name: string, value: unknown) {
     if (directory) writeFileSync(join(directory, `${name}.json`), JSON.stringify(value));
   }
@@ -79,58 +79,15 @@ async function exerciseNewIssuePublication(t: TestContext, directory?: string) {
     return JSON.parse(readFileSync(join(directory, `${name}.json`), "utf8")) as T;
   }
   for (const name of ["proposals", "receipts", "claims", "remote"]) persist(name, []);
-  const writes: string[] = [];
+  const remote = publicationTracker(head, merge, persist);
+  const { writes, tracker, read, upstreamPull } = remote;
   const starts: { issue: number; executor: string; branch: string; revision: string; head: string }[] = [];
   const preparationAttempts: number[] = [];
   const blockedStarts: Record<string, number> = {};
-  let visible = false;
-  let merged = false;
   let liveService: ReturnType<typeof createConversationDelivery> | undefined;
   let sourceFailure: unknown;
   let historyFailure: unknown;
   const reviewedRevisions: string[] = [];
-  function upstreamPull(isMerged: boolean) {
-    return { number: 110, url: "https://github.com/a/b/pull/110", head, baseName: "main",
-      state: isMerged ? "MERGED" : "OPEN", ...(isMerged ? { mergeCommit: merge } : {}) } as const;
-  }
-  function read(number: number) {
-    const issue = remote.get(number);
-    assert.ok(issue);
-    return issue;
-  }
-  const tracker: DeliveryTracker = {
-    repo: "a/b", account: async () => "login", candidates: async () => [...remote.values()],
-    read: async number => structuredClone(read(number)),
-    assign: async (number, account) => {
-      assert.equal(remote.size, 2);
-      writes.push(`认领 ${number}`);
-      read(number).assignees = [account];
-      persist("remote", [...remote]);
-    },
-    creation: {
-      async create({ title, body }) {
-        const number = 10 + remote.size;
-        writes.push(`创建 ${number}`);
-        remote.set(number, { ...makeIssue(number, body), title });
-        persist("remote", [...remote]);
-        if (number === 10) throw Error("GitHub 已写入，响应断开。");
-        return number;
-      },
-      async findCreated(marker) {
-        return visible ? [...remote.values()].filter(issue => issue.body.split("\n").includes(marker)).map(issue => issue.number) : [];
-      },
-    },
-    delivery: {
-      checkout: async () => assert.fail("由夹具提供工作区"),
-      async publish({ issue }) {
-        const pull = { number: 100 + issue, url: `https://github.com/a/b/pull/${100 + issue}`, state: "OPEN", head, baseName: "main" };
-        read(issue).pulls.push(pull);
-        persist("remote", [...remote]);
-        return pull;
-      },
-      find: async (_branch, _head, knownPull) => knownPull === 110 ? upstreamPull(merged) : undefined,
-    },
-  };
   function store<T extends object>(rows: Map<string, T>, name: string) {
     const checkpoint = activity?.checkpoint<T>(name);
     return {
@@ -256,7 +213,7 @@ async function exerciseNewIssuePublication(t: TestContext, directory?: string) {
     proposals = new Map(restore<[string, IssueProposal][]>("proposals"));
     receipts = new Map(restore<[string, IssuePublication][]>("receipts"));
     claims = new Map(restore<[string, Claim][]>("claims"));
-    remote = new Map(restore<[number, IssueDetail][]>("remote"));
+    remote.restore(restore<[number, IssueDetail][]>("remote"));
     github = makeDispatcher();
     restarted = makeService();
     liveService = restarted;
@@ -341,7 +298,7 @@ async function exerciseNewIssuePublication(t: TestContext, directory?: string) {
     assert.equal(await resume(), 409);
     assert.deepEqual(writes, ["创建 10"]);
 
-    visible = true;
+    remote.revealIssues();
     if (directory) {
       const approved = proposals.get(card.id);
       assert.ok(approved?.approvedAt !== undefined);
@@ -455,10 +412,10 @@ async function exerciseNewIssuePublication(t: TestContext, directory?: string) {
           http = await openHttp(issuePlanning, dispatcher);
           return http;
         },
-        markUpstreamMerged() { merged = true; },
+        markUpstreamMerged: remote.markUpstreamMerged,
       });
     } else {
-      merged = true;
+      remote.markUpstreamMerged();
       await github.refresh();
     }
     await setImmediate();

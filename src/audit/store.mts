@@ -1,12 +1,12 @@
 import { closeSync, constants, fchmodSync, fstatSync, mkdirSync, openSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { defaultAuditThresholds, prepareActivityReport } from "./report.mts";
+import { defaultAuditThresholds, prepareActivityReport } from "./activity-report.mts";
 import type { Activity } from "./browser-activity.mts";
 import type { AuditEvent, Checkpoint } from "./contracts.mts";
 import { credentialField, scrubAuditText } from "./redaction.mts";
 
-export { defaultAuditThresholds } from "./report.mts";
+export { defaultAuditThresholds } from "./activity-report.mts";
 
 export function secureDatabaseFile(path: string) {
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
