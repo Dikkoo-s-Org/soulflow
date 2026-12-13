@@ -1,6 +1,6 @@
 import { deliveryReviewLimits, deliveryReviewSchema, type DeliveryReviewer } from "../../planning/delivery-review.mts";
 import { startCodexReadOnlyTask } from "../../execution/codex/attempt.mts";
-import { codexDeadline } from "../../execution/codex/admission.mts";
+import { finishCodexTask } from "../../execution/codex/admission.mts";
 
 const instructions = {
   implementation: [
@@ -44,14 +44,7 @@ export function createCodexDeliveryReviewer(workspace: string, timeoutMs: number
       ].join("\n"),
       untrustedContext: JSON.stringify(axis === "implementation" ? { key: packet.key, evidence: packet.evidence } : packet),
     });
-    const cancelDeadline = codexDeadline(attempt, timeoutMs);
-    signal.addEventListener("abort", attempt.close, { once: true });
-    if (signal.aborted) attempt.close();
-    try {
-      return await attempt.finished === "completed" ? attempt.output() : undefined;
-    } finally {
-      cancelDeadline();
-      signal.removeEventListener("abort", attempt.close);
-    }
+    return finishCodexTask(attempt, signal, timeoutMs, outcome =>
+      outcome === "completed" ? attempt.output() : undefined);
   };
 }

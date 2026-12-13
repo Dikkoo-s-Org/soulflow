@@ -148,3 +148,18 @@ export function codexDeadline(attempt: CodexAttempt, milliseconds: number, onTim
     clearTimeout(timer);
   };
 }
+
+export async function finishCodexTask(attempt: CodexAttempt, signal: AbortSignal, timeoutMs: number,
+  readResult: (outcome: CodexOutcome) => string | undefined) {
+  const cancelDeadline = codexDeadline(attempt, timeoutMs);
+  const stop = () => attempt.close();
+  signal.addEventListener("abort", stop, { once: true });
+  try {
+    // 创建任务时也可能收到取消，此时监听器收不到已经发生的事件。
+    if (signal.aborted) stop();
+    return readResult(await attempt.finished);
+  } finally {
+    cancelDeadline();
+    signal.removeEventListener("abort", stop);
+  }
+}
