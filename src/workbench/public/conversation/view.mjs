@@ -1,3 +1,5 @@
+import { summarizeDeliveryReviews } from "../issue/reviews.mjs";
+
 export function workflowAction(flow, proposal) {
   if (flow?.canReplan) return { path: "replan", label: "按当前版本重新规划" };
   if (proposal?.status === "uncertain" && proposal.approved) {
@@ -111,46 +113,7 @@ export function createConversationView(node, actionButton, post, github, promptB
     if (deliverySummary.dataset.batch !== batch) deliverySummary.open = false;
     deliverySummary.dataset.batch = batch;
 
-    const byIssue = new Map(reviews.map(entry => [entry.number, entry]));
-    const rows = issues.map(number => {
-      const entry = byIssue.get(number);
-      const matches = entry?.pull && entry.head && !entry.running && !entry.unavailable
-        ? (entry.reviews ?? []).filter(({ current, key }) => current === true && key?.issue === number
-          && key.repo === repo && key.pull === entry.pull && key.head === entry.head)
-        : [];
-      const matched = matches.length === 1 ? matches[0] : undefined;
-      const proof = matched?.key.verification !== undefined;
-      const implementation = matched?.implementation?.status;
-      const criteria = matched?.requirements?.criteria;
-      let requirements;
-      if (criteria?.some(row => row.status === "block")) requirements = "block";
-      else if (criteria?.length && criteria.every(row => row.status === "pass")) requirements = "pass";
-      const blocked = matched?.status === "block" || implementation === "block" || requirements === "block";
-      const passed = !proof && matched?.status === "pass" && implementation === "pass" && requirements === "pass";
-      const status = blocked ? (proof ? "复核阻塞 · 附加证明待核对" : "复核阻塞")
-        : passed ? "双项通过" : proof ? "附加证明待核对"
-          : entry?.unavailable ? "复核回执不可用" : entry?.running ? "复核中" : "尚未复核";
-      return { number, implementation: proof ? undefined : implementation, requirements: proof ? undefined : requirements,
-        blocked, passed, status, proof };
-    });
-    const priority = row => row.blocked ? 0 : row.passed ? 2 : 1;
-    rows.sort((left, right) => priority(left) - priority(right));
-    const issueNumbers = items => items.map(row => `#${row.number}`).join("、");
-    const blocked = rows.filter(row => row.blocked);
-    const pending = rows.filter(row => !row.passed);
-    const proofs = rows.filter(row => row.proof);
-    const total = rows.length;
-    const counts = total ? [
-      "整批交付复核",
-      `实现通过 ${rows.filter(row => row.implementation === "pass").length}/${total}`,
-      `需求通过 ${rows.filter(row => row.requirements === "pass").length}/${total}`,
-      `双项通过 ${rows.filter(row => row.passed).length}/${total}`,
-    ].join(" · ") : "整批交付复核";
-    const next = blocked.length ? `先处理 ${issueNumbers(blocked)} 的复核阻塞。`
-      : pending.length ? `核对 ${issueNumbers(pending)} 的当前提交双项复核。`
-        : total ? "全批双项复核通过，请核对验收记录。" : "";
-    const proofText = proofs.length ? `附加证明 · ${issueNumbers(proofs)}` : "";
-    const labels = rows.map(row => `#${row.number} · ${row.status}`);
+    const { counts, next, proofText, labels } = summarizeDeliveryReviews(repo, issues, reviews);
     const key = JSON.stringify([batch, counts, next, proofText, labels]);
     if (deliverySummary.dataset.key === key) return;
     deliverySummary.dataset.key = key;
@@ -179,6 +142,16 @@ export function createConversationView(node, actionButton, post, github, promptB
     }));
   }
 
+  function appendProjectLink(url, label) {
+    const link = node("a", "", label);
+    link.href = url;
+    link.target = "_blank";
+    link.rel = "noreferrer";
+    const item = node("li");
+    item.append(link);
+    projectSources.append(item);
+  }
+
   function renderProjectSources(flow) {
     const project = flow.project;
     projectContext.hidden = !project;
@@ -196,36 +169,19 @@ export function createConversationView(node, actionButton, post, github, promptB
       node("li", "", github.status === "read" ? `GitHub · 最近 ${github.pullRequests?.length ?? 0} 条 PR`
         : github.status === "unavailable" ? "GitHub PR 未能读取" : "未配置 GitHub 仓库"),
     );
+    const pullStates = { OPEN: "开放", MERGED: "已合并", CLOSED: "已关闭" };
     for (const pr of github.pullRequests ?? []) {
-      const link = node("a", "", `#${pr.number} ${pr.title} · ${{ OPEN: "开放", MERGED: "已合并", CLOSED: "已关闭" }[pr.state]}`);
-      link.href = pr.url;
-      link.target = "_blank";
-      link.rel = "noreferrer";
-      const item = node("li");
-      item.append(link);
-      projectSources.append(item);
+      appendProjectLink(pr.url, `#${pr.number} ${pr.title} · ${pullStates[pr.state]}`);
     }
     for (const issue of project.relatedIssues ?? []) {
       const summary = issue.status === "read" ? `${issue.source.title} · ${issue.state === "CLOSED" ? "已关闭" : issue.assigned ? "已分配" : "开放"} · ${issue.source.revision.slice(0, 8)}`
         : "正文未能读取";
       const label = issue.status === "read" ? "关联 Issue" : "关联条目";
-      const link = node("a", "", `${label} #${issue.number} · ${summary}`);
-      link.href = issue.url;
-      link.target = "_blank";
-      link.rel = "noreferrer";
-      const item = node("li");
-      item.append(link);
-      projectSources.append(item);
+      appendProjectLink(issue.url, `${label} #${issue.number} · ${summary}`);
     }
     for (const pr of project.relatedPullRequests ?? []) {
-      const label = { OPEN: "开放", MERGED: "已合并", CLOSED: "已关闭" }[pr.state];
-      const link = node("a", "", `关联 PR #${pr.number} · ${pr.title} · ${label} · ${(pr.mergeCommit ?? pr.head).slice(0, 8)}`);
-      link.href = pr.url;
-      link.target = "_blank";
-      link.rel = "noreferrer";
-      const item = node("li");
-      item.append(link);
-      projectSources.append(item);
+      const revision = (pr.mergeCommit ?? pr.head).slice(0, 8);
+      appendProjectLink(pr.url, `关联 PR #${pr.number} · ${pr.title} · ${pullStates[pr.state]} · ${revision}`);
     }
     if (project.relatedIssueOmissions) {
       const { count, examples } = project.relatedIssueOmissions;
