@@ -156,6 +156,7 @@ test("AC-1 不完整输入、非测试编辑、依赖、风险及范围冲突均
     { ...original, editableFiles: [{ path: "../format.test.mts", text: "" }] },
     { ...original, editableFiles: [] },
     { ...original, scope: { ...original.scope, criteria: [] } },
+    { ...original, scope: { ...original.scope, criteria: new Array<string>(1) } },
     { ...original, scope: { ...original.scope, dependencies: ["#12"] } },
     { ...original, scope: { ...original.scope, risks: ["迁移"] } },
     { ...original, scope: { criteria: ["AC-1"], dependencies: [], risks: [] } },

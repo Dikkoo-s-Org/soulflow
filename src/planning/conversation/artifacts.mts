@@ -112,7 +112,7 @@ type ReplayAttempt = {
 
 function replayList(value: unknown, required = false): value is readonly string[] {
   return Array.isArray(value) && (!required || value.length > 0)
-    && value.every(item => typeof item === "string" && item.trim() === item && item.length > 0)
+    && Array.from(value).every(item => typeof item === "string" && item.trim() === item && item.length > 0)
     && new Set(value).size === value.length;
 }
 
