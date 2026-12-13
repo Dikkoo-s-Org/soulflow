@@ -219,6 +219,8 @@ test("AC-1 已标为确认的验收条件缺少说明、结果待定或仍在提
     ["AC-1 空字符串返回空结果（待确认）"], ["AC-1 For empty input, expected result is TBD"],
     ["AC-1 空字符串的预期结果尚未确定"], ["AC-1 空字符串应该返回什么？"],
     ["AC-1 空字符串的预期结果：TBD"], ["AC-1 空字符串的返回值仍为 tbc，需产品答复"],
+    ["AC-1 **空字符串应该返回什么？**"], ["AC-1 空字符串的预期结果：**TBD**"],
+    ["AC-1 _空字符串应该返回什么？_"], ["AC-1 空字符串的预期结果：__TBD__，需产品答复"],
     ["AC-1 空字符串返回空结果", "AC-2 非法输入的预期结果：TBD"]]
     .map(criteria => ({ ...sample, acceptanceConfirmed: true, scope: { ...sample.scope, criteria } }));
   const callbacks = replayCallbacks();
@@ -234,7 +236,7 @@ test("AC-1 已标为确认的验收条件缺少说明、结果待定或仍在提
 
 test("AC-1 调用方确认界面应显示“待确认”或“TBD”字样时允许简版", async () => {
   const sample = await replaySample();
-  sample.scope.criteria = ["AC-1 空字符串时，界面显示“待确认”字样", "AC-2 切换到英文后，预期结果为显示“TBD”字样"];
+  sample.scope.criteria = ["AC-1 空字符串时，界面显示**“待确认”**字样", "AC-2 切换到英文后，预期结果为显示“TBD”字样"];
   const callbacks = replayCallbacks();
   const { pairs } = await replayPlanning([sample], callbacks.run, callbacks.review);
   assert.equal(pairs[0]?.eligible, true);
@@ -427,6 +429,47 @@ test("AC-2 合并调用只计一次，替身、缺失用量、重复凭据与零
   assert.equal(empty.statistics.withoutFallback.experimentMs, null);
   assert.equal(empty.statistics.usage.total.totalTokens, null);
   assert.equal(empty.statistics.recommendExpansion, false);
+});
+
+test("AC-2 回调凭据字段类型异常记为缺证，后续样本仍可完成配对", async () => {
+  const sample = await replaySample();
+  const samples = ["bad-planning-id", "bad-review-id", "bad-configuration", "valid"]
+    .map(id => ({ ...sample, flow: { ...sample.flow, id } }));
+  const callbacks = replayCallbacks();
+  // 模拟回调返回类型不符的凭据，以及可用于配对的后续凭据。
+  const { pairs, statistics } = await replayPlanning(samples, async (input, signal) => {
+    const result = await callbacks.run(input, signal);
+    assert.ok(result.receipt);
+    const receipt = { ...result.receipt, source: "real" as const };
+    if (input.stages.length === 3 && input.flow.id === "bad-planning-id") receipt.id = 123 as unknown as string;
+    if (input.stages.length === 3 && input.flow.id === "bad-configuration") receipt.configuration = 456 as unknown as string;
+    return { ...result, receipt };
+  }, async (input, signal) => {
+    const result = await callbacks.review(input, signal);
+    assert.ok(result.receipt);
+    const receipt = { ...result.receipt, source: "real" as const };
+    if (input.flow.id === "bad-review-id") receipt.id = 123 as unknown as string;
+    return { ...result, receipt };
+  });
+  assert.deepEqual(callbacks.counts(), { planning: 32, reviews: 8 });
+  assert.deepEqual(statistics.failures, []);
+  const invalidIds = statistics.missing.filter(item => item.reason.includes("缺少有效凭据 ID"));
+  assert.deepEqual(invalidIds.map(({ id, arm }) => ({ id, arm })), [
+    { id: "bad-planning-id", arm: "experiment" },
+    { id: "bad-review-id", arm: "baseline" },
+    { id: "bad-review-id", arm: "experiment" },
+  ]);
+  assert.equal(statistics.missing.some(item => item.reason.includes("调用凭据重复")), false);
+  assert.ok(statistics.missing.some(item => item.id === "bad-configuration" && item.arm === "experiment"
+    && item.reason.includes("配置未核对或发生变化")));
+  assert.equal(pairs[0]?.experiment.usage.totalTokens, null);
+  assert.equal(pairs[1]?.baseline.usage.totalTokens, null);
+  const last = pairs.at(-1);
+  assert.equal(last?.id, "valid");
+  assert.ok(last?.baseline.completed && last.experiment.completed);
+  assert.equal(statistics.validPairs, 1);
+  assert.equal(statistics.comparison.usage.baseline.total.totalTokens, 60);
+  assert.equal(statistics.comparison.usage.experiment.total.totalTokens, 40);
 });
 
 test("AC-2 配置变化的样本不计入配对耗时、质量和用量，全部调用成本仍可核对", async () => {

@@ -135,7 +135,9 @@ function replayDifference(expected: ReplayScope, actual: ReplayScope | undefined
 
 function replayCriterionContradictsConfirmation(criterion: string) {
   // 确认来自调用方，这里只拦截空壳条件、显式待定项和未回答的问题。
-  const text = criterion.replace(/\bAC-\d+\b/gi, "").trim();
+  const text = criterion
+    .replace(/(\*{1,3}|_{1,3})(?=\S)([^\r\n]*?\S)\1/gu, "$2")
+    .replace(/\bAC-\d+\b/gi, "").trim();
   if (/[?？]$/u.test(text)) return true;
   const description = text
     .replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, "")
@@ -198,11 +200,19 @@ function replayFreeze<T>(value: T): ReplayReadonly<T> {
   return value as ReplayReadonly<T>;
 }
 
+function replayNonBlankString(value: unknown): value is string {
+  return typeof value === "string" && value.trim().length > 0;
+}
+
+function replayReceiptHasId(receipt: ReplayReceipt | undefined): receipt is ReplayReceipt {
+  return !!receipt && typeof receipt === "object" && !Array.isArray(receipt) && replayNonBlankString(receipt.id);
+}
+
 function replayUsage(calls: readonly ReplayCall[]) {
   const receipts = new Map<string, ReplayReceipt>();
   let incomplete = calls.length === 0;
   for (const { receipt } of calls) {
-    if (!receipt?.id?.trim()) { incomplete = true; continue; }
+    if (!replayReceiptHasId(receipt)) { incomplete = true; continue; }
     const previous = receipts.get(receipt.id);
     if (previous && (previous.usage?.inputTokens !== receipt.usage?.inputTokens
       || previous.usage?.outputTokens !== receipt.usage?.outputTokens
@@ -211,7 +221,8 @@ function replayUsage(calls: readonly ReplayCall[]) {
   }
   let inputTokens = 0, outputTokens = 0;
   for (const { usage } of receipts.values()) {
-    if (!usage || !Number.isSafeInteger(usage.inputTokens) || usage.inputTokens < 0
+    if (!usage || typeof usage !== "object" || Array.isArray(usage)
+      || !Number.isSafeInteger(usage.inputTokens) || usage.inputTokens < 0
       || !Number.isSafeInteger(usage.outputTokens) || usage.outputTokens < 0) { incomplete = true; continue; }
     inputTokens += usage.inputTokens;
     outputTokens += usage.outputTokens;
@@ -304,12 +315,17 @@ async function replayGroup(sample: ReplaySample, admission: ReturnType<typeof re
   const calls = attempts.flatMap(attempt => attempt.calls);
   const fallback = attempts[1];
   const missing: string[] = [];
-  if (!sample.preflight?.planning?.trim() || !sample.preflight.review?.trim()) missing.push("缺少调用方预检配置");
+  if (!replayNonBlankString(sample.preflight?.planning) || !replayNonBlankString(sample.preflight?.review)) {
+    missing.push("缺少调用方预检配置");
+  }
   for (const [index, call] of calls.entries()) {
     const prefix = `${call.role} 第 ${index + 1} 次调用`;
-    if (!call.receipt?.id?.trim()) missing.push(`${prefix}缺少凭据`);
+    if (!replayReceiptHasId(call.receipt)) missing.push(`${prefix}缺少有效凭据 ID`);
     if (call.receipt?.source !== "real") missing.push(`${prefix}没有真实调用证据`);
-    if (!call.receipt?.configuration?.trim() || call.receipt.configuration !== sample.preflight?.[call.role]) missing.push(`${prefix}配置未核对或发生变化`);
+    const configuration = call.receipt?.configuration;
+    if (!replayNonBlankString(configuration) || configuration !== sample.preflight?.[call.role]) {
+      missing.push(`${prefix}配置未核对或发生变化`);
+    }
     if (replayUsage([call]).totalTokens === null) missing.push(`${prefix}缺少有效用量`);
     if (call.role === "review" && !replayScopeComplete(call.scope)) missing.push(`${prefix}缺少独立范围复核证据`);
   }
@@ -369,8 +385,8 @@ export async function replayPlanning(samples: readonly ReplaySample[], run: Repl
   const owners = new Map<string, ReplayGroup>();
   for (const group of groups) {
     for (const call of group.attempts.flatMap(attempt => attempt.calls)) {
-      const id = call.receipt?.id;
-      if (!id) continue;
+      if (!replayReceiptHasId(call.receipt)) continue;
+      const { id } = call.receipt;
       const previous = owners.get(id);
       if (previous) {
         if (!previous.missing.includes("调用凭据重复")) previous.missing.push("调用凭据重复");
