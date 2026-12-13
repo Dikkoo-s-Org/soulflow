@@ -22,7 +22,9 @@ export type ApprovedSourceRefresh = { issue: number; requestId: string; version:
   requireAmendment?: true };
 
 export type ReviewIssueDelivery = ((claim: Claim, connection: IssueTracker, remote: IssuePublisher,
-  signal: AbortSignal) => Promise<DeliveryReviewReceipt | undefined>) & { version?: (claim: Claim) => string | undefined };
+  signal: AbortSignal, upstream?: readonly string[]) => Promise<DeliveryReviewReceipt | undefined>) & {
+  version?: (claim: Claim) => string | undefined;
+};
 
 export type SaveIssueClaim = (claim: Claim, event?: string, patchCheck?: PatchIssue) => void;
 

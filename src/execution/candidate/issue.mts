@@ -11,7 +11,7 @@ import { assertGitPathMissing } from "../../connections/git/sources.mts";
 import { isCandidateArtifactId, type IssueCandidate } from "../../delivery/candidate-evidence.mts";
 import type { CheckedIssue, IssueRunReceipt, PreparedDelivery, WorkerProof } from "../../delivery/execution-contracts.mts";
 import { deliveryPath, validateCreateFiles, type DeliverySpec } from "../../delivery/plan.mts";
-import { sha256Hex } from "../../integrity/sha256.mts";
+import { sha256Hex, sha256HexPattern } from "../../integrity/sha256.mts";
 import { maxEdits, readEditableFile, readLocalCodePatch, type LocalCodePatch } from "../local-code-changes.mts";
 
 const exec = promisify(execFile);
@@ -133,36 +133,56 @@ export function issueRunReceipt(checked: CheckedIssue, candidateDigest: string, 
   return { version: 1, candidateDigest, tree, executionRevision, head, resultDigest: sha256Hex(JSON.stringify(result)) };
 }
 
-export async function verifyPreparedRun(prepared: PreparedDelivery, scope: Omit<Scope, "round" | "head">,
-  candidates: readonly IssueCandidate[], round: number, parent: IssueCandidate | undefined, signal: AbortSignal) {
-  const { checked, executionRevision } = prepared;
+function issueCandidateContentDigest({ digest: _digest, ...record }: IssueCandidate) {
+  return sha256Hex(JSON.stringify(record));
+}
+
+// 复核只依赖持久化数据，发布还要独立核对 Git 对象。
+export function verifyIssueRun(checked: CheckedIssue | undefined, head: string, executionRevision: string | undefined,
+  scope: Omit<Scope, "round" | "head">, candidates: readonly IssueCandidate[], round: number, parent: IssueCandidate | undefined) {
   const candidate = candidates.at(-1);
-  if (!candidate || !checked || !executionRevision || candidate.round !== round
-    || candidates.length !== (parent ? 2 : 1) || (parent && candidates[0] !== parent)
+  if (!candidate || !checked || checked.head !== head || !gitSha1Pattern.test(head)
+    || !executionRevision || !gitSha1Pattern.test(executionRevision)
+    || candidate.round !== round || candidates.length !== (parent ? 2 : 1)
+    || (parent && (candidates[0] !== parent || round !== 2 || parent.round !== 1 || parent.parentDigest !== undefined
+      || (parent.authorization !== undefined && parent.authorization !== scope.authorization)))
     || candidate.parentDigest !== parent?.digest || !scope.authorization || candidate.authorization !== scope.authorization
     || !Array.isArray(checked.passingTests) || checked.passingTests.some(name => typeof name !== "string")
     || !isDeepStrictEqual(checked.runReceipt, issueRunReceipt(checked, candidate.digest, candidate.tree, executionRevision))) {
     throw invalid();
   }
-  await verifyPreparedCandidates(prepared, scope, candidates, candidate, signal);
+  verifyCandidateRecords(scope, candidates, executionRevision);
+  return candidate;
+}
+
+export async function verifyPreparedRun(prepared: PreparedDelivery, scope: Omit<Scope, "round" | "head">,
+  candidates: readonly IssueCandidate[], round: number, parent: IssueCandidate | undefined, signal: AbortSignal) {
+  const candidate = verifyIssueRun(prepared.checked, prepared.head, prepared.executionRevision, scope, candidates, round, parent);
+  await verifyPreparedCommit(prepared, candidate, signal);
 }
 
 export async function verifyPreparedRetry(prepared: PreparedDelivery, scope: Omit<Scope, "round" | "head">,
   parent: IssueCandidate, child: IssueCandidate, signal: AbortSignal) {
-  await verifyPreparedCandidates(prepared, scope, [parent, child], child, signal);
+  verifyCandidateRecords(scope, [parent, child], prepared.executionRevision);
+  await verifyPreparedCommit(prepared, child, signal);
+}
+
+function verifyCandidateRecords(scope: Omit<Scope, "round" | "head">, candidates: readonly IssueCandidate[],
+  executionRevision: string | undefined) {
+  if (!executionRevision || !gitSha1Pattern.test(executionRevision)) throw invalid();
+  for (const record of candidates) {
+    if (record?.version !== 1 || record.head !== executionRevision || !isCandidateArtifactId(scope.issue, record.artifact)
+      || !gitSha1Pattern.test(record.tree) || !sha256HexPattern.test(record.sha256)
+      || record.binding !== binding({ ...scope, round: record.round, head: executionRevision })
+      || issueCandidateContentDigest(record) !== record.digest) throw invalid();
+  }
 }
 
 // 回读 Git 对象可以核对受检提交，恢复时无需重新运行模型或应用补丁。
-async function verifyPreparedCandidates(prepared: PreparedDelivery, scope: Omit<Scope, "round" | "head">,
-  candidates: readonly IssueCandidate[], child: IssueCandidate, signal: AbortSignal) {
+async function verifyPreparedCommit(prepared: PreparedDelivery, child: IssueCandidate, signal: AbortSignal) {
   const { head, workspace, executionRevision } = prepared;
   if (!executionRevision || !gitSha1Pattern.test(head) || prepared.checked?.head !== head
     || !gitSha1Pattern.test(child.tree)) throw invalid();
-  for (const { digest, ...record } of candidates) {
-    if (record.version !== 1 || record.head !== executionRevision || !isCandidateArtifactId(scope.issue, record.artifact)
-      || record.binding !== binding({ ...scope, round: record.round, head: executionRevision })
-      || sha256Hex(JSON.stringify(record)) !== digest) throw invalid();
-  }
   const git = async (...args: string[]) => (await exec("git", ["-C", workspace, "-c", "core.hooksPath=/dev/null", ...args], {
     signal, timeout: evidenceGitTimeoutMs(), env: { ...process.env, GIT_NO_REPLACE_OBJECTS: "1", GIT_NO_LAZY_FETCH: "1" },
   })).stdout;

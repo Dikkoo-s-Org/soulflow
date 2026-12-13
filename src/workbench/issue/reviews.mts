@@ -4,6 +4,7 @@ import { issuePublisher, issueRevision, type IssueTracker } from "../../connecti
 import type { Claim } from "../../delivery/issue/state.mts";
 import { readRepairDecision, repairDecisionCard, repairFromReceipt } from "./repair/proposal.mts";
 import type { IssueDeliveryOptions, SaveIssueClaim } from "./contracts.mts";
+import { issueReviewRun } from "./pull-review.mts";
 import { acceptRepairDelivery, canManageRepairIssues, repairPublication,
   repairAcceptanceTarget, reusableRepair, sameAcceptedPull, type RepairRound } from "./repair/lifecycle.mts";
 
@@ -34,9 +35,16 @@ export function createIssueDeliveryReviews({ claims, delivery, repo, signal, max
   const verificationNow = reviewer?.verificationNow ?? Date.now;
   const reviewObservation = (c: Claim) => {
     const verification = reviewer?.version?.(c);
+    const upstream = c.delivery?.dependsOn.map(number => {
+      const dependency = claims.get(number);
+      const pull = dependency?.number === number ? dependency.pull : undefined;
+      return pull?.state === "MERGED" ? pull.mergeCommit ?? "" : "";
+    });
+    const localRun = issueReviewRun(c, () => connectionFor(c.claimedBy).repo, upstream);
     const observed = JSON.stringify([c.pull?.number, c.pull?.head, c.pull?.baseName, c.approval, c.observedIssueRevision,
-      c.observedReviewLink, c.checked?.head === c.pull?.head ? c.checked : undefined, ...(verification ? [verification] : [])]);
-    return { observed, verification };
+      c.observedReviewLink, c.checked?.head === c.pull?.head ? c.checked : undefined,
+      ...(verification ? [verification] : []), ...(localRun ? [localRun] : [])]);
+    return { observed, verification, upstream, runRepo: localRun?.repo };
   };
   const reviewVersion = (c: Claim) => reviewObservation(c).observed;
   const lastReview = (c: Claim, observed: string) => [...(c.deliveryReviews ?? [])].reverse().find(row => row.observed === observed);
@@ -99,6 +107,7 @@ export function createIssueDeliveryReviews({ claims, delivery, repo, signal, max
     if (!review || !remote.reviewChanges || !c.approval?.quality || !c.pull?.head) return true;
     if (!activeReviewScope(c)) return true;
     const observation = reviewObservation(c);
+    if (observation.runRepo !== undefined && observation.runRepo !== connection.repo) return true;
     const { observed } = observation;
     const previous = lastReview(c, observed);
     if (previous && requiresAttributionReview(previous) && (c.state !== "OPEN" || c.pull.state !== "OPEN")) {
@@ -118,7 +127,7 @@ export function createIssueDeliveryReviews({ claims, delivery, repo, signal, max
         action: "delivery-review-unavailable", pull: c.pull?.number, head: c.pull?.head,
       } });
     };
-    const job = review(c, connection, remote, signal).then(receipt => {
+    const job = review(c, connection, remote, signal, observation.upstream).then(receipt => {
       const latest = claims.get(c.number);
       if (!latest || signal.aborted || reviewVersion(latest) !== observed || !activeReviewScope(latest)) return;
       if (!receipt) { unavailable(); return; }
@@ -172,14 +181,15 @@ export function createIssueDeliveryReviews({ claims, delivery, repo, signal, max
     const now = verificationNow();
     return [...claims.values()].filter(c => c.approval?.flowId === flowId && (sharedReviewer || c.claimedBy === actor) && c.pull?.head)
       .map(c => {
-        const { observed, verification } = reviewObservation(c);
+        const observation = reviewObservation(c);
+        const { observed, verification } = observation;
         const current = activeReviewScope(c);
         const failed = reviewUnavailable.get(c.number) === observed;
         const proposedRepair = repairProposal(c);
         const repairs = c.reviewRepairs?.filter(item => item.decision === "approved").map(({ head, issue, id, completedHead }) =>
           ({ head, issue, completedHead, state: c.reviewFix?.repairId === id ? c.reviewFix.state : completedHead ? "complete" : issue ? "linked" : "queued",
             ...(issue ? { url: `https://github.com/${repo}/issues/${issue}` } : {}) }));
-        const currentRow = currentReview(c, { observed, verification });
+        const currentRow = currentReview(c, observation);
         const acceptance = sharedReviewer && !c.repairAcceptance ? repairTarget(c) : undefined;
         return { number: c.number, pull: c.pull?.number, head: c.pull?.head, running: reviewJobs.has(c.number),
           ...(acceptance ? { acceptRepairs: acceptance } : {}),
