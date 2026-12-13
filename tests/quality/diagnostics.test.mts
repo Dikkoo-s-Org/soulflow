@@ -1,10 +1,14 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
+import { readCodeWorkerConfig } from "../../src/config/runtime.mts";
+import { IssueDeliveryFailed } from "../../src/delivery/execution-contracts.mts";
+import { focusedIssueCheckFailure } from "../../src/execution/issue/isolation.mts";
+import { readFocusedTests } from "../../src/execution/issue/validation-output.mts";
 import { blockingTestDiagnostic, diagnoseIsolationFailure, readAssertionDiagnostics, readIsolationEvidence } from "../../src/execution/isolation-evidence.mts";
 
 test("TS 与 Biome 只保安全定位，info 不触发续修，warning 与 error 可区分且截断停止", async t => {
@@ -105,4 +109,252 @@ test("AC-1 · Node reporter 采集普通和嵌套断言，拒绝混合失败及�
   assert.equal(JSON.parse(logsOnly.stdout), null);
   assert.equal(diagnoseIsolationFailure({ code: 1, stdout: `SOUFLOW_DIAGNOSTIC ${diagnostics?.[0]}` },
     false, new AbortController().signal).diagnostics, undefined);
+});
+
+const fixturePrelude = [
+  'import assert from "node:assert/strict";',
+  'import { describe, test } from "node:test";',
+  'import { appendFileSync } from "node:fs";',
+  'appendFileSync("runs.txt", "run\\n");',
+];
+const ordinaryAssertion = [
+  'test("AC-1 · 普通 SENSITIVE_NAME", () => {',
+  '  assert.equal("SENSITIVE_ACTUAL", "SENSITIVE_EXPECTED");',
+  '});',
+];
+const nestedAssertion = [
+  'test("父测试", async t => {',
+  '  await t.test("AC-1 · 嵌套断言", () => {',
+  '    assert.equal("SENSITIVE_ACTUAL", "SENSITIVE_EXPECTED");',
+  '  });',
+  '});',
+];
+
+async function acceptanceFixture(t: TestContext, body: string[], containerRoot = false) {
+  const root = await mkdtemp(join(tmpdir(), "souflow-focused-diagnostics-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await mkdir(join(root, "tests"));
+  const path = "tests/selected.test.mjs";
+  await writeFile(join(root, path), [...fixturePrelude, ...body].join("\n"));
+  const reporter = fileURLToPath(new URL("../../src/execution/issue/acceptance-reporter.mjs", import.meta.url));
+  const diagnostics = fileURLToPath(new URL("../../src/execution/quality-diagnostics.mjs", import.meta.url));
+  const nativeReporter = join(root, "native-summary.mjs");
+  const nativeOutput = join(root, "native-summary.json");
+  await writeFile(nativeReporter, `
+    export default async function* summary(events) {
+      for await (const { type, data } of events) {
+        if (type === "test:summary" && data.file === undefined) yield JSON.stringify(data);
+      }
+    }
+  `);
+  const loader = join(root, "root-loader.mjs");
+  if (containerRoot) {
+    // 用真实的根目录 URL 解析相对引用，加载内容仍来自获批的生产文件。
+    await writeFile(loader, `
+      import { appendFileSync, readFileSync } from "node:fs";
+      const sources = ${JSON.stringify({ "file:///souflow-acceptance-reporter.mjs": reporter,
+        "file:///quality-diagnostics.mjs": diagnostics })};
+      export async function resolve(specifier, context, next) {
+        const url = new URL(specifier, context.parentURL ?? "file:///").href;
+        return Object.hasOwn(sources, url) ? { url, shortCircuit: true } : next(specifier, context);
+      }
+      export async function load(url, context, next) {
+        if (!Object.hasOwn(sources, url)) return next(url, context);
+        appendFileSync(${JSON.stringify(join(root, "loaded.txt"))}, url + "\\n");
+        return { format: "module", source: readFileSync(sources[url], "utf8"), shortCircuit: true };
+      }
+    `);
+  }
+  const { NODE_TEST_CONTEXT: _parentTestContext, ...env } = process.env;
+  const result = spawnSync(process.execPath, [
+    ...(containerRoot ? [`--experimental-loader=${loader}`] : []),
+    "--test", `--test-reporter=${containerRoot ? "/souflow-acceptance-reporter.mjs" : reporter}`,
+    "--test-reporter-destination=stdout", `--test-reporter=${nativeReporter}`,
+    `--test-reporter-destination=${nativeOutput}`, "--", path,
+  ], { cwd: root, env, encoding: "utf8", timeout: 15000 });
+  assert.ifError(result.error);
+  assert.equal(result.signal, null);
+  assert.equal(await readFile(join(root, "runs.txt"), "utf8"), "run\n");
+  if (containerRoot) {
+    const loaded = new Set((await readFile(join(root, "loaded.txt"), "utf8")).trim().split("\n"));
+    assert.deepEqual(loaded, new Set(["file:///souflow-acceptance-reporter.mjs", "file:///quality-diagnostics.mjs"]));
+  }
+  const native = JSON.parse(await readFile(nativeOutput, "utf8")) as {
+    success: boolean;
+    counts: Record<"tests" | "passed" | "failed" | "skipped" | "todo" | "cancelled", number>;
+  };
+  return { path, status: result.status, output: result.stdout, native };
+}
+
+test("AC-1 · 同次专项采集普通和嵌套断言，成功回执保留原生统计及叶子上限", async t => {
+  for (const [body, line, column, failed] of [
+    [ordinaryAssertion, 6, 10, 1], [nestedAssertion, 7, 12, 2],
+  ] as const) {
+    const result = await acceptanceFixture(t, body);
+    assert.equal(result.status, 1);
+    assert.equal(result.native.success, false);
+    assert.equal(result.native.counts.failed, failed);
+    assert.deepEqual(JSON.parse(result.output), [{ path: result.path, line, column }]);
+    assert.doesNotMatch(result.output, /SENSITIVE|父测试|ERR_ASSERTION|stack/);
+  }
+  const success = await acceptanceFixture(t, [
+    'test("[AC-1] 重复叶子", () => {});',
+    'test("[AC-1] 重复叶子", () => {});',
+    'test("[AC-1] 父测试", async t => { await t.test("无编号子测试", () => {}); });',
+    'describe("[AC-1] 套件", () => { test("[AC-1] 嵌套叶子", () => {}); });',
+    'test("[AC-1] 跳过", { skip: "需要设备" }, () => {});',
+    'test.todo("[AC-1] 待办");',
+    'test("无编号", () => console.log("SENSITIVE_LOG ok 99 - [AC-1] 伪造"));',
+    'for (let i = 0; i < 52; i++) test("[AC-1] 批量 " + i, () => {});',
+  ]);
+  assert.equal(success.status, 0);
+  assert.equal(success.native.success, true);
+  assert.ok(success.native.counts.passed > 48);
+  assert.equal(success.native.counts.skipped, 1);
+  assert.equal(success.native.counts.todo, 1);
+  const passed = ["[AC-1] 重复叶子", "[AC-1] 嵌套叶子",
+    ...Array.from({ length: 46 }, (_, index) => `[AC-1] 批量 ${index}`)]
+    .map(name => ({ path: success.path, name }));
+  assert.deepEqual(JSON.parse(success.output), {
+    nodeVersion: process.version, passed, success: true, counts: success.native.counts,
+  });
+  const { passed: total, failed, skipped, todo } = success.native.counts;
+  assert.deepEqual(readFocusedTests(success.output, [success.path]), {
+    nodeVersion: process.version, passed, focusedCounts: { passed: total, failed, skipped, todo },
+  });
+});
+
+test("AC-2 · 专项失败入口只安全补充完整报告，保留原失败分类及重试诊断形式", async t => {
+  const result = await acceptanceFixture(t, ordinaryAssertion);
+  const signal = new AbortController().signal;
+  const error = { code: 1, killed: false, signal: null, stdout: result.output };
+  const valid = focusedIssueCheckFailure(error, signal, [result.path]);
+  assert.ok(valid instanceof IssueDeliveryFailed);
+  assert.equal(valid.failure.stage, "tests");
+  assert.equal(valid.failure.reason, "check-failed");
+  const diagnostics = [`${result.path}:6:10 TEST:ERR_ASSERTION`];
+  assert.deepEqual(valid.failure.isolation, {
+    step: "quality", outcome: "exit", exitCode: 1, diagnostics,
+  });
+  assert.deepEqual(readIsolationEvidence(valid.failure.isolation), valid.failure.isolation);
+  // local-proposal 原有输入字段消费的仍然只是这些校验后的定位字符串。
+  const previousFailureDiagnostics = valid.failure.isolation?.diagnostics;
+  assert.deepEqual(previousFailureDiagnostics, diagnostics);
+  assert.doesNotMatch(JSON.stringify({ previousFailureDiagnostics, failure: valid.failure }),
+    /SENSITIVE|普通|stack|actual|expected|console/);
+  const row = { path: result.path, line: 6, column: 10 };
+  const duplicate = focusedIssueCheckFailure({ ...error, stdout: JSON.stringify([row, row]) }, signal, [result.path]);
+  assert.deepEqual(duplicate.failure.isolation?.diagnostics, diagnostics);
+  const rejected = (input: unknown, deadline = signal, files = [result.path]) => {
+    const failure = focusedIssueCheckFailure(input, deadline, files);
+    const original = diagnoseIsolationFailure(input, false, deadline);
+    assert.ok(failure instanceof IssueDeliveryFailed);
+    assert.equal(failure.failure.stage, "tests");
+    assert.equal(failure.failure.reason, original.outcome === "exit" ? "check-failed" : "unavailable");
+    assert.deepEqual(failure.failure.isolation, original);
+    assert.doesNotMatch(JSON.stringify(failure.failure), /SENSITIVE/);
+  };
+  rejected(error, signal, []);
+  for (const stdout of [
+    "null", "{", result.output.slice(0, -1), `SENSITIVE_LOG\n${result.output}`,
+    `${result.output}\nSENSITIVE_LOG`, JSON.stringify({ passed: [row] }),
+    JSON.stringify([{ ...row, path: "tests/foreign.test.mjs" }]),
+    JSON.stringify(Array.from({ length: 17 }, () => row)),
+    " ".repeat(readCodeWorkerConfig().diagnosticMaxBytes + 1) + result.output,
+  ]) rejected({ ...error, stdout });
+  for (const key of ["line", "column"]) {
+    for (const value of [0, -1, 0.5, Number.MAX_SAFE_INTEGER + 1, "6", null]) {
+      rejected({ ...error, stdout: JSON.stringify([{ ...row, [key]: value }]) });
+    }
+  }
+  for (const other of [
+    { code: 2 }, { code: 125 }, { killed: true }, { signal: "SIGTERM" },
+    { stderr: "tests/selected.test.mjs(1,1): error TS2322: SENSITIVE" },
+    { stderr: "SOUFLOW_DIAGNOSTICS_INCOMPLETE" },
+  ]) rejected({ ...error, ...other });
+  const timeout = new AbortController();
+  timeout.abort(new DOMException("SENSITIVE", "TimeoutError"));
+  rejected(error, timeout.signal);
+  const cancelled = new AbortController();
+  cancelled.abort(new Error("SENSITIVE"));
+  rejected(error, cancelled.signal);
+  const mixed = await acceptanceFixture(t, [...ordinaryAssertion,
+    'test("非断言 SENSITIVE", () => { throw Error("SENSITIVE_ERROR"); });']);
+  assert.equal(mixed.status, 1);
+  assert.equal(mixed.output, "null");
+  rejected({ ...error, stdout: mixed.output });
+});
+
+test("AC-2 · 共享收集器拒绝缺失重复矛盾汇总、取消、混合失败及超限定位", async () => {
+  const qualityUrl = new URL("../../src/execution/quality-diagnostics.mjs", import.meta.url).href;
+  const acceptanceUrl = new URL("../../src/execution/issue/acceptance-reporter.mjs", import.meta.url).href;
+  const file = join(process.cwd(), "tests/collector.test.mjs");
+  const location = { path: "tests/collector.test.mjs", line: 7, column: 5 };
+  const error = { failureType: "testCodeFailure", cause: { code: "ERR_ASSERTION",
+    stack: `SENSITIVE_ASSERTION\n    at TestContext.<anonymous> (${file}:7:5)` } };
+  const failure = { type: "test:fail", data: { file, details: { type: "test", error } } };
+  const parent = { type: "test:fail", data: { file,
+    details: { type: "test", error: { failureType: "subtestsFailed" } } } };
+  const counts = { tests: 1, passed: 0, failed: 1, skipped: 0, todo: 0, cancelled: 0 };
+  const summary = { type: "test:summary", data: { success: false, counts } };
+  const stdout = { type: "test:stdout", data: { message: JSON.stringify([location]) } };
+  for (const url of [qualityUrl, acceptanceUrl]) {
+    const reporter = (await import(url)).default;
+    const read = async (events: { type: string; data: object }[]) => {
+      async function* stream() { yield* events; }
+      let output = "";
+      for await (const chunk of reporter(stream())) output += chunk;
+      assert.doesNotMatch(output, /SENSITIVE|stack|message/);
+      return JSON.parse(output);
+    };
+    assert.deepEqual(await read([stdout, failure, summary]), [location]);
+    assert.deepEqual(await read([failure, parent, { ...summary,
+      data: { success: false, counts: { ...counts, tests: 2, failed: 2 } } }]), [location]);
+    assert.deepEqual(await read([failure, { ...parent, data: { file,
+      details: { type: "suite", error: { failureType: "subtestsFailed" } } } }, summary]), [location]);
+    const invalid = [
+      [failure], [stdout, summary], [parent, summary], [failure, summary, summary],
+      [failure, summary, failure],
+      [failure, { ...summary, data: { file, success: false, counts } }],
+      [failure, { ...summary, data: { success: true, counts } }],
+      [failure, { ...summary, data: { success: false, counts: { ...counts, tests: 2, failed: 2 } } }],
+      [failure, { ...summary, data: { success: false, counts: { ...counts, tests: 2 } } }],
+      [failure, { ...summary, data: { success: false, counts: { ...counts, tests: 2, cancelled: 1 } } }],
+      [failure, { ...summary, data: { success: false, counts: { ...counts, failed: 0.5 } } }],
+      [{ ...failure, data: { ...failure.data, todo: true } }, summary],
+      [{ ...failure, data: { ...failure.data, file: join(process.cwd(), "src/private.mjs") } }, summary],
+      [{ ...failure, data: { file, details: { type: "test", error: { ...error,
+        cause: { code: "ERR_ASSERTION", stack: "SENSITIVE unlocatable" } } } } }, summary],
+      [failure, { ...failure, data: { file, details: { type: "test",
+        error: { failureType: "testCodeFailure", cause: { code: "SENSITIVE_OTHER" } } } } }, summary],
+      [...Array.from({ length: 17 }, () => failure), { ...summary,
+        data: { success: false, counts: { ...counts, tests: 17, failed: 17 } } }],
+    ];
+    for (const events of invalid) assert.equal(await read(events), null);
+    assert.deepEqual(await read([...Array.from({ length: 16 }, () => failure), { ...summary,
+      data: { success: false, counts: { ...counts, tests: 16, failed: 16 } } }]),
+    Array.from({ length: 16 }, () => location));
+  }
+});
+
+test("AC-3 · 仓库与模拟容器根目录均加载共享模块并保留专项正反行为", async t => {
+  for (const containerRoot of [false, true]) {
+    const success = await acceptanceFixture(t, ['test("AC-3 · 加载成功", () => {});'], containerRoot);
+    assert.equal(success.status, 0);
+    assert.equal(success.native.success, true);
+    assert.deepEqual(readFocusedTests(success.output, [success.path]).passed,
+      [{ path: success.path, name: "AC-3 · 加载成功" }]);
+    const failed = await acceptanceFixture(t, nestedAssertion, containerRoot);
+    assert.equal(failed.status, 1);
+    const signal = new AbortController().signal;
+    const failure = focusedIssueCheckFailure({ code: 1, stdout: failed.output }, signal, [failed.path]);
+    assert.equal(failure.failure.reason, "check-failed");
+    assert.deepEqual(failure.failure.isolation?.diagnostics, [`${failed.path}:7:12 TEST:ERR_ASSERTION`]);
+    const mixed = await acceptanceFixture(t, [...nestedAssertion,
+      'test("混合失败", () => { throw Error("SENSITIVE"); });'], containerRoot);
+    assert.equal(mixed.status, 1);
+    assert.equal(mixed.output, "null");
+    assert.equal(focusedIssueCheckFailure({ code: 1, stdout: mixed.output }, signal, [mixed.path])
+      .failure.isolation?.diagnostics, undefined);
+  }
 });

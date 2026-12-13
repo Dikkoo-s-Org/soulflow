@@ -30,26 +30,62 @@ function assertionLocation(file, stack) {
   }
 }
 
-// 只读取测试运行器的事件，测试打印的 stdout 和 stderr 事件不参与判断。
-export default async function* assertionReporter(source) {
+// 只保留最多 16 条定位及统计状态，不保留事件、错误对象或测试输出。
+export function createAssertionCollector() {
   const failures = [];
   let summarized = false;
   let invalid = false;
-  for await (const { type, data } of source) {
-    if (type === "test:summary" && data.file === undefined) {
-      if (summarized || data.success !== false || !Number.isSafeInteger(data.counts?.failed)
-        || data.counts.failed < 1 || data.counts.cancelled !== 0) invalid = true;
-      summarized = true;
-    } else if (type === "test:fail") {
-      const error = data.details?.error;
-      if (error?.failureType === "subtestsFailed") continue;
-      const location = error?.failureType === "testCodeFailure" && error.cause?.code === "ERR_ASSERTION"
-        ? assertionLocation(data.file, error.cause.stack) : undefined;
-      if (summarized || data.todo || !location || failures.length >= 16) invalid = true;
-      else failures.push(location);
-    }
-  }
-  yield JSON.stringify(summarized && !invalid && failures.length ? failures : null);
+  let failed = false;
+  let failedTests = 0;
+  let expectedFailed;
+  return {
+    get failed() { return failed; },
+    collect(type, data) {
+      if (type === "test:fail") failed = true;
+      if (invalid) return;
+      if (type === "test:summary" && data.file === undefined) {
+        const counts = data.counts;
+        if (summarized || data.success !== false || !counts
+          || !["tests", "passed", "failed", "skipped", "todo", "cancelled"].every(key =>
+            Number.isSafeInteger(counts[key]) && counts[key] >= 0)
+          || counts.failed < 1 || counts.cancelled !== 0
+          || counts.tests !== counts.passed + counts.failed + counts.skipped + counts.todo + counts.cancelled) {
+          invalid = true;
+          return;
+        }
+        summarized = true;
+        expectedFailed = counts.failed;
+      } else if (type === "test:fail") {
+        const details = data.details;
+        const error = details?.error;
+        if (summarized || data.todo || data.skip || !["test", "suite"].includes(details?.type)) {
+          invalid = true;
+          return;
+        }
+        // 原生 failed 统计包含失败的父测试，但不包含套件。
+        if (details.type === "test") failedTests++;
+        if (!Number.isSafeInteger(failedTests)) {
+          invalid = true;
+          return;
+        }
+        if (error?.failureType === "subtestsFailed") return;
+        const location = details.type === "test" && error?.failureType === "testCodeFailure"
+          && error.cause?.code === "ERR_ASSERTION" ? assertionLocation(data.file, error.cause.stack) : undefined;
+        if (!location || failures.length >= 16) invalid = true;
+        else failures.push(location);
+      }
+    },
+    result() {
+      return summarized && !invalid && expectedFailed === failedTests && failures.length > 0 ? failures : null;
+    },
+  };
+}
+
+// 只读取测试运行器的事件，测试打印的 stdout 和 stderr 事件不参与判断。
+export default async function* assertionReporter(source) {
+  const assertions = createAssertionCollector();
+  for await (const { type, data } of source) assertions.collect(type, data);
+  yield JSON.stringify(assertions.result());
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

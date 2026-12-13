@@ -1,11 +1,14 @@
 import { relative } from "node:path";
+import { createAssertionCollector } from "../quality-diagnostics.mjs";
 
 // 使用 Node 事件定位实际运行的叶子测试，测试打印的 stdout 不参与回执。
 export default async function* acceptanceReporter(events) {
   const matches = new Map();
   const parents = new Set();
+  const assertions = createAssertionCollector();
   let summary;
   for await (const { type, data } of events) {
+    assertions.collect(type, data);
     const location = JSON.stringify([data.file, data.line, data.column, data.nesting]);
     if (type === "test:plan" && data.count > 0 && data.nesting > 0) {
       parents.add(JSON.stringify([data.file, data.line, data.column, data.nesting - 1]));
@@ -21,6 +24,6 @@ export default async function* acceptanceReporter(events) {
       summary = summary === undefined ? { success: data.success, counts: data.counts } : null;
     }
   }
-  yield JSON.stringify(summary?.success === true
-    ? { nodeVersion: process.version, passed: [...matches.values()], ...summary } : null);
+  yield JSON.stringify(summary?.success === true && !assertions.failed
+    ? { nodeVersion: process.version, passed: [...matches.values()], ...summary } : assertions.result());
 }
