@@ -94,7 +94,10 @@ test("损坏的对话状态能定位到 SQLite 行，且整区校验前不回写
       assert.throws(() => checkpoint.load(() => { throw Error("fixture-private-payload"); }),
         (error: Error) => error.message.endsWith('id="original" version=1 field=payload')
           && !error.message.includes("fixture-private-payload"));
-      insert.run("flows", "broken", 1, '{"secret":"fixture-private-payload"');
+      // 仅在临时夹具的写连接上模拟磁盘损坏，正常写入会被 json_valid 约束拒绝。
+      writer.exec("PRAGMA ignore_check_constraints = ON");
+      try { insert.run("flows", "broken", 1, '{"secret":"fixture-private-payload"'); }
+      finally { writer.exec("PRAGMA ignore_check_constraints = OFF"); }
       assert.throws(restore, (error: Error) => error.message.endsWith('id="broken" version=1 field=payload')
         && !error.message.includes("fixture-private-payload"));
       remove.run("flows", "broken");
