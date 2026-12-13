@@ -34,6 +34,27 @@ test("保留 Issue 正文中用井号声明的依赖，拒绝遗漏该依赖的�
   assert.throws(() => read([up, { ...down, dependsOn: [] }]));
 });
 
+test("AC-1 依赖字段只约束同仓 Issue，保留引用目标与原仓库身份", () => {
+  const issue = { ...makeIssue(2), previousUrl: "https://github.com/old/project/issues/2" };
+  const select = (body: string, dependsOn: number[] = []) => readGitHubSelection(
+    JSON.stringify({ issues: [up, { ...down, dependsOn }] }), [makeIssue(1), { ...issue, body }], available, ["AC-1"], readable);
+  for (const body of [
+    "依赖库升级记录见 #42，无前置工单。", "依赖：无，参考 PR #42", "依赖：PR #42",
+    "依赖：无，参考 [#42](https://github.com/other/project/issues/42)",
+    "依赖：[#42](https://github.com/a/b/pull/42)", "依赖：other/project#42", "依赖：无，参考 #42",
+    "示例\n\n```md\n依赖：#42\n```", "> 依赖 #42", "依赖：[说明](https://example.invalid/#42)",
+  ]) assert.deepEqual(select(body)[1]?.dependsOn, [], body);
+  for (const body of [
+    "依赖：#1", "前置工单：#1", "依赖：https://github.com/a/b/issues/1合并后", "- **依赖**：#1，参考 PR #42", "Depends on: #1",
+    "依赖：[#42](https://github.com/a/b/issues/1)", "依赖 https://github.com/old/project/issues/1 合并。",
+    "依赖：[#1][前置]\n\n[前置]: https://github.com/a/b/issues/1", "依赖：#1，参考 #42",
+  ]) {
+    assert.throws(() => select(body), /候选资料/, body);
+    assert.deepEqual(select(body, [1])[1]?.dependsOn, [1], body);
+  }
+  assert.throws(() => select("依赖：#1、#42", [1]), /候选资料/);
+});
+
 test("现有 Issue 遗漏验收时允许原发起者重规划，旧未授权失败也能恢复", async () => {
   const flow = await readyQualityFlow("推进设备接入");
   flow.project = { repository: { revision: "a".repeat(40), commits: [] }, plan: { status: "read" }, github: { status: "read" } };

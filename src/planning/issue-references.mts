@@ -1,0 +1,69 @@
+import MarkdownIt, { type Token } from "markdown-it";
+import type { IssueDetail } from "../connections/issue-tracker.mts";
+
+const markdown = new MarkdownIt();
+type Reference = { number: number; pull: boolean; dependency: boolean };
+const declaration = /^\s*(?:前置工单|依赖|depends on)(?=\s|[:：#]|$)\s*[:：]?\s*/iu;
+const reference = /https?:\/\/[^\s，。；、（）〈〉<>,;\p{Script=Han}]+|(?<![\w./#-])(?:([\w.-]+\/[\w.-]+))?#([1-9]\d*)\b/giu;
+
+function githubTarget(value: string) {
+  const url = URL.parse(value);
+  if (url?.origin !== "https://github.com" || url.username || url.password) return;
+  const [, owner, repo, kind, id] = url.pathname.toLowerCase().split("/");
+  if (!owner || !repo || !id || !/^[1-9]\d*$/.test(id) || !["issues", "pull"].includes(kind ?? "")) return;
+  return { repo: `${owner}/${repo}`, number: Number(id), pull: kind === "pull" };
+}
+
+// 链接以目的地址为准，标签中的编号可能属于其他仓库。示例、引用块不声明前置。
+function referenceLines(children: readonly Token[]) {
+  const lines: string[] = [];
+  let line = "";
+  let link = false;
+  for (const token of children) {
+    if (token.type === "link_open") {
+      link = true;
+      const href = token.attrGet("href") ?? "";
+      line += ` ${typeof href === "string" && githubTarget(href) ? href : ""} `;
+    } else if (token.type === "link_close") link = false;
+    else if (!link && (token.type === "text" || token.type === "code_inline")) line += token.content;
+    else if (!link && token.type.endsWith("break")) {
+      lines.push(line);
+      line = "";
+    }
+  }
+  return [...lines, line];
+}
+
+export function issueReferences(body: string, repositories: ReadonlySet<string>) {
+  const result: Reference[] = [];
+  let quotes = 0;
+  for (const block of markdown.parse(body, {})) {
+    if (block.type === "blockquote_open") quotes++;
+    if (block.type === "blockquote_close") quotes--;
+    if (block.type !== "inline" || quotes) continue;
+    for (const line of referenceLines(block.children ?? [])) {
+      const field = declaration.exec(line);
+      const value = line.slice(field?.[0].length ?? 0);
+      const stop = value.search(/^(?:none\b|无(?=$|[\s，,。；;]))|(?:^|[\s，,。；;])(?:参考|另见|相关|参见|see\b)/iu);
+      for (const match of value.matchAll(reference)) {
+        const target = match[2] ? {
+          repo: match[1]?.toLowerCase(), number: Number(match[2]),
+          pull: /(?:\bPR|pull request)\s*$/iu.test(value.slice(0, match.index)),
+        } : githubTarget(match[0].replace(/[.,;:)]+$/u, ""));
+        if (!target || (target.repo && !repositories.has(target.repo)) || !Number.isSafeInteger(target.number)) continue;
+        const dependency = !!field && !target.pull && (stop < 0 || match.index < stop);
+        result.push({ number: target.number, pull: target.pull, dependency });
+      }
+    }
+  }
+  return result;
+}
+
+export function declaredDependencies(issue: IssueDetail) {
+  const repositories = new Set<string>();
+  for (const url of [issue.url, issue.previousUrl]) {
+    const target = url && githubTarget(url);
+    if (target) repositories.add(target.repo);
+  }
+  return issueReferences(issue.body, repositories).filter(item => item.dependency).map(item => item.number);
+}
