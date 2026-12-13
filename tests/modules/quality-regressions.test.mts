@@ -178,6 +178,8 @@ test("AC-5 检查按文案分流、写死验收上限及重复格式，允许普
   write(source, [
     "const expose = /^工单/.test(error.message);",
     "const retry = failure.message.startsWith('重试');",
+    "const interrupted = error.message === '中断';",
+    "const unavailable = ['未完成'].includes(error.message);",
     "const invalid = plan.criteria.length > 24;",
     "const oversized = 25 <= criteria.length;",
     "const sha = /^[a-f0-9]{40,64}$/;",
@@ -185,7 +187,7 @@ test("AC-5 检查按文案分流、写死验收上限及重复格式，允许普
   ].join("\n"));
   const rejected = run();
   assert.equal(rejected.status, 1);
-  for (const [index, message] of ["异常类型", "异常类型", "maxAcceptanceCriteria", "maxAcceptanceCriteria", "共享格式", "共享格式"].entries()) {
+  for (const [index, message] of ["异常类型", "异常类型", "异常类型", "异常类型", "maxAcceptanceCriteria", "maxAcceptanceCriteria", "共享格式", "共享格式"].entries()) {
     assert.ok(rejected.stderr.split("\n").some(line => line.startsWith(`${source}:${index + 1} `) && line.includes(message)), rejected.stderr);
   }
   write(source, `const message = error instanceof InvalidPlan ? error.message : "重试";

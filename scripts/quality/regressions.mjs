@@ -60,7 +60,7 @@ function sortedFieldList(node) {
 }
 
 function messageProperty(node) {
-  return ts.isPropertyAccessExpression(node) && node.name.text === "message";
+  return ts.isPropertyAccessExpression(node) && node.name.text === "message" && ts.isIdentifier(node.expression);
 }
 
 function checksErrorText(node) {
@@ -68,7 +68,9 @@ function checksErrorText(node) {
   const { name, expression } = node.expression;
   const first = node.arguments[0];
   if (!first) return false;
-  if (name.text === "test" || name.text === "exec") return messageProperty(first);
+  if (name.text === "test" || name.text === "exec" || (name.text === "includes" && ts.isArrayLiteralExpression(expression))) {
+    return messageProperty(first);
+  }
   return ["startsWith", "includes", "endsWith", "match", "search"].includes(name.text) && messageProperty(expression);
 }
 
@@ -161,6 +163,7 @@ export function inspectSources(files) {
       if (ts.isBinaryExpression(node) && comparisons.has(node.operatorToken.kind)) {
         for (const [expression, other] of [[node.left, node.right], [node.right, node.left]]) {
           if (!ts.isStringLiteralLike(other) && !ts.isTemplateExpression(other)) continue;
+          if (messageProperty(expression)) add("errorText", node);
           markCompared(expression);
         }
       }
