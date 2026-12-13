@@ -21,7 +21,7 @@ export function hasRiskConflict(text: string) {
 function pendingResult(part: string) {
   const value = part.trim().replace(/^[：:]\s*/u, "")
     .replace(/^(?:仍|尚|有)?\s*(?:是|为)?\s*/u, "").replace(/^(?:(?:is|are|still)\s+)+/u, "");
-  const answer = value.split(/[\s，。；、：:（）(),.;!?！？]/u, 1)[0] ?? "";
+  const answer = value.match(/^[\p{L}\p{N}_]+/u)?.[0] ?? "";
   return unresolved.has(answer) || /^to be (?:determined|confirmed|defined)\b/u.test(value);
 }
 
