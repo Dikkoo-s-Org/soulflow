@@ -1,7 +1,8 @@
 import { createHash } from "node:crypto";
 import { Ajv } from "ajv";
 import { scrubAuditText } from "../audit/redaction.mts";
-import type { QualityBinding, Quote, Verification } from "./tickets/quality.mts";
+import type { QualityBinding, Verification } from "./tickets/quality.mts";
+import { findingFields, type Finding } from "./tickets/quality/finding.mts";
 
 export type DeliveryReviewKey = {
   repo: string; issue: number; issueRevision: string; pull: number; head: string; mergeBase: string;
@@ -20,46 +21,38 @@ export type DeliveryReviewPacket = {
   criteria: readonly DeliveryCriterion[];
   evidence: readonly DeliveryEvidence[];
 };
-type ReviewFinding = { status: "pass" | "block"; summary: string; evidence: Quote[] };
 const axes = ["implementation", "requirements"] as const;
 export type DeliveryReviewAxis = (typeof axes)[number];
 const quoteMismatchReason = "引用编号及引文长度有效，但引文未逐字出现在对应的固定证据中。";
 export type DeliveryReviewCorrection = { readonly criterionIds: readonly string[]; readonly reason: typeof quoteMismatchReason };
 export type DeliveryReviewer = (axis: DeliveryReviewAxis, packet: DeliveryReviewPacket, signal: AbortSignal, flowId?: string,
   correction?: DeliveryReviewCorrection) => Promise<string | undefined>;
-type ImplementationReview = ReviewFinding;
-type RequirementsReview = { criteria: (ReviewFinding & { criterion: string })[] };
+type RequirementsReview = { criteria: (Finding & { criterion: string })[] };
 export type DeliveryReviewReceipt = {
   packetId: string;
   key: DeliveryReviewKey;
-  implementation?: ImplementationReview;
+  implementation?: Finding;
   requirements?: RequirementsReview;
   status: "pass" | "block" | "incomplete";
 };
 
 export const deliveryReviewLimits = { summary: 500, references: 6, quote: 240 } as const;
-const findingProperties = {
-  status: { type: "string", enum: ["pass", "block"] },
-  summary: { type: "string" },
-  evidence: { type: "array", items: { type: "object", additionalProperties: false, required: ["ref", "quote"],
-    properties: { ref: { type: "string" }, quote: { type: "string" } } } },
-};
 function schema<T extends Record<string, object>>(properties: T) {
   return { type: "object", additionalProperties: false, required: Object.keys(properties), properties };
 }
 export function deliveryReviewSchema(axis: DeliveryReviewAxis) {
-  return axis === "implementation" ? schema(findingProperties) : schema({
-    criteria: { type: "array", items: schema({ criterion: { type: "string" }, ...findingProperties }) },
+  return axis === "implementation" ? schema(findingFields) : schema({
+    criteria: { type: "array", items: schema({ criterion: { type: "string" }, ...findingFields }) },
   });
 }
 
 const ajv = new Ajv({ coerceTypes: false, removeAdditional: false, useDefaults: false });
 const reviewValidators = {
-  implementation: ajv.compile<ImplementationReview>(deliveryReviewSchema("implementation")),
+  implementation: ajv.compile<Finding>(deliveryReviewSchema("implementation")),
   requirements: ajv.compile<RequirementsReview>(deliveryReviewSchema("requirements")),
 };
 
-function parseFinding(value: ReviewFinding, references: ReadonlyMap<string, string>, onQuoteMismatch?: () => void) {
+function parseFinding(value: Finding, references: ReadonlyMap<string, string>, onQuoteMismatch?: () => void) {
   const { status, summary, evidence } = value;
   if (!summary.trim() || summary.length > deliveryReviewLimits.summary || !evidence.length
     || evidence.length > deliveryReviewLimits.references) {
@@ -80,7 +73,7 @@ function parseFinding(value: ReviewFinding, references: ReadonlyMap<string, stri
     }
     return { ref, quote };
   });
-  return { status, summary: scrubAuditText(summary.trim()), evidence: quotes } satisfies ReviewFinding;
+  return { status, summary: scrubAuditText(summary.trim()), evidence: quotes } satisfies Finding;
 }
 
 function parseReview<T>(raw: string | undefined, validate: (value: unknown) => value is T): T {
@@ -93,7 +86,7 @@ function validateReview<T>(value: unknown, validate: (value: unknown) => value i
 }
 
 async function reviewImplementation(packet: DeliveryReviewPacket, run: DeliveryReviewer,
-  signal: AbortSignal, flowId?: string): Promise<ImplementationReview> {
+  signal: AbortSignal, flowId?: string): Promise<Finding> {
   const request = async () => {
     signal.throwIfAborted();
     const raw = await run("implementation", structuredClone(packet), signal, flowId);
