@@ -1,7 +1,11 @@
 import assert from "node:assert/strict";
+import { mkdtemp, readdir, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
 import { readCodeWorkerConfig } from "../src/config/runtime.mts";
-import { diagnoseIsolationFailure, readIsolationEvidence, validIsolationDiagnostics } from "../src/execution/isolation-evidence.mts";
+import { diagnoseIsolationFailure, readIsolationEvidence, validIsolationDiagnostics, type IsolationEvidence } from "../src/execution/isolation-evidence.mts";
+import { createIssueDeveloper, IssueDeliveryFailed, IssueDeliverySourcesChanged } from "../src/execution/issue/deliver.mts";
 import { focusedIssueCheckFailure, issueCheckFailure } from "../src/execution/issue/isolation.mts";
 
 test("[AC-1] [Issue #453] 混合诊断只披露精确获批的安全位置并保留原退出分类", () => {
@@ -81,23 +85,58 @@ test("[AC-1] [Issue #453] 生产检查缺少范围时隐藏位置，专项诊断
   assert.equal(issueCheckFailure(error, true, signal).failure.isolation?.diagnostics, undefined);
 });
 
-test("[AC-2] [Issue #453] 本机重试仅接受获批修改和新建文件，任一越界位置使整份回执失效", () => {
-  const modified = ["src/worker.mts"];
-  const created = ["tests/worker.test.mts"];
-  const approved = [...modified, ...created];
+test("[AC-2] [Issue #453] 本机重试入口允许获批修改和新建文件的诊断继续，越界回执在开工前被拒绝", async t => {
+  const modified = "src/worker.mts";
+  const created = "tests/worker.test.mts";
+  const readOnly = "src/execution/code-worker/pool.mts";
+  const otherCreation = "tests/other.test.mts";
+  const root = await mkdtemp(join(tmpdir(), "souflow-isolation-retry-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const events: string[] = [];
+  type Monitor = Parameters<typeof createIssueDeveloper>[0];
+  const monitor = {
+    begin(_input: Parameters<Monitor["begin"]>[0]) {
+      events.push("begin");
+      return { finish(state: string) { events.push(state); } };
+    },
+  } as Monitor;
+  const prepare = createIssueDeveloper(monitor, {
+    root, image: "unused-test-image", timeoutMs: 1000, createFilesAllowed: [created, otherCreation],
+  });
+  type RetryInput = Parameters<typeof prepare>[0];
+  const checkoutReached = new IssueDeliveryFailed({ stage: "checkout", reason: "unavailable" });
+  const publisher: Pick<RetryInput["publisher"], "checkout"> = {
+    async checkout() {
+      events.push("checkout");
+      throw checkoutReached;
+    },
+  };
+  const signal = new AbortController().signal;
+  const connected = {} as Parameters<typeof prepare>[1];
+  const spec: Pick<RetryInput["spec"], "files" | "createFiles" | "sourcePaths" | "baseRevision" | "instructions"> = {
+    files: [modified], createFiles: [created], sourcePaths: [readOnly], baseRevision: "a".repeat(40),
+    instructions: "重试隔离质量检查失败的工单。",
+  };
+  const retry = (isolation: IsolationEvidence) => prepare({
+    number: 453, flowId: "isolation-retry", planVersion: 1, branch: "issue-453", upstream: [],
+    publisher: publisher as RetryInput["publisher"], spec: spec as RetryInput["spec"],
+    previousFailure: { stage: "tests", reason: "check-failed", isolation },
+  }, connected, signal);
   const evidence = { step: "quality", outcome: "exit", exitCode: 1, diagnostics: [
     "src/worker.mts:1:2 TS2322",
     "tests/worker.test.mts:3:4 BIOME:error:lint/suspicious/noExplicitAny",
   ] } as const;
-  assert.equal(validIsolationDiagnostics(evidence, approved), true);
-  assert.equal(validIsolationDiagnostics(evidence, modified), false);
-  assert.equal(validIsolationDiagnostics(evidence, []), false);
   for (const line of ["src/private.mts:1:2 TS2322", "src/private.mts:3:4 BIOME:warning:lint/suspicious/noExplicitAny",
-    "src/execution/code-worker/pool.mts:5:6 TS2345", "tests/other.test.mts:7:8 TEST:ERR_ASSERTION"]) {
+    `${readOnly}:5:6 TS2345`, `${otherCreation}:7:8 TEST:ERR_ASSERTION`]) {
     const mixed = { ...evidence, diagnostics: [...evidence.diagnostics, line], diagnosticsIncomplete: true as const };
-    assert.equal(validIsolationDiagnostics(mixed, approved), false);
     assert.deepEqual(readIsolationEvidence(mixed), mixed);
+    await assert.rejects(retry(mixed), IssueDeliverySourcesChanged);
+    assert.deepEqual(events, []);
+    assert.deepEqual(await readdir(root), []);
   }
+
+  await assert.rejects(retry(evidence), error => error === checkoutReached);
+  assert.deepEqual(events, ["begin", "checkout", "failed"]);
 });
 
 test("[AC-2] [Issue #453] 无名单回读兼容旧数据并独立解析跨路径 TS2322", () => {
