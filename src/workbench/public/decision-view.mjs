@@ -12,6 +12,20 @@ export function createDecisionView(node, actionButton, post, { detail, feedback,
   const template = document.querySelector("#detail-template");
   const clock = new Intl.DateTimeFormat("zh-CN", { hour: "2-digit", minute: "2-digit", second: "2-digit" });
   const drafts = new Map();
+  let submission;
+
+  function resetSubmission() {
+    if (!submission) return;
+    const { button, label } = submission;
+    submission = undefined;
+    button.textContent = label;
+    button.disabled = false;
+  }
+
+  function leave() {
+    resetSubmission();
+    feedback.textContent = "";
+  }
 
   function renderDetail(current, live, answerMaxLength) {
     const fragment = template.content.cloneNode(true);
@@ -33,11 +47,22 @@ export function createDecisionView(node, actionButton, post, { detail, feedback,
     actions.append(send);
     form.addEventListener("submit", async event => {
       event.preventDefault();
-      feedback.textContent = "";
+      if (submission || !dialog.open || !detail.contains(form)) return;
       const answers = Object.fromEntries(current.questions.map((question, index) => [question.id, readers[index]()]));
-      if (await post(`${path}/answer`, answers) && dialog.open) {
+      const operation = { button: send, label: send.textContent };
+      submission = operation;
+      // 成功快照可能自动前进，操作归属只在主动离开或成员重置时失效。
+      const owns = () => submission === operation && dialog.open;
+      feedback.textContent = "";
+      send.disabled = true;
+      send.textContent = "正在提交…";
+      try {
+        const accepted = await post(`${path}/answer`, answers, owns);
+        if (!accepted || !owns()) return;
         feedback.textContent = current.kind === "code-review" ? "验收已记录。" : "回答已提交。";
         if (!dialog.contains(document.activeElement)) detail.querySelector('[tabindex="-1"]')?.focus();
+      } finally {
+        if (owns()) resetSubmission();
       }
     });
     if (!live) {
@@ -165,7 +190,13 @@ export function createDecisionView(node, actionButton, post, { detail, feedback,
   return {
     renderDetail: updateDetail,
     renderQueue,
-    clear() { drafts.clear(); renderedDetail = undefined; },
+    leave,
+    clear() {
+      leave();
+      drafts.clear();
+      renderedDetail = undefined;
+      renderedQueue = undefined;
+    },
     retain(pending) { for (const id of drafts.keys()) if (!pending.has(id)) drafts.delete(id); },
   };
 }
