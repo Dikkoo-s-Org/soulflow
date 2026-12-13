@@ -20,7 +20,8 @@ export type ReceiptContent = CodeReceipt extends infer Receipt ? Receipt extends
 export async function doWork(offer: CodeOffer, root: string, image: string, timeoutMs: number, signal: AbortSignal,
   publish: (receipt: ReceiptContent, at: number) => Promise<void>, enter: (stage: WorkerFailureStage) => void,
   patchState: { diagnostics: PatchDiagnostic[]; attempt: 1 | 2; applying: boolean },
-  beginTokenTurn: (stage: WorkerTokenTurn["stage"]) => (usage: NonNullable<WorkerTokenTurn["usage"]>) => void) {
+  beginTokenTurn: (stage: WorkerTokenTurn["stage"]) => (usage: NonNullable<WorkerTokenTurn["usage"]>) => void,
+  startTask: typeof startCodexReadOnlyTask = startCodexReadOnlyTask) {
   const work = offer.work;
   const target = await mkdtemp(join(root, "issue-"));
   const workspace = join(target, "source");
@@ -52,7 +53,7 @@ export async function doWork(offer: CodeOffer, root: string, image: string, time
       enter("codex");
       signal.throwIfAborted();
       const outputGuard = createPatchOutputGuard();
-      const attempt = startCodexReadOnlyTask({
+      const attempt = startTask({
         workspace, ...(model ? { model } : {}), localLoginOnly: true, disableWebSearch: true,
         outputMaxBytes: maxCodeProposalBytes, outputSchema: codeResultSchema,
         onOutputOverflow: outputGuard.observe,
@@ -102,14 +103,18 @@ export async function doWork(offer: CodeOffer, root: string, image: string, time
     patchState.applying = true;
     const applied = await applyCheckedCodeChanges(target, workspace, sources, checked);
     enter("tests");
-    try { await isolatedIssueCheck(workspace, image, timeoutMs, signal, false); }
-    catch (error) {
+    try {
+      await isolatedIssueCheck(workspace, image, timeoutMs, signal, false, false,
+        { revision: work.revision, approvedFiles: work.files.map(file => file.path) });
+    } catch (error) {
       if (error instanceof IssueDeliveryFailed && error.failure.isolation) {
         const candidateFiles = checked.changes.map(file => ({ path: file.path, before: file.before, after: file.after,
           mode: gitFileMode(file.mode) }));
         const candidatePatch = await readFile(applied.patchPath, "utf8");
-        throw new IssueDeliveryFailed({ ...error.failure, candidateDigest: contentDigest(JSON.stringify(candidateFiles)), candidateFiles,
-          candidatePatch, candidatePatchDigest: applied.patchSha256 });
+        return { phase: "failed", failureStage: "tests", isolation: error.failure.isolation,
+          candidateDigest: contentDigest(JSON.stringify(candidateFiles)), candidateFiles,
+          candidatePatch, candidatePatchDigest: applied.patchSha256,
+          ...(patchState.diagnostics.length ? { patchDiagnostics: patchState.diagnostics } : {}) } as const;
       }
       throw error;
     }

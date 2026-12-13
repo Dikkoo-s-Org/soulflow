@@ -100,11 +100,17 @@ export function diagnoseIsolationFailure(error: unknown, install: boolean, signa
     if (typeof output !== "string") continue;
     for (const raw of output.split(/\r?\n/)) {
       if (raw === "SOUFLOW_DIAGNOSTICS_INCOMPLETE") incomplete = true;
-      const safe = normalizedDiagnostic(raw.trim());
+      const text = raw.trim();
+      const safe = normalizedDiagnostic(text);
       const structured = raw.startsWith("SOUFLOW_DIAGNOSTIC ") ? raw.slice("SOUFLOW_DIAGNOSTIC ".length) : undefined;
       const selected = safe ?? (structured && validDiagnostic(structured) && !structured.includes(" BIOME:info:")
         && !structured.endsWith(` ${assertionCode}`) ? structured : undefined);
-      if (!selected || lines.has(selected)) continue;
+      if (!selected) {
+        // 全局类型错误和无法安全定位的诊断仍会影响检查结论。
+        if (structured !== undefined || /^(?:.+(?:\): | - ))?error TS\d{4,5}:/.test(text)) incomplete = true;
+        continue;
+      }
+      if (lines.has(selected)) continue;
       if (lines.size >= 16 || Buffer.byteLength(JSON.stringify([...lines, selected])) > maxBytes) { incomplete = true; continue; }
       lines.add(selected);
     }
