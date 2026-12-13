@@ -101,6 +101,9 @@ test("AC-1 · Node reporter 采集普通和嵌套断言，拒绝混合失败及�
   const mixed = await run([...fixture, 'test("非断言错误", () => { throw Error("private"); });']);
   assert.equal(mixed.status, 1);
   assert.equal(JSON.parse(mixed.stdout), null);
+  const withTodo = await run([...fixture, 'test.todo("待办失败", () => assert.fail("SENSITIVE"));']);
+  assert.equal(withTodo.status, 1);
+  assert.equal(JSON.parse(withTodo.stdout), null);
   const nestedMixed = await run(fixture.map(line => line === '    assert.equal(200, 403);'
     ? '    throw Error("private nested failure");' : line));
   assert.equal(nestedMixed.status, 1);
@@ -382,13 +385,15 @@ test("AC-2 · 共享收集器拒绝缺失重复矛盾汇总、取消、混合失
   const error = { failureType: "testCodeFailure", cause: {
     name: "AssertionError", code: "ERR_ASSERTION", message: "SENSITIVE_ASSERTION",
     stack: `AssertionError [ERR_ASSERTION]: SENSITIVE_ASSERTION\n    at TestContext.<anonymous> (${file}:7:5)` } };
-  const failure = { type: "test:fail", data: { file, details: { type: "test", error } } };
-  const parent = { type: "test:fail", data: { file,
+  const failure = { type: "test:fail", data: { file, nesting: 0, details: { type: "test", error } } };
+  const child = { ...failure, data: { ...failure.data, nesting: 1 } };
+  const parent = { type: "test:fail", data: { file, nesting: 0,
     details: { type: "test", error: { failureType: "subtestsFailed" } } } };
-  const counts = { tests: 1, passed: 0, failed: 1, skipped: 0, todo: 0, cancelled: 0 };
+  const suite = { ...parent, data: { ...parent.data, details: { ...parent.data.details, type: "suite" } } };
+  const counts = { tests: 1, passed: 0, failed: 1, skipped: 0, todo: 0, cancelled: 0, suites: 0, topLevel: 1 };
   const summary = { type: "test:summary", data: { success: false, counts } };
   const stdout = { type: "test:stdout", data: { message: JSON.stringify([location]) } };
-  const passed = { type: "test:pass", data: { file, details: { type: "test" } } };
+  const passed = { type: "test:pass", data: { file, nesting: 0, details: { type: "test" } } };
   const skipped = { ...passed, data: { ...passed.data, skip: true } };
   const todo = { ...failure, data: { ...failure.data, todo: true } };
   for (const url of [qualityUrl, acceptanceUrl]) {
@@ -401,15 +406,20 @@ test("AC-2 · 共享收集器拒绝缺失重复矛盾汇总、取消、混合失
       return JSON.parse(output);
     };
     assert.deepEqual(await read([stdout, failure, summary]), [location]);
-    assert.deepEqual(await read([failure, parent, { ...summary,
+    assert.deepEqual(await read([child, parent, { ...summary,
       data: { success: false, counts: { ...counts, tests: 2, failed: 2 } } }]), [location]);
-    assert.deepEqual(await read([failure, { ...parent, data: { file,
-      details: { type: "suite", error: { failureType: "subtestsFailed" } } } }, summary]), [location]);
+    assert.deepEqual(await read([child, suite, { ...summary,
+      data: { success: false, counts: { ...counts, suites: 1 } } }]), [location]);
     assert.deepEqual(await read([failure, passed, { ...summary,
-      data: { success: false, counts: { ...counts, tests: 2, passed: 1 } } }]), [location]);
-    assert.deepEqual(await read([failure, passed, skipped, todo, { ...summary,
-      data: { success: false, counts: { ...counts, tests: 4, passed: 1, skipped: 1, todo: 1 } } }]), [location]);
+      data: { success: false, counts: { ...counts, tests: 2, topLevel: 2, passed: 1 } } }]), [location]);
+    const mixed = { ...counts, tests: 4, topLevel: 4, passed: 1, skipped: 1, todo: 1 };
+    assert.deepEqual(await read([failure, passed, skipped, { ...todo, type: "test:pass" },
+      { ...summary, data: { success: false, counts: mixed } }]), [location]);
     const invalid = [
+      [failure, passed, skipped, todo, { ...summary, data: { success: false, counts: mixed } }],
+      [child, suite, summary], [child, summary],
+      [child, suite, { ...summary, data: { success: false, counts: { ...counts, suites: undefined } } }],
+      [failure, { ...summary, data: { success: false, counts: { ...counts, topLevel: undefined } } }],
       [failure], [stdout, summary], [parent, summary], [failure, summary, summary],
       [failure, summary, failure], [failure, summary, passed], [failure, passed, summary],
       [failure, { ...summary, data: { success: false, counts: { ...counts, tests: 2, passed: 1 } } }],
@@ -423,16 +433,16 @@ test("AC-2 · 共享收集器拒绝缺失重复矛盾汇总、取消、混合失
       [failure, { ...summary, data: { success: false, counts: { ...counts, failed: 0.5 } } }],
       [{ ...failure, data: { ...failure.data, todo: true } }, summary],
       [{ ...failure, data: { ...failure.data, file: join(process.cwd(), "src/private.mjs") } }, summary],
-      [{ ...failure, data: { file, details: { type: "test", error: { ...error,
-        cause: { code: "ERR_ASSERTION", stack: "SENSITIVE unlocatable" } } } } }, summary],
-      [failure, { ...failure, data: { file, details: { type: "test",
-        error: { failureType: "testCodeFailure", cause: { code: "SENSITIVE_OTHER" } } } } }, summary],
+      [{ ...failure, data: { ...failure.data, details: { type: "test", error: { ...error,
+        cause: { ...error.cause, stack: "SENSITIVE unlocatable" } } } } }, summary],
+      [{ ...failure, data: { ...failure.data, details: { type: "test", error: { ...error,
+        cause: { ...error.cause, code: "SENSITIVE_OTHER" } } } } }, summary],
       [...Array.from({ length: 17 }, () => failure), { ...summary,
-        data: { success: false, counts: { ...counts, tests: 17, failed: 17 } } }],
+        data: { success: false, counts: { ...counts, tests: 17, topLevel: 17, failed: 17 } } }],
     ];
     for (const events of invalid) assert.equal(await read(events), null);
     assert.deepEqual(await read([...Array.from({ length: 16 }, () => failure), { ...summary,
-      data: { success: false, counts: { ...counts, tests: 16, failed: 16 } } }]),
+      data: { success: false, counts: { ...counts, tests: 16, topLevel: 16, failed: 16 } } }]),
     Array.from({ length: 16 }, () => location));
   }
 });

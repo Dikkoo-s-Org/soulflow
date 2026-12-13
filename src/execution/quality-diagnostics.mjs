@@ -39,8 +39,8 @@ function assertionLocation(file, cause) {
 // 只保留最多 16 条定位及统计状态，不保留事件、错误对象或测试输出。
 export function createAssertionCollector() {
   const failures = [];
-  const observed = { tests: 0, passed: 0, failed: 0, skipped: 0, todo: 0, cancelled: 0 };
-  let fileDiagnostic = false;
+  const observed = { tests: 0, passed: 0, failed: 0, skipped: 0, todo: 0, cancelled: 0, suites: 0, topLevel: 0 };
+  let ambiguous = false;
   let summarized = false;
   let invalid = false;
   return {
@@ -50,7 +50,7 @@ export function createAssertionCollector() {
       // Node 22 把测试结束后的异常挂在文件起点，不追加失败计数。
       // 与同位置的普通诊断无法区分时，保留原失败，不推断为纯断言。
       if (type === "test:diagnostic" && data.nesting === 0 && data.file && data.line === 1 && data.column === 1) {
-        fileDiagnostic = true;
+        ambiguous = true;
       } else if (type === "test:summary" && data.file === undefined) {
         const counts = data.counts;
         if (summarized || data.success !== (observed.failed === 0) || !counts
@@ -63,18 +63,25 @@ export function createAssertionCollector() {
       } else if (type === "test:pass" || type === "test:fail") {
         const details = data.details;
         const error = details?.error;
-        if (summarized || !["test", "suite"].includes(details?.type)) {
+        if (summarized || !["test", "suite"].includes(details?.type)
+          || !Number.isSafeInteger(data.nesting) || data.nesting < 0) {
           invalid = true;
           return;
         }
-        // 原生统计包含父测试但不包含套件；每种结果都必须有对应事件。
-        if (details.type === "test") {
+        // 顶层数量包含套件，测试数量包含父测试但不包含套件。
+        if (data.nesting === 0) observed.topLevel++;
+        if (details.type === "suite") observed.suites++;
+        else {
           const status = data.skip ? "skipped" : data.todo ? "todo" : type === "test:pass" ? "passed" : "failed";
           observed.tests++;
           observed[status]++;
         }
-        // 主动跳过或待办后仍可能抛错，Node 将这些事件计入跳过或待办。
-        if (type === "test:pass" || data.skip || data.todo) return;
+        if (type === "test:pass") return;
+        // 跳过或待办后抛错不影响成功回执，与真实失败并存时不能认定为纯断言。
+        if (data.skip || data.todo) {
+          ambiguous = true;
+          return;
+        }
         if (error?.failureType === "subtestsFailed") return;
         const location = details.type === "test" && error?.failureType === "testCodeFailure"
           ? assertionLocation(data.file, error.cause) : undefined;
@@ -83,7 +90,7 @@ export function createAssertionCollector() {
       }
     },
     result() {
-      return summarized && !invalid && !fileDiagnostic && observed.failed > 0 && failures.length > 0 ? failures : null;
+      return summarized && !invalid && !ambiguous && observed.failed > 0 && failures.length > 0 ? failures : null;
     },
   };
 }
