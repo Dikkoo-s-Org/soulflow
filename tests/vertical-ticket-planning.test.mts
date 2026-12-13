@@ -21,6 +21,22 @@ test("整单引文纠正仅在 GitHub 启用，第二轮仍校验所有验收与
   const valid = qualityReviewOutput(packet);
   const badQuote = "这个引用没有逐字出现在对应的固定资料正文中。";
   const mismatch = { ...valid, scope: { ...valid.scope, evidence: [{ ref: "request", quote: badQuote }] } };
+  function withBreakdownQuoteMismatch(index: number) {
+    const breakdown = valid.breakdown;
+    const finding = breakdown?.[index];
+    const firstQuote = finding?.evidence[0];
+    assert.ok(breakdown && finding && firstQuote);
+    const reference = packet.references[firstQuote.ref];
+    assert.ok(reference && !reference.includes(badQuote));
+    const changedBreakdown = [...breakdown];
+    changedBreakdown[index] = {
+      ...finding,
+      evidence: [{ ...firstQuote, quote: badQuote }, ...finding.evidence.slice(1)],
+    };
+    return { ...valid, breakdown: changedBreakdown };
+  }
+  const firstBreakdownMismatch = withBreakdownQuoteMismatch(0);
+  const scopeCorrectionField = /scope\.evidence\[0\]\.quote/;
   const missingOwnTicket = valid.breakdown?.map((finding, index) => index === 0
     ? { ...finding, evidence: valid.scope.evidence } : finding);
   assert.ok(missingOwnTicket);
@@ -35,15 +51,28 @@ test("整单引文纠正仅在 GitHub 启用，第二轮仍校验所有验收与
       evidence: [{ ref: "request", quote: "字".repeat(qualityReviewLimits.quoteCharacters + 1) }] } }], error: /长度须为/ },
     { name: "本地单轮", local: true, responses: [mismatch], error: /scope\.evidence\[0\]\.quote/ },
     { name: "开工后取消", cancel: true, responses: [mismatch], error: /复核已取消/ },
-    { name: "修正后全量通过", responses: [mismatch, valid] },
-    { name: "修正后仍有引文错误", responses: [mismatch, { ...valid, evidence: { ...valid.evidence,
+    { name: "修正后全量通过", correctionField: scopeCorrectionField, responses: [mismatch, valid] },
+    {
+      name: "AC-1 第一张工单引文纠正后整单通过",
+      correctionField: /breakdown\[0\]\.evidence\[0\]\.quote/,
+      responses: [firstBreakdownMismatch, valid],
+    },
+    {
+      name: "AC-2 第二轮拒绝第二张工单的错误引文且不再重试",
+      correctionField: /breakdown\[0\]\.evidence\[0\]\.quote/,
+      responses: [firstBreakdownMismatch, withBreakdownQuoteMismatch(1)],
+      error: /breakdown\[1\]\.evidence\[0\]\.quote/,
+    },
+    { name: "修正后仍有引文错误", correctionField: scopeCorrectionField, responses: [mismatch, { ...valid, evidence: { ...valid.evidence,
       evidence: [{ ref: "prd", quote: badQuote }] } }], error: /evidence\.evidence\[0\]\.quote/ },
-    { name: "修正后缺少验收依据", responses: [mismatch, { ...valid, verification: { ...valid.verification,
+    { name: "修正后缺少验收依据", correctionField: scopeCorrectionField, responses: [mismatch, { ...valid, verification: { ...valid.verification,
       evidence: valid.verification.evidence.slice(0, 1) } }], error: /每项验收/ },
-    { name: "修正后缺少关联 Issue 引文", responses: [mismatch, { ...valid, evidence: { ...valid.evidence,
+    { name: "修正后缺少关联 Issue 引文", correctionField: scopeCorrectionField, responses: [mismatch, { ...valid, evidence: { ...valid.evidence,
       evidence: valid.evidence.evidence.filter(quote => quote.ref !== "github:issue:70") } }], error: /关联 Issue 正文/ },
-    { name: "修正后缺少逐单结论", responses: [mismatch, { ...valid, breakdown: valid.breakdown?.slice(0, 1) }], error: /缺少逐单拆分/ },
-    { name: "修正后缺少逐单自身引文", responses: [mismatch, { ...valid, breakdown: missingOwnTicket }], error: /未引用 T1/ },
+    { name: "修正后缺少逐单结论", correctionField: scopeCorrectionField,
+      responses: [mismatch, { ...valid, breakdown: valid.breakdown?.slice(0, 1) }], error: /缺少逐单拆分/ },
+    { name: "修正后缺少逐单自身引文", correctionField: scopeCorrectionField,
+      responses: [mismatch, { ...valid, breakdown: missingOwnTicket }], error: /未引用 T1/ },
   ] as const;
   for (const scenario of cases) await t.test(scenario.name, async () => {
     const stop = new AbortController();
@@ -64,8 +93,8 @@ test("整单引文纠正仅在 GitHub 启用，第二轮仍校验所有验收与
     else if ("block" in scenario) assert.match(qualityBlock(await result), scenario.block);
     else assert.equal(qualityCurrent(await result, fixture.flow, fixture.tickets), true);
     assert.equal(prompts.length, scenario.responses.length);
-    if (prompts.length === 2) {
-      assert.match(prompts[1] ?? "", /scope\.evidence\[0\]\.quote/);
+    if ("correctionField" in scenario) {
+      assert.match(prompts[1] ?? "", scenario.correctionField);
       assert.equal(contexts[0], contexts[1]);
     }
   });
