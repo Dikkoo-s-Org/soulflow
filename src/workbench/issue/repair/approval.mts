@@ -1,3 +1,4 @@
+import { gitSha1Pattern } from "../../../connections/git/object-id.mts";
 import { exactKeys } from "../../../integrity/fields.mts";
 import { deliveryPath } from "../../../delivery/plan.mts";
 import { isCandidateArtifactId, type FailedReviewDraft } from "../../../delivery/candidate-evidence.mts";
@@ -14,7 +15,7 @@ export function readReviewIntegrationRetry(raw: string): ReviewIntegrationRetry 
   if (!value || !exactKeys(value, ["issue", "note", "repairId", "revision"], ["testFiles"])
     || !Number.isSafeInteger(value.issue) || (value.issue ?? 0) < 1
     || typeof value.repairId !== "string" || !workerDigest.test(value.repairId)
-    || typeof value.revision !== "string" || !/^[a-f0-9]{40}$/.test(value.revision)
+    || typeof value.revision !== "string" || !gitSha1Pattern.test(value.revision)
     || typeof value.note !== "string" || !value.note.trim() || value.note.length > approvedReviewFixInstructionLimit
     || (value.testFiles !== undefined && (!Array.isArray(value.testFiles) || !value.testFiles.length || value.testFiles.length > 16
       || new Set(value.testFiles).size !== value.testFiles.length || !value.testFiles.every(path => typeof path === "string"
@@ -29,7 +30,7 @@ export function readApprovedReviewFix(raw: string): ApprovedReviewFix {
   if (!exactKeys(value, ["issue", "pull", "head", "base", "files", "instructions"],
     ["testFiles", "testFailureNote", "failedDraft", "repairId"])
     || ![value.issue, value.pull].every(number => Number.isSafeInteger(number) && number > 0)
-    || typeof value.head !== "string" || !/^[a-f0-9]{40}$/.test(value.head)
+    || typeof value.head !== "string" || !gitSha1Pattern.test(value.head)
     || typeof value.base !== "string" || !/^[a-zA-Z0-9][a-zA-Z0-9_./-]{0,199}$/.test(value.base) || value.base.includes("..")
     || typeof value.instructions !== "string" || !value.instructions.trim() || value.instructions.length > approvedReviewFixInstructionLimit
     || !Array.isArray(value.files) || !value.files.length || value.files.length > 16

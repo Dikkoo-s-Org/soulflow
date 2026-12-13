@@ -1,3 +1,6 @@
+import { gitSha1Pattern } from "../../connections/git/object-id.mts";
+import { sha256HexPattern } from "../../integrity/sha256.mts";
+import { isIssueBranch } from "../../connections/git/issue-branch.mts";
 import { narrowClaim } from "../../delivery/issue/phase-narrow.mts";
 import { isDeepStrictEqual } from "node:util";
 import type { Checkpoint } from "../../audit/contracts.mts";
@@ -7,8 +10,6 @@ import type { Claim } from "../../delivery/issue/state.mts";
 import { deliveryReviewEligibility, type DeliveryReviewReceipt } from "../../planning/delivery-review.mts";
 import { qualityBindingCurrent } from "../../planning/tickets/quality/policy.mts";
 
-const commit = /^[a-f0-9]{40}$/;
-const digest = /^[a-f0-9]{64}$/;
 const invalidBranchCharacters = "~^:?*[\\";
 const intentId = (pull: number, head: string) => `pull:${pull}:${head}`;
 
@@ -68,14 +69,14 @@ export function createIssueAutoMerge({ policy, connection, store }: AutoMergeDis
     const record = payload as Partial<AutoMergeRecord>;
     if (record.kind !== "intent" || typeof record.issue !== "number" || !Number.isSafeInteger(record.issue) || record.issue < 1
       || typeof record.pull !== "number" || !Number.isSafeInteger(record.pull) || record.pull < 1
-      || typeof record.head !== "string" || !commit.test(record.head) || row.id !== intentId(record.pull, record.head)
-      || typeof record.packetId !== "string" || !digest.test(record.packetId)
+      || typeof record.head !== "string" || !gitSha1Pattern.test(record.head) || row.id !== intentId(record.pull, record.head)
+      || typeof record.packetId !== "string" || !sha256HexPattern.test(record.packetId)
       || typeof record.flowId !== "string" || !record.flowId
-      || typeof record.branch !== "string" || !new RegExp(`^feat/${record.issue}-[a-f0-9]{12}$`).test(record.branch)
+      || typeof record.branch !== "string" || !isIssueBranch(record.branch, record.issue)
       || typeof record.base !== "string" || !record.base || typeof record.account !== "string" || !record.account
       || typeof record.submitted !== "boolean" || (record.mergedBy !== undefined && typeof record.mergedBy !== "string")
-      || (record.requestMerge !== undefined && (typeof record.requestMerge !== "string" || !commit.test(record.requestMerge)))
-      || (record.merge !== undefined && (typeof record.merge !== "string" || !commit.test(record.merge)))) return "intent";
+      || (record.requestMerge !== undefined && (typeof record.requestMerge !== "string" || !gitSha1Pattern.test(record.requestMerge)))
+      || (record.merge !== undefined && (typeof record.merge !== "string" || !gitSha1Pattern.test(record.merge)))) return "intent";
   })) {
     intents.set(intentId(record.pull, record.head), record);
   }
@@ -97,7 +98,7 @@ export function createIssueAutoMerge({ policy, connection, store }: AutoMergeDis
     const { approval, pull } = claim;
     const { key } = receipt;
     return qualityBindingCurrent(approval?.quality) && !!approval && !!pull?.head
-      && digest.test(receipt.packetId) && commit.test(key.mergeBase)
+      && sha256HexPattern.test(receipt.packetId) && gitSha1Pattern.test(key.mergeBase)
       && key.issue === claim.number && key.issueRevision === approval.issueRevision
       && key.plan.id === approval.planId && key.plan.version === approval.version
       && isDeepStrictEqual(key.plan.quality, approval.quality)
@@ -132,7 +133,7 @@ export function createIssueAutoMerge({ policy, connection, store }: AutoMergeDis
     try {
       const observed = await remote.find(intent.branch, intent.head, intent.pull);
       if (matchingPull(observed, intent.pull, intent.head, intent.base) && observed.state === "MERGED"
-        && observed.mergeCommit && commit.test(observed.mergeCommit)) {
+        && observed.mergeCommit && gitSha1Pattern.test(observed.mergeCommit)) {
         saveIntent({ ...intent, merge: observed.mergeCommit, ...(observed.mergedBy ? { mergedBy: observed.mergedBy } : {}) });
         return;
       }
@@ -149,10 +150,10 @@ export function createIssueAutoMerge({ policy, connection, store }: AutoMergeDis
     const { target, pull } = submission;
     const { approval } = claim;
     if (!approval || !claim.delivery?.baseRevision
-      || claim.state !== "OPEN" || !new RegExp(`^feat/${claim.number}-[a-f0-9]{12}$`).test(target.branch)) return;
+      || claim.state !== "OPEN" || !isIssueBranch(target.branch, claim.number)) return;
     const pause = (reason: string) => outcome(claim.number, pull.number, pull.head, approval.flowId, reason);
     const head = pull.head;
-    if (!head || !commit.test(head) || target.head !== head || pull.baseName !== policy.base || !readyPull(pull)) {
+    if (!head || !gitSha1Pattern.test(head) || target.head !== head || pull.baseName !== policy.base || !readyPull(pull)) {
       return pause("pull-not-ready");
     }
     const id = intentId(pull.number, head);
@@ -197,7 +198,7 @@ export function createIssueAutoMerge({ policy, connection, store }: AutoMergeDis
         saveIntent(reservation);
         return pause("merge-rejected");
       }
-      if (commit.test(requestMerge)) saveIntent({ ...submitted, requestMerge });
+      if (gitSha1Pattern.test(requestMerge)) saveIntent({ ...submitted, requestMerge });
     } catch {
       pause(intents.get(id)?.submitted ? "merge-response-unconfirmed" : "merge-preflight-changed");
     }

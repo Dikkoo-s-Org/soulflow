@@ -1,3 +1,4 @@
+import { gitObjectIdPattern } from "../connections/git/object-id.mts";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { codeEditFileBytes, qualitySourceFileBytes } from "../config/runtime.mts";
@@ -13,8 +14,8 @@ export async function evidenceCatalog(workspace: string, revision: string, githu
   const catalog = new Map<string, { blob: string; bytes: number; editable: boolean }>();
   const editLimit = codeEditFileBytes();
   for (const entry of entries.split("\0")) {
-    const match = /^100(?:644|755) blob ([a-f0-9]{40,64}) +([0-9]+)\t(.+)$/.exec(entry);
-    if (!match?.[1] || !match[3]) continue;
+    const match = /^100(?:644|755) blob ([a-f0-9]+) +([0-9]+)\t(.+)$/.exec(entry);
+    if (!match?.[1] || !gitObjectIdPattern.test(match[1]) || !match[3]) continue;
     const [, blob, size, path] = match;
     const bytes = Number(size);
     const localPath = /^(?:src|docs|tests)\/[a-zA-Z0-9._/-]+\.(?:md|mts|mjs|html|css)$/.test(path);

@@ -1,3 +1,4 @@
+import { gitSha1Pattern, gitObjectIdPattern } from "./object-id.mts";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { scrubAuditText } from "../../audit/redaction.mts";
@@ -14,7 +15,7 @@ export function qualitySourcePath(path: string) {
 
 // 调用方负责核对路径授权。这里只验证固定提交中的路径，不读取工作区或改变编辑范围。
 export async function assertGitPathMissing(workspace: string, revision: string, path: string, signal?: AbortSignal): Promise<void> {
-  if (!workspace || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(revision)) {
+  if (!workspace || !gitObjectIdPattern.test(revision)) {
     throw Error("缺少仓库或固定 Git 提交。");
   }
   const parts = path.split("/");
@@ -55,7 +56,7 @@ export async function assertGitPathMissing(workspace: string, revision: string, 
 
 export function createPlanningFileCatalog(workspace: string) {
   return async (revision: string, signal: AbortSignal, priorityPaths: readonly string[] = []) => {
-    if (!/^[a-f0-9]{40}$/.test(revision)) throw Error("缺少冻结的仓库和计划版本。");
+    if (!gitSha1Pattern.test(revision)) throw Error("缺少冻结的仓库和计划版本。");
     const { stdout } = await exec("git", ["-C", workspace, "ls-tree", "-r", "-z", "-l", revision, "--", "src", "tests"],
       { maxBuffer: 512 * 1024, timeout: qualitySourceGitTimeoutMs(), signal });
     const fileLimit = qualitySourceFileBytes();
@@ -87,7 +88,7 @@ export function createPlanningFileCatalog(workspace: string) {
 
 export async function qualitySources(workspace: string, revision: string, paths: readonly string[], signal: AbortSignal,
   inputMaxBytes = qualitySourceInputBytes(), fileMaxBytes = qualitySourceFileBytes()) {
-  if (!/^[a-f0-9]{40,64}$/.test(revision)) throw Error("工单校验未通过：缺少固定仓库提交。");
+  if (!gitObjectIdPattern.test(revision)) throw Error("工单校验未通过：缺少固定仓库提交。");
   const candidates = [...new Set(paths)].filter(qualitySourcePath);
   const timeout = qualitySourceGitTimeoutMs();
   const git = (args: string[]) => exec("git", ["-C", workspace, ...args], {

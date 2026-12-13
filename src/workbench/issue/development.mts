@@ -1,3 +1,4 @@
+import { createIssueBranch } from "../../connections/git/issue-branch.mts";
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { issuePublisher, issueRevision, type IssueDetail, type IssueTracker } from "../../connections/issue-tracker.mts";
@@ -94,7 +95,7 @@ export function createIssueDevelopment({ delivery, claims, abortSignal, connecti
       const scope = workerScope(connection.repo, c);
       const recoveryReady = (claim: Claim) => claim.sourceRefresh?.state === "passed"
         || retriesApprovedDeviceBase(claim, delivery.sourceRefresh);
-      const branch = c.prepared?.branch ?? `feat/${c.number}-${randomUUID().replaceAll("-", "").slice(0, 12)}`;
+      const branch = c.prepared?.branch ?? createIssueBranch(c.number);
       const reuseApprovedRevision = c.pendingWorkerAttempt && c.recoveryDispatchAttempt === c.pendingWorkerAttempt && c.sourceRefresh
         && amendmentRecoveryBound(c, c.pendingWorkerAttempt, c.sourceRefresh.revision);
       let reviewedHandoff = reuseApprovedRevision ? c.sourceHandoff : undefined;

@@ -1,3 +1,5 @@
+import { maxAcceptanceCriteria } from "./policy.mts";
+import { gitObjectIdPattern } from "../../../connections/git/object-id.mts";
 import { sha256Hex } from "../../../integrity/sha256.mts";
 import type { Flow } from "../../conversation/state.mts";
 import { ticketDeliveryLines, type TicketDelivery } from "../delivery.mts";
@@ -61,7 +63,7 @@ export function qualityPacket(flow: Flow, revision: string, id: string, tickets:
   const accepted = readBatchAcceptance(batchAcceptance, flow, criteria);
   const outsideTickets = new Set(accepted.map(item => item.criterion));
   const errors = validateTicketPlan(criteria.filter(item => !outsideTickets.has(item)), tickets);
-  if (errors.length || planning.criteria.length > 24 || !/^[a-f0-9]{40,64}$/.test(revision)
+  if (errors.length || planning.criteria.length > maxAcceptanceCriteria || !gitObjectIdPattern.test(revision)
     || (flow.project?.repository && flow.project.repository.revision !== revision)) {
     throw Error(`工单校验未通过：${errors.join("、") || "验收项或仓库版本不匹配"}。`);
   }

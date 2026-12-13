@@ -1,3 +1,5 @@
+import { maxAcceptanceCriteria } from "./tickets/quality/policy.mts";
+import { gitSha1Pattern } from "../connections/git/object-id.mts";
 import { declaredDependencies } from "./issue-references.mts";
 import { declaredSourcePaths } from "./source-paths.mts";
 import { scrubAuditText } from "../audit/redaction.mts";
@@ -95,7 +97,7 @@ export function createGitHubSelector(workspace: string, options: { model?: strin
   return async (flow: Flow, planText: string, issues: readonly IssueDetail[], signal: AbortSignal) => {
     const revision = flow.project?.repository?.revision;
     const plan = currentDevelopmentPlan(flow);
-    if (!revision || !/^[a-f0-9]{40}$/.test(revision) || !plan) throw Error("缺少冻结的仓库和计划版本。");
+    if (!revision || !gitSha1Pattern.test(revision) || !plan) throw Error("缺少冻结的仓库和计划版本。");
     const discoveredIssue = flow.discoveredIssue;
     const candidates = discoveredIssue ? issues.filter(issue => issue.number === discoveredIssue.number) : issues;
     const catalog = await readCatalog(revision, signal, declaredSourcePaths(candidates));
@@ -103,7 +105,7 @@ export function createGitHubSelector(workspace: string, options: { model?: strin
     const files = new Set(catalog.filter(entry => entry.size <= editLimit).map(entry => entry.path));
     const readable = new Set(catalog.map(entry => entry.path));
     const criteria = acceptanceCriteria(flow);
-    if (!criteria.length || criteria.length > 24) throw Error("工单校验未通过：缺少本轮验收项，或验收范围过大。");
+    if (!criteria.length || criteria.length > maxAcceptanceCriteria) throw Error("工单校验未通过：缺少本轮验收项，或验收范围过大。");
     const candidateNumbers = [...new Set(candidates.map(issue => issue.number))];
     const allowNew = options.newIssues && !discoveredIssue;
     const outputSchema = allowNew ? { ...schema, required: [...schema.required, "intent"],

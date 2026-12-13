@@ -1,3 +1,4 @@
+import { uuidPattern } from "./checkpoint-validation.mts";
 const views = ["home", "conversation", "decisions", "audit", "archive", "dispatch-monitor", "github-issues"] as const;
 const controls = [
   "open-home", "open-audit", "select-flow", "open-decisions", "open-card", "more-decisions", "close-decisions",
@@ -20,8 +21,7 @@ function oneOf<const T extends string>(value: unknown, allowed: readonly T[]): v
   return typeof value === "string" && allowed.some(item => item === value);
 }
 
-const uuid = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
-const isId = (value: unknown): value is string => typeof value === "string" && uuid.test(value);
+const isId = (value: unknown): value is string => typeof value === "string" && uuidPattern.test(value);
 const artifactKinds = ["request", "research", "requirements", "technology", "prd", "development-plan", "ticket-drafts"];
 export function readActivity(input: unknown): Activity | undefined {
   if (!input || typeof input !== "object" || Array.isArray(input)) return;
@@ -32,7 +32,7 @@ export function readActivity(input: unknown): Activity | undefined {
   if (event.kind === "ui.click" && oneOf(event.control, controls)) {
     const subject = event.subject;
     if (subject !== undefined && typeof subject !== "string") return;
-    if (subject !== undefined && !uuid.test(subject)) {
+    if (subject !== undefined && !uuidPattern.test(subject)) {
       const parts = subject.split("/");
       if (parts.length !== 2 || !isId(parts[0]) || !oneOf(parts[1], artifactKinds)) return;
     }

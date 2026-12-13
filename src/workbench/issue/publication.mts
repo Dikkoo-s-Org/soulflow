@@ -1,4 +1,4 @@
-import { sha256Hex } from "../../integrity/sha256.mts";
+import { sha256HexPattern, sha256Hex } from "../../integrity/sha256.mts";
 import { scrubAuditText } from "../../audit/redaction.mts";
 import type { Checkpoint } from "../../audit/contracts.mts";
 import type { GitHubIssueEvent } from "../../delivery/issue/events.mts";
@@ -81,7 +81,7 @@ async function readReservedIssueNumber(prior: IssuePublication,
 
 export async function recoverPlannedIssuePublication(record: IssuePublication, tracker: IssueTracker, signal: AbortSignal) {
   const creator = tracker.creation;
-  if (!creator || !/^[a-f0-9]{64}$/.test(record.key)) throw Error("无法核对原建单标记。");
+  if (!creator || !sha256HexPattern.test(record.key)) throw Error("无法核对原建单标记。");
   signal.throwIfAborted();
   const marker = publicationMarker(record.key);
   const number = await readReservedIssueNumber(record, creator, marker, record.account);

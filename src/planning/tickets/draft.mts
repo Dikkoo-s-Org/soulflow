@@ -1,3 +1,4 @@
+import { maxAcceptanceCriteria } from "./quality/policy.mts";
 import { scrubAuditText } from "../../audit/redaction.mts";
 import { dispatchTicketOutputBytes } from "../../config/runtime.mts";
 import { deliveryPlanMaxFiles, validateCreateFiles } from "../../delivery/plan.mts";
@@ -39,8 +40,9 @@ function boundedText(value: unknown, limit: number): value is string {
   return typeof value === "string" && value.length <= limit && !!value.trim();
 }
 
-function identifiers(value: unknown): value is string[] {
-  return Array.isArray(value) && value.length <= 24 && value.every(id => typeof id === "string" && /^[A-Z][A-Z0-9-]{0,23}$/.test(id));
+const maxTicketDependencies = 24;
+function identifiers(value: unknown, limit: number): value is string[] {
+  return Array.isArray(value) && value.length <= limit && value.every(id => typeof id === "string" && /^[A-Z][A-Z0-9-]{0,23}$/.test(id));
 }
 
 export function ticketSchema(kind: DispatchKind, routeModels: boolean, review: boolean, github: boolean,
@@ -78,9 +80,9 @@ export function readDispatchTickets(text: string | undefined, criteria: readonly
   const creationRequests = new Map<string, unknown>();
   const tickets = candidates.map(candidate => {
     const item = object(candidate);
-    if (!item || typeof item.id !== "string" || !identifiers([item.id])) throw Error("返回的工单 ID 无效。");
+    if (!item || typeof item.id !== "string" || !identifiers([item.id], 1)) throw Error("返回的工单 ID 无效。");
     if (!boundedText(item.title, 100) || !boundedText(item.instructions, 2000)) throw Error("返回的工单标题或说明无效。");
-    if (!identifiers(item.criteria) || !identifiers(item.dependsOn)) throw Error("返回的工单验收引用或依赖 ID 无效。");
+    if (!identifiers(item.criteria, maxAcceptanceCriteria) || !identifiers(item.dependsOn, maxTicketDependencies)) throw Error("返回的工单验收引用或依赖 ID 无效。");
     const sources = item.sources;
     if (!Array.isArray(sources) || sources.length > 4 || new Set(sources).size !== sources.length
       || (kind === "report" && !sources.length && !item.dependsOn.length)

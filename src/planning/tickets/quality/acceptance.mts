@@ -1,3 +1,4 @@
+import { sha256HexPattern } from "../../../integrity/sha256.mts";
 import { scrubAuditText } from "../../../audit/redaction.mts";
 import type { Flow } from "../../conversation/state.mts";
 import { qualityReviewLimits } from "./policy.mts";
@@ -64,7 +65,7 @@ export function readBatchAcceptance(raw: unknown, flow: Flow, criteria: readonly
     if (owner !== "related-issue" || typeof issue !== "number" || !Number.isSafeInteger(issue)
       || typeof basis !== "string" || basis.trim().length < qualityReviewLimits.quoteMinCharacters || basis.length > qualityReviewLimits.quoteCharacters
       || !flow.project?.relatedIssues?.some(source => source.number === issue && source.status === "read"
-        && source.source.body?.includes(basis) && /^[a-f0-9]{64}$/.test(source.source.revision ?? ""))) throw invalid();
+        && source.source.body?.includes(basis) && sha256HexPattern.test(source.source.revision ?? ""))) throw invalid();
     return { ...verification, owner, issue, basis };
   });
 }
