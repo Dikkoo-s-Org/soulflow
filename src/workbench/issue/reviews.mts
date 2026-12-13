@@ -22,8 +22,10 @@ export function createIssueDeliveryReviews({ claims, delivery, repo, signal, max
   const reviewUnavailable = new Map<number, string>();
   const subject = (number: number) => `${repo}#${number}`;
 
+  const reviewer: import("./pull-review.mts").IssueDeliveryReviewerWithClock | undefined = delivery?.review;
+  const verificationNow = reviewer?.verificationNow ?? Date.now;
   const reviewObservation = (c: Claim) => {
-    const verification = delivery?.review?.version?.(c);
+    const verification = reviewer?.version?.(c);
     const observed = JSON.stringify([c.pull?.number, c.pull?.head, c.pull?.baseName, c.approval, c.observedIssueRevision,
       c.observedReviewLink, c.checked?.head === c.pull?.head ? c.checked : undefined, ...(verification ? [verification] : [])]);
     return { observed, verification };
@@ -34,9 +36,10 @@ export function createIssueDeliveryReviews({ claims, delivery, repo, signal, max
     && (delivery?.reviewScopeCurrent?.(c) ?? true);
   function currentDeliveryReview(c: Claim) {
     if (!delivery?.reviewScopeCurrent || !activeReviewScope(c)) return;
-    const receipt = lastReview(c, reviewVersion(c))?.receipt;
-    const verification = receipt?.key.verification;
-    if (!verification || (delivery?.review?.version?.(c) && Date.parse(verification.expiresAt) > Date.now())) return receipt;
+    const { observed, verification } = reviewObservation(c);
+    const receipt = lastReview(c, observed)?.receipt;
+    const proof = receipt?.key.verification;
+    if (!proof || (verification === `verified:${proof.digest}` && Date.parse(proof.expiresAt) > verificationNow())) return receipt;
   }
   const repairTarget = (c: Claim) => activeReviewScope(c) && canManageRepairIssues(c, connectionFor(c.claimedBy))
     ? repairAcceptanceTarget(c, lastReview(c, reviewVersion(c))?.receipt) : undefined;
@@ -139,6 +142,7 @@ export function createIssueDeliveryReviews({ claims, delivery, repo, signal, max
   }
 
   function reviewStatus(flowId: string, actor: string, sharedReviewer = false) {
+    const now = verificationNow();
     return [...claims.values()].filter(c => c.approval?.flowId === flowId && (sharedReviewer || c.claimedBy === actor) && c.pull?.head)
       .map(c => {
         const { observed, verification } = reviewObservation(c);
@@ -168,10 +172,11 @@ export function createIssueDeliveryReviews({ claims, delivery, repo, signal, max
             const matches = key.repo.toLowerCase() === repo.toLowerCase() && key.issue === c.number
               && key.pull === c.pull?.number && key.head === c.pull?.head && key.issueRevision === c.approval?.issueRevision
               && key.plan.id === c.approval?.planId && key.plan.version === c.approval?.version;
+            const expiresAt = proof ? Date.parse(proof.expiresAt) : undefined;
             const isCurrent = current && !failed && row === latestReview && matches
-              && (!proof || verification === `verified:${proof.digest}`);
+              && (!proof || (expiresAt !== undefined && now < expiresAt && verification === `verified:${proof.digest}`));
             return { ...receipt, ...(row.recordedAt ? { recordedAt: row.recordedAt } : {}), current: isCurrent,
-              ...(!isCurrent && proof && Date.parse(proof.expiresAt) <= Date.now() ? { verificationExpired: true } : {}) };
+              ...(expiresAt !== undefined && now >= expiresAt ? { verificationExpired: true } : {}) };
           }) };
       });
   }

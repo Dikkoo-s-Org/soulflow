@@ -244,7 +244,7 @@ test("[AC-1] 同一对话逐单展示只读补证文字，保留普通结论且�
         ...(index ? { evidenceSummary: { commands: [], unattributed: false,
           criteria: [{ criterion: "AC-1", description: "历史工单要求", passedTests: 3, outcome: "pass" }] } } : {}) },
         { key, current: true, status: "block", implementation: finding, requirements: { criteria: [{ ...finding, criterion: "AC-1" }] },
-          evidenceSummary: { testAttribution: "file-and-criterion-id-only", commands: [{ step: "check", exitCode: 0 }], unattributed: true, skipped: 2,
+          evidenceSummary: { testAttribution: "issue-and-criterion-id", commands: [{ step: "check", exitCode: 0 }], unattributed: true, skipped: 2,
             criteria: [{ criterion: "AC-1", description: `工单要求${number}`, passedTests: index, outcome: index ? "partial" : "fail" },
               { criterion: "AC-2", description: "尚未运行", passedTests: 0 }] } }] };
   });
@@ -263,10 +263,12 @@ test("[AC-1] 同一对话逐单展示只读补证文字，保留普通结论且�
     assert.ok(text.value.includes(`AC-1 · 验收要求摘要 · 工单要求${entry.number}`));
     assert.ok(text.value.includes(index ? "部分完成" : "失败"));
     assert.match(text.value, /有效期至 2026-11-29T09:00:00.000Z/);
-    const tests = index ? "同编号通过用例 1 个 · 工单归属需核对" : "同编号通过用例 0 个";
+    const tests = `标注本工单和该编号的通过用例 ${index} 个`;
     const integration = index ? "部分完成" : "失败";
     assert.ok(text.value.includes(`${tests}\n受控集成结果 · ${integration} · 需补齐或修复后重新核验`));
-    assert.match(text.value, /AC-2 · 验收要求摘要 · 尚未运行\n同编号通过用例 0 个\n缺少该项受控集成证明/);
+    assert.ok(text.value.includes(`[AC-1] [Issue #${entry.number}]`));
+    assert.doesNotMatch(text.value, /工单归属需核对/);
+    assert.match(text.value, /AC-2 · 验收要求摘要 · 尚未运行\n标注本工单和该编号的通过用例 0 个\n缺少该项受控集成证明/);
     assert.doesNotMatch(text.value, /当前专项通过|历史工单要求|同编号通过用例 3 个/);
     assert.match(text.value, /维护者请核对原工单/);
     assert.match(text.value, /既有受控清单/);

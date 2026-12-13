@@ -148,12 +148,16 @@ function reviewEvidence(node, review, entry) {
     }
     if (!summary.commands.length) line("未记录该提交的检查命令。");
     if (summary.skipped) line(`记录了 ${summary.skipped} 项跳过或待办，未计入通过。`);
-    if (summary.unattributed) line("部分用例无法按受检改动文件和验收编号匹配，未计入同编号通过用例数。");
+    const issueBound = summary.testAttribution === "issue-and-criterion-id";
+    if (issueBound) line(`专项用例按受检改动文件及测试名中的 [AC-1] [Issue #${number}] 等标注匹配。`);
+    if (summary.unattributed) line(issueBound
+      ? "未匹配受检改动文件、工单或验收编号的通过用例未计入。"
+      : "部分用例无法按受检改动文件和验收编号匹配，未计入同编号通过用例数。");
     const list = node("ul");
     for (const item of summary.criteria) {
       const requirement = `${item.criterion} · 验收要求摘要 · ${item.description}`;
-      const count = `同编号通过用例 ${item.passedTests} 个`;
-      const tests = item.passedTests ? `${count} · 工单归属需核对` : count;
+      const tests = issueBound ? `标注本工单和该编号的通过用例 ${item.passedTests} 个`
+        : `同编号通过用例 ${item.passedTests} 个${item.passedTests ? " · 工单归属需核对" : ""}`;
       const outcome = proof && Object.hasOwn(proofLabels, item.outcome) ? item.outcome : undefined;
       const integration = outcome ? `受控集成结果 · ${proofLabels[outcome]}` : "缺少该项受控集成证明";
       const warning = item.uncertain ? "证明归属待核对" : outcome === "partial" || outcome === "fail"
