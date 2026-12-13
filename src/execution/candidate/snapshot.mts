@@ -19,7 +19,7 @@ const git = async (workspace: string, signal: AbortSignal, ...args: string[]) =>
   { signal, timeout: evidenceGitTimeoutMs(), maxBuffer: args[0] === "show" ? codeEditFileBytes() : maxCodeProposalBytes,
     env: { ...process.env, GIT_NO_REPLACE_OBJECTS: "1" } })).stdout;
 
-export function validCandidateFiles(files: readonly CandidateFile[], allowed: readonly string[]) {
+function validCandidateFiles(files: readonly CandidateFile[], allowed: readonly string[]) {
   return files.length > 0 && files.length <= 16 && new Set(files.map(file => file.path)).size === files.length
     && files.every(file => deliveryPath.test(file.path) && allowed.includes(file.path)
       && workerDigest.test(file.before) && workerDigest.test(file.after) && file.before !== file.after
@@ -47,7 +47,7 @@ export async function readCandidateSnapshot(workspace: string, head: string, all
     digest: contentDigest(JSON.stringify(files)) };
 }
 
-export async function candidateWorkspace(root: string, issue: number, artifact: string) {
+async function candidateWorkspace(root: string, issue: number, artifact: string) {
   if (!isCandidateArtifactId(issue, artifact)) throw Error("候选产物标识无效。");
   const workspace = join(await realpath(root), artifact, "source");
   if (await realpath(workspace) !== workspace) throw Error("候选必须位于原隔离目录。");

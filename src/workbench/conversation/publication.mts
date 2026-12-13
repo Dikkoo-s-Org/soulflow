@@ -8,12 +8,12 @@ import type { IssueProposal } from "./proposal.mts";
 import type { createIssueDispatch } from "../issue/dispatch.mts";
 import type { createPlannedIssuePublication, PlannedIssueBatch } from "../issue/publication.mts";
 
-export const approve = "授权执行并开草稿 PR";
+const approve = "授权执行并开草稿 PR";
 export const approveCreation = "授权创建 Issue、执行并开草稿 PR";
 export const decline = "暂不执行";
 
 const approvedAndUncertain = (p: IssueProposal) => p.approvedAt !== undefined && p.status === "uncertain";
-export const requiresFileCreation = (p: IssueProposal) => p.drafts?.some(draft => !!draft.createFiles?.length) ?? false;
+const requiresFileCreation = (p: IssueProposal) => p.drafts?.some(draft => !!draft.createFiles?.length) ?? false;
 export function creationPermitted(p: IssueProposal, allowed?: readonly string[]) {
   if (!requiresFileCreation(p)) return true;
   if (!allowed?.length || !creationProofCurrent(p)) return false;
