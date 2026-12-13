@@ -9,7 +9,8 @@ import { randomUUID } from "node:crypto";
 import type { TestedDeviceAttempt } from "../../../src/delivery/execution-contracts.mts";
 import { createIssueDevelopment } from "../../../src/workbench/issue/development.mts";
 import { workerScope } from "../../../src/workbench/issue/recovery/worker.mts";
-import { deviceRunReceipt, issueRunReceipt } from "../../../src/execution/candidate/issue.mts";
+import { deviceRunReceipt, issueRunReceipt, reviewReceipt } from "../../../src/execution/candidate/issue.mts";
+import { createIssueReviewRepairs } from "../../../src/workbench/issue/repair/dispatch.mts";
 import { candidateAuthorization } from "../../../src/workbench/issue/recovery/issue-candidate.mts";
 import { createIssueDeliveryReviews } from "../../../src/workbench/issue/reviews.mts";
 import { sha, scope, fixture, mockReview } from "./fixtures.mts";
@@ -639,4 +640,136 @@ test("[AC-2] [Issue #462] 错误或孤立设备凭据不发布也不计通过，
   await run(() => claims.set(c.number, { ...c, checked: bad }));
   await run(() => change({ ...attempt, id: randomUUID() }));
   assert.equal(saves, 1);
+});
+
+async function repairFixture(t: Parameters<typeof fixture>[0], change?: "head" | "base" | "scope" | "result") {
+  const f = await localReview(t);
+  const { current, tracker, head, integration, checked, first } = f;
+  const pull = { ...current.pull, head, baseRevision: head };
+  const target = { ...current.target, head };
+  const c: Claim = { ...current, pull, target };
+  const claims = new Map([[c.number, c]]);
+  const jobs = new Set<Promise<void>>();
+  let pushes = 0, observed = pull;
+  const tracking = (linked: typeof pull) => ({ ...tracker, read: async (n: number) => ({
+    ...await tracker.read(n), pulls: [linked],
+  }) });
+  const connection = { ...tracking(pull), delivery: { ...f.remote, checkoutPublished: async () => {},
+    find: async () => observed, updatePublished: async () => { pushes++; throw Error("响应丢失"); } } };
+  const open = () => createIssueReviewRepairs({ repo: tracker.repo, claims, jobs, maxActive: 1, signal: new AbortController().signal,
+    connectionFor: () => connection, save: x => { claims.set(x.number, JSON.parse(JSON.stringify(x))); },
+    subject: String, permits: () => true, stillAssignee: () => true, activeReviewScope: () => true, currentRepair: () => undefined,
+    delivery: { specs: new Map(), conversation: true, pollMs: 1000,
+      reviewFix: { issue: c.number, pull: pull.number, base: "main", head, files: [...current.delivery.files], instructions: "修正验收" },
+      prepare: async input => {
+        const run = input.reviewTarget?.reviewRun;
+        assert.ok(run);
+        if (change === "head") observed = { ...pull, head: integration };
+        if (change === "base") observed = { ...pull, baseRevision: integration };
+        if (change === "scope") run.scope.files = ["src/other.mts"];
+        const reviewRunReceipt = reviewReceipt(checked, run, first.tree, head);
+        return { ...target, head: integration, workspace: f.root, base: "main", executionRevision: head,
+          checked: { ...checked, reviewRunReceipt, ...(change === "result" ? { passingTests: [] } : {}) } };
+      },
+    },
+  });
+  open().dispatchReviewFix();
+  await Promise.all(jobs);
+  const publishing = claims.get(c.number);
+  assert.ok(publishing);
+  assert.equal(pushes, change ? 0 : 1);
+  assert.equal(publishing.reviewFix?.state, change ? "failed" : "publishing");
+  const final = { ...pull, head: integration };
+  const confirm = (item: Claim) => {
+    claims.set(c.number, item);
+    const service = open();
+    service.confirmReviewFix(item, final, target);
+    service.confirmReviewFix(item, final, target);
+    return claims.get(c.number);
+  };
+  return { ...f, claims, publishing, final, confirm, tracking, tracker: tracking(final) };
+}
+
+test("[AC-1] [Issue #464] 无修复单的普通续修只确认一次，下一轮启动或失败保留当前头的复核依据", async t => {
+  const { confirm, publishing, final, head, tracking, review, remote, tracker, claims, upstream } = await repairFixture(t);
+  const c = confirm(publishing);
+  assert.ok(c?.reviewFix?.state === "complete" && c.checked?.reviewRunReceipt);
+  const receipt = c.checked.reviewRunReceipt;
+  assert.equal(receipt.run.scope.repair, undefined);
+  const bases: (string | undefined)[] = [];
+  const adapter = { ...remote, find: async () => final, reviewChanges: async (_pull: unknown, _signal: AbortSignal, base?: string) => {
+    bases.push(base);
+    return remote.reviewChanges();
+  } };
+  const service = createIssueDeliveryReviews({ claims, delivery: { review, reviewScopeCurrent: () => true },
+    repo: tracker.repo, signal: new AbortController().signal, maxActive: 1, connectionFor: () => tracker,
+    save: x => { claims.set(x.number, x); }, log: () => true, permits: () => false, syncDelivery: async () => {},
+  });
+  service.queueReview(c, tracker, adapter, false);
+  await Promise.all(service.pending());
+  const saved = claims.get(c.number);
+  assert.ok(saved);
+  const row = service.currentDeliveryReview(saved);
+  assert.ok(row && "evidenceSummary" in row);
+  assert.equal(row.status, "pass");
+  assert.partialDeepStrictEqual(row.evidenceSummary, { reviewTests: [{ criteria: ["AC-1"], runDigest: receipt.digest }] });
+  assert.doesNotMatch(JSON.stringify(row.evidenceSummary), /"requestId"|"account"|"actor"/);
+  for (const state of ["running", "failed"] as const) {
+    const next: Claim = { ...saved, reviewFix: { state, from: final.head } };
+    assert.equal(service.currentDeliveryReview(next)?.status, "pass");
+    service.queueReview(next, tracker, adapter, false);
+    await Promise.all(service.pending());
+  }
+  assert.deepEqual(bases, [head]);
+  const merged = { ...final, state: "MERGED", baseRevision: final.head };
+  const history = await review({ ...saved, pull: merged }, tracking(merged), { ...adapter, find: async () => merged },
+    new AbortController().signal, upstream);
+  assert.equal(history?.status, "pass");
+  assert.deepEqual(bases, [head, undefined]);
+  assert.equal(service.currentDeliveryReview({ ...saved, pull: { ...final, baseRevision: final.head } }), undefined);
+  assert.equal(service.currentDeliveryReview({ ...saved, checked: { ...c.checked, passingTests: [] } }), undefined);
+  for (const changed of [{ ...c, account: "other" }, { ...c, pull: { ...final, baseRevision: final.head } }]) {
+    claims.set(c.number, c);
+    service.queueReview(c, tracker, adapter, false);
+    claims.set(c.number, changed);
+    await Promise.all(service.pending());
+    assert.equal(claims.get(c.number)?.deliveryReviews, undefined);
+  }
+});
+
+test("[AC-2] [Issue #464] 推送前版本或校验变化不更新，缺证不确认，目标推进或换轮不计测试", async t => {
+  for (const change of ["head", "base", "scope", "result"] as const) await repairFixture(t, change);
+  const { confirm, publishing, final, tracker, review, remote, upstream } = await repairFixture(t);
+  assert.ok(publishing.reviewFix && publishing.checked);
+  const { receiptDigest: _digest, ...missing } = publishing.reviewFix;
+  for (const invalid of [{ ...publishing, reviewFix: missing }, { ...publishing, observedReviewLink: false },
+    { ...publishing, target: { branch: publishing.target?.branch ?? "", head: final.head } },
+    { ...publishing, checked: JSON.parse(JSON.stringify({ ...publishing.checked, reviewRunReceipt: {
+      ...publishing.checked.reviewRunReceipt, run: { baseRevision: final.baseRevision } } })) },
+    { ...publishing, observedIssueRevision: sha("other") }, { ...publishing, checked: { ...publishing.checked, passingTests: [] } }]) {
+    assert.equal(confirm(invalid)?.reviewFix?.state, "publishing");
+  }
+  const c = confirm(publishing);
+  assert.ok(c?.checked?.reviewRunReceipt && c.reviewFix);
+  const { reviewRunReceipt: receipt, ...checked } = c.checked;
+  const changed = { ...checked, passingTests: ["other"] };
+  const resigned = reviewReceipt(changed, receipt.run, receipt.tree, receipt.executionRevision);
+  for (const invalid of [{ ...c, checked }, { ...c, requestId: "other" }, { ...c, reviewFix: { ...c.reviewFix, receiptDigest: sha("other") } },
+    { ...c, checked: { ...changed, reviewRunReceipt: resigned } }, { ...c, pull: { ...final, baseRevision: final.head } }]) {
+    const row = await review(invalid, tracker, { ...remote, find: async () => invalid.pull }, new AbortController().signal, upstream);
+    assert.ok(row && "evidenceSummary" in row);
+    assert.partialDeepStrictEqual(row.evidenceSummary, { criteria: [{ passedTests: 0 }] });
+  }
+  for (const changed of [{ ...final, head: final.baseRevision }, { ...final, baseRevision: final.head },
+    { ...final, baseName: "release" }]) {
+    let reads = 0;
+    const stale: Awaited<ReturnType<typeof review>> = await review(c, { ...tracker, read: async n => ({
+      ...await tracker.read(n), pulls: [++reads === 1 ? final : changed],
+    }) }, { ...remote, find: async () => final }, new AbortController().signal, upstream);
+    assert.equal(reads, 2);
+    assert.equal(stale, undefined);
+  }
+  const moved = await review(c, tracker, { ...remote, find: async () => ({ ...final, baseRevision: final.head }) },
+    new AbortController().signal, upstream);
+  assert.equal(moved, undefined);
 });

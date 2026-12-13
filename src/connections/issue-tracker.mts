@@ -6,11 +6,18 @@ export type IssuePull = {
   number: number; state: string; url: string;
   ci?: string; head?: string; mergeCommit?: string; draft?: boolean;
   baseName?: string;
+  baseRevision?: string;
   mergedBy?: string;
   mergeable?: "CONFLICTING" | "MERGEABLE" | "UNKNOWN";
   mergeStateStatus?: "BEHIND" | "BLOCKED" | "CLEAN" | "DIRTY" | "DRAFT" | "HAS_HOOKS" | "UNKNOWN" | "UNSTABLE";
   reviewDecision?: "APPROVED" | "CHANGES_REQUESTED" | "REVIEW_REQUIRED";
 };
+// 已合并后目标分支仍会前进，历史验证只跟随当时的 PR 头和目标分支名。
+export function samePullRevision(pull: IssuePull, observed: IssuePull | undefined) {
+  return observed?.number === pull.number && observed.state === pull.state && observed.head === pull.head
+    && observed.baseName === pull.baseName && (pull.state === "MERGED" || observed.baseRevision === pull.baseRevision);
+}
+
 export type IssuePullChanges = { mergeBase: string; files: { path: string; diff: string }[] };
 export type IssueDetail = IssueSummary & {
   pulls: IssuePull[];
@@ -58,7 +65,7 @@ export type IssuePublisher = {
   reviewChanges?(pull: IssuePull, signal: AbortSignal, expectedBaseRevision?: string): Promise<IssuePullChanges>;
   checkoutPublished?(workspace: string, target: { branch: string; head: string }, signal: AbortSignal): Promise<void>;
   updatePublished?(input: { workspace: string; branch: string; from: string; head: string; pull: number; base: string;
-    integrationRevision?: string }, signal: AbortSignal): Promise<IssuePull>;
+    integrationRevision?: string; tested?: { baseRevision: string; tree: string } }, signal: AbortSignal): Promise<IssuePull>;
 };
 
 export type DeliveryTracker = IssueTracker & { delivery: IssuePublisher };

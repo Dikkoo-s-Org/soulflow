@@ -1,7 +1,7 @@
 import type { ReviewIssueDelivery } from "./contracts.mts";
 export type { ReviewIssueDelivery } from "./contracts.mts";
 import { scrubAuditText } from "../../audit/redaction.mts";
-import { issueRevision } from "../../connections/issue-tracker.mts";
+import { issueRevision, samePullRevision } from "../../connections/issue-tracker.mts";
 import { qualitySources } from "../../connections/git/sources.mts";
 import { type DeliveryEvidence, type DeliveryReviewer, type DeliveryReviewScope,
   reviewDelivery } from "../../planning/delivery-review.mts";
@@ -9,15 +9,79 @@ import type { Claim } from "../../delivery/issue/state.mts";
 import { loadTrustedVerifications, type TrustedVerification, type TrustedVerificationConfigs } from "../trusted-verification.mts";
 import { deliveryValidationEvidence } from "./validation-evidence.mts";
 import { gitSha1Pattern } from "../../connections/git/object-id.mts";
-import { verifyDeviceRun, verifyIssueRun } from "../../execution/candidate/issue.mts";
+import { readReviewRun, verifyDeviceRun, verifyIssueRun } from "../../execution/candidate/issue.mts";
 import type { IssueDeliveryOptions } from "./contracts.mts";
 import { sha256Hex, sha256HexPattern } from "../../integrity/sha256.mts";
 import { amendedSpec } from "./amendment/record.mts";
 import { candidateAuthorization } from "./recovery/issue-candidate.mts";
 import { workerScope } from "./recovery/worker.mts";
 
+import { isDeepStrictEqual } from "node:util";
+import { approvedRepairFiles } from "./repair/proposal.mts";
+import type { ReviewRun, ReviewRunReceipt } from "../../delivery/execution-contracts.mts";
+
+export function reviewRepairDigest({ completedHead: _completedHead, ...decision }: NonNullable<Claim["reviewRepairs"]>[number]) {
+  return sha256Hex(JSON.stringify(decision));
+}
+
+export function reviewReplayDigest(fix: NonNullable<Claim["reviewFix"]>) {
+  return sha256Hex(JSON.stringify([fix.replayedCandidate, fix.replayedDraft, fix.retriedTests, fix.testFailureNote]));
+}
+
+export function reviewRunCurrent(claim: Claim, repo: string, run: ReviewRun, previous = false) {
+  const { scope } = run;
+  const { approval, reviewFix: fix, target, repairContinuation } = claim;
+  if (!scope || !approval || !fix || !claim.delivery || !target || !claim.pull || scope.repo !== repo
+    || scope.issue !== claim.number || scope.issueRevision !== approval.issueRevision
+    || (claim.observedIssueRevision !== undefined && claim.observedIssueRevision !== approval.issueRevision)
+    || claim.observedReviewLink === false || scope.planId !== approval.planId
+    || scope.planVersion !== approval.version || scope.flowId !== approval.flowId
+    || scope.approvalDigest !== sha256Hex(JSON.stringify(approval)) || scope.deliveryDigest !== sha256Hex(JSON.stringify(claim.delivery))
+    || scope.claimDigest !== candidateAuthorization(claim, []) || scope.pull !== claim.pull.number
+    || scope.branch !== target.branch || scope.base !== claim.pull.baseName || (target.base && target.base !== scope.base)
+    || !Array.isArray(scope.files) || !scope.files.length || !gitSha1Pattern.test(scope.from)
+    || !sha256HexPattern.test(scope.roundDigest)) return false;
+  if (!previous && (scope.from !== fix.from || scope.repair?.id !== fix.repairId || !isDeepStrictEqual(scope.testFiles, fix.testFiles)
+    || scope.replayDigest !== reviewReplayDigest(fix)
+    || run.integrationRevision && (repairContinuation?.repairId !== scope.repair?.id
+      || repairContinuation?.head !== scope.from || repairContinuation?.integrationRevision !== run.integrationRevision))) return false;
+  const pending = !previous && (fix.state === "running" || fix.state === "publishing");
+  const allowed = new Set([...approvedRepairFiles(claim), ...(pending ? fix.testFiles ?? [] : [])]);
+  if (scope.files.some(path => !allowed.has(path))) return false;
+  if (!scope.repair) return true;
+  const round = claim.reviewRepairs?.find(row => row.id === scope.repair?.id);
+  return !!round && round.decision === "approved" && round.head === scope.from && round.issue === scope.repair.issue
+    && round.completedHead === (previous ? target.head : fix.state === "complete" ? fix.pendingHead : undefined)
+    && reviewRepairDigest(round) === scope.repair.digest;
+}
+
+function hasReviewRun(claim: Claim) {
+  return Object.hasOwn(claim, "reviewRunDigest") || Object.hasOwn(claim.reviewFix ?? {}, "receiptDigest")
+    || Object.hasOwn(claim.checked ?? {}, "reviewRunReceipt");
+}
+
+type ReviewRunObservation = { repo: string; digest: string; valid: boolean; reviewFix?: true; receipt?: ReviewRunReceipt };
+
 // 旧设备和无候选的历史记录没有本机凭据。兼容路径不能吞掉显式存在但损坏的凭据。
-export function issueReviewRun(claim: Claim, connectionRepo: () => string, upstream?: readonly string[]) {
+export function issueReviewRun(claim: Claim, connectionRepo: () => string, upstream?: readonly string[]): ReviewRunObservation | undefined {
+  const fix = claim.reviewFix;
+  const run = claim.checked?.reviewRunReceipt?.run;
+  if (hasReviewRun(claim)) {
+    const repo = connectionRepo();
+    const pull = claim.pull;
+    const base = pull?.state === "MERGED" ? run?.baseRevision : pull?.baseRevision;
+    // 下一轮启动/失败会覆盖 reviewFix，但原受检头及独立摘要仍是上一轮的复核依据。
+    const previous = (fix?.state === "running" || fix?.state === "failed") && fix.from === pull?.head;
+    const confirmed = previous || (fix?.state === "complete" && fix.pendingHead === pull?.head
+      && fix.base === pull?.baseName && fix.receiptDigest === claim.reviewRunDigest);
+    const current = !!run && confirmed && reviewRunCurrent(claim, repo, run, previous);
+    const receipt = run && current && pull?.head && claim.target?.head === pull.head && base === run.baseRevision
+      && claim.reviewRunDigest === claim.checked?.reviewRunReceipt?.digest
+      ? readReviewRun(claim.checked, run, pull.head) : undefined;
+    const digest = sha256Hex(JSON.stringify([repo, claim.number, claim.target, pull?.head, base, claim.reviewRunDigest,
+      claim.checked, current, !!receipt]));
+    return { repo, digest, valid: !!receipt, reviewFix: true, ...(receipt ? { receipt } : {}) };
+  }
   const { checked, issueCandidates: candidates, localCandidateRecovery: recovery, reviewFix, target, pull } = claim;
   const hasReceipt = !!checked && Object.hasOwn(checked, "runReceipt");
   if (!hasReceipt && (candidates === undefined || Array.isArray(candidates) && !candidates.length)) return;
@@ -91,6 +155,7 @@ type DeviceEvidence = Pick<IssueDeliveryOptions, "testedPatch" | "hasAnyWorkerAt
 type DeviceReceipt = NonNullable<NonNullable<Claim["checked"]>["deviceRunReceipt"]>;
 
 export function issueReviewDeviceRun(claim: Claim, repo: string, upstream: readonly string[] | undefined, devices?: DeviceEvidence) {
+  if (hasReviewRun(claim)) return;
   const { checked, pull, target, reviewFix, localCandidateRecovery } = claim;
   const hasReceipt = Object.hasOwn(checked ?? {}, "deviceRunReceipt");
   if (!hasReceipt && (Object.hasOwn(checked ?? {}, "runReceipt") || claim.issueCandidates?.length || localCandidateRecovery
@@ -121,6 +186,8 @@ export function issueReviewDeviceRun(claim: Claim, repo: string, upstream: reado
 export type ReviewEvidenceSummary = Omit<ReturnType<typeof summarizeEvidence>, "testAttribution"> & {
   testAttribution: "file-and-criterion-id-only" | "issue-and-criterion-id";
   deviceRun?: Omit<DeviceReceipt, "binding">;
+  reviewRun?: ReviewRunReceipt;
+  reviewTests?: { criteria: readonly string[]; test: string; runDigest: string }[];
 };
 
 export type IssueDeliveryReviewerWithClock = ReviewIssueDelivery & { verificationNow?: () => number };
@@ -145,7 +212,10 @@ export function createGitHubDeliveryReviewer(workspace: string, getScope: (claim
     const issue = await connection.read(claim.number);
     if (issue.number !== claim.number || issueRevision(issue) !== approval.issueRevision
       || !issue.pulls.some(other => other.number === pull.number)) return;
-    const { mergeBase, files } = await remote.reviewChanges(pull, signal);
+    const reviewedRun = localRun?.receipt;
+    const expectedBase = pull.state === "MERGED" ? undefined : reviewedRun?.run.baseRevision;
+    const { mergeBase, files } = expectedBase === undefined ? await remote.reviewChanges(pull, signal)
+      : await remote.reviewChanges(pull, signal, expectedBase);
     if (!files.length || files.some(file => !scope.files.includes(file.path))) throw Error("PR 改动超出复核的获授权文件。");
     const rules = await qualitySources(workspace, delivery.baseRevision, ["AGENTS.md", "docs/engineering-quality.md"], signal);
     const evidence: DeliveryEvidence[] = files.map(({ path, diff }) => ({ id: `change:${path}`, kind: "change", text: scrubAuditText(diff) }));
@@ -154,13 +224,19 @@ export function createGitHubDeliveryReviewer(workspace: string, getScope: (claim
     const changedFiles = new Set(files.map(file => file.path));
     const checked = localRun?.valid === false || device && !device.receipt ? undefined : claim.checked;
     const spec = device?.receipt && amendedSpec(claim);
-    const testScope = spec ? { ...scope, files: scope.files.filter(path => spec.files.includes(path) || spec.createFiles?.includes(path)) } : scope;
+    const testScope = reviewedRun ? { ...scope, files: scope.files.filter(path => reviewedRun.run.scope.files.includes(path)) }
+      : spec ? { ...scope, files: scope.files.filter(path => spec.files.includes(path) || spec.createFiles?.includes(path)) } : scope;
     const tests = deliveryValidationEvidence(checked, pull.head, testScope, changedFiles, claim.number);
     evidence.push(...tests.evidence);
     const evidenceSummary: ReviewEvidenceSummary = summarizeEvidence(scope, tests, external?.verification ? external.evidence ?? [] : []);
     if (device?.receipt) {
       const { binding: _binding, ...deviceRun } = device.receipt;
       evidenceSummary.deviceRun = deviceRun;
+    }
+    if (reviewedRun && checked) {
+      evidenceSummary.reviewRun = reviewedRun;
+      evidenceSummary.reviewTests = tests.evidence.flatMap(item => item.kind === "verification" && item.criteria.length
+        ? [{ criteria: item.criteria, test: scrubAuditText(item.text), runDigest: reviewedRun.digest }] : []);
     }
     const receipt = await reviewDelivery({
       key: { repo: connection.repo, issue: claim.number, issueRevision: approval.issueRevision, pull: pull.number,
@@ -170,11 +246,14 @@ export function createGitHubDeliveryReviewer(workspace: string, getScope: (claim
         criterion, text: scrubAuditText(text), procedure: scrubAuditText(procedure), expected: scrubAuditText(expected),
       })), evidence,
     }, reviewer, signal, approval.flowId);
-    const latest = await connection.read(claim.number);
     const readBack = await remote.find(claim.target?.branch ?? "", pull.head, pull.number);
+    const latest = await connection.read(claim.number);
+    const linked = latest.pulls.find(other => other.number === pull.number);
     if (latest.number !== claim.number || issueRevision(latest) !== approval.issueRevision
-      || !latest.pulls.some(other => other.number === pull.number)
+      || !linked || (reviewedRun && (!samePullRevision(pull, linked) || !samePullRevision(pull, readBack)))
       || readBack?.number !== pull.number || readBack.head !== pull.head || readBack.baseName !== pull.baseName || !getScope(claim)
+      || (localRun?.reviewFix && pull.state !== "MERGED" && readBack.baseRevision !== pull.baseRevision)
+      || (localRun?.reviewFix && issueReviewRun(claim, () => connection.repo, upstream)?.digest !== localRun.digest)
       || observe(claim, true)?.version !== external?.version || observeDevice()?.digest !== device?.digest) return;
     // 与原回执共用保存前检查和版本，摘要不参与模型输入及复核判定。
     const reviewed = { ...receipt, evidenceSummary };

@@ -45,9 +45,11 @@ export function createIssueDeliveryReviews({ claims, delivery, repo, signal, max
     const deviceRepo = Object.hasOwn(c.checked ?? {}, "deviceRunReceipt") || c.deviceWait?.offered || c.recoveryDispatchAttempt
       || c.attemptedCheckedRecovery || delivery?.hasAnyWorkerAttempt?.(repo, c.number) ? memberRepo() : repo;
     const deviceRun = issueReviewDeviceRun(c, deviceRepo, upstream, delivery);
+    // 完整续修凭据已在 checked 中，缓存只需要它的校验结论和摘要。
+    const cacheRun = localRun?.reviewFix ? { digest: localRun.digest, valid: localRun.valid } : localRun;
     const observed = JSON.stringify([c.pull?.number, c.pull?.head, c.pull?.baseName, c.approval, c.observedIssueRevision,
       c.observedReviewLink, c.checked?.head === c.pull?.head ? c.checked : undefined,
-      ...(verification ? [verification] : []), ...(localRun ? [localRun] : []), ...(deviceRun ? [deviceRun.digest] : [])]);
+      ...(verification ? [verification] : []), ...(cacheRun ? [cacheRun] : []), ...(deviceRun ? [deviceRun.digest] : [])]);
     return { observed, verification, upstream,
       legacyDevice: !!deviceRun && !Object.hasOwn(c.checked ?? {}, "deviceRunReceipt"),
       runRepo: localRun?.repo ?? (deviceRun ? deviceRepo : undefined) };

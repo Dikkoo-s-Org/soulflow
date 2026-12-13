@@ -38,6 +38,21 @@ export type PlannedIssueBatch = {
   drafts: readonly PlannedIssueDraft[];
 };
 
+export type ReviewRun = {
+  scope: {
+    repo: string; issue: number; issueRevision: string; claimDigest: string; replayDigest: string;
+    planId: string; planVersion: number; flowId: string; approvalDigest: string; deliveryDigest: string;
+    pull: number; branch: string; from: string; base: string; roundDigest: string;
+    files: readonly string[]; testFiles?: readonly string[];
+    repair?: { id: string; issue: number; digest: string };
+  };
+  baseRevision?: string;
+  integrationRevision?: string;
+};
+export type ReviewRunReceipt = {
+  version: 1; run: ReviewRun; executionRevision: string; integrationTree?: string;
+  tree: string; head: string; resultDigest: string; digest: string;
+};
 export type DeliveryTarget = { branch: string; head: string; base?: string };
 export type IssueRunReceipt = {
   version: 1;
@@ -65,6 +80,7 @@ export type CheckedIssue = {
   validation?: DeliveryValidation;
   runReceipt?: IssueRunReceipt;
   deviceRunReceipt?: DeviceRunReceipt;
+  reviewRunReceipt?: ReviewRunReceipt;
 };
 export type PreparedDelivery = DeliveryTarget & { workspace: string; base: string; executionRevision?: string; checked?: CheckedIssue };
 export const deliveryFailureStages = ["preflight", "checkout", "codex", "dependencies", "patch", "tests", "commit", "publish", "legacy", "device"] as const;
@@ -88,7 +104,7 @@ export type PrepareIssue = (input: {
   number: number; flowId?: string; planVersion?: number; spec: DeliverySpec; branch: string; upstream: string[]; publisher: IssuePublisher;
   previousFailure?: DeliveryFailure;
   previousCandidate?: { patch: string; sha256: string };
-  reviewTarget?: DeliveryTarget & { base: string; integrationRevision?: string; integrationTree?: string };
+  reviewTarget?: DeliveryTarget & { reviewRun?: ReviewRun; base: string; integrationRevision?: string; integrationTree?: string };
   beforeIntegratedModel?: () => void;
   repairing?: (issue: PatchIssue) => void;
   workerProof?: WorkerProof;

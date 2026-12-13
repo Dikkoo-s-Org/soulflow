@@ -1,8 +1,8 @@
 import { narrowClaim } from "../../../delivery/issue/phase-narrow.mts";
 import { isDeepStrictEqual } from "node:util";
 import { scrubAuditText } from "../../../audit/redaction.mts";
-import { issuePublisher, type DeliveryTracker, type IssueDetail, type IssuePull, type IssueTracker } from "../../../connections/issue-tracker.mts";
-import { IssueDeliveryFailed, type DeliveryFailure, type DeliveryTarget } from "../../../delivery/execution-contracts.mts";
+import { issuePublisher, issueRevision, samePullRevision, type DeliveryTracker, type IssueDetail, type IssuePull, type IssueTracker } from "../../../connections/issue-tracker.mts";
+import { IssueDeliveryFailed, type DeliveryFailure, type DeliveryTarget, type ReviewRun } from "../../../delivery/execution-contracts.mts";
 import type { Claim } from "../../../delivery/issue/state.mts";
 import { describeIsolationEvidence } from "../../../execution/isolation-evidence.mts";
 import { qualityBindingCurrent } from "../../../planning/tickets/quality/policy.mts";
@@ -12,6 +12,12 @@ import { approvedRepairFiles, repairFromApproval, type ReviewRepair } from "./pr
 import type { IssueDeliveryOptions, SaveIssueClaim } from "../contracts.mts";
 import { continuationBinding, createRepairContinuation, failureFingerprint, type PreparedRepairContinuation } from "./continuation.mts";
 import { canManageRepairIssues, linkRepairRound, repairPublication, readLinkedRepair } from "./lifecycle.mts";
+import { randomUUID } from "node:crypto";
+import { gitSha1Pattern } from "../../../connections/git/object-id.mts";
+import { sha256Hex } from "../../../integrity/sha256.mts";
+import { readReviewRun } from "../../../execution/candidate/issue.mts";
+import { reviewRepairDigest, reviewReplayDigest, reviewRunCurrent } from "../pull-review.mts";
+import { candidateAuthorization } from "../recovery/issue-candidate.mts";
 
 type RepairDispatchOptions = {
   delivery: IssueDeliveryOptions | undefined;
@@ -39,13 +45,26 @@ export function createIssueReviewRepairs({ delivery, claims, jobs, maxActive, si
     track(job) { jobs.add(job); void job.then(() => jobs.delete(job), () => jobs.delete(job)); },
     start: (fix, prepared) => startReviewFix(fix, false, undefined, prepared) });
   function confirmReviewFix(c: Claim, pull: IssuePull, target: DeliveryTarget) {
+    // 轮询可能重复交回同一待发布快照，确认以当前持久状态为准。
+    const latest = claims.get(c.number);
+    if (!latest) return;
+    c = latest;
     const state = c.reviewFix;
     const head = pull.head;
     if (state?.state !== "publishing" || !state.pendingHead || head !== state.pendingHead
       || !state.base || pull.baseName !== state.base || pull.number !== c.pull?.number) return;
+    const receipt = c.checked?.reviewRunReceipt;
+    if (state.receiptDigest !== c.reviewRunDigest || target.branch !== c.target?.branch
+      || c.target.head !== state.from || target.head !== state.from) return;
+    if (typeof state.receiptDigest === "string") {
+      const run = receipt?.run;
+      if (!run || receipt.digest !== state.receiptDigest || !readReviewRun(c.checked, run, head)
+        || !reviewRunCurrent(c, connectionFor(c.claimedBy).repo, run)
+        || (pull.state !== "MERGED" && pull.baseRevision !== run.baseRevision)) return;
+    } else if (Object.hasOwn(c.checked ?? {}, "reviewRunReceipt")) return;
     const reviewRepairs = state.repairId ? c.reviewRepairs?.map(item => item.id === state.repairId ? { ...item, completedHead: head } : item) : c.reviewRepairs;
     const { failure: _resolvedFailure, ...resolved } = c;
-    save({ ...resolved, target: { ...target, head, base: state.base }, pull, reviewFix: { ...state, state: "complete" },
+    save({ ...resolved, target: { ...c.target, head, base: state.base }, pull, reviewFix: { ...state, state: "complete" },
       ...(state.testFiles?.length ? { reviewTestFiles: [...new Set([...(c.reviewTestFiles ?? []), ...state.testFiles])] } : {}),
       ...(reviewRepairs ? { reviewRepairs } : {}) }, "review-fix-published");
   }
@@ -182,9 +201,11 @@ export function createIssueReviewRepairs({ delivery, claims, jobs, maxActive, si
       const [account, issue, pull] = await Promise.all([
         connection.account(), connection.read(c.number), remote.find(target.branch, fix.head, fix.pull),
       ]);
-      if (account.toLowerCase() !== c.account.toLowerCase() || !stillAssignee(c, issue)
-        || !issue.pulls.some(item => item.number === fix.pull) || pull?.state !== "OPEN"
+      if (account.toLowerCase() !== c.account.toLowerCase() || !stillAssignee(c, issue) || !permits(c.claimedBy)
+        || issue.number !== c.number || issueRevision(issue) !== c.approval?.issueRevision
+        || !issue.pulls.some(item => item.number === fix.pull) || pull?.state !== "OPEN" || pull.number !== fix.pull
         || pull.head !== fix.head || pull.baseName !== fix.base
+        || (pull.baseRevision !== undefined && !samePullRevision(pull, issue.pulls.find(item => item.number === fix.pull)))
         || ((authorized || replay || integration) && currentRepair(current())?.id !== repair?.id)
         || (supplemental && !activeReviewScope(current()))) {
         throw Error("PR 或原工单授权已变化。");
@@ -204,11 +225,12 @@ export function createIssueReviewRepairs({ delivery, claims, jobs, maxActive, si
         if (!round?.issue) throw Error("原修复授权已变化。");
         if (round.publication) await readLinkedRepair(latest, repair, connection, round.issue);
       }
-      return pull.baseName;
+      return pull;
     };
     const job = (async () => {
       try {
-        const base = await verify();
+        const observed = await verify();
+        const base = fix.base;
         if (replay) {
           signal.throwIfAborted();
           // 只读预检断连尚未开工，不消耗候选；异步期间的授权与失败回执必须仍完全一致。
@@ -234,11 +256,36 @@ export function createIssueReviewRepairs({ delivery, claims, jobs, maxActive, si
         }
         if (repair && !replay && !integration) {
           await linkRepairRound(repair, connection, signal, current, save, delivery.publishRepair);
-          await verify();
+          if ((await verify()).baseRevision !== observed.baseRevision) throw Error("目标分支提交已变化。");
         }
+        const approval = c.approval;
+        const round = repair && current().reviewRepairs?.find(row => row.id === repair.id && row.decision === "approved");
+        if (!approval || (repair && !round?.issue)) throw Error("缺少原续修授权。");
+        const baseRevision = observed.baseRevision;
+        if (baseRevision !== undefined && (!gitSha1Pattern.test(baseRevision)
+          || (integrationRevision !== undefined && integrationRevision !== baseRevision))) throw Error("目标分支提交已变化。");
+        const files = [...fix.files, ...(fix.testFiles ?? [])];
+        const run: ReviewRun = {
+          scope: { repo: connection.repo, issue: c.number, issueRevision: approval.issueRevision,
+            claimDigest: candidateAuthorization(c, []), replayDigest: reviewReplayDigest(state),
+            planId: approval.planId, planVersion: approval.version, flowId: approval.flowId,
+            approvalDigest: sha256Hex(JSON.stringify(approval)), deliveryDigest: sha256Hex(JSON.stringify(approved)),
+            pull: fix.pull, branch: target.branch, from: fix.head, base, files,
+            roundDigest: sha256Hex(JSON.stringify([randomUUID(), fix, state.replayedCandidate, integration, integrationRevision])),
+            ...(fix.testFiles ? { testFiles: fix.testFiles } : {}),
+            ...(round?.issue ? { repair: { id: round.id, issue: round.issue, digest: reviewRepairDigest(round) } } : {}) },
+          ...(baseRevision ? { baseRevision } : {}),
+          ...(integrationRevision ? { integrationRevision } : {}),
+        };
+        const checkScope = () => {
+          if (!reviewRunCurrent(current(), connection.repo, run) || !isDeepStrictEqual(current().reviewFix, state)
+            || current().target?.head !== fix.head || !permits(c.claimedBy)
+            || (repair && !activeReviewScope(current())) || delivery.reviewScopeCurrent?.(current()) === false) throw Error("本轮续修授权已变化。");
+        };
+        checkScope();
         const { createFiles: _initialCreation, ...repairSpec } = approved;
         const prepared = await delivery.prepare({
-          number: c.number, spec: { ...repairSpec, files: [...fix.files, ...(fix.testFiles ?? [])],
+          number: c.number, spec: { ...repairSpec, files: [...files],
             instructions: [`只处理本轮评审要求。\n${fix.instructions}`,
               ...(integration ? [`已核实的失败依据：${scrubAuditText(integration.note)}`] : []),
               ...(state.testFailureNote && !autoCorrection ? [`上次同一修订的隔离检查诊断（仅供纠正）：${state.testFailureNote}`] : [])].join("\n") },
@@ -246,6 +293,7 @@ export function createIssueReviewRepairs({ delivery, claims, jobs, maxActive, si
             ? { previousCandidate: { patch: c.failure.candidatePatch, sha256: c.failure.candidatePatchDigest } } : {}),
           ...(autoCorrection && c.failure ? { previousFailure: c.failure } : {}),
           branch: target.branch, upstream: [], publisher: remote, reviewTarget: { ...target, base: fix.base,
+            ...(baseRevision ? { reviewRun: structuredClone(run) } : {}),
             ...(integrationRevision ? { integrationRevision } : {}),
             ...(automatic?.integration ? { integrationTree: automatic.integration.tree } : {}) },
           beforeIntegratedModel: () => save(current(), "review-fix-model-ready"),
@@ -255,12 +303,23 @@ export function createIssueReviewRepairs({ delivery, claims, jobs, maxActive, si
           repairing: diagnostic => save(current(), "patch-repair", diagnostic),
         }, sessionId => save({ ...current(), sessionId }, "review-fix-connected"), signal,
         accountAssignment => save({ ...current(), accountAssignment }, "account-assigned"));
-        if (prepared.base !== base || await verify(true) !== base) throw Error("PR 目标已变化。");
+        if (prepared.base !== base || (baseRevision !== undefined || prepared.branch !== undefined) && prepared.branch !== target.branch
+          || (await verify(true)).baseRevision !== baseRevision) {
+          throw Error("PR 目标已变化。");
+        }
+        checkScope();
+        const receipt = readReviewRun(prepared.checked, run, prepared.head);
+        if (baseRevision ? !receipt || receipt.executionRevision !== prepared.executionRevision
+          || (automatic?.integration && receipt.integrationTree !== automatic.integration.tree)
+          : Object.hasOwn(prepared.checked ?? {}, "reviewRunReceipt")) throw Error("本轮续修受检凭据无效。");
         signal.throwIfAborted();
-        save({ ...current(), ...(prepared.checked ? { checked: prepared.checked } : {}),
-          reviewFix: { ...state, state: "publishing", pendingHead: prepared.head, base } }, "review-fix-checked");
+        const { checked: _previousChecked, ...latest } = current();
+        const receiptDigest = receipt?.digest ?? null;
+        save({ ...latest, ...(prepared.checked ? { checked: prepared.checked } : {}), reviewRunDigest: receiptDigest,
+          reviewFix: { ...state, receiptDigest, state: "publishing", pendingHead: prepared.head, base } }, "review-fix-checked");
         const pull = await update({ workspace: prepared.workspace, branch: target.branch,
           from: fix.head, head: prepared.head, pull: fix.pull, base,
+          ...(receipt && baseRevision ? { tested: { baseRevision, tree: receipt.tree } } : {}),
           ...(integrationRevision ? { integrationRevision } : {}) }, signal);
         confirmReviewFix(current(), pull, target);
       } catch (error) {
