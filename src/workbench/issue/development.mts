@@ -7,7 +7,7 @@ import { IssueDeliveryFailed, IssueDeliverySourcesChanged, IssueDeviceUnavailabl
 import type { Claim } from "../../delivery/issue/state.mts";
 import type { DeliverySpec } from "../../delivery/plan.mts";
 import type { LocalCandidate } from "../../execution/candidate/local-recovery.mts";
-import { verifyPreparedRetry } from "../../execution/candidate/issue.mts";
+import { verifyPreparedRetry, verifyPreparedRun } from "../../execution/candidate/issue.mts";
 import type { SourceHandoff, SourceProducer } from "../../execution/issue/source-handoff.mts";
 import type { IssueDeliveryOptions, SaveIssueClaim } from "./contracts.mts";
 import { amendmentRecoveryBound } from "./amendment/record.mts";
@@ -102,7 +102,7 @@ export function createIssueDevelopment({ delivery, claims, abortSignal, connecti
         throw new IssueDeliverySourcesChanged();
       }
       const scope = workerScope(connection.repo, c);
-      if (resume && c.prepared) {
+      if (resume && c.prepared && !Object.hasOwn(c.prepared.checked ?? {}, "runReceipt")) {
         const child = c.issueCandidates?.[1];
         if (!scope || !child) throw new IssueDeliverySourcesChanged();
         await verifyPreparedRetry(c.prepared, { issue: c.number, proof: scope, spec }, resume, child, abortSignal)
@@ -251,6 +251,26 @@ export function createIssueDevelopment({ delivery, claims, abortSignal, connecti
         if (current().phase !== "developing") throw new IssueDeliverySourcesChanged();
         save({ ...current(), prepared, phase: "readyToPublish" }, "local-check-complete");
       }
+      const verified = Object.hasOwn(prepared.checked ?? {}, "runReceipt") ? current() : undefined;
+      if (verified) {
+        const proof = workerScope(connection.repo, verified);
+        const authorization = candidateAuthorization(verified, upstream);
+        if (!proof || authorization !== candidateAuthorization(c, upstream)
+          || !isDeepStrictEqual(verified.delivery, spec) || !isDeepStrictEqual(verified.prepared, prepared)) {
+          throw new IssueDeliverySourcesChanged();
+        }
+        const parent = retryCandidate(verified, connection.repo, delivery, upstream);
+        try {
+          await verifyPreparedRun(prepared, { issue: verified.number, proof, spec, authorization },
+            verified.issueCandidates ?? [], (verified.retryCount ?? 0) + 1, parent, abortSignal);
+        } catch {
+          // 这里只读 Git，尚未写入发布目标。关停时保留原提交，下次恢复重新核对。
+          if (abortSignal.aborted) return;
+          throw new IssueDeliverySourcesChanged();
+        }
+        if (abortSignal.aborted) return;
+      }
+      // 刷新摘要不包含正文，因此 Git 核验后仍要比对工单修订。
       // 网络读失败时保留已经测试过的提交。重试只重新读取，仍须先写入发布目标再推送。
       const observed = await Promise.all([connection.account(), connection.read(c.number)]).catch(() => undefined);
       if (!observed || abortSignal.aborted) return;
@@ -276,6 +296,14 @@ export function createIssueDevelopment({ delivery, claims, abortSignal, connecti
         || result.repo !== connection.repo.toLowerCase() || result.repo !== profile.repo
         || result.packagePath !== profile.packagePath || result.testFile !== profile.testFile
         || !Number.isSafeInteger(result.passed) || result.passed < 1)) throw new IssueDeliverySourcesChanged();
+      // 刷新同一工单会替换对象，只允许同步时间发生变化。
+      if (verified && (!isDeepStrictEqual({ ...verified, syncedAt: latest.syncedAt }, latest)
+        || delivery.executionMode === "device" || delivery.hasAnyWorkerAttempt?.(connection.repo, latest.number)
+        || delivery.hasWorkerAttempt?.(connection.repo, latest.number)
+        || upstream.length !== spec.dependsOn.length || spec.dependsOn.some((number, index) => {
+          const pull = claims.get(number)?.pull;
+          return pull?.state !== "MERGED" || pull.mergeCommit !== upstream[index];
+        }))) throw new IssueDeliverySourcesChanged();
       abortSignal.throwIfAborted();
       const target = { branch, head: prepared.head, base: prepared.base };
       const { prepared: _prepared, ...local } = latest;

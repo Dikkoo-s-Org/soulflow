@@ -39,7 +39,20 @@ export type PlannedIssueBatch = {
 };
 
 export type DeliveryTarget = { branch: string; head: string; base?: string };
-export type CheckedIssue = { head: string; passingTests: string[]; validation?: DeliveryValidation };
+export type IssueRunReceipt = {
+  version: 1;
+  candidateDigest: string;
+  tree: string;
+  executionRevision: string;
+  head: string;
+  resultDigest: string;
+};
+export type CheckedIssue = {
+  head: string;
+  passingTests: string[];
+  validation?: DeliveryValidation;
+  runReceipt?: IssueRunReceipt;
+};
 export type PreparedDelivery = DeliveryTarget & { workspace: string; base: string; executionRevision?: string; checked?: CheckedIssue };
 export const deliveryFailureStages = ["preflight", "checkout", "codex", "dependencies", "patch", "tests", "commit", "publish", "legacy", "device"] as const;
 export const deliveryFailureReasons = ["unavailable", "format", "scope", "redacted", "match", "size", "empty", "apply", "check-failed",

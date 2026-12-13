@@ -18,7 +18,7 @@ import { checkoutApprovedRefresh, checkoutReviewedIssueBase, IssueDeliverySource
 import { isolatedDeliveryCheck, isolatedIssueCheck, isolatedRepositoryJestCheck, isolatedTestAssertionDiagnostics } from "./isolation.mts";
 import type { RepositoryJestCheck } from "../../delivery/validation.mts";
 import { verifyCandidatePatch } from "../candidate/patch.mts";
-import { captureIssueCandidate, resumeIssueFiles } from "../candidate/issue.mts";
+import { captureIssueCandidate, issueRunReceipt, resumeIssueFiles } from "../candidate/issue.mts";
 import { validIsolationDiagnostics } from "../isolation-evidence.mts";
 import { readCandidateSnapshot } from "../candidate/snapshot.mts";
 import type { DispatchMonitor } from "../dispatch-monitor.mts";
@@ -155,7 +155,8 @@ export function createIssueDeveloper(monitor: DispatchMonitor, options: {
         return isolatedDeliveryCheck(workspace, image, timeoutMs, signal, revision, files.split("\0").filter(Boolean),
           legacyHardcoding, approvedFiles);
       };
-      async function commitChecked(files: readonly string[], validation: Awaited<ReturnType<typeof validate>>, testedTree?: string) {
+      async function commitChecked(files: readonly string[], validation: Awaited<ReturnType<typeof validate>>,
+        testedTree?: string, candidateDigest?: string) {
         stage = "commit";
         if (testedTree) await assertCreationTree(git, revision, testedTree);
         else await git(["add", "--", ...files]);
@@ -164,8 +165,11 @@ export function createIssueDeveloper(monitor: DispatchMonitor, options: {
         const head = await git(["rev-parse", "HEAD"]);
         if (testedTree && (await git(["rev-parse", `${head}^{tree}`]) !== testedTree
           || await git(["show", "-s", "--format=%P", head]) !== revision)) throw new IssueDeliverySourcesChanged();
+        const checked = { head, ...validation };
+        const runReceipt = testedTree && candidateDigest ? issueRunReceipt(checked, candidateDigest, testedTree, revision) : undefined;
         session?.finish("completed");
-        return { workspace, base: reviewTarget?.base ?? base, executionRevision: revision, branch, head, checked: { head, ...validation } };
+        return { workspace, base: reviewTarget?.base ?? base, executionRevision: revision, branch, head,
+          checked: runReceipt ? { ...checked, runReceipt } : checked };
       }
       if (localCandidate) {
         stage = "patch";
@@ -343,7 +347,7 @@ export function createIssueDeveloper(monitor: DispatchMonitor, options: {
         throw error;
       }
       if (resume) await ensureCurrent(signal);
-      return await commitChecked(changedFiles, validation, testedTree);
+      return await commitChecked(changedFiles, validation, testedTree, issueCandidateDigest);
     } catch (error) {
       session?.finish(signal.aborted || error instanceof IssueVerificationUncertain ? "interrupted" : "failed");
       if (signal.aborted || error instanceof IssueVerificationUncertain || error instanceof IssueDeliverySourcesChanged

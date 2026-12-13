@@ -9,7 +9,7 @@ import { gitFileMode, isGitFileMode } from "../../connections/git/file-mode.mts"
 import { gitSha1Pattern } from "../../connections/git/object-id.mts";
 import { assertGitPathMissing } from "../../connections/git/sources.mts";
 import { isCandidateArtifactId, type IssueCandidate } from "../../delivery/candidate-evidence.mts";
-import type { PreparedDelivery, WorkerProof } from "../../delivery/execution-contracts.mts";
+import type { CheckedIssue, IssueRunReceipt, PreparedDelivery, WorkerProof } from "../../delivery/execution-contracts.mts";
 import { deliveryPath, validateCreateFiles, type DeliverySpec } from "../../delivery/plan.mts";
 import { sha256Hex } from "../../integrity/sha256.mts";
 import { maxEdits, readEditableFile, readLocalCodePatch, type LocalCodePatch } from "../local-code-changes.mts";
@@ -126,20 +126,48 @@ export async function resumeIssueFiles(root: string, workspace: string, scope: S
   return editable;
 }
 
-// 已经检查过的提交只需回读不可变 Git 对象，不重新运行模型或再次应用补丁。
+export function issueRunReceipt(checked: CheckedIssue, candidateDigest: string, tree: string,
+  executionRevision: string): IssueRunReceipt {
+  const { head, passingTests, validation } = checked;
+  const result = { passingTests, ...(validation === undefined ? {} : { validation }) };
+  return { version: 1, candidateDigest, tree, executionRevision, head, resultDigest: sha256Hex(JSON.stringify(result)) };
+}
+
+export async function verifyPreparedRun(prepared: PreparedDelivery, scope: Omit<Scope, "round" | "head">,
+  candidates: readonly IssueCandidate[], round: number, parent: IssueCandidate | undefined, signal: AbortSignal) {
+  const { checked, executionRevision } = prepared;
+  const candidate = candidates.at(-1);
+  if (!candidate || !checked || !executionRevision || candidate.round !== round
+    || candidates.length !== (parent ? 2 : 1) || (parent && candidates[0] !== parent)
+    || candidate.parentDigest !== parent?.digest || !scope.authorization || candidate.authorization !== scope.authorization
+    || !Array.isArray(checked.passingTests) || checked.passingTests.some(name => typeof name !== "string")
+    || !isDeepStrictEqual(checked.runReceipt, issueRunReceipt(checked, candidate.digest, candidate.tree, executionRevision))) {
+    throw invalid();
+  }
+  await verifyPreparedCandidates(prepared, scope, candidates, candidate, signal);
+}
+
 export async function verifyPreparedRetry(prepared: PreparedDelivery, scope: Omit<Scope, "round" | "head">,
   parent: IssueCandidate, child: IssueCandidate, signal: AbortSignal) {
+  await verifyPreparedCandidates(prepared, scope, [parent, child], child, signal);
+}
+
+// 回读 Git 对象可以核对受检提交，恢复时无需重新运行模型或应用补丁。
+async function verifyPreparedCandidates(prepared: PreparedDelivery, scope: Omit<Scope, "round" | "head">,
+  candidates: readonly IssueCandidate[], child: IssueCandidate, signal: AbortSignal) {
   const { head, workspace, executionRevision } = prepared;
   if (!executionRevision || !gitSha1Pattern.test(head) || prepared.checked?.head !== head
-    || !gitSha1Pattern.test(child.tree) || parent.head !== executionRevision || child.head !== executionRevision) throw invalid();
-  for (const { digest, ...record } of [parent, child]) {
-    if (record.version !== 1 || !isCandidateArtifactId(scope.issue, record.artifact)
+    || !gitSha1Pattern.test(child.tree)) throw invalid();
+  for (const { digest, ...record } of candidates) {
+    if (record.version !== 1 || record.head !== executionRevision || !isCandidateArtifactId(scope.issue, record.artifact)
       || record.binding !== binding({ ...scope, round: record.round, head: executionRevision })
       || sha256Hex(JSON.stringify(record)) !== digest) throw invalid();
   }
-  const { stdout } = await exec("git", ["-C", workspace, "-c", "core.hooksPath=/dev/null",
-    "show", "--no-patch", "--format=%P %T", head], {
+  const git = async (...args: string[]) => (await exec("git", ["-C", workspace, "-c", "core.hooksPath=/dev/null", ...args], {
     signal, timeout: evidenceGitTimeoutMs(), env: { ...process.env, GIT_NO_REPLACE_OBJECTS: "1", GIT_NO_LAZY_FETCH: "1" },
-  });
-  if (stdout.trim() !== `${executionRevision} ${child.tree}`) throw invalid();
+  })).stdout;
+  if ((await git("cat-file", "-t", head)).trim() !== "commit") throw invalid();
+  const headers = (await git("cat-file", "commit", head)).split("\n\n", 1)[0]?.split("\n") ?? [];
+  if (headers[0] !== `tree ${child.tree}`
+    || !isDeepStrictEqual(headers.filter(line => line.startsWith("parent ")), [`parent ${executionRevision}`])) throw invalid();
 }
