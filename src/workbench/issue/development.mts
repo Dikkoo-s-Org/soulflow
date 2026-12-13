@@ -11,6 +11,7 @@ import type { SourceHandoff, SourceProducer } from "../../execution/issue/source
 import type { IssueDeliveryOptions, SaveIssueClaim } from "./contracts.mts";
 import { amendmentRecoveryBound } from "./amendment/record.mts";
 import { retriesApprovedDeviceBase } from "./recovery/source-refresh.mts";
+import { describeIssuePull } from "./pull-description.mts";
 import { workerRecoveryAttemptId, workerScope } from "./recovery/worker.mts";
 
 type IssueDevelopmentOptions = {
@@ -249,7 +250,8 @@ export function createIssueDevelopment({ delivery, claims, abortSignal, connecti
       const target = { branch, head: prepared.head, base: prepared.base };
       const { prepared: _prepared, ...local } = latest;
       save({ ...local, target, ...(prepared.checked ? { checked: prepared.checked } : {}), phase: "publishing" }, "checked");
-      const pull = await remote.publish({ ...prepared, branch, issue: c.number, title: `feat(issue): deliver #${c.number}` }, abortSignal);
+      const description = describeIssuePull(checkedIssue, prepared.checked, prepared.head);
+      const pull = await remote.publish({ ...prepared, branch, issue: c.number, ...description }, abortSignal);
       save({ ...current(), pull, phase: "submitted" }, "published");
     } catch (error) {
       const last = current();

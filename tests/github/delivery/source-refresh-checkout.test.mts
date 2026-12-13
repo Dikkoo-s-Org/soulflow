@@ -6,11 +6,13 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import test from "node:test";
 import { createGitHubDelivery } from "../../../src/connections/github/delivery.mts";
+import type { CheckedIssue } from "../../../src/delivery/execution-contracts.mts";
+import { describeIssuePull } from "../../../src/workbench/issue/pull-description.mts";
 import { checkoutApprovedRefresh, proveRefreshedSources } from "../../../src/execution/issue/source-handoff.mts";
 import { createDispatchMonitor } from "../../../src/execution/dispatch-monitor.mts";
 import { createIssueDeveloper, IssueDeliverySourcesChanged } from "../../../src/execution/issue/deliver.mts";
 
-test("恢复固定授权提交，拒绝旁支祖先，并从旧提交向当前主干推送关联 PR", async t => {
+test("[AC-1] 固定授权提交发布安全中文草稿，目标回退且重复发布保留已有内容", async t => {
   const root = await mkdtemp(join(tmpdir(), "souflow-approved-refresh-"));
   t.after(() => rm(root, { recursive: true, force: true }));
   const repository = join(root, "remote"), workspace = join(root, "source");
@@ -77,19 +79,81 @@ test("恢复固定授权提交，拒绝旁支祖先，并从旧提交向当前�
   const head = git(workspace, "rev-parse", "HEAD");
   const branch = "feat/2-123456789abc";
   let created = false;
+  let queries = 0, creations = 0, updates = 0;
+  let expectedBranch = branch;
+  const requests: { title: string; body: string; draft: string }[] = [];
+  const checked: CheckedIssue = { head, passingTests: [], validation: {
+    commands: [{ step: "focused", exitCode: 0 }, { step: "check", exitCode: 0 }],
+    testFiles: [], passed: [], skipped: [],
+  } };
+  let description = describeIssuePull({ title: "完善草稿 PR 说明", body:
+    "工单 CODE · 开发计划 v2\n\n> 可演示结果：读者能看懂改动目标和检查结果\n> 后续干扰文字 password=synthetic-secret\n\n> 可演示结果：不得采用这个目标" },
+    checked, head);
   const publisher = createGitHubDelivery("fixture/recovery", async args => {
+    if (args[0] === "graphql") queries++;
+    if (args[0] === "--method" && args[1] !== "POST") updates++;
     if (args[0] === "graphql") return JSON.stringify({ data: { repository: { pullRequests: { nodes: created ? [{ number: 11,
       state: "OPEN", isDraft: true, headRefOid: head, baseRefName: "main", mergeCommit: null,
       headRepository: { nameWithOwner: "fixture/recovery" }, commits: { nodes: [] } }] : [] } } } });
     assert.ok(args.includes("repos/fixture/recovery/pulls"));
     assert.ok(args.includes("base=main"));
-    assert.ok(args.includes(`head=${branch}`));
-    assert.ok(args.includes("body=Closes #2\n\n本机 Codex 在独立工作区生成改动，本仓配置的隔离检查已通过。请核对工单验收条件、差异和 GitHub CI。"));
+    assert.ok(args.includes(`head=${expectedBranch}`));
+    assert.equal(args[0], "--method");
+    assert.equal(args[1], "POST");
+    const field = (name: string) => {
+      const value = args.find(arg => arg.startsWith(`${name}=`));
+      assert.ok(value);
+      return value.slice(name.length + 1);
+    };
+    const request = { title: field("title"), body: field("body"), draft: field("draft") };
+    assert.equal(request.title, description.title);
+    assert.equal(request.body, `${description.body}\n\nCloses #2`);
+    assert.equal(request.draft, "true");
+    assert.equal(request.body.match(/Closes #2/g)?.length, 1);
+    assert.doesNotMatch(request.body, /synthetic-secret|后续干扰|不得采用|@|https?:\/\//i);
+    requests.push(request);
+    creations++;
     created = true;
     return JSON.stringify({ number: 11 });
   }, async () => ({ ...process.env, GIT_CONFIG_COUNT: "2", GIT_CONFIG_KEY_0: `url.${pathToFileURL(repository)}.insteadOf`,
     GIT_CONFIG_VALUE_0: "https://github.com/fixture/recovery.git", GIT_CONFIG_KEY_1: "protocol.file.allow", GIT_CONFIG_VALUE_1: "always" }));
-  assert.equal((await publisher.publish({ workspace, branch, head, base: "main", issue: 2, title: "fixture" }, new AbortController().signal)).number, 11);
+  const publish = (targetBranch: string, input: { title: string; body: string }) => publisher.publish({
+    workspace, branch: targetBranch, head, base: "main", issue: 2, ...input,
+  }, new AbortController().signal);
+  assert.equal((await publish(branch, description)).number, 11);
+  assert.equal(requests[0]?.title, "完善草稿 PR 说明");
+  assert.match(requests[0]?.body ?? "", /预期变化[\s\S]+读者能看懂改动目标和检查结果[\s\S]+已成功运行[\s\S]+相关测试、仓库全量检查[\s\S]+GitHub CI[\s\S]+Closes #2$/);
+  const originalContent = structuredClone(requests);
+  await assert.rejects(publish("feat/3-123456789abc", description), /工单分支/);
+  assert.equal((await publish(branch, { title: "后来的标题", body: "后来的正文" })).number, 11);
+  assert.deepEqual({ queries, creations, updates }, { queries: 3, creations: 1, updates: 0 });
+  assert.deepEqual(requests, originalContent, "复用已有 PR 时不得重写标题或正文");
+
+  const fallbackCases = [
+    { title: "安全工单标题", body: "> 普通工单说明\n\n> 可演示结果：后面的目标不得采用", expected: "安全工单标题" },
+    { title: "安全工单标题", body: "> 可演示结果：@someone https://example.invalid Closes #99", expected: "安全工单标题" },
+    { title: "@someone Closes #99", body: "> 可演示结果：", expected: "工单改动说明" },
+  ];
+  for (const [index, item] of fallbackCases.entries()) {
+    created = false;
+    expectedBranch = `feat/2-${String(index + 1).padStart(12, "0")}`;
+    description = describeIssuePull(item, undefined, head);
+    const previousCreations = creations;
+    const previousQueries = queries;
+    await publish(expectedBranch, description);
+    const saved = structuredClone(requests);
+    const published = requests.at(-1);
+    assert.equal(published?.title, item.expected);
+    assert.ok(published?.body.includes(item.expected));
+    assert.match(published.body, /待核实/);
+    assert.doesNotMatch(published.body, /已成功运行/);
+    await publish(expectedBranch, { title: "重复请求", body: "不得覆盖原说明" });
+    assert.equal(creations - previousCreations, 1);
+    assert.equal(queries - previousQueries, 3);
+    assert.equal(updates, 0);
+    assert.deepEqual(requests, saved);
+    assert.equal(git(repository, "rev-parse", `refs/heads/${expectedBranch}`), head);
+  }
   assert.equal(git(repository, "rev-parse", `refs/heads/${branch}`), head);
   assert.equal(git(repository, "rev-parse", "main"), latest);
   assert.equal(git(repository, "rev-parse", `${head}^`), approved);
