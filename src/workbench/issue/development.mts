@@ -167,6 +167,17 @@ export function createIssueDevelopment({ delivery, claims, abortSignal, connecti
         } } : {}),
         repairing: diagnostic => save(current(), "patch-repair", diagnostic),
         ...(scope ? { workerProof: scope,
+          candidateCheckpoint: {
+            round: (c.retryCount ?? 0) + 1,
+            save(candidate) {
+              abortSignal.throwIfAborted();
+              const latest = current();
+              if (latest.phase !== "developing" || latest.requestId !== c.requestId || !permits(c.claimedBy)
+                || !isDeepStrictEqual(workerScope(connection.repo, latest), scope)
+                || !isDeepStrictEqual(latest.delivery, c.delivery)) throw new IssueDeliverySourcesChanged();
+              save({ ...latest, issueCandidates: [...(latest.issueCandidates ?? []), candidate] }, "candidate-saved");
+            },
+          },
           async revalidateWorker(signal: AbortSignal) {
             signal.throwIfAborted();
             const latest = await connection.read(c.number);

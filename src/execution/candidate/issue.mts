@@ -1,0 +1,104 @@
+import { execFile } from "node:child_process";
+import { mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { basename, join } from "node:path";
+import { isDeepStrictEqual, promisify } from "node:util";
+import { codeEditFileBytes, evidenceGitTimeoutMs } from "../../config/runtime.mts";
+import { gitFileMode, isGitFileMode } from "../../connections/git/file-mode.mts";
+import { gitSha1Pattern } from "../../connections/git/object-id.mts";
+import { assertGitPathMissing } from "../../connections/git/sources.mts";
+import { isCandidateArtifactId, type IssueCandidate } from "../../delivery/candidate-evidence.mts";
+import type { WorkerProof } from "../../delivery/execution-contracts.mts";
+import { deliveryPath, validateCreateFiles, type DeliverySpec } from "../../delivery/plan.mts";
+import { sha256Hex } from "../../integrity/sha256.mts";
+import { maxEdits, readEditableFile, readLocalCodePatch, type LocalCodePatch } from "../local-code-changes.mts";
+
+const exec = promisify(execFile);
+type Scope = { issue: number; proof: WorkerProof; spec: DeliverySpec; head: string; round: number };
+const invalid = () => Error("普通工单候选与批准范围、基线或原始补丁不一致。");
+
+function binding({ issue, proof, spec, head, round }: Scope) {
+  if (!Number.isSafeInteger(issue) || issue < 1 || !Number.isSafeInteger(round) || round < 1
+    || !gitSha1Pattern.test(head)) throw invalid();
+  return sha256Hex(JSON.stringify([issue, proof.repo, proof.issueRevision, proof.plan.flowId, proof.plan.version,
+    proof.plan.flowDigest, proof.plan.batchDigest, head, round, spec.baseRevision, spec.instructions, spec.files,
+    spec.createFiles, spec.dependsOn, spec.sourcePaths, spec.sourceFrom, spec.basePlanPath]));
+}
+
+// 在独立索引重放已核验的补丁字节。源码目录可被清理，重建只需新的同基线检出与原产物目录。
+async function reconstruct(root: string, workspace: string, scope: Scope, artifact: string, sha256: string, signal: AbortSignal) {
+  const { head, spec, round } = scope;
+  const bound = binding(scope);
+  if (!isCandidateArtifactId(scope.issue, artifact)) throw invalid();
+  const folder = join(await realpath(root), artifact);
+  if (await realpath(folder) !== folder) throw invalid();
+  const patch = await readLocalCodePatch(join(folder, "changes.patch"), sha256);
+  const created = new Set(validateCreateFiles({ files: spec.files, sourcePaths: spec.sourcePaths ?? [],
+    createFiles: spec.createFiles, maxFiles: maxEdits, isAllowed: path => !!spec.createFiles?.includes(path) }));
+  const temporary = await mkdtemp(join(tmpdir(), "souflow-index-"));
+  const git = async (...args: string[]) => (await exec("git", ["-C", workspace, "-c", "core.hooksPath=/dev/null", ...args], {
+    signal, encoding: "buffer", timeout: evidenceGitTimeoutMs(), maxBuffer: Math.max(codeEditFileBytes(), 65536),
+    env: { ...process.env, GIT_INDEX_FILE: join(temporary, "index"), GIT_NO_REPLACE_OBJECTS: "1", GIT_NO_LAZY_FETCH: "1" },
+  })).stdout;
+  try {
+    if ((await git("rev-parse", "HEAD")).toString().trim() !== head) throw invalid();
+    const copy = join(temporary, "changes.patch");
+    await writeFile(copy, patch, { flag: "wx", mode: 0o600, signal });
+    await git("read-tree", head);
+    await git("apply", "--cached", "--whitespace=nowarn", "-p2", "--", copy);
+    const tree = (await git("write-tree")).toString().trim();
+    if (!gitSha1Pattern.test(tree)) throw invalid();
+    const raw = (await git("diff-tree", "-r", "--no-renames", "--raw", "--no-abbrev", "-z", head, tree, "--")).toString();
+    const entries = raw.split("\0").slice(0, -1);
+    if (!entries.length || entries.length > maxEdits * 2) throw invalid();
+    const files: IssueCandidate["files"] = [];
+    const contents = new Map<string, string>();
+    for (let i = 0; i < entries.length; i += 2) {
+      const path = entries[i + 1];
+      const match = /^:(\d{6}) (\d{6}) ([a-f0-9]{40}) ([a-f0-9]{40}) ([AM])$/.exec(entries[i] ?? "");
+      if (!path || !match || contents.has(path)) throw invalid();
+      const [, oldMode, newMode, original, revised, operation] = match;
+      if (!newMode || !original || !revised) throw invalid();
+      const mode = Number.parseInt(newMode, 8);
+      if (!isGitFileMode(mode)) throw invalid();
+      let before: string | null = null;
+      if (operation === "A") {
+        if (!created.delete(path) || mode !== gitFileMode(0o644) || !spec.baseRevision) throw invalid();
+        await assertGitPathMissing(workspace, spec.baseRevision, path, signal);
+      } else {
+        if (!deliveryPath.test(path) || !spec.files.includes(path) || oldMode !== newMode) throw invalid();
+        before = sha256Hex(await git("cat-file", "blob", original));
+      }
+      const bytes = await git("cat-file", "blob", revised);
+      const content = bytes.toString("utf8");
+      if (bytes.length > codeEditFileBytes() || content.includes("\0") || !Buffer.from(content).equals(bytes)) throw invalid();
+      contents.set(path, content);
+      files.push({ path, before, after: sha256Hex(bytes), mode });
+    }
+    if (created.size) throw invalid();
+    const record = { version: 1 as const, artifact, head, tree, round, binding: bound, sha256, files };
+    return { candidate: { ...record, digest: sha256Hex(JSON.stringify(record)) }, contents };
+  } finally {
+    await rm(temporary, { recursive: true, force: true });
+  }
+}
+
+export async function captureIssueCandidate(root: string, target: string, workspace: string, scope: Scope,
+  applied: LocalCodePatch, signal: AbortSignal) {
+  const { candidate } = await reconstruct(root, workspace, scope, basename(target), applied.patchSha256, signal);
+  const expected = applied.changes.map(({ path, before, after, mode, created }) =>
+    ({ path, before: created ? null : before, after, mode }));
+  if (!isDeepStrictEqual(candidate.files, expected)) throw invalid();
+  for (const file of candidate.files) {
+    const actual = await readEditableFile(workspace, file.path);
+    if (gitFileMode(actual.mode) !== file.mode || sha256Hex(actual.content) !== file.after) throw invalid();
+  }
+  return candidate;
+}
+
+export async function readIssueCandidate(root: string, workspace: string, scope: Scope, saved: IssueCandidate, signal: AbortSignal) {
+  if (saved.version !== 1 || saved.binding !== binding(scope)) throw invalid();
+  const restored = await reconstruct(root, workspace, scope, saved.artifact, saved.sha256, signal);
+  if (!isDeepStrictEqual(saved, restored.candidate)) throw invalid();
+  return restored.contents;
+}
