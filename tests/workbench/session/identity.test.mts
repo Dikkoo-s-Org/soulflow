@@ -1,0 +1,144 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { loadWorkbenchPage, memberSnapshot } from "./fixtures.mts";
+
+test("AC-2 非决策提交仍按默认行为写入和清除错误", async () => {
+  const page = await loadWorkbenchPage();
+  await page.take()(200, memberSnapshot("alice"));
+  page.prompt.value = "待提交需求";
+  await page.submit()(422, { ...memberSnapshot("alice"), error: "需求提交失败" });
+  assert.equal(page.get("#error").textContent, "需求提交失败");
+  assert.equal(page.get("#error").hidden, false);
+  page.prompt.value = "修订需求";
+  await page.submit()(200, memberSnapshot("alice", "新对话"));
+  assert.equal(page.get("#error").textContent, "");
+  assert.equal(page.get("#error").hidden, true);
+});
+
+test("AC-3 直接打开个人主页时首次读取失败，重试恢复当前成员", async () => {
+  const page = await loadWorkbenchPage("#personal");
+  const status = page.get("#personal-status");
+  const identity = page.get("#personal-identity");
+  const olderSnapshot = page.take();
+  assert.equal(page.get("#personal-home").hidden, false);
+  assert.match(status.textContent, /正在读取/);
+  await page.poll()(503);
+  assert.equal(status.hidden, false);
+  assert.match(status.textContent, /无法读取.*重试/);
+  await olderSnapshot(200, memberSnapshot("alice"));
+  assert.equal(identity.hidden, true);
+  assert.equal(identity.textContent, "");
+  assert.equal(page.get("#member-label").hidden, true);
+  await page.poll()(200, memberSnapshot("bob"));
+  assert.equal(status.hidden, true);
+  assert.equal(identity.hidden, false);
+  assert.equal(identity.textContent, "bob");
+  assert.equal(page.get("#personal-devices").hidden, false);
+});
+
+test("AC-3 同一成员保留草稿，切换成员或登出清空草稿", async () => {
+  const page = await loadWorkbenchPage();
+  const label = page.get("#member-label");
+  await page.take()(200, memberSnapshot("alice", "甲的对话"));
+  page.prompt.value = "甲的未提交需求";
+  await page.poll()(200, memberSnapshot("alice", "甲的对话"));
+  assert.equal(page.prompt.value, "甲的未提交需求");
+
+  const oldUnauthorized = page.poll();
+  await page.poll()(200, memberSnapshot("bob"));
+  assert.equal(label.textContent, "bob");
+  assert.equal(page.prompt.value, "");
+  assert.equal(page.get("#conversation").hidden, true);
+  page.prompt.value = "乙的未提交需求";
+  await oldUnauthorized(401);
+  assert.equal(label.textContent, "bob");
+  assert.equal(page.prompt.value, "乙的未提交需求");
+
+  await page.poll()(200, memberSnapshot());
+  assert.equal(label.hidden, true);
+  assert.equal(page.prompt.value, "");
+  await page.poll()(200, memberSnapshot("alice"));
+  assert.equal(label.textContent, "alice");
+  assert.equal(page.prompt.value, "");
+});
+
+test("AC-3 先返回的轮询切换成员，后返回的当前 401 清空身份", async () => {
+  const page = await loadWorkbenchPage();
+  const label = page.get("#member-label");
+  await page.take()(200, memberSnapshot("alice"));
+
+  const switched = page.poll();
+  const unauthorized = page.poll();
+  await switched(200, memberSnapshot("bob"));
+  assert.equal(label.textContent, "bob");
+  assert.equal(page.form.hidden, false);
+
+  await unauthorized(401);
+  assert.equal(label.textContent, "");
+  assert.equal(label.hidden, true);
+  assert.equal(page.form.hidden, true);
+});
+
+test("AC-3 早一条 401 先清理身份，晚一条成功响应恢复切换后的成员", async () => {
+  const page = await loadWorkbenchPage("#personal");
+  const identity = page.get("#personal-identity");
+  await page.take()(200, memberSnapshot("alice", "甲的对话"));
+  page.prompt.value = "甲的未提交需求";
+  const unauthorized = page.poll();
+  const switched = page.poll();
+  await unauthorized(401);
+  assert.equal(identity.hidden, true);
+  assert.equal(page.prompt.value, "");
+  await switched(200, memberSnapshot("bob"));
+  assert.equal(identity.hidden, false);
+  assert.equal(identity.textContent, "bob");
+  assert.equal(page.prompt.value, "");
+});
+
+test("AC-3 401 后在途旧成员成功响应不恢复身份，重新读取确认后才恢复", async () => {
+  const page = await loadWorkbenchPage("#personal");
+  const identity = page.get("#personal-identity");
+  await page.take()(200, memberSnapshot("alice"));
+  const unauthorized = page.poll();
+  const stale = page.poll();
+  await unauthorized(401);
+  await stale(200, memberSnapshot("alice", "已失效的对话"));
+  assert.equal(identity.hidden, true);
+  assert.equal(page.get("#conversation").hidden, true);
+  await page.poll()(200, memberSnapshot("alice"));
+  assert.equal(identity.hidden, false);
+  assert.equal(identity.textContent, "alice");
+});
+
+test("AC-3 迟到的轮询保留当前提交和新对话，当前 401 清理成员状态", async () => {
+  const page = await loadWorkbenchPage();
+  const label = page.get("#member-label");
+  await page.take()(200, memberSnapshot("alice"));
+  let finishOldSnapshot!: (data: unknown) => void;
+  await page.poll()(200, new Promise(resolve => { finishOldSnapshot = resolve; }));
+  const oldUnauthorized = page.poll();
+  page.prompt.value = "待提交需求";
+  const submitted = page.submit();
+  await oldUnauthorized(401);
+  assert.equal(page.form.querySelector().disabled, true);
+  assert.equal(page.prompt.value, "待提交需求");
+  assert.equal(label.textContent, "alice");
+
+  await submitted(200, memberSnapshot("bob", "新对话"));
+  page.prompt.value = "下一项需求";
+  finishOldSnapshot(memberSnapshot("alice", "旧对话"));
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.equal(label.textContent, "bob");
+  assert.equal(page.get("#conversation").hidden, false);
+  assert.equal(page.get("#conversation-message").textContent, "新对话");
+  assert.equal(page.prompt.value, "下一项需求");
+  assert.equal(page.form.querySelector().disabled, false);
+
+  const oldSuccess = page.poll();
+  await page.submit()(401);
+  await oldSuccess(200, memberSnapshot("bob", "新对话"));
+  assert.equal(label.hidden, true);
+  assert.equal(page.form.hidden, true);
+  assert.equal(page.prompt.value, "");
+  assert.equal(page.get("#conversation").hidden, true);
+});
