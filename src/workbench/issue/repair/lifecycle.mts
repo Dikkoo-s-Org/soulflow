@@ -1,5 +1,5 @@
 import { isDeepStrictEqual } from "node:util";
-import { scrubAuditText } from "../../../audit/redaction.mts";
+import { credentialField, scrubAuditText } from "../../../audit/redaction.mts";
 import type { IssuePull, IssueTracker } from "../../../connections/issue-tracker.mts";
 import type { DeliveryReviewReceipt } from "../../../planning/delivery-review.mts";
 import type { ReviewRepair } from "./proposal.mts";
@@ -20,10 +20,32 @@ export function reusableRepair(claim: Claim, repair: ReviewRepair) {
   return rounds.find(row => row.id === prior?.publication?.root && row.issue && row.publication);
 }
 
+function repairTitle(repair: ReviewRepair) {
+  // 复核回执按行列出独立问题，维护者的补充说明则可能在句子中间换行。
+  const { instructions, testFiles } = repair.fix;
+  const summary = testFiles?.length ? instructions : instructions.split("\n", 1)[0] ?? "";
+  const finding = summary.replace(/^(实现与测试质量|AC-\d+) · /, "").trim();
+  const title = `fix(review): 修复${finding.replace(/^修复/, "")}`;
+  // 不截断问题，也不把脱敏占位或无法核实安全的描述放入列表标题。
+  if (title.length <= 100 && /\p{Script=Han}/u.test(finding.replace(/^修复/, ""))
+    && !credentialField(finding) && !/\b(?:token|pin|bearer|basic|gh-\d+|[a-f0-9]{40,})\b/i.test(finding)
+    && /^[\p{Script=Han}\p{N}A-Za-z ，、。；：！？（）-]+$/u.test(finding)
+    && scrubAuditText(finding) === finding) return title;
+  return `fix(review): 修复 PR #${repair.fix.pull} 的复核阻塞`;
+}
+
+function repairBatch(repair: ReviewRepair, title?: string) {
+  // 缺少标题的是旧授权，必须继续按原正文和标题核对远端。
+  return title === undefined ? repair.batch
+    : { ...repair.batch, drafts: repair.batch.drafts.map(draft => ({ ...draft, title })) };
+}
+
+export function repairPublication(repair: ReviewRepair, managed: boolean, existing?: RepairRound) {
+  return managed ? { publication: managedRepairRound(repair, existing) } : { title: repairTitle(repair) };
+}
+
 export function managedRepairRound(repair: ReviewRepair, existing?: RepairRound): NonNullable<RepairRound["publication"]> {
-  const finding = repair.fix.instructions.split("\n")[0]?.replace(/^(实现与测试质量|AC-\d+) · /, "") ?? "";
-  const title = `PR #${repair.fix.pull} · ${scrubAuditText(finding).replace(/[\r\n\0]/g, " ").trim().slice(0, 72)}`;
-  const batch = existing ? repair.batch : { ...repair.batch, drafts: repair.batch.drafts.map(draft => ({ ...draft, title })) };
+  const batch = existing ? repair.batch : repairBatch(repair, repairTitle(repair));
   return { batch, root: existing?.id ?? repair.id, pull: repair.fix.pull, files: [...new Set([...repair.fix.files, ...(repair.fix.testFiles ?? [])])] };
 }
 
@@ -45,7 +67,7 @@ export async function readLinkedRepair(claim: Claim, repair: ReviewRepair, track
   const round = rounds.find(row => row.id === repair.id && row.decision === "approved");
   const publication = round?.publication;
   if (!publication) {
-    await readPublishedRepair(repair.batch, tracker, number);
+    await readPublishedRepair(repairBatch(repair, round?.title), tracker, number);
     return;
   }
   const root = rounds.find(row => row.id === publication.root && row.decision === "approved");
@@ -83,7 +105,7 @@ export async function linkRepairRound(repair: ReviewRepair, tracker: IssueTracke
     await confirmManagedRepair(round, root, tracker, claim.account);
     number = root.issue;
   } else {
-    const issued = await publish?.(publication?.batch ?? repair.batch, tracker, signal, claim.account);
+    const issued = await publish?.(publication?.batch ?? repairBatch(repair, round?.title), tracker, signal, claim.account);
     const issue = issued?.get("REPAIR");
     if (issue?.state !== "OPEN") throw Error("关联修复 Issue 未确认或已关闭。");
     number = issue.number;

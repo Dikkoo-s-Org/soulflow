@@ -38,7 +38,7 @@ export { checkoutReviewedIssueBase, IssueDeliverySourcesChanged } from "./source
 export { isolatedIssueCheck, isolatedTestAssertionDiagnostics, passingAcceptanceTests } from "./isolation.mts";
 
 const exec = promisify(execFile);
-const acceptanceTestInstruction = "在获授权的测试文件里验证实际行为。测试名标注其真正验证的 AC 编号，沿用工单里的编号格式。Node 嵌套子测试必须在真正验证对应行为的最末层用例名称中按原格式标注 AC 编号，禁止只标父级。不要给无关测试加编号。";
+const acceptanceTestGuidance = "在获授权的测试文件里验证实际行为。测试名标注其真正验证的 AC 编号，沿用工单里的编号格式。Node 嵌套子测试必须在真正验证对应行为的最末层用例名称中按原格式标注 AC 编号，禁止只标父级。不要给无关测试加编号。";
 
 const retryInstruction = {
   format: "返回结构化 edits，每项只包含 path、before、after。",
@@ -69,6 +69,8 @@ export function createIssueDeveloper(monitor: DispatchMonitor, options: {
     reviewTarget, beforeIntegratedModel, repairing, workerProof, candidateCheckpoint, requireDevice, deferIfNoDevice, revalidateWorker, workerOffered, sourceHandoff,
     recoverCheckedHead, failedReviewDraft, localCandidate }, connected, signal, assigned) => {
     const runOnDevice = !!(workers && workerProof && !reviewTarget && !localCandidate);
+    const acceptanceTestInstruction = `${acceptanceTestGuidance} 本单叶子用例名称必须以 [AC-编号] [Issue #${number}] 开头，`
+      + "将“编号”替换为实际验收项的数字，随后空一格写用例说明。";
     const creation = new Set(validateCreateFiles({ createFiles: spec.createFiles, files: spec.files,
       sourcePaths: spec.sourcePaths ?? [], maxFiles: createFilesAllowed.length, isAllowed: path => createFilesAllowed.includes(path) }));
     if (creation.size && (!spec.baseRevision || repositoryJest || workers || requireDevice || reviewTarget || localCandidate || recoverCheckedHead

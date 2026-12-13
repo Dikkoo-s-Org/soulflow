@@ -92,10 +92,10 @@ async function openQueueWorkspace() {
   }
 }
 
-test("AC-1 真实设备派单保留原指令和授权文件，要求在真正验证行为的最末层用例名称中标注 AC 编号", async () => {
+test("[AC-1] [Issue #435] 设备派单要求叶子用例标明当前工单和验收编号，保留原指令与授权文件", async () => {
   const { fixture, session, stop, monitor, developerOptions, request, modelStarts, close } = await openQueueWorkspace();
   try {
-    const instructions = "保留队列原有行为。\nAC-1 验证设备领取工单后的状态。";
+    const instructions = "参考 Issue #987，保留队列原有行为。\nAC-1 验证设备领取工单后的状态。";
     const device = queueDevice("a");
     const poll = session.workers.poll(device, stop.signal);
     const prepare = createIssueDeveloper(monitor, developerOptions);
@@ -113,9 +113,34 @@ test("AC-1 真实设备派单保留原指令和授权文件，要求在真正验
     assert.match(guidance, /Node 嵌套子测试必须在真正验证对应行为的最末层用例名称中按原格式标注 AC 编号/);
     assert.match(guidance, /禁止只标父级/);
     assert.match(guidance, /不要给无关测试加编号/);
+    assert.ok(guidance.includes(`[AC-编号] [Issue #${request.number}]`));
+    assert.doesNotMatch(guidance, /#987/);
     assert.deepEqual(offer.work.files.map(file => file.path), request.spec.files);
     assert.deepEqual(offer.work.files, fixture.work(1).files);
     assert.equal(modelStarts(), 0);
+  } finally {
+    await close();
+  }
+});
+
+test("[AC-2] [Issue #435] 本机提示按每次请求的工单号生成叶子测试名称前缀", async () => {
+  const { monitor, developerOptions, request, stop, close } = await openQueueWorkspace();
+  try {
+    const prompts: string[] = [];
+    const { root, image, timeoutMs } = developerOptions;
+    const prepare = createIssueDeveloper(monitor, { root, image, timeoutMs, startTask: options => {
+      prompts.push(options.prompt);
+      throw new IssueVerificationUncertain("interrupted");
+    } });
+    for (const number of [23, 456]) {
+      await assert.rejects(prepare({ number, branch: `feat/${number}-fixture`, publisher: request.publisher,
+        upstream: [], spec: { ...request.spec, instructions: "参考 Issue #987 的旧测试。" } },
+      () => {}, stop.signal), IssueVerificationUncertain);
+      const prompt = prompts.at(-1) ?? "";
+      assert.ok(prompt.includes(`[AC-编号] [Issue #${number}]`));
+      assert.match(prompt, /最末层用例名称.*禁止只标父级.*不要给无关测试加编号/);
+    }
+    assert.equal(prompts.length, 2);
   } finally {
     await close();
   }
