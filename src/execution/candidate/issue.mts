@@ -9,7 +9,7 @@ import { gitFileMode, isGitFileMode } from "../../connections/git/file-mode.mts"
 import { gitSha1Pattern } from "../../connections/git/object-id.mts";
 import { assertGitPathMissing } from "../../connections/git/sources.mts";
 import { isCandidateArtifactId, type IssueCandidate } from "../../delivery/candidate-evidence.mts";
-import type { CheckedIssue, IssueRunReceipt, TestedDeviceAttempt, PreparedDelivery, WorkerProof } from "../../delivery/execution-contracts.mts";
+import type { CheckedIssue, IssueRunReceipt, ReviewRun, ReviewRunReceipt, TestedDeviceAttempt, PreparedDelivery, WorkerProof } from "../../delivery/execution-contracts.mts";
 import { uuidPattern } from "../../audit/checkpoint-validation.mts";
 import { deliveryPath, validateCreateFiles, type DeliverySpec } from "../../delivery/plan.mts";
 import { sha256Hex, sha256HexPattern } from "../../integrity/sha256.mts";
@@ -132,6 +132,29 @@ export function issueRunReceipt(checked: CheckedIssue, candidateDigest: string, 
   const { head, passingTests, validation } = checked;
   const result = { passingTests, ...(validation === undefined ? {} : { validation }) };
   return { version: 1, candidateDigest, tree, executionRevision, head, resultDigest: sha256Hex(JSON.stringify(result)) };
+}
+
+export function reviewReceipt(checked: CheckedIssue, run: ReviewRun, tree: string,
+  executionRevision: string, integrationTree?: string): ReviewRunReceipt {
+  const { resultDigest } = issueRunReceipt(checked, run.scope.roundDigest, tree, executionRevision);
+  const record = { version: 1 as const, run, executionRevision, ...(integrationTree ? { integrationTree } : {}),
+    tree, head: checked.head, resultDigest };
+  return { ...record, digest: sha256Hex(JSON.stringify(record)) };
+}
+
+export function readReviewRun(checked: CheckedIssue | undefined, run: ReviewRun, head: string) {
+  const receipt = checked?.reviewRunReceipt;
+  if (!checked || !receipt || receipt.version !== 1 || !run?.scope || !run.baseRevision || !gitSha1Pattern.test(run.baseRevision)
+    || !isDeepStrictEqual(receipt.run, run) || receipt.head !== head || checked.head !== head || !gitSha1Pattern.test(head)
+    || head === run.scope.from || head === receipt.executionRevision || !gitSha1Pattern.test(receipt.tree)
+    || !gitSha1Pattern.test(receipt.executionRevision) || !Array.isArray(checked.passingTests)
+    || checked.passingTests.some(name => typeof name !== "string")
+    || Object.hasOwn(checked, "runReceipt") || Object.hasOwn(checked, "deviceRunReceipt")) return;
+  if (run.integrationRevision ? run.integrationRevision !== run.baseRevision || receipt.executionRevision === run.scope.from
+    || !gitSha1Pattern.test(receipt.integrationTree ?? "")
+    : receipt.executionRevision !== run.scope.from || receipt.integrationTree !== undefined) return;
+  const expected = reviewReceipt(checked, run, receipt.tree, receipt.executionRevision, receipt.integrationTree);
+  if (isDeepStrictEqual(receipt, expected)) return receipt;
 }
 
 function issueCandidateContentDigest({ digest: _digest, ...record }: IssueCandidate) {

@@ -231,4 +231,42 @@ test("续修只允许发布固定目标分支的干净合并及其后的一次�
   assert.equal(git(remote, "rev-parse", branch), from);
   assert.equal((await publisher.updatePublished(update, signal)).head, head);
   assert.equal(git(remote, "rev-parse", "main"), integrationRevision);
+
+  await t.test("续修发布时核对受检树和 Git 远端版本", async subtest => {
+    const checkout = merged as string;
+    const bound = (baseRevision: string | undefined) => createGitHubDelivery(repo, async args => {
+      assert.match(args[2] ?? "", /\bbaseRefOid\b/);
+      const headRefOid = git(remote, "rev-parse", branch);
+      return JSON.stringify({ data: { repository: { pullRequests: { nodes: [{ number: 11, state: "OPEN", isDraft: true,
+        headRefOid, baseRefName: "main", baseRefOid: baseRevision, mergeCommit: null,
+        headRepository: { nameWithOwner: repo }, commits: { nodes: [] } }] } } } });
+    }, async () => ({ ...process.env, GIT_CONFIG_COUNT: "2", GIT_CONFIG_KEY_0: `url.${pathToFileURL(remote)}.insteadOf`,
+      GIT_CONFIG_VALUE_0: `https://github.com/${repo}.git`, GIT_CONFIG_KEY_1: "protocol.file.allow", GIT_CONFIG_VALUE_1: "always" }));
+    await writeFile(join(checkout, "tests/feature.test.mts"), "export const scenario = 3;\n");
+    git(checkout, "commit", "-qam", "ordinary revision");
+    const ordinary = git(checkout, "rev-parse", "HEAD");
+    const tree = git(checkout, "rev-parse", "HEAD^{tree}");
+    const verified = bound(integrationRevision);
+    assert.equal((await verified.find(branch, head))?.baseRevision, integrationRevision);
+    assert.equal((await bound(undefined).find(branch, head))?.baseRevision, undefined);
+    assert.equal((await bound("invalid").find(branch, head))?.baseRevision, undefined);
+    const input = { workspace: checkout, branch, from: head, head: ordinary, pull: 11, base: "main",
+      tested: { baseRevision: integrationRevision, tree } };
+    await subtest.test("[AC-2] [Issue #464] 接口仍返回旧目标时，Git 远端已前进则不推送", async () => {
+      assert.ok(verified.updatePublished);
+      await assert.rejects(verified.updatePublished({ ...input, tested: { ...input.tested, tree: "0".repeat(40) } }, signal), /受检树/);
+      const stale = bound(head);
+      assert.ok(stale.updatePublished);
+      await assert.rejects(stale.updatePublished({ ...input, tested: { baseRevision: head, tree } }, signal), /目标分支已变化/);
+      assert.equal(git(remote, "rev-parse", branch), head);
+    });
+    await subtest.test("[AC-1] [Issue #464] 普通和集成续修发布头的唯一父提交与受检树保持一致", async () => {
+      assert.ok(verified.updatePublished);
+      assert.equal((await verified.updatePublished(input, signal)).head, ordinary);
+      assert.equal(git(remote, "rev-list", "--parents", "-n", "1", ordinary), `${ordinary} ${head}`);
+      assert.equal(git(remote, "rev-parse", `${ordinary}^{tree}`), tree);
+      assert.equal(git(remote, "rev-list", "--parents", "-n", "1", `${head}^`), `${git(remote, "rev-parse", `${head}^`)} ${from} ${integrationRevision}`);
+      assert.equal(git(remote, "rev-parse", `${head}^^{tree}`), integrationTree);
+    });
+  });
 });

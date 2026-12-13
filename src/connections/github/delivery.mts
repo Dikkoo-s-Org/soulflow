@@ -11,10 +11,11 @@ import type { IssuePublisher, IssuePull } from "../issue-tracker.mts";
 const exec = promisify(execFile);
 const revision = gitSha1Pattern;
 
-export const githubPullFields = "number state isDraft headRefOid baseRefName mergeable mergeStateStatus reviewDecision mergeCommit{oid} mergedBy{login} commits(last:1){nodes{commit{oid statusCheckRollup{state}}}}";
+export const githubPullFields = "number state isDraft headRefOid baseRefName mergeable mergeStateStatus reviewDecision baseRefOid mergeCommit{oid} mergedBy{login} commits(last:1){nodes{commit{oid statusCheckRollup{state}}}}";
 type PullNode = {
   number: number; state: string; isDraft: boolean; headRefOid: string; mergeCommit: { oid: string } | null;
   baseRefName?: string;
+  baseRefOid?: unknown;
   mergedBy?: { login?: unknown } | null;
   mergeable?: unknown;
   mergeStateStatus?: unknown;
@@ -36,6 +37,7 @@ export function githubPull(repo: string, pr: PullNode): IssuePull {
   // 合并事实只随同一响应里的头提交和目标分支返回。
   const mergeFacts = typeof pr.headRefOid === "string" && revision.test(pr.headRefOid)
     && typeof pr.baseRefName === "string" && pr.baseRefName.trim() ? {
+      ...(typeof pr.baseRefOid === "string" && revision.test(pr.baseRefOid) ? { baseRevision: pr.baseRefOid } : {}),
       ...(mergeable ? { mergeable } : {}),
       ...(mergeStateStatus ? { mergeStateStatus } : {}),
       ...(reviewDecision ? { reviewDecision } : {}),
@@ -278,7 +280,7 @@ export function createGitHubDelivery(repo: string, api: (args: string[]) => Prom
       if (await run(["rev-parse", "FETCH_HEAD"]) !== head) throw Error("续修分支已经变化。");
       await run(["switch", "--detach", head]);
     },
-    async updatePublished({ workspace, branch, from, head, pull, base, integrationRevision }, signal) {
+    async updatePublished({ workspace, branch, from, head, pull, base, integrationRevision, tested }, signal) {
       if (!isIssueBranch(branch) || ![from, head].every(sha => revision.test(sha))) {
         throw Error("续修提交目标无效。");
       }
@@ -289,16 +291,25 @@ export function createGitHubDelivery(repo: string, api: (args: string[]) => Prom
         || parents.length !== 2 || parents[0] !== head) {
         throw Error("PR 已变化，或续修提交不满足快进条件。");
       }
+      if (tested && (!revision.test(tested.baseRevision) || !revision.test(tested.tree)
+        || previous.baseRevision !== tested.baseRevision
+        || (integrationRevision !== undefined && integrationRevision !== tested.baseRevision)
+        || await run(["rev-parse", `${head}^{tree}`]) !== tested.tree)) {
+        throw Error("续修受检树或目标分支版本已变化。");
+      }
       const parent = parents[1] as string;
       if (integrationRevision) {
         if (!revision.test(integrationRevision)
           || await run(["rev-list", "--parents", "-n", "1", parent]) !== `${parent} ${from} ${integrationRevision}`
-          || await run(["rev-parse", `${parent}^{tree}`]) !== await run(["merge-tree", "--write-tree", from, integrationRevision])
-          || (await run(["ls-remote", "--heads", url, `refs/heads/${base}`])).split(/\s+/)[0] !== integrationRevision) {
+          || await run(["rev-parse", `${parent}^{tree}`]) !== await run(["merge-tree", "--write-tree", from, integrationRevision])) {
           throw Error("续修集成树或目标分支已变化。");
         }
       } else if (parent !== from) {
         throw Error("续修提交不满足快进条件。");
+      }
+      const expectedBase = tested?.baseRevision ?? integrationRevision;
+      if (expectedBase && (await run(["ls-remote", "--heads", url, `refs/heads/${base}`])).split(/\s+/)[0] !== expectedBase) {
+        throw Error("续修目标分支已变化。");
       }
       const ref = `refs/heads/${branch}`;
       await git(["-C", workspace, "push", `--force-with-lease=${ref}:${from}`, url, `${head}:${ref}`], signal);

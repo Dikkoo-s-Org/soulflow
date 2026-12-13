@@ -18,7 +18,7 @@ import { checkoutApprovedRefresh, checkoutReviewedIssueBase, IssueDeliverySource
 import { isolatedDeliveryCheck, isolatedIssueCheck, isolatedRepositoryJestCheck, isolatedTestAssertionDiagnostics } from "./isolation.mts";
 import type { RepositoryJestCheck } from "../../delivery/validation.mts";
 import { verifyCandidatePatch } from "../candidate/patch.mts";
-import { captureIssueCandidate, deviceRunReceipt, issueRunReceipt, resumeIssueFiles, verifyPreparedCommit } from "../candidate/issue.mts";
+import { captureIssueCandidate, deviceRunReceipt, issueRunReceipt, resumeIssueFiles, reviewReceipt, verifyPreparedCommit } from "../candidate/issue.mts";
 import { validIsolationDiagnostics } from "../isolation-evidence.mts";
 import { readCandidateSnapshot } from "../candidate/snapshot.mts";
 import type { DispatchMonitor } from "../dispatch-monitor.mts";
@@ -121,7 +121,14 @@ export function createIssueDeveloper(monitor: DispatchMonitor, options: {
           || !gitSha1Pattern.test(reviewTarget.integrationTree))) throw new IssueDeliverySourcesChanged();
         if (!publisher.checkoutPublished || !spec.baseRevision || !gitSha1Pattern.test(spec.baseRevision)) throw new IssueDeliverySourcesChanged();
         const checkedBase = await git(["rev-parse", "HEAD"]);
+        const run = reviewTarget.reviewRun;
+        if (run && (run.scope.issue !== number || run.scope.branch !== branch || run.scope.from !== reviewTarget.head
+          || run.scope.base !== reviewTarget.base || run.integrationRevision !== reviewTarget.integrationRevision
+          || JSON.stringify(run.scope.files) !== JSON.stringify(spec.files)
+          || (run.baseRevision !== undefined && (!gitSha1Pattern.test(run.baseRevision)
+            || base !== reviewTarget.base || checkedBase !== run.baseRevision)))) throw new IssueDeliverySourcesChanged();
         await publisher.checkoutPublished(workspace, reviewTarget, signal);
+        if (run?.baseRevision && await git(["rev-parse", "HEAD"]) !== run.scope.from) throw new IssueDeliverySourcesChanged();
         await git(["merge-base", "--is-ancestor", spec.baseRevision, "HEAD"]);
         comparisonBase = await git(["merge-base", checkedBase, "HEAD"]);
         if (reviewTarget.integrationRevision) {
@@ -174,9 +181,25 @@ export function createIssueDeveloper(monitor: DispatchMonitor, options: {
         if (deviceAttempt && (!testedTree || !deviceScope)) throw new IssueDeliverySourcesChanged();
         const deviceReceipt = deviceAttempt && testedTree && deviceScope
           ? deviceRunReceipt(checked, deviceAttempt, testedTree, deviceScope) : undefined;
+        const run = reviewTarget?.reviewRun;
+        let reviewRunReceipt: import("../../delivery/execution-contracts.mts").ReviewRunReceipt | undefined;
+        if (run?.baseRevision) {
+          if (!testedTree) throw new IssueDeliverySourcesChanged();
+          await verifyPreparedCommit({ workspace, base, branch, head, executionRevision: revision, checked }, { tree: testedTree }, signal);
+          let integrationTree: string | undefined;
+          if (run.integrationRevision) {
+            integrationTree = await git(["rev-parse", `${revision}^{tree}`]);
+            if (await git(["rev-list", "--parents", "-n", "1", revision]) !== `${revision} ${run.scope.from} ${run.baseRevision}`
+              || await git(["merge-tree", "--write-tree", run.scope.from, run.baseRevision]) !== integrationTree) {
+              throw new IssueDeliverySourcesChanged();
+            }
+          } else if (revision !== run.scope.from) throw new IssueDeliverySourcesChanged();
+          reviewRunReceipt = reviewReceipt(checked, run, testedTree, revision, integrationTree);
+        }
         session?.finish("completed");
         return { workspace, base: reviewTarget?.base ?? base, executionRevision: revision, branch, head,
-          checked: { ...checked, ...(runReceipt ? { runReceipt } : {}), ...(deviceReceipt ? { deviceRunReceipt: deviceReceipt } : {}) } };
+          checked: { ...checked, ...(runReceipt ? { runReceipt } : {}), ...(deviceReceipt ? { deviceRunReceipt: deviceReceipt } : {}),
+            ...(reviewRunReceipt ? { reviewRunReceipt } : {}) } };
       }
       if (localCandidate) {
         stage = "patch";
@@ -188,10 +211,13 @@ export function createIssueDeveloper(monitor: DispatchMonitor, options: {
       }
       if (failedReviewDraft && (!reviewTarget || !failedReviewDraft.testFiles.length
         || failedReviewDraft.testFiles.some(file => !spec.files.includes(file)))) throw new IssueDeliverySourcesChanged();
+      const prior = failedReviewDraft && reviewTarget?.reviewRun?.baseRevision
+        ? await readEditableFiles(workspace, spec.files) : undefined;
       const recoveredFiles = failedReviewDraft
         ? await restoreFailedReviewDraft(root, target, workspace, number, revision, failedReviewDraft, spec.files, timeoutMs, signal,
           failedReviewDraft.evidence, reviewTarget?.integrationTree)
         : [];
+      const restored = prior && await readEditableFiles(workspace, recoveredFiles);
       const baseline = await readEditableFiles(workspace, failedReviewDraft?.testFiles ?? spec.files);
       const editable = resume && workerProof ? await resumeIssueFiles(root, workspace,
         { issue: number, proof: workerProof, spec, head: revision, round: 1,
@@ -325,7 +351,21 @@ export function createIssueDeveloper(monitor: DispatchMonitor, options: {
       const { files } = applied;
       const changedFiles = [...new Set([...recoveredFiles, ...files])];
       const capture = workerProof && candidateCheckpoint && !runOnDevice && !reviewTarget && !localCandidate && !failedReviewDraft;
-      const testedTree = creation.size || capture || runOnDevice ? await stageCreationTree(workspace, git, revision, checked.changes) : undefined;
+      let testedTree: string | undefined;
+      if (reviewTarget?.reviewRun?.baseRevision) {
+        // 已重放但本轮未再编辑的文件，也按恢复时的字节和模式核验。
+        const changes = new Map(checked.changes.map(change => [change.path, change]));
+        if (prior && restored) for (const [path, file] of restored) {
+          const original = prior.get(path);
+          if (!original) throw new IssueDeliverySourcesChanged();
+          if (!changes.has(path)) changes.set(path, { path, before: contentDigest(original.content),
+            after: contentDigest(file.content), mode: gitFileMode(file.mode) });
+        }
+        const sorted = [...changes.values()].sort((a, b) => Buffer.compare(Buffer.from(a.path), Buffer.from(b.path)));
+        testedTree = await stageCreationTree(workspace, git, revision, sorted);
+      } else if (creation.size || capture || runOnDevice) {
+        testedTree = await stageCreationTree(workspace, git, revision, checked.changes);
+      }
       let issueCandidateDigest: string | undefined;
       if (capture) {
         try {
