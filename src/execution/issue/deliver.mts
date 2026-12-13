@@ -60,23 +60,19 @@ export function createIssueDeveloper(monitor: DispatchMonitor, options: {
   root: string; image: string; model?: string; timeoutMs: number; codexAccounts?: CodexAccountDispatch; workers?: CodeWorkerPool;
   repositoryJest?: RepositoryJestCheck;
   startTask?: typeof startCodexReadOnlyTask;
-  proposeOnDevice?: (input: Omit<Parameters<typeof remoteProposal>[0], "workers">) =>
-    Promise<Pick<Awaited<ReturnType<typeof remoteProposal>>, "output" | "patch">>;
   createFilesAllowed?: readonly string[];
   removeDeferredWorkspace?: (path: string) => Promise<void>;
 }): PrepareIssue {
   const { root, image, model, timeoutMs, codexAccounts, workers, repositoryJest, createFilesAllowed = [],
     startTask = startCodexReadOnlyTask,
     removeDeferredWorkspace = path => rm(path, { recursive: true, force: true }) } = options;
-  const proposeOnDevice: typeof options.proposeOnDevice = options.proposeOnDevice
-    ?? (workers && (input => remoteProposal({ ...input, workers })));
   return async ({ number, flowId, planVersion, spec, branch, upstream, publisher, previousFailure, previousCandidate,
     reviewTarget, beforeIntegratedModel, repairing, workerProof, candidateCheckpoint, requireDevice, deferIfNoDevice, revalidateWorker, workerOffered, sourceHandoff,
     recoverCheckedHead, failedReviewDraft, localCandidate }, connected, signal, assigned) => {
-    const runOnDevice = !!(proposeOnDevice && workerProof && !reviewTarget && !localCandidate);
+    const runOnDevice = !!(workers && workerProof && !reviewTarget && !localCandidate);
     const resume = candidateCheckpoint?.resume;
     if (resume || !localCandidate && previousFailure?.issueCandidateDigest !== undefined) {
-      if (!resume || proposeOnDevice || requireDevice || recoverCheckedHead || reviewTarget || failedReviewDraft || localCandidate
+      if (!resume || workers || requireDevice || recoverCheckedHead || reviewTarget || failedReviewDraft || localCandidate
         || previousCandidate || !workerProof || !revalidateWorker || candidateCheckpoint?.round !== 2 || resume.round !== 1
         || resume.digest !== previousFailure?.issueCandidateDigest || previousFailure.stage !== "tests"
         || previousFailure.reason !== "check-failed" || previousFailure.isolation?.step !== "quality"
@@ -90,7 +86,7 @@ export function createIssueDeveloper(monitor: DispatchMonitor, options: {
     if (previousFailure?.isolation && !validIsolationDiagnostics(previousFailure.isolation, approvedFiles)) {
       throw new IssueDeliverySourcesChanged();
     }
-    if (creation.size && (!spec.baseRevision || repositoryJest || proposeOnDevice || requireDevice || reviewTarget || localCandidate || recoverCheckedHead
+    if (creation.size && (!spec.baseRevision || repositoryJest || workers || requireDevice || reviewTarget || localCandidate || recoverCheckedHead
       || failedReviewDraft)) throw new IssueDeliverySourcesChanged();
     if ((requireDevice && !runOnDevice) || (repositoryJest && runOnDevice)) throw new IssueDeliverySourcesChanged();
     if (localCandidate && (upstream.length || reviewTarget || failedReviewDraft || recoverCheckedHead || sourceHandoff)) {
@@ -242,7 +238,7 @@ export function createIssueDeveloper(monitor: DispatchMonitor, options: {
       ...(handoff ? { sourceHandoff: handoff } : {}) };
       let remotePatch: string | undefined;
       async function prepareRemoteProposal() {
-        if (!proposeOnDevice || !workerProof || !revalidateWorker) throw Error("缺少代码设备或已核对的工单授权。");
+        if (!workers || !workerProof || !revalidateWorker) throw Error("缺少代码设备或已核对的工单授权。");
         stage = "codex";
         const candidatePatch = previousCandidate?.patch ?? previousFailure?.candidatePatch;
         const safeCandidatePatch = candidatePatch ? scrubAuditText(candidatePatch) : undefined;
@@ -258,8 +254,8 @@ export function createIssueDeveloper(monitor: DispatchMonitor, options: {
             ...(previousFailure?.isolation?.diagnostics?.length
               ? { previousFailureDiagnostics: previousFailure.isolation.diagnostics } : {}) }),
         };
-        const result = await proposeOnDevice({
-          input, previousCandidatePatch: safeCandidatePatch, signal, timeoutMs, connected, ensureCurrent,
+        const result = await remoteProposal({
+          workers, input, previousCandidatePatch: safeCandidatePatch, signal, timeoutMs, connected, ensureCurrent,
           verifyReceipt: receipt =>
             !!receipt.candidatePatch && !!receipt.candidateFiles
               && verifyCandidatePatch(editable, receipt.candidateFiles, receipt.candidatePatch),
