@@ -57,7 +57,7 @@ function* referenceFields(body: string) {
     for (const line of referenceLines(block.children ?? [])) {
       const field = declaration.exec(line);
       const value = line.slice(field?.[0].length ?? 0);
-      const continues = continuation && /^\s*(?:#|https:\/\/)/iu.test(value);
+      const continues: boolean = continuation && /^\s*(?:#|https:\/\/)/iu.test(value);
       const declared = !!field || continues || listLevel !== undefined;
       pendingList = !!field && !value.trim();
       continuation = pendingList || continues;
