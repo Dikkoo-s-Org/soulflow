@@ -7,6 +7,38 @@ import { contentDigest, readCodeOffer, readCodeReceipt, readWorkerCapacity, work
 import { createRemoteHandoff, type RemoteDevice, type RemoteJob } from "../../src/execution/remote/handoff.mts";
 import { repo, first, second, digest, revalidate, work, database } from "./fixtures.mts";
 
+test("[AC-3] [Issue #451] 设备池拒绝越界重复位置，合法回执可重放且重启回读一致", async t => {
+  const { checkpoint, audit } = database();
+  const devices = new Set([first.id]);
+  const pool = createCodeWorkerPool(checkpoint, devices);
+  t.after(pool.close);
+  const signal = new AbortController().signal;
+  const waiting = pool.poll(first, signal);
+  const pending = pool.execute(work, signal, 3000, () => {}, revalidate);
+  const delivery = await waiting;
+  assert.ok(delivery.status === 200 && delivery.offer);
+  const { id, digest } = delivery.offer;
+  assert.equal(pool.receipt(first, { id, digest, phase: "accepted", at: 100 }), 200);
+  const failed = (other: string) => readCodeReceipt({ id, digest, at: 101, phase: "failed", failureStage: "tests",
+    isolation: { step: "quality", outcome: "exit", exitCode: 1,
+      diagnostics: [`src/worker.mts:106-113 JSCPD:NEW ${other}:107-114`] } });
+  const outside = failed("src/private.mts");
+  assert.ok(outside);
+  assert.equal(pool.receipt(first, outside), 422);
+  assert.doesNotMatch(JSON.stringify([checkpoint.load(), audit]), /private/);
+  const receipt = failed("src/worker.mts");
+  assert.ok(receipt?.phase === "failed");
+  assert.equal(pool.receipt(first, receipt), 200);
+  assert.equal((await pending).phase, "failed");
+  const count = audit.length;
+  assert.equal(pool.receipt(first, receipt), 200);
+  assert.equal(audit.length, count);
+  pool.close();
+  const restarted = createCodeWorkerPool(checkpoint, devices);
+  t.after(restarted.close);
+  assert.deepEqual(restarted.failedAttempt(work)?.isolation, receipt.isolation);
+});
+
 test("只有最近一条与原审批匹配的设备失败回执可用于恢复", async t => {
   const { checkpoint, audit } = database();
   const devices = new Set([first.id]);

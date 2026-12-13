@@ -7,6 +7,54 @@ import type { IsolationEvidence } from "../delivery/execution-contracts.mts";
 export type { IsolationEvidence } from "../delivery/execution-contracts.mts";
 
 const assertionCode = "TEST:ERR_ASSERTION";
+const duplicateCode = " JSCPD:NEW ";
+const duplicatePrefix = "SOUFLOW_JSCPD ";
+
+function duplicatePath(endpoint: unknown): string | undefined {
+  if (typeof endpoint !== "string") return;
+  const match = /^(src\/(?:[\w-]+\/)*[\w.-]+\.(?:[cm]?[jt]s|[jt]sx)):([1-9]\d*)-([1-9]\d*)$/i.exec(endpoint);
+  if (!match?.[1]?.startsWith("src/")
+    || !Number.isSafeInteger(Number(match[3])) || Number(match[2]) > Number(match[3])) return;
+  return match[1];
+}
+
+// 两端是一个不可拆分的诊断。缺失的一侧只能显式标记，不能跨派发补齐。
+export function validIsolationDiagnostics(evidence: IsolationEvidence, approvedFiles?: readonly string[]) {
+  const lines = evidence.diagnostics ?? [];
+  if (!lines.some(line => line.includes(duplicateCode))) return lines.every(validDiagnostic);
+  return lines.every(line => {
+    const endpoints = line.split(duplicateCode);
+    if (evidence.step !== "quality" || evidence.outcome !== "exit" || evidence.exitCode !== 1 || endpoints.length !== 2) return false;
+    return endpoints.every((endpoint, index) => {
+      if (index === 1 && endpoint === "?") return evidence.diagnosticsIncomplete === true;
+      const path = duplicatePath(endpoint);
+      return !!path && deliveryPath.test(path) && (!approvedFiles || approvedFiles.includes(path));
+    });
+  });
+}
+
+function duplicateDiagnostics(json: string, files: readonly string[]) {
+  if (Buffer.byteLength(json) > 16 * 1024) return;
+  try {
+    const rows: unknown = JSON.parse(json);
+    if (!Array.isArray(rows) || !rows.length || rows.length > 16) return;
+    const lines = [];
+    let incomplete = false;
+    for (const pair of rows) {
+      if (!Array.isArray(pair) || pair.length !== 2) return;
+      const visible: string[] = [];
+      for (const endpoint of pair) {
+        const path = duplicatePath(endpoint);
+        if (!path) return;
+        if (deliveryPath.test(path) && files.includes(path)) visible.push(endpoint);
+      }
+      if (visible.length !== 2) incomplete = true;
+      if (visible.length) lines.push(`${visible[0]}${duplicateCode}${visible[1] ?? "?"}`);
+    }
+    return { lines, incomplete };
+  } catch { return; }
+}
+
 const diagnosticCode = /^(src\/[^\s]+|tests\/[^\s]+):(\d+):(\d+) (TS\d{4,5}|BIOME:(?:error|warning|info):lint\/[a-zA-Z0-9/]+|TEST:ERR_ASSERTION)$/;
 
 export function blockingTestDiagnostic(value: string) {
@@ -79,14 +127,15 @@ export function readIsolationEvidence(value: unknown, maxBytes = readCodeWorkerC
     || (reviewCheckout !== undefined && (step !== "quality" || !checkout))
     || (diagnostics !== undefined && (step !== "quality" || outcome !== "exit" || !Array.isArray(diagnostics)
       || diagnostics.length < 1 || diagnostics.length > 16 || new Set(diagnostics).size !== diagnostics.length
-      || !diagnostics.every(line => typeof line === "string" && Buffer.byteLength(line) <= maxBytes && validDiagnostic(line))
+      || !diagnostics.every(line => typeof line === "string" && Buffer.byteLength(line) <= maxBytes)
+      || exitCode === undefined || !validIsolationDiagnostics({ step, outcome, exitCode, diagnostics, ...(diagnosticsIncomplete ? { diagnosticsIncomplete } : {}) })
       || Buffer.byteLength(JSON.stringify(diagnostics)) > maxBytes))) return;
   return { step, outcome, ...(exitCode === undefined ? {} : { exitCode }), ...(diagnostics ? { diagnostics: [...diagnostics] as string[] } : {}),
     ...(diagnosticsIncomplete ? { diagnosticsIncomplete: true } : {}), ...(checkout ? { reviewCheckout: checkout } : {}) };
 }
 
 export function diagnoseIsolationFailure(error: unknown, install: boolean, signal: AbortSignal,
-  maxBytes = readCodeWorkerConfig().diagnosticMaxBytes): IsolationEvidence {
+  maxBytes = readCodeWorkerConfig().diagnosticMaxBytes, approvedFiles: readonly string[] = []): IsolationEvidence {
   const { code, killed, stdout, stderr } = record(error);
   const step = install ? "dependencies" : "quality";
   if (signal.aborted) return { step, outcome: signal.reason?.name === "TimeoutError" ? "timeout" : "cancelled" };
@@ -97,9 +146,22 @@ export function diagnoseIsolationFailure(error: unknown, install: boolean, signa
   // 只提取受控的路径、位置和编译器编号，拒绝错误消息、源码行与命令参数。
   const lines = new Set<string>();
   let incomplete = false;
+  let duplicates: string | undefined;
+  let assertionReport = false;
+  let mixedAssertions = false;
   if (!install) for (const output of [stdout, stderr]) {
     if (typeof output !== "string") continue;
     for (const raw of output.split(/\r?\n/)) {
+      // 设备在查重失败、尚未运行测试时仍会追加唯一的空断言报告。
+      if (raw.startsWith("SOUFLOW_ASSERTIONS")) {
+        if (assertionReport || raw !== "SOUFLOW_ASSERTIONS null" || output !== stdout) mixedAssertions = true;
+        assertionReport = true;
+      }
+      if (raw.startsWith("SOUFLOW_JSCPD")) {
+        if (duplicates !== undefined || output !== stdout || !raw.startsWith(duplicatePrefix)) incomplete = true;
+        duplicates = raw.slice(duplicatePrefix.length);
+        continue;
+      }
       if (raw === "SOUFLOW_DIAGNOSTICS_INCOMPLETE") incomplete = true;
       const text = raw.trim();
       const safe = normalizedDiagnostic(text);
@@ -114,6 +176,14 @@ export function diagnoseIsolationFailure(error: unknown, install: boolean, signa
       if (lines.has(selected)) continue;
       if (lines.size >= 16 || Buffer.byteLength(JSON.stringify([...lines, selected])) > maxBytes) { incomplete = true; continue; }
       lines.add(selected);
+    }
+  }
+  if (duplicates !== undefined) {
+    const report = !incomplete && !mixedAssertions && !lines.size && exitCode === 1 && duplicateDiagnostics(duplicates, approvedFiles);
+    if (!report || Buffer.byteLength(JSON.stringify(report.lines)) > maxBytes) incomplete = true;
+    else {
+      incomplete = report.incomplete;
+      for (const line of report.lines) lines.add(line);
     }
   }
   const diagnostics = [...lines];

@@ -3,6 +3,56 @@ import test from "node:test";
 import { readCodeWorkerConfig } from "../src/config/runtime.mts";
 import { diagnoseIsolationFailure, readIsolationEvidence } from "../src/execution/isolation-evidence.mts";
 
+test("[AC-2] [Issue #451] 两端按授权独立筛选，越界位置在失败回执和重读结果中均不可见", () => {
+  const left = "src/code/a.mts:1-8";
+  const right = "src/b.mts:11-18";
+  const report = `SOUFLOW_JSCPD ${JSON.stringify([[left, right]])}`;
+  const read = (paths: string[]) => diagnoseIsolationFailure({ code: 1, stdout: report }, false, new AbortController().signal, 512, paths);
+  for (const [file, expected] of [["src/code/a.mts", left], ["src/b.mts", right]] as const) {
+    const evidence = read([file]);
+    assert.deepEqual(evidence, { step: "quality", outcome: "exit", exitCode: 1, diagnosticsIncomplete: true,
+      diagnostics: [`${expected} JSCPD:NEW ?`] });
+    assert.deepEqual(readIsolationEvidence(evidence), evidence);
+    assert.equal(readIsolationEvidence({ ...evidence, diagnosticsIncomplete: undefined }), undefined);
+  }
+  assert.deepEqual(read([]), { step: "quality", outcome: "exit", exitCode: 1, diagnosticsIncomplete: true });
+  const full = read(["src/code/a.mts", "src/b.mts"]);
+  for (const extension of ["tsx", "jsx", "cts", "cjs"]) {
+    const stdout = `${report.replace("b.mts", `b.${extension}`)}\nSOUFLOW_ASSERTIONS null\n`;
+    assert.deepEqual(diagnoseIsolationFailure({ code: 1, stdout }, false, new AbortController().signal, 512, ["src/code/a.mts"]),
+      read(["src/code/a.mts"]));
+  }
+  assert.deepEqual(full.diagnostics, [`${left} JSCPD:NEW ${right}`]);
+  assert.deepEqual(readIsolationEvidence(full), full);
+  assert.equal(readIsolationEvidence({ ...full, exitCode: 2 }), undefined);
+  assert.equal(readIsolationEvidence({ ...full, diagnostics: [...full.diagnostics, "src/b.mts:2:3 TS1234"] }), undefined);
+});
+
+test("[AC-2] [Issue #451] 损坏、混合、截断、重复或超限的查重报告不能改变退出判定", () => {
+  const signal = new AbortController().signal;
+  const paths = ["src/file.mts"];
+  const pair = ["src/file.mts:1-6", "src/file.mts:2-7"];
+  const marker = (rows: unknown) => `SOUFLOW_JSCPD ${JSON.stringify(rows)}`;
+  const valid = marker([pair]);
+  for (const stdout of [valid.slice(0, -1), `${valid}\n${valid}`, `${valid}\nSOUFLOW_DIAGNOSTICS_INCOMPLETE`,
+    `${valid}\nSOUFLOW_ASSERTIONS [{"path":"tests/a.test.mts","line":1,"column":2}]`,
+    `${valid}\nSOUFLOW_ASSERTIONS null\nSOUFLOW_ASSERTIONS null`,
+    marker([]), marker(Array(17).fill(pair)), marker([[...pair, "extra"]]), marker([pair, null]),
+    ...["src/../secret.mts:2-7", "src/file.mts:0-1", "src/file.mts:9-1", "src/file.mts:1-9007199254740992",
+      "src/file.mts:1-6\nsecret", "tests/private.mts:1-6"].map(bad => marker([[pair[0], bad]]))]) {
+    assert.deepEqual(diagnoseIsolationFailure({ code: 1, stdout }, false, signal, 512, paths),
+      { step: "quality", outcome: "exit", exitCode: 1, diagnosticsIncomplete: true });
+  }
+  const fail = { code: 1, stdout: valid };
+  assert.equal(diagnoseIsolationFailure(fail, false, signal, 20, paths).diagnosticsIncomplete, true);
+  assert.equal(diagnoseIsolationFailure(fail, true, signal, 512, paths).diagnostics, undefined);
+  assert.equal(diagnoseIsolationFailure({ ...fail, code: 125 }, false, signal, 512, paths).outcome, "infrastructure");
+  assert.equal(diagnoseIsolationFailure({ ...fail, code: 0 }, false, signal, 512, paths).diagnostics, undefined);
+  assert.equal(diagnoseIsolationFailure({ code: 1, stderr: valid }, false, signal, 512, paths).diagnostics, undefined);
+  assert.equal(diagnoseIsolationFailure({ code: 1, stdout: `SOUFLOW_DIAGNOSTIC ${pair.join(" JSCPD:NEW ")}` },
+    false, signal, 512, paths).diagnostics, undefined);
+});
+
 test("AC-3 隔离失败仅保留限长、脱敏的检查诊断标题", () => {
   const limit = readCodeWorkerConfig({ SOULFLOW_CODE_WORKER_DIAGNOSTIC_MAX_BYTES: "512" }).diagnosticMaxBytes;
   const error = Object.assign(new Error("检查失败"), {

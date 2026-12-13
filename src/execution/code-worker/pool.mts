@@ -9,6 +9,7 @@ import { IssueDeviceUnavailable, IssueVerificationUncertain } from "../../delive
 import { contentDigest, type CodeOffer, type CodeReceipt, type CodeWork, type CodeWorkerDevice, type CodexInterval, type CodexTiming,
   readCodexInterval, readCodexTiming, validCodeWork, workerProtocolVersion } from "./protocol.mts";
 import { describePatchDiagnostics } from "../patch-diagnostics.mts";
+import { validIsolationDiagnostics } from "../isolation-evidence.mts";
 import { projectCodeWorkerSnapshot } from "./snapshot.mts";
 
 type Ready = { device: CodeWorkerDevice; send: (offer?: CodeOffer) => void };
@@ -238,6 +239,8 @@ export function createCodeWorkerPool(store: Checkpoint<WorkerAttempt, RemoteCode
         if (!codexTiming || codexTiming.thread !== attempt.receipt?.thread
           || codexTiming.startedAt !== attempt.receipt?.at) return 422;
       }
+      if (receipt.phase === "failed" && receipt.isolation
+        && !validIsolationDiagnostics(receipt.isolation, (attempt.files ?? []).map(file => file.path))) return 422;
       if (receipt.phase === "failed" && receipt.candidateFiles) {
         const approved = new Map((attempt.files ?? []).map(file => [file.path, file.sha256]));
         if (receipt.candidateFiles.some(file => approved.get(file.path) !== file.before)) return 422;

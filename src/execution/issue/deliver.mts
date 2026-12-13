@@ -19,6 +19,7 @@ import { isolatedDeliveryCheck, isolatedIssueCheck, isolatedRepositoryJestCheck,
 import type { RepositoryJestCheck } from "../../delivery/validation.mts";
 import { verifyCandidatePatch } from "../candidate/patch.mts";
 import { captureIssueCandidate, resumeIssueFiles } from "../candidate/issue.mts";
+import { validIsolationDiagnostics } from "../isolation-evidence.mts";
 import { readCandidateSnapshot } from "../candidate/snapshot.mts";
 import type { DispatchMonitor } from "../dispatch-monitor.mts";
 import type { CodeWorkerPool } from "../code-worker/pool.mts";
@@ -81,6 +82,10 @@ export function createIssueDeveloper(monitor: DispatchMonitor, options: {
       + "将“编号”替换为实际验收项的数字，随后空一格写用例说明。";
     const creation = new Set(validateCreateFiles({ createFiles: spec.createFiles, files: spec.files,
       sourcePaths: spec.sourcePaths ?? [], maxFiles: createFilesAllowed.length, isAllowed: path => createFilesAllowed.includes(path) }));
+    const approvedFiles = [...spec.files, ...creation];
+    if (previousFailure?.isolation && !validIsolationDiagnostics(previousFailure.isolation, approvedFiles)) {
+      throw new IssueDeliverySourcesChanged();
+    }
     if (creation.size && (!spec.baseRevision || repositoryJest || workers || requireDevice || reviewTarget || localCandidate || recoverCheckedHead
       || failedReviewDraft)) throw new IssueDeliverySourcesChanged();
     if ((requireDevice && !runOnDevice) || (repositoryJest && runOnDevice)) throw new IssueDeliverySourcesChanged();
@@ -147,7 +152,8 @@ export function createIssueDeveloper(monitor: DispatchMonitor, options: {
         // 续修同一个 PR 时，上一轮已提交的验收测试仍属于本工单改动。
         const files = await git(["--literal-pathspecs", "diff", "--name-only", "--diff-filter=AM", "-z",
           comparisonBase ?? revision, "--", ...spec.files, ...creation]);
-        return isolatedDeliveryCheck(workspace, image, timeoutMs, signal, revision, files.split("\0").filter(Boolean), legacyHardcoding);
+        return isolatedDeliveryCheck(workspace, image, timeoutMs, signal, revision, files.split("\0").filter(Boolean),
+          legacyHardcoding, approvedFiles);
       };
       async function commitChecked(files: readonly string[], validation: Awaited<ReturnType<typeof validate>>, testedTree?: string) {
         stage = "commit";
