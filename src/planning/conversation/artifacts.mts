@@ -387,7 +387,8 @@ export async function replayPlanning(samples: readonly ReplaySample[], run: Repl
   const missing = pairs.flatMap(pair => (["baseline", "experiment"] as const).flatMap(arm =>
     pair[arm].missing.map(reason => ({ id: pair.id, arm, reason }))));
   const fallbackAttempts = pairs.flatMap(pair => pair.experiment.attempts.slice(1));
-  const qualityMaintained = comparison.count > 0 && comparison.experimentQuality.passed >= comparison.baselineQuality.passed
+  const qualityMaintained = comparison.experimentQuality.passed > 0
+    && comparison.experimentQuality.passed >= comparison.baselineQuality.passed
     && comparison.experimentQuality.revised <= comparison.baselineQuality.revised
     && comparison.experimentQuality.blocked <= comparison.baselineQuality.blocked;
   return { pairs, statistics: { total: pairs.length, eligible, validPairs: valid.length,

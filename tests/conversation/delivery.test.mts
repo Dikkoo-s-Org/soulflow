@@ -497,6 +497,34 @@ test("AC-2 首次复核通过但范围冲突时，耗时达标也禁止推荐扩
   }
 });
 
+test("AC-2 两组首次复核均阻塞时，耗时下降 50% 也不推荐扩大试验", async t => {
+  const sample = await replaySample();
+  const callbacks = replayCallbacks();
+  let elapsed = 0;
+  t.mock.method(performance, "now", () => elapsed);
+  // 用模拟时钟和凭据满足计量条件，单独验证首次复核结论对扩大建议的影响。
+  const { statistics } = await replayPlanning([sample], async (input, signal) => {
+    elapsed += input.stages.length === 3 ? 5 : 10;
+    const result = await callbacks.run(input, signal);
+    assert.ok(result.receipt);
+    return { ...result, receipt: { ...result.receipt, source: "real" } };
+  }, async (input, signal) => {
+    const result = await callbacks.review(input, signal);
+    assert.ok(result.receipt);
+    return { ...result, verdict: "block", reason: "验收证据不足，阻塞交付",
+      receipt: { ...result.receipt, source: "real" } };
+  });
+  const { comparison } = statistics;
+  assert.equal(statistics.validPairs, 1);
+  assert.deepEqual(statistics.missing, []);
+  assert.deepEqual(statistics.failures, []);
+  assert.equal(statistics.fallbackCount, 0);
+  assert.equal(comparison.reduction, 0.5);
+  assert.equal(comparison.baselineQuality.blocked, 1);
+  assert.equal(comparison.experimentQuality.blocked, 1);
+  assert.equal(statistics.recommendExpansion, false);
+});
+
 test("AC-2 模拟回退配对单列成本，无回退子集使用相同配对且首次修订不被覆盖", async () => {
   const sample = await replaySample();
   const samples = ["fallback", "regular"].map(id => ({ ...sample, flow: { ...sample.flow, id } }));
