@@ -2,6 +2,9 @@ import ts from "typescript";
 import { sha256Hex } from "../../src/integrity/sha256.mts";
 
 const rules = {
+  errorText: "按异常类型或错误码处理失败，不匹配 message 文案",
+  criteriaLimit: "复用 maxAcceptanceCriteria 判断验收项上限",
+  identifier: "复用 Git 对象、摘要或 UUID 的共享格式校验",
   sha256: "复用 src/integrity/sha256.mts 的 sha256Hex",
   fieldSet: "直接校验必需和可选字段，避免排序后以逗号拼成字段表",
 };
@@ -56,6 +59,43 @@ function sortedFieldList(node) {
     && ts.isIdentifier(keys.expression.expression) && keys.expression.expression.text === "Object";
 }
 
+function messageProperty(node) {
+  return ts.isPropertyAccessExpression(node) && node.name.text === "message";
+}
+
+function checksErrorText(node) {
+  if (!ts.isCallExpression(node) || !ts.isPropertyAccessExpression(node.expression)) return false;
+  const { name, expression } = node.expression;
+  const first = node.arguments[0];
+  if (!first) return false;
+  if (name.text === "test" || name.text === "exec") return messageProperty(first);
+  return ["startsWith", "includes", "endsWith", "match", "search"].includes(name.text) && messageProperty(expression);
+}
+
+function inlineCriteriaLimit(node) {
+  if (!ts.isBinaryExpression(node) || ![ts.SyntaxKind.GreaterThanToken, ts.SyntaxKind.GreaterThanEqualsToken,
+    ts.SyntaxKind.LessThanToken, ts.SyntaxKind.LessThanEqualsToken].includes(node.operatorToken.kind)) return false;
+  const limit = ts.isNumericLiteral(node.right) ? node.right : ts.isNumericLiteral(node.left) ? node.left : undefined;
+  if (!limit || Number(limit.text) <= 1) return false;
+  const length = limit === node.right ? node.left : node.right;
+  if (!length || !ts.isPropertyAccessExpression(length) || length.name.text !== "length") return false;
+  const list = length.expression;
+  return ts.isIdentifier(list) ? list.text === "criteria" : ts.isPropertyAccessExpression(list) && list.name.text === "criteria";
+}
+
+function copiedIdentifier(node, path) {
+  if (!ts.isRegularExpressionLiteral(node) || path.startsWith("src/workbench/public/")) return false;
+  const pattern = node.text.replaceAll("[0-9a-f]", "[a-f0-9]").replaceAll("[a-f\\d]", "[a-f0-9]");
+  if (pattern === "/^[a-f0-9]{40,64}$/") return true;
+  if (pattern === "/^[a-f0-9]{40}$/" || pattern === "/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/") {
+    return path !== "src/connections/git/object-id.mts";
+  }
+  if (pattern === "/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/") return path !== "src/audit/checkpoint-validation.mts";
+  if (pattern !== "/^[a-f0-9]{64}$/" || path === "src/integrity/sha256.mts") return false;
+  // 设备配对码不是内容摘要，保持独立的协议定义。
+  return !(path === "src/execution/remote/handoff.mts" && ts.isVariableDeclaration(node.parent) && node.parent.name.text === "keyFormat");
+}
+
 function tokens(node, source) {
   const result = [];
   function visit(part) {
@@ -106,6 +146,9 @@ export function inspectSources(files) {
       } else if (sortedFieldList(node)) add("fieldSet", node);
     }
     function inspect(node) {
+      if (checksErrorText(node)) add("errorText", node);
+      if (inlineCriteriaLimit(node)) add("criteriaLimit", node);
+      if (copiedIdentifier(node, path)) add("identifier", node);
       if (ts.isCallExpression(node)) {
         if (path !== "src/integrity/sha256.mts" && directHexDigest(node, bindings)) add("sha256", node);
         if (sortedFieldList(node)) fieldLists.push(node);
