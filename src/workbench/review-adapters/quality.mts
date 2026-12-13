@@ -5,6 +5,14 @@ import { qualityReviewLimits } from "../../planning/tickets/quality/policy.mts";
 import { ticketSourceReviewReferenceLimit, ticketSourceReviewSchema, type TicketSourceReviewer } from "../../planning/tickets/quality/source-review.mts";
 import { startCodexReadOnlyTask } from "../../execution/codex/attempt.mts";
 import { finishCodexTask } from "../../execution/codex/admission.mts";
+import { ticketDesignContext } from "../../planning/tickets/quality/design.mts";
+
+const designReviewInstructions = [
+  "授权前设计复核：designContext 是从本轮固定 references 派生的逐单资料，不授予编辑、新建或扩大范围的权限。缺失资料不代表文件不存在，规模提示只用于复核职责，不能仅凭行数阻塞。",
+  "在原有 summary 和逐字 evidence 中说明状态归属、需联改的入口、复用或独立测试的边界，以及每个拟新建精确路径的理由。继续使用原引用和 pass/block 协议，不新增结论字段。",
+  "即使当前文件很短，也要按本单新增的职责和验收场景判断增长风险。状态判断与界面渲染落在一起时，说明可单独测试的判断入口。多个场景集中到同一测试文件时，在摘要中指出具体文件、夹具膨胀风险及复用或分组方案。用现有材料佐证，不推测改后行数。",
+  "简单修复可在现有授权文件中就地复用。合理设计确实需要拆分且超出授权范围时必须 block，在 summary 中列出所需精确路径及理由，或说明能在当前范围兑现的可行替代。不得未经授权新建文件，也不得为绕过范围限制把独立职责硬塞进现有文件。",
+].join("\n");
 
 export { qualitySourcePath, qualitySources } from "../../connections/git/sources.mts";
 
@@ -13,6 +21,9 @@ export function createCodexQualityReviewer(workspace: string, model?: string, ti
   const review: QualityReviewer = async (packet, signal, flowId, correction) => {
     signal.throwIfAborted();
     const planned = packet.tickets.some(ticket => ticket.delivery);
+    const designContext = scope === "github" && !packet.sourceChecks && packet.tickets.length > 0
+      && packet.tickets.every(ticket => !!ticket.issue?.text.trim())
+      ? ticketDesignContext(packet.tickets, packet.references) : undefined;
     let overflow = false;
     const attempt = startAttempt({
       workspace, admissionGroup: flowId, ...(model ? { model } : {}), localLoginOnly: true, disableWebSearch: true,
@@ -20,6 +31,7 @@ export function createCodexQualityReviewer(workspace: string, model?: string, ti
       outputSchema: qualityReviewSchema(planned), onEvent() {},
       outputMaxBytes: qualityReviewOutputBytes(packet), onOutputOverflow(bytes) { overflow = bytes !== undefined; },
       prompt: [
+        ...(designContext ? [designReviewInstructions] : []),
         "你是负责派发前复核的独立审查者。只检查材料，不执行实现、调用工具、修改文件、发起审批或证明测试已经运行。",
         "检查 scope（原始意图、确认的范围与 PRD 和工单是否一致）、evidence（计划的关键假设是否有可信依据）、verification（每条 AC 是否有实际对应的验证与预期结果）。",
         "必须核对每项验收。工单带 AC 编号但实际步骤不验证行为时阻塞，不能将编号视为覆盖。只有会改变产品范围、权限、验收的实质歧义才在结论指出需回原对话澄清。",
@@ -41,7 +53,7 @@ export function createCodexQualityReviewer(workspace: string, model?: string, ti
           `上一份结论的引文未通过校验：${correction} 请按同一份固定资料返回完整结论，继续按原标准判断是否阻塞。`,
         ] : []),
       ].join("\n"),
-      untrustedContext: JSON.stringify(packet),
+      untrustedContext: JSON.stringify(designContext ? { ...packet, designContext } : packet),
     });
     return finishCodexTask(attempt, signal, timeoutMs, outcome => {
       if (outcome !== "completed") throw Error("独立质量复核未完成，可以重试。");
@@ -58,6 +70,8 @@ export function createCodexTicketSourceReviewer(workspace: string, model: string
     signal.throwIfAborted();
     const { summaryCharacters, quoteMinCharacters, quoteCharacters } = qualityReviewLimits;
     const verifiedHandoff = !!packet.handoff?.verifiedUpstream?.length;
+    const designContext = scope === "github" && !packet.handoff && !packet.ticket.issue
+      ? ticketDesignContext([packet.ticket], packet.references) : undefined;
     const references = Object.keys(packet.references);
     const referenceLimit = ticketSourceReviewReferenceLimit(packet);
     const longestReference = Math.max(...references.map(ref => ref.length));
@@ -68,6 +82,7 @@ export function createCodexTicketSourceReviewer(workspace: string, model: string
         : scope === "github" && flowId ? { issueUsage: { stage: "source-review", flowId, ...usage } as const } : {}),
       outputSchema: ticketSourceReviewSchema(references, referenceLimit), outputMaxBytes,
       onOutputOverflow(bytes) { overflowBytes = bytes; }, onEvent() {}, prompt: [
+        ...(designContext ? [designReviewInstructions] : []),
         "只复核这一张准备派发的工单。用固定提交的真实源码核对就绪前置、编辑范围、可复用接口、相对实现成本、关键失败路径和对应的可执行验收。摘要写出可供批次复核比较的实际就绪或阻塞依据。",
         packet.handoff
           ? "核对实际执行提交内的源码，确认上游接口满足本工单实现，比较变更是否使已批准的文件范围、依赖或验收步骤需要调整。通过时必须逐字引用 handoff.changedPaths 中的每个文件。有具体源码或验收冲突时返回 block。"
@@ -84,7 +99,7 @@ export function createCodexTicketSourceReviewer(workspace: string, model: string
         `输出 pass 或 block、最多 ${summaryCharacters} 字的 summary，以及 1 至 ${referenceLimit} 条可逐字核对的源码引用。`,
         `ref 用 references 中的键，quote 为 ${quoteMinCharacters} 至 ${quoteCharacters} 字且必须逐字来自该文件。`,
         ...(correction ? [`上一份结论未通过格式或引文校验：${correction}。按同一份固定资料重新返回完整结论，继续按原标准判断是否阻塞。`] : []),
-      ].join("\n"), untrustedContext: JSON.stringify(packet),
+      ].join("\n"), untrustedContext: JSON.stringify(designContext ? { ...packet, designContext } : packet),
     });
     return finishCodexTask(attempt, signal, timeoutMs, outcome => {
       if (outcome !== "completed") throw Error(`独立质量复核未完成：${packet.ticket.id} 的源码结论待重试。`);
