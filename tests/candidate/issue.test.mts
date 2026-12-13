@@ -101,6 +101,47 @@ test("[AC-3] [Issue #440] 拒绝身份、基线、批准范围、执行位、候
   assert.equal(git(fresh, "status", "--porcelain"), "");
 });
 
+test("[AC-1] [Issue #447] 旧版纯修改候选可在新检出精确续修且保留可执行位", async t => {
+  const { root, fresh, scope, capture, signal } = await fixture(t, false);
+  const parent = await capture();
+  const oldPath = process.env.PATH;
+  process.env.PATH = `${root}:${oldPath}`;
+  t.after(() => { process.env.PATH = oldPath; });
+  await writeFile(join(root, "docker"), "#!/bin/sh\nexit 0\n", { mode: 0o700 });
+  let calls = 0;
+  const next: IssueCandidate[] = [];
+  const develop = createIssueDeveloper(createDispatchMonitor("fixture"), {
+    root, image: "fixture", timeoutMs: 10_000,
+    startTask(options) {
+      calls++;
+      assert.match(options.untrustedContext ?? "", /value = 2/);
+      return { finished: Promise.resolve("completed"), close() {}, output: () => JSON.stringify({
+        report: "修正数值", edits: [{ path: file, before: "value = 2", after: "value = 3" }],
+      }) };
+    },
+  });
+  const prepared = await develop({
+    number: 12, spec: scope.spec, branch: "feat/test", upstream: [], workerProof: scope.proof,
+    candidateCheckpoint: { round: 2, resume: parent, authorization: "d".repeat(64), save(candidate) { next.push(candidate); } },
+    previousFailure: { stage: "tests", reason: "check-failed", issueCandidateDigest: parent.digest,
+      isolation: { step: "quality", outcome: "exit", exitCode: 1 } },
+    revalidateWorker: async () => {},
+    publisher: {
+      async checkout(path) {
+        git(root, "clone", "-q", "--", fresh, path);
+        return { base: "main", author: "test", email: "test@example.invalid" };
+      },
+      async find() { return undefined; },
+      async publish() { return assert.fail(); },
+    },
+  }, () => {}, signal);
+  assert.equal(calls, 1);
+  assert.equal(next[0]?.parentDigest, parent.digest);
+  assert.equal(next[0]?.tree, git(prepared.workspace, "rev-parse", "HEAD^{tree}"));
+  assert.match(git(prepared.workspace, "ls-tree", "HEAD", "--", file), /^100755 blob /);
+  assert.equal(git(prepared.workspace, "show", `HEAD:${file}`), "export const value = 3;");
+});
+
 test("[AC-1] [Issue #440] 纯修改在验证前持久化，失败精确关联，不允许混入额外暂存内容", async t => {
   const { root, fresh, scope, signal } = await fixture(t, false);
   const oldPath = process.env.PATH;

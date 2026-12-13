@@ -50,7 +50,8 @@ export function createIssueReadyQueue({ tracker, delivery, claims, signal, maxAc
       if (jobs.size >= maxActive) break;
       if ((delivery.conversation && item.state === "CLOSED") || deliveries.has(item.number)) continue;
       // 切换模式后保留未启动的本机授权，直到本机执行恢复。
-      if (item.delivery?.createFiles?.length && delivery.executionMode !== "local") continue;
+      if ((item.delivery?.createFiles?.length || item.failure?.issueCandidateDigest !== undefined || item.issueCandidates?.length)
+        && delivery.executionMode !== "local") continue;
       const { claim: c, ready: receiptReady } = queueWorkerRetry(item);
       if (!c.delivery || c.requestId === pendingRequest()) continue;
       const claimTracker = connectionFor(c.claimedBy);

@@ -12,10 +12,12 @@ import { createGitHubDelivery } from "../../src/connections/github/delivery.mts"
 import type { DeliveryTracker, IssueDetail } from "../../src/connections/issue-tracker.mts";
 import { createDispatchMonitor } from "../../src/execution/dispatch-monitor.mts";
 import { createIssueDeveloper } from "../../src/execution/issue/deliver.mts";
+import { sha256Hex } from "../../src/integrity/sha256.mts";
 import { createLocalDispatchPlanner } from "../../src/local-dispatch/plan.mts";
 import { createConversationDelivery, type IssueProposal } from "../../src/workbench/conversation/delivery.mts";
 import { approveCreation } from "../../src/workbench/conversation/publication.mts";
 import { createIssueDispatch, type Claim } from "../../src/workbench/issue/dispatch.mts";
+import { candidateAuthorization } from "../../src/workbench/issue/recovery/issue-candidate.mts";
 import { createPlannedIssuePublication } from "../../src/workbench/issue/publication.mts";
 import { passingQualityReview, readyQualityFlow, validation } from "../fixtures/planning-quality.mts";
 import { makeIssue } from "./fixtures/batch.mts";
@@ -49,11 +51,15 @@ test("已获本机授权的工单在切换到设备模式后保留排队，恢�
   await exerciseCreation(t, "switch");
 });
 
-async function exerciseCreation(t: TestContext, scenario: "publish" | "retry" | "tamper" | "device" | "switch" | "checkpoint") {
+test("本机候选的增量修正与重启恢复", async t => {
+  await exerciseCreation(t, "resume");
+});
+
+async function exerciseCreation(t: TestContext, scenario: "publish" | "retry" | "tamper" | "device" | "switch" | "checkpoint" | "resume") {
   const root = await mkdtemp(join(tmpdir(), "souflow-local-creation-"));
   const audit = openActivityStore(":memory:");
   const priorPath = process.env.PATH;
-  const realIsolation = scenario === "publish" && smokeImage;
+  const realIsolation = (scenario === "publish" || scenario === "resume") && smokeImage;
   const repository = join(root, "remote");
   const git = (cwd: string, ...args: string[]) => execFileSync("git", ["-C", cwd, "-c", "user.name=Fixture",
     "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false", ...args], { encoding: "utf8" }).trimEnd();
@@ -102,7 +108,10 @@ test("AC-1 验证新建文件", () => {
     let headRef = "";
     let published = "";
     let draftCalls = 0;
+    const prompts: { prompt: string; context: string }[] = [];
     let assigned = 0;
+    let holdPublish = scenario === "resume";
+    let publishCalls = 0;
     const workspaces: string[] = [];
     const adapter = createGitHubDelivery(repo, async args => {
       if (args[0] === `repos/${repo}`) return JSON.stringify({ default_branch: "main" });
@@ -112,6 +121,7 @@ test("AC-1 验证新建文件", () => {
         headRepository: { nameWithOwner: repo }, commits: { nodes: [] },
       }] : [] } } } });
       assert.ok(args.includes("draft=true"));
+      publishCalls++;
       const branch = args.find(arg => arg.startsWith("head="))?.slice(5);
       assert.ok(branch);
       headRef = `refs/heads/${branch}`;
@@ -120,7 +130,11 @@ test("AC-1 验证新建文件", () => {
     }, async () => ({ ...process.env, GIT_CONFIG_COUNT: "2", GIT_CONFIG_KEY_0: `url.${pathToFileURL(repository)}.insteadOf`,
       GIT_CONFIG_VALUE_0: `https://github.com/${repo}.git`, GIT_CONFIG_KEY_1: "protocol.file.allow", GIT_CONFIG_VALUE_1: "always" }));
     const tracker: DeliveryTracker = { repo, account: async () => "fixture", candidates: async () => [],
-      read: async () => { assert.ok(issue); return structuredClone(issue); },
+      read: async () => {
+        if (holdPublish && claims.load()[0]?.phase === "readyToPublish") throw Error("发布前回读暂时中断");
+        assert.ok(issue);
+        return structuredClone(issue);
+      },
       assign: async (_number, account) => {
         assigned++;
         assert.ok(issue);
@@ -140,6 +154,17 @@ test("AC-1 验证新建文件", () => {
       root: join(root, "runs"), image: realIsolation || "fixture", timeoutMs: 20_000, createFilesAllowed: paths,
       startTask(options) {
         draftCalls++;
+        if (scenario === "resume") {
+          prompts.push({ prompt: options.prompt, context: options.untrustedContext ?? "" });
+          return { finished: Promise.resolve("completed"), close() {}, output: () => JSON.stringify({
+            report: "修正样本",
+            edits: draftCalls === 1 ? [
+              { path: edit, before: "fixture = 1", after: "fixture = 2" },
+              { path: paths[0], before: "", after: '{"name":"wrong-value"}\n' },
+              { path: paths[1], before: "", after: contents[1] },
+            ] : [{ path: paths[0], before: "wrong-value", after: "fixture" }],
+          }) };
+        }
         assert.match(options.prompt, /before 必须是空字符串/);
         return { finished: Promise.resolve("completed"), close() {}, output: () => JSON.stringify({
           report: "创建已授权的两个文件",
@@ -151,14 +176,14 @@ test("AC-1 验证新建文件", () => {
     flow.project = { repository: { revision: base, commits: [] }, plan: { path: "docs/plan.md", status: "read" },
       github: { status: "read", repo } };
     const proposals = audit.checkpoint<IssueProposal>("proposals");
-    const claims = audit.checkpoint<Claim>("claims");
+    let claims = audit.checkpoint<Claim>("claims");
     if (scenario === "checkpoint") {
       const save = claims.save;
       claims.save = (id, item, event) => item.issueCandidates?.length ? false : save(id, item, event);
     }
-    const openDispatch = (executionMode: "device" | "local", maxActive: number) =>
+    const openDispatch = (executionMode: "device" | "local", maxActive: number, offered = false) =>
       createIssueDispatch(tracker, claims, async () => assert.fail("工单应进入代码派发"), () => true, maxActive, new Map(),
-        { conversation: true, requireQuality: true, executionMode, specs: new Map(), hasAnyWorkerAttempt: () => false,
+        { conversation: true, requireQuality: true, executionMode, specs: new Map(), hasAnyWorkerAttempt: () => offered,
           pollMs: 60_000, prepare, reviewScopeCurrent: claim => !!delivery?.reviewScope(claim, flow) }, false, () => false);
     const github = openDispatch(scenario === "device" ? "device" : "local", scenario === "switch" ? 0 : 1);
     dispatch = github;
@@ -186,7 +211,7 @@ test("AC-1 验证新建文件", () => {
         ...(scenario !== "device" ? { createFilesAllowed: paths } : {}) });
     delivery = service;
     assert.equal(service.begin(flow, "样本清单计划"), true);
-    const signal = AbortSignal.timeout(realIsolation ? 60_000 : 12_000);
+    const signal = AbortSignal.timeout(realIsolation ? 60_000 : scenario === "resume" ? 36_000 : 12_000);
     while (!service.cards([flow], "member").length) {
       assert.notEqual(proposals.load()[0]?.status, "uncertain", proposals.load()[0]?.error);
       await delay(20, undefined, { signal });
@@ -217,10 +242,83 @@ test("AC-1 验证新建文件", () => {
       dispatch = openDispatch("local", 1);
       await dispatch.refresh();
     }
-    const success = scenario === "publish" || scenario === "switch";
+    const success = scenario === "publish" || scenario === "switch" || scenario === "resume";
     const phase = success ? "submitted" : "uncertain";
+    if (scenario === "resume") {
+      while (claims.load()[0]?.phase !== "waiting" || claims.load()[0]?.retryCount !== 1) await delay(20, undefined, { signal });
+      await github.close();
+      const pending = claims.load()[0];
+      assert.ok(pending?.issueCandidates?.[0] && pending.failure?.isolation && pending.approval && pending.delivery);
+      const replay = async (seed: Claim, expected: Claim["phase"], mode: "local" | "device" = "local", offered = false) => {
+        const db = join(root, "replay.sqlite");
+        const before = openActivityStore(db);
+        try { assert.ok(before.checkpoint<Claim>("claims").save(String(issueNumber), seed)); }
+        finally { before.close(); }
+        const after = openActivityStore(db);
+        const original = claims;
+        claims = after.checkpoint<Claim>("claims");
+        const restored = openDispatch(mode, 1, offered);
+        try {
+          await restored.refresh();
+          await delay(20, undefined, { signal });
+          await restored.close();
+          assert.equal(claims.load()[0]?.phase, expected);
+          assert.equal(publishCalls, 0);
+        } finally {
+          claims = original;
+          after.close();
+        }
+      };
+      await t.test("[AC-2] [Issue #447] 已认领的第二轮重启后不再调用模型", async () => {
+        await replay({ ...pending, phase: "developing" }, "uncertain");
+        assert.equal(draftCalls, 1);
+      });
+      await t.test("[AC-3] [Issue #447] 缺失、重复、换版和非明确检查失败都暂停", async () => {
+        const [parent] = pending.issueCandidates ?? [];
+        assert.ok(parent && pending.failure?.isolation && pending.approval);
+        assert.equal(parent.authorization, candidateAuthorization(pending, []));
+        for (const changes of [{ issueCandidates: [] }, { issueCandidates: [parent, parent] }, { account: "other" },
+          { approval: { ...pending.approval, version: pending.approval.version + 1 } },
+          { issueCandidates: [{ ...parent, authorization: candidateAuthorization(pending, ["c".repeat(40)]) }] },
+          { failure: { ...pending.failure, issueCandidateDigest: "a".repeat(64) } },
+          { failure: { ...pending.failure, isolation: { ...pending.failure.isolation, exitCode: 125 } } }]) {
+          await replay({ ...pending, ...changes }, "uncertain");
+        }
+        assert.equal(workspaces.length, 1);
+      });
+      await t.test("[AC-4] [Issue #447] 设备模式保留本机队列，有过设备派发不得转回本机", async () => {
+        await replay(pending, "waiting", "device");
+        await replay(pending, "uncertain", "local", true);
+        assert.equal(workspaces.length, 1);
+      });
+      const first = workspaces[0];
+      assert.ok(first);
+      await rm(first, { recursive: true });
+      dispatch = openDispatch("local", 1);
+      await dispatch.refresh();
+      while (!["readyToPublish", "uncertain", "deliveryFailed"].includes(claims.load()[0]?.phase ?? "")) {
+        await delay(20, undefined, { signal });
+      }
+      await dispatch.close();
+      assert.equal(claims.load()[0]?.phase, "readyToPublish");
+      assert.equal(publishCalls, 0);
+      holdPublish = false;
+      await t.test("[AC-3] [Issue #447] 已受检记录摘要或提交树错配时不发布", async () => {
+        const ready = claims.load()[0];
+        const [parent, child] = ready?.issueCandidates ?? [];
+        assert.ok(ready && parent && child);
+        await replay({ ...ready, issueCandidates: [parent, { ...child, digest: "0".repeat(64) }] }, "uncertain");
+        await replay({ ...ready, localCandidateRecovery: { revision: base, sha256: parent.sha256 } }, "uncertain");
+        const { digest: _digest, ...record } = child;
+        const wrong = { ...record, tree: parent.tree };
+        await replay({ ...ready, issueCandidates: [parent, { ...wrong, digest: sha256Hex(JSON.stringify(wrong)) }] }, "uncertain");
+      });
+      dispatch = openDispatch("local", 1);
+      await dispatch.refresh();
+    }
     try {
       while (!claims.load().some(value => value.phase === phase && (scenario !== "retry" || value.retryCount === 1 && workspaces.length === 2))) {
+        if (scenario === "resume" && claims.load().some(value => value.phase === "deliveryFailed" || value.phase === "uncertain")) break;
         if (scenario === "retry" && claims.load().some(value => value.phase === "waiting" && value.retryCount === 1)) {
           await github.refresh();
         }
@@ -233,7 +331,33 @@ test("AC-1 验证新建文件", () => {
     const [claim] = claims.load();
     assert.ok(claim);
     assert.equal(assigned, 1);
-    assert.equal(draftCalls, 1);
+    assert.equal(draftCalls, scenario === "resume" ? 2 : 1);
+    if (scenario === "resume") await t.test("[AC-1] [Issue #447] 只修正一个值，保留普通修改和另一份新文件，发布受检树", () => {
+      const second = prompts[1];
+      assert.ok(second);
+      assert.doesNotMatch(second.prompt, /before 必须是空字符串/);
+      assert.match(second.context, /wrong-value/);
+      assert.match(second.context, /fixture = 2/);
+      assert.match(second.context, /Sample manifest/);
+      if (!realIsolation) assert.match(second.context, /TS2322/);
+      else assert.equal(claim.failure?.isolation?.exitCode, 1);
+      assert.equal(claim.phase, "submitted");
+      assert.equal(claim.retryCount, 1);
+      assert.equal(publishCalls, 1);
+      assert.equal(workspaces.length, 2);
+      assert.equal(git(repository, "show", `${published}:${edit}`), "export const fixture = 2;");
+      const [parent, child] = claim.issueCandidates ?? [];
+      assert.ok(parent && child);
+      assert.equal(child.round, 2);
+      assert.equal(child.parentDigest, parent.digest);
+      assert.notEqual(child.tree, parent.tree);
+      assert.equal(child.tree, git(repository, "rev-parse", `${published}^{tree}`));
+      assert.equal(git(repository, "rev-parse", `${published}^`), base);
+    });
+    if (scenario === "resume") await t.test("[AC-2] [Issue #447] 重新打开队列和受检提交后不重复认领、开发和发布", () => {
+      assert.deepEqual([assigned, workspaces.length, draftCalls, publishCalls], [1, 2, 2, 1]);
+      assert.equal(claim.checked?.head, published);
+    });
     assert.deepEqual(claim.delivery?.createFiles, paths);
     assert.equal(claim.delivery?.baseRevision, base);
     assert.ok(issue);
@@ -296,6 +420,11 @@ done
 git -C "$workspace" write-tree > ${q(treeFile)}
 case ${q(scenario)} in
   retry) exit 1 ;;
+  resume)
+    if grep -q wrong-value "$workspace"/${q(path)}; then
+      echo "src/main.mts(1,1): error TS2322: fixture"
+      exit 1
+    fi ;;
   tamper)
     printf '%s\\n' tampered >> "$workspace"/${q(path)}
     git -C "$workspace" add -- ${q(path)} ;;
