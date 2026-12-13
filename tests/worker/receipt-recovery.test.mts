@@ -80,6 +80,7 @@ test("已修订工单的每个明确失败回执仅续派一次，保留原 4+2 
         ...(scenario === "local-mode" ? { executionMode: "local" as const, hasAnyWorkerAttempt: () => true }
           : deviceMode ? { executionMode: "device" as const, hasAnyWorkerAttempt: () => true } : {}),
         sourceRefresh: requested, recoverDeviceTestAttempts: recoveryRequests, hasWorkerAttempt: () => true,
+        // 此夹具仅验证 patch 失败后的显式恢复，未覆盖设备实际执行、tests 失败请求受理及按派发 ID 回读。
         failedWorkerAttempt: () => ({ id: latestAttempt, failureStage: "patch" }),
         reviewScopeCurrent: c => scenario !== "scope-revoked" && !!conversation?.reviewScope(c, flow),
         reviewSourceHandoff: (c, proof, sources, signal) => conversation.reviewHandoff(c, flow, proof, sources, signal),
