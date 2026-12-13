@@ -21,7 +21,10 @@ export function reusableRepair(claim: Claim, repair: ReviewRepair) {
 }
 
 function repairTitle(repair: ReviewRepair) {
-  const finding = (repair.fix.instructions.split("\n")[0]?.replace(/^(实现与测试质量|AC-\d+) · /, "") ?? "").trim();
+  // 复核回执按行列出独立问题，维护者的补充说明则可能在句子中间换行。
+  const { instructions, testFiles } = repair.fix;
+  const summary = testFiles?.length ? instructions : instructions.split("\n", 1)[0] ?? "";
+  const finding = summary.replace(/^(实现与测试质量|AC-\d+) · /, "").trim();
   const title = `fix(review): 修复${finding.replace(/^修复/, "")}`;
   // 不截断问题，也不把脱敏占位或无法核实安全的描述放入列表标题。
   if (title.length <= 100 && /\p{Script=Han}/u.test(finding.replace(/^修复/, ""))

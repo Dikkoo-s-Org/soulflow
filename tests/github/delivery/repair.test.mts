@@ -337,7 +337,8 @@ test("新修复轮次冻结安全标题并沿用原发布入口", async t => {
     { name: "合成敏感描述", text: `请求泄露 token=${secret}`, safe: false },
   ];
   for (const entry of ["member", "maintainer"] as const) for (const managed of [false, true]) {
-    for (const description of descriptions) for (const mismatch of description.safe ? [false, true] : [false]) {
+    const cases = entry === "member" ? descriptions : [...descriptions, { name: "跨行说明", text: "连续写入失败时\n产生重复审计", safe: false }];
+    for (const description of cases) for (const mismatch of description.safe ? [false, true] : [false]) {
       await t.test(`AC-2 ${entry} ${managed ? "受管" : "无 repairIssues"} ${description.name} ${mismatch ? "远端不符" : "响应丢失"} 后恢复标题`, async () => {
         const head = "a".repeat(40);
         const next = "b".repeat(40);
@@ -376,7 +377,7 @@ test("新修复轮次冻结安全标题并沿用原发布入口", async t => {
               assert.equal(savedTitle(), expectedTitle);
               assert.equal(body.includes(secret), false);
               const safeDescription = scrubAuditText(description.text).trim();
-              if (safeDescription) assert.ok(body.includes(safeDescription));
+              if (safeDescription) assert.ok(body.includes(safeDescription.replaceAll("\n", "\n> ")));
               published = { number: 66, title: mismatch ? "远端被改动的标题" : title, body,
                 url: "https://github.com/a/b/issues/66", state: "OPEN", assignees: [], pulls: [] };
               if (!mismatch) throw Error("发布成功后响应丢失");
