@@ -169,6 +169,7 @@ test("AC-2 只有实际候选的有效声明优先，读取和编辑边界仍生
     `\`${readOnly}\``, wrongExtension, source, `\`${source}\``, tooLarge, link, outside, "tests/missing.test.mts",
     `/${tailTest}`, `../${tailTest}`, `./${tailTest}`, `tests/../${tailTest}`, `vendor/${tailTest}`,
     `prefix-${tailTest}`, `C:\\workspace\\${tailTest}`, `${tailTest}.bak`, `Update ${tailTest}.bak.`,
+    `https://example.invalid/a,${tailTest}`, `https://example.invalid/a;${tailTest}`,
     `https://example.invalid/a(${tailTest})`, `https://example.invalid/a:${tailTest}`,
     `https://example.invalid/${tailTest}`, `\`https://example.invalid/${tailTest}\``,
     `https://example.invalid/?path=\`${tailTest}\``,
