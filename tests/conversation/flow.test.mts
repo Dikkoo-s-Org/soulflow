@@ -281,7 +281,7 @@ test("AC-1 各规划阶段的最终 JSON 提示说明字段限制和精简建议
   assert.equal(prompts.length, phases.length);
 
   for (const [index, phase] of phases.entries()) {
-    await t.test(`AC-1 ${phase.title} 的最终格式提示保留指定键并说明逐字段上限`, () => {
+    await t.test(`[AC-1] [Issue #442] ${phase.title} 的最终格式提示保留指定键并说明逐字段上限`, () => {
       const format = prompts[index]?.split("\n\n").at(-1);
       assert.ok(format);
       assert.ok(format.startsWith(`最终只返回 JSON 对象，键为 ${JSON.stringify(phase.fields)}，每个值都是非空字符串。`));
@@ -299,7 +299,7 @@ test("AC-2 含非 BMP 字符的规划字段按 UTF-16 代码单元校验长度�
 
   for (const phase of phases) {
     for (const target of phase.fields) {
-      await t.test(`AC-2 ${phase.title} 的「${target}」达到上限时完整通过，超出一个代码单元时拒绝`, () => {
+      await t.test(`[AC-2] [Issue #442] ${phase.title} 的「${target}」达到上限时完整通过，超出一个代码单元时拒绝`, () => {
         const fields = Object.fromEntries([...phase.fields].reverse().map(field => [field, `有效产物 ${field}`]));
         fields[target] = atLimit;
         assert.deepEqual(readPhaseOutput(phase, JSON.stringify(fields)), phase.fields.map(field => fields[field]));
