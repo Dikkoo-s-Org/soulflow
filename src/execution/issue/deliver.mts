@@ -18,6 +18,7 @@ import { checkoutApprovedRefresh, checkoutReviewedIssueBase, IssueDeliverySource
 import { isolatedDeliveryCheck, isolatedIssueCheck, isolatedRepositoryJestCheck, isolatedTestAssertionDiagnostics } from "./isolation.mts";
 import type { RepositoryJestCheck } from "../../delivery/validation.mts";
 import { verifyCandidatePatch } from "../candidate/patch.mts";
+import { captureIssueCandidate } from "../candidate/issue.mts";
 import { readCandidateSnapshot } from "../candidate/snapshot.mts";
 import type { DispatchMonitor } from "../dispatch-monitor.mts";
 import type { CodeWorkerPool } from "../code-worker/pool.mts";
@@ -65,7 +66,7 @@ export function createIssueDeveloper(monitor: DispatchMonitor, options: {
     startTask = startCodexReadOnlyTask,
     removeDeferredWorkspace = path => rm(path, { recursive: true, force: true }) } = options;
   return async ({ number, flowId, planVersion, spec, branch, upstream, publisher, previousFailure, previousCandidate,
-    reviewTarget, beforeIntegratedModel, repairing, workerProof, requireDevice, deferIfNoDevice, revalidateWorker, workerOffered, sourceHandoff,
+    reviewTarget, beforeIntegratedModel, repairing, workerProof, candidateCheckpoint, requireDevice, deferIfNoDevice, revalidateWorker, workerOffered, sourceHandoff,
     recoverCheckedHead, failedReviewDraft, localCandidate }, connected, signal, assigned) => {
     const runOnDevice = !!(workers && workerProof && !reviewTarget && !localCandidate);
     const acceptanceTestInstruction = `${acceptanceTestGuidance} 本单叶子用例名称必须以 [AC-编号] [Issue #${number}] 开头，`
@@ -273,11 +274,28 @@ export function createIssueDeveloper(monitor: DispatchMonitor, options: {
       const applied = await applyCheckedCodeChanges(target, workspace, editable, checked);
       const { files } = applied;
       const changedFiles = [...new Set([...recoveredFiles, ...files])];
-      const testedTree = creation.size ? await stageCreationTree(workspace, git, revision, checked.changes) : undefined;
+      const capture = workerProof && candidateCheckpoint && !runOnDevice && !reviewTarget && !localCandidate && !failedReviewDraft;
+      const testedTree = creation.size || capture ? await stageCreationTree(workspace, git, revision, checked.changes) : undefined;
+      let issueCandidateDigest: string | undefined;
+      if (capture) {
+        try {
+          const candidate = await captureIssueCandidate(root, target, workspace,
+            { issue: number, proof: workerProof, spec, head: revision, round: candidateCheckpoint.round }, applied, signal);
+          if (testedTree !== candidate.tree) throw new IssueDeliverySourcesChanged();
+          candidateCheckpoint.save(candidate);
+          issueCandidateDigest = candidate.digest;
+        } catch {
+          signal.throwIfAborted();
+          throw new IssueVerificationUncertain("needs-reconciliation");
+        }
+      }
       stage = "tests";
       let validation: Awaited<ReturnType<typeof validate>>;
       try { validation = await validate(); }
       catch (error) {
+        if (issueCandidateDigest && error instanceof IssueDeliveryFailed) {
+          throw new IssueDeliveryFailed({ ...error.failure, issueCandidateDigest });
+        }
         if (reviewTarget && error instanceof IssueDeliveryFailed && error.failure.isolation) {
           const candidatePatch = await readFile(applied.patchPath, "utf8");
           const candidateSnapshot = await readCandidateSnapshot(workspace, revision, spec.files, signal);
