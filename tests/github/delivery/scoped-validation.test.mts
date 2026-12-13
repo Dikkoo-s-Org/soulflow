@@ -15,6 +15,7 @@ import { createIssueDeveloper, IssueDeliverySourcesChanged } from "../../../src/
 import { readFocusedTests, readSkippedTests } from "../../../src/execution/issue/validation-output.mts";
 import { deliveryValidationEvidence } from "../../../src/workbench/issue/validation-evidence.mts";
 import { createIssueDevelopment } from "../../../src/workbench/issue/development.mts";
+import { describeIssuePull } from "../../../src/workbench/issue/pull-description.mts";
 
 async function focusedFixture(t: TestContext) {
   const cwd = await mkdtemp(join(tmpdir(), "souflow-scoped-validation-"));
@@ -176,7 +177,7 @@ test("[AC-2] 真实专项统计随 checked 保存恢复，仅在当前提交的�
   assert.ok(passed > focused.passed.length);
   const head = "a".repeat(40);
   const base = "b".repeat(40);
-  const issue: IssueDetail = { number: 3, title: "专项统计", body: "核对统计", state: "OPEN", url: "", assignees: ["member"], pulls: [] };
+  const issue: IssueDetail = { number: 3, title: "专项统计", body: "> 可演示结果：恢复后仍能读懂专项检查\n> password=synthetic-secret", state: "OPEN", url: "", assignees: ["member"], pulls: [] };
   const spec = { baseRevision: base, files: [path], dependsOn: [], instructions: "核对专项统计" };
   const checked: CheckedIssue = { head, passingTests: [], validation: {
     testFiles: [path], ...focused, ...readSkippedTests(run("tap")), stripTypes: true,
@@ -205,6 +206,12 @@ test("[AC-2] 真实专项统计随 checked 保存恢复，仅在当前提交的�
         async publish(request) {
           publications++;
           assert.equal(request.head, head);
+          assert.equal(checked.head, request.head);
+          assert.equal(request.title, "专项统计");
+          assert.ok(request.body);
+          assert.match(request.body, /恢复后仍能读懂专项检查/);
+          assert.match(request.body, /依赖安装、相关测试、硬编码检查、仓库全量检查/);
+          assert.doesNotMatch(request.body, /synthetic-secret|Closes|#/);
           return { number: 4, url: "", state: "OPEN", head, draft: true };
         },
       } };
@@ -286,6 +293,66 @@ test("[AC-2] 真实专项统计随 checked 保存恢复，仅在当前提交的�
     repo: "fixture/reports", packagePath: "tests", testFile: "selected.test.mjs", passed: 48,
   } });
   assert.match(jest.find(item => item.id === "verification:commands")?.text ?? "", /Jest --runInBand --runTestsByPath/);
+});
+
+test("[AC-2] 说明只使用首段单行安全目标，脏输入回退且回执严格绑定当前提交", () => {
+  const head = "a".repeat(40);
+  const issue = { title: "完善草稿说明", body: "> 可演示结果：读者能理解目标\n> 后续文字不得拼接" };
+  const checked: CheckedIssue = { head, passingTests: ["不得作为检查的日志"], validation: {
+    commands: [{ step: "install", exitCode: 0 }, { step: "focused", exitCode: 0 },
+      { step: "hardcoding", exitCode: 0 }, { step: "check", exitCode: 0 }, { step: "jest", exitCode: 0 }],
+    testFiles: [], passed: [], skipped: [],
+  } };
+  const valid = describeIssuePull(issue, checked, head);
+  assert.equal(valid.title, issue.title);
+  assert.match(valid.body, /预期变化[\s\S]+读者能理解目标[\s\S]+创建草稿时已成功运行的检查[\s\S]+合并前请确认/);
+  assert.ok(valid.body.includes("依赖安装、相关测试、硬编码检查、仓库全量检查、Jest 专项测试"));
+  assert.ok(valid.body.includes(head.slice(0, 8)));
+  assert.doesNotMatch(valid.body, /后续文字|不得作为检查的日志|Closes|#/);
+
+  const dirty = ["password=synthetic-secret", `ghp_${"x".repeat(24)}`, "控制\u0000字符", "控制\u001b字符",
+    "控制\u0085字符", "隐藏\u200b字符", "换行\u2028字符", "@someone", "https://example.invalid/path",
+    "密码是synthetic-secret", "API key synthetic-example", "登录口令为 synthetic-example", "Authorization Basic c3ludGhldGlj",
+    "token synthetic-example", "pin 123456", "Closes GH-99", head, "www.example.invalid",
+    "[链接](https://example.invalid)", "Closes #99", "Fixes owner/repo#99"];
+  for (const text of dirty) {
+    for (const input of [
+      { title: text, body: `> 可演示结果：${text}\n> 后续内容` },
+      { title: issue.title, body: `> 可演示结果：${text}\n> 后续内容` },
+    ]) {
+      const output = describeIssuePull(input, checked, head);
+      assert.equal(output.title, input.title === issue.title ? issue.title : "工单改动说明");
+      assert.equal(output.body.split("\n")[2], output.title);
+      const combined = `${output.title}\n${output.body}`;
+      assert.doesNotMatch(combined, /synthetic-secret|ghp_x+|@|https?:|www\.|#|后续内容/i);
+      assert.doesNotMatch(combined.replaceAll("\n", ""), /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u);
+      assert.match(output.body, /^\*\*预期变化/);
+      assert.ok(Array.from(output.title).length <= 120);
+    }
+  }
+  for (const body of ["", "> 普通首段\n\n> 可演示结果：不得采用", "普通说明\n> 可演示结果：不得采用", "> 可演示结果：\n> 不得拼接"]) {
+    assert.equal(describeIssuePull({ title: issue.title, body }, undefined, head).body.split("\n")[2], issue.title);
+  }
+  assert.equal(describeIssuePull({ title: "@someone", body: "" }, undefined, head).title, "工单改动说明");
+  assert.equal(describeIssuePull({ title: "长".repeat(200), body: "" }, undefined, head).title.length, 120);
+  assert.equal(describeIssuePull({ title: issue.title, body: `> 可演示结果：${"长".repeat(300)}` }, undefined, head)
+    .body.split("\n")[2], `${"长".repeat(239)}…`);
+
+  const receipt = (commands: unknown) => ({ ...checked, validation: { ...checked.validation, commands } }) as unknown as CheckedIssue;
+  for (const candidate of [undefined, { head, passingTests: [] }, { ...checked, head: "b".repeat(40) },
+    receipt([]), receipt([{ step: "focused", exitCode: 1 }]), receipt([{ step: "unknown-check", exitCode: 0 }]),
+    receipt([{ step: "focused", exitCode: 0 }, { step: "focused", exitCode: 1 }])]) {
+    const output = describeIssuePull(issue, candidate, head);
+    assert.match(output.body, /待核实/);
+    assert.doesNotMatch(output.body, /已成功运行|aaaaaaaa/);
+    assert.match(output.body, /GitHub CI/);
+  }
+  const mixed = describeIssuePull(issue, receipt([
+    { step: "check", exitCode: 0 }, { step: "focused", exitCode: 1 },
+    { step: "unknown-check", exitCode: 0 }, { step: "password=synthetic-secret", exitCode: 0 },
+  ]), head);
+  assert.match(mixed.body, /仓库全量检查/);
+  assert.doesNotMatch(mixed.body, /相关测试|unknown-check|synthetic-secret/);
 });
 
 test("复核只引用同一个 PR 头的授权改动测试，命令统计不能替代验收用例", () => {
@@ -371,6 +438,9 @@ test("恢复待发布提交会重新核对仓库、头和仍在生效的 Jest �
         async publish(request) {
           publications++;
           assert.equal(request.head, head);
+          assert.ok(request.body);
+          if (item.profile) assert.match(request.body, /Jest 专项测试/);
+          else assert.match(request.body, /待核实/);
           return { number: 4, url: "", state: "OPEN", head, draft: true };
         },
       } };

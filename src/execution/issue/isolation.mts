@@ -169,6 +169,18 @@ async function standardIssueTest(workspace: string, revision: string, signal: Ab
   } catch { return; }
 }
 
+// 专项只消费同一次执行的完整报告；定位失败不会改变原隔离失败分类。
+export function focusedIssueCheckFailure(error: unknown, deadline: AbortSignal, testFiles: readonly string[]) {
+  const failure = issueCheckFailure(error, false, deadline);
+  const isolation = failure.failure.isolation;
+  const failed = error as { code?: unknown; killed?: unknown; signal?: unknown; stdout?: unknown } | null;
+  if (deadline.aborted || failed?.code !== 1 || failed.killed === true || failed.signal != null
+    || isolation?.outcome !== "exit" || isolation.exitCode !== 1
+    || isolation.diagnostics?.length || isolation.diagnosticsIncomplete || typeof failed.stdout !== "string") return failure;
+  const diagnostics = readAssertionDiagnostics(failed.stdout, testFiles);
+  return diagnostics ? new IssueDeliveryFailed({ ...failure.failure, isolation: { ...isolation, diagnostics } }) : failure;
+}
+
 export async function isolatedDeliveryCheck(workspace: string, image: string, timeoutMs: number, signal: AbortSignal,
   revision: string, changedFiles: readonly string[], legacyHardcoding = false): Promise<{ passingTests: string[]; validation?: DeliveryValidation }> {
   const deadline = AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]);
@@ -187,8 +199,7 @@ export async function isolatedDeliveryCheck(workspace: string, image: string, ti
       focused = readFocusedTests(stdout, testFiles);
       commands.push({ step: "focused", exitCode: 0 });
     } catch (error) {
-      const isolation = diagnoseIsolationFailure(error, false, deadline);
-      throw new IssueDeliveryFailed({ stage: "tests", reason: isolation.outcome === "exit" ? "check-failed" : "unavailable", isolation });
+      throw focusedIssueCheckFailure(error, deadline, testFiles);
     }
   }
   const hardcoding = !!standard?.hardcoding || legacyHardcoding;

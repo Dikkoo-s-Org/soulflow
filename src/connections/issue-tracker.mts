@@ -53,7 +53,7 @@ export type IssuePublisher = {
   mergeChecks?(target: IssueMergeTarget, signal: AbortSignal): Promise<IssueMergeChecks>;
   merge?(target: IssueMergeTarget & { baseRevision: string }, signal: AbortSignal, beforeWrite: () => void | Promise<void>): Promise<string | null>;
   checkout(target: string, signal: AbortSignal): Promise<{ base: string; author: string; email: string }>;
-  publish(input: { workspace: string; issue: number; branch: string; base: string; head: string; title: string }, signal: AbortSignal): Promise<IssuePull>;
+  publish(input: { workspace: string; issue: number; branch: string; base: string; head: string; title: string; body?: string }, signal: AbortSignal): Promise<IssuePull>;
   find(branch: string, head: string, knownPull?: number): Promise<IssuePull | undefined>;
   reviewChanges?(pull: IssuePull, signal: AbortSignal, expectedBaseRevision?: string): Promise<IssuePullChanges>;
   checkoutPublished?(workspace: string, target: { branch: string; head: string }, signal: AbortSignal): Promise<void>;

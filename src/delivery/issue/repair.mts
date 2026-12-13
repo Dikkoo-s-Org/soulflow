@@ -9,7 +9,7 @@ export type RepairContinuation = {
 };
 export type RepairRound = {
   id: string; head: string; decision: "approved" | "declined"; at: number;
-  issue?: number; completedHead?: string;
+  issue?: number; completedHead?: string; title?: string;
   publication?: { batch: PlannedIssueBatch; root: string; pull: number; files: string[]; commentPrepared?: true };
 };
 export type RepairAcceptanceTarget = { pull: number; head: string; mergeCommit: string; packetId: string };

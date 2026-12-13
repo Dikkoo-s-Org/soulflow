@@ -315,8 +315,10 @@ export function createGitHubDelivery(repo: string, api: (args: string[]) => Prom
       await git(["clone", "--template=", "--single-branch", "--branch", base, "--", url, target], signal);
       return { base, author, email: `${id}+${author}@users.noreply.github.com` };
     },
-    async publish({ workspace, issue, branch, base, head, title }, signal) {
-      if (!isIssueBranch(branch) || !revision.test(head)) throw Error("推送目标不符合工单分支约定。");
+    async publish({ workspace, issue, branch, base, head, title, body }, signal) {
+      if (!Number.isSafeInteger(issue) || !isIssueBranch(branch, issue) || !revision.test(head)) {
+        throw Error("推送目标不符合工单分支约定。");
+      }
       const prior = await find(branch, head);
       if (prior) return prior;
       const ref = `refs/heads/${branch}`;
@@ -324,7 +326,7 @@ export function createGitHubDelivery(repo: string, api: (args: string[]) => Prom
       signal.throwIfAborted();
       const { number } = JSON.parse(await api(["--method", "POST", `${apiRepo}/pulls`,
         "-f", `head=${branch}`, "-f", `base=${base}`, "-f", `title=${title}`,
-        "-f", `body=Closes #${issue}\n\n本机 Codex 在独立工作区生成改动，本仓配置的隔离检查已通过。请核对工单验收条件、差异和 GitHub CI。`, "-F", "draft=true"]));
+        "-f", `body=${body ?? "工单改动说明。检查结果待核实，请核对 GitHub CI 和实际效果。"}\n\nCloses #${issue}`, "-F", "draft=true"]));
       const pull = await find(branch, head);
       if (!pull || pull.number !== number) throw Error("无法确认关联 PR。");
       return pull;

@@ -8,7 +8,7 @@ import { currentDevelopmentPlan } from "../planning/conversation/flow.mts";
 import type { Flow } from "../planning/conversation/state.mts";
 import { acceptanceCriteria, planningDigest, prepareVerifiedDraft, qualityPacket, readBatchAcceptance, reviewQuality,
   type DraftCorrection, type PlannedTicketBatch, type QualityReviewer } from "../planning/tickets/quality.mts";
-import { assertTicketOutputSize, maxEditPaths, minEditPaths, planFor, qualityTickets, readDispatchTickets,
+import { assertTicketOutputSize, issueWritingGuide, maxEditPaths, minEditPaths, planFor, qualityTickets, readDispatchTickets,
   RetryableTicketDraftError, ticketSchema, type CreateFilesPolicy, type ModelRouting } from "../planning/tickets/draft.mts";
 import { readTicketDelivery } from "../planning/tickets/delivery.mts";
 import type { startCodexQuestionAttempt } from "../execution/codex/attempt.mts";
@@ -55,7 +55,7 @@ export function createLocalDispatchPlanner({ workspace, split, routing, monitor,
     const criteria = acceptanceCriteria(flow);
     if (criteria.length > maxAcceptanceCriteria) throw new TicketValidationError("工单校验未通过（验收项过多，请缩小本轮范围）。");
     const prompt = [
-      github ? "把开发计划拆成新 GitHub Issue，每张首先交付一个可向用户独立演示和验证的行为。跨界面、接口、存储只做达成该行为的改动。不要把同一行为按技术层拆成几张无法单独验证的工单。"
+      github ? `把开发计划拆成新 GitHub Issue，每张首先交付一个可向用户独立演示和验证的行为。跨界面、接口、存储只做达成该行为的改动。不要把同一行为按技术层拆成几张无法单独验证的工单。${issueWritingGuide}`
         : run.kind === "code"
         ? "把已生成的开发计划拆成本地代码工单，每单可以单独验证产物。只有确实需要前置补丁时才声明工单依赖。"
         : "把已生成的 souflow 开发计划拆成可独立验收的本地核验工单。工单只根据提供的资料和前置报告产出核验报告。",
@@ -65,7 +65,8 @@ export function createLocalDispatchPlanner({ workspace, split, routing, monitor,
         ? `每单 editPaths 列出需改动的 ${minEditPaths} 到 ${maxEditPaths(github)} 个现有文件。`
           + "无依赖的工单填写空 dependsOn。修改同一文件的工单必须按依赖串行。下游只在前置补丁获人工批准后开始。sources 可列出辅助参考文件或为空，路径均从 availableSources 选择。"
         : "前置报告为必须输入时才填写 dependsOn。若需求明确说两张独立核验之后汇总，拆出两个无依赖节点和一个同时依赖它们的汇总节点。从 availableSources 指定一到四份资料，汇总单可只依赖报告。",
-      "复用计划范围，必须覆盖每个固定验收 ID。每项 instructions 写明交付目标、参考资料及验收方法。工单 ID 用大写字母开头，仅含大写字母、数字和连字符。",
+      "复用计划范围，必须覆盖每个固定验收 ID。工单 ID 用大写字母开头，仅含大写字母、数字和连字符。"
+        + (github ? "" : "每项 instructions 写明交付目标、参考资料及验收方法。"),
       "工单数量由批准计划和独立验收边界决定。一次返回完整工单和依赖，不因可同时执行的槽位数合并工单。",
       ...(creation ? ["createFiles 只列本单确需新建、从 availableCreatePaths 逐字选出的路径，无需新建时填空数组。不得与任何工单的编辑或只读路径重叠。"] : []),
       "每单列出安全开工确实需要的权限、接口或上游产物。由本工单实现的测试环境、日志及交付回执应进入验证步骤和预期；真实联调条件尚缺时记录缺口和取得步骤，不能推断它已经满足。",
@@ -77,7 +78,8 @@ export function createLocalDispatchPlanner({ workspace, split, routing, monitor,
         "逐单给 delivery：outcome 写明用户能操作并观察到的结果，priorityReason 说明为何排在当前顺序，prerequisites 为 dependsOn 的每个 ID 提供 {ticket,reason}，指出少了哪项上游合并产物就无法开工。每段不超过 320 字。没有前置使用空数组。",
         "GitHub 下游只有在上游 PR 合并并进入默认分支后才能开工。核对每张工单的操作、期望和文件范围能独立交付 outcome。",
       ] : []),
-      "工单 ID 用 T1、T2 之类的短名称。criteria 只填下方验收项的 id，例如 AC-1；dependsOn 只填工单 ID，例如 T1。标题少于 100 字，说明少于 2000 字。",
+      "工单 ID 用 T1、T2 之类的短名称。criteria 只填下方验收项的 id，例如 AC-1；dependsOn 只填工单 ID，例如 T1。"
+        + (github ? "" : "标题少于 100 字，说明少于 2000 字。"),
       ...(reviewer ? ["只用资料中 criteria 数组的 id 原样填 criteria，文档正文可能使用 AC-01 等不同格式。validation 中每个选用的 id 只出现一次，对应可执行的 procedure 和可观察的 expected。一个编号有多个检查时写在同一条。"] : []),
       ...(routing ? ["逐单判断难度。范围清楚、改动局部且验收直接时给 difficulty=routine；需要判断跨模块契约、权限、迁移或关键步骤证据不足时给 difficulty=advanced。routingReason 用一句话说明本单的可验证依据，不超过 240 字。"] : []),
       ...(correction ? ["上一版草稿被独立复核拦截。针对 correction 中的意见修订拆分、依据和验证办法。保留本轮冻结版本、全部产品验收和可授权文件范围。给出完整修订草稿。"] : []),

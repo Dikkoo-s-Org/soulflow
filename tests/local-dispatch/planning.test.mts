@@ -46,7 +46,9 @@ test("GitHub 拆单按固定提交校验来源与编辑范围，草稿错误只�
 
   const baseTicket = draft[0];
   assert.ok(baseTicket);
-  const ticket = { ...baseTicket, sources: [guide, large], editPaths: [editable], validation,
+  const ticket = { ...baseTicket, title: "feat(tasks): 新增成员待办列表",
+    instructions: "问题：成员难以找到已确认的待办。\n\n改动：在已有入口展示成员待办。\n\n不做什么：仅调整待办查询与展示。",
+    sources: [guide, large], editPaths: [editable], validation,
     delivery: { outcome: "用户确认纪要后收到一条待办", priorityReason: "独立交付确认行为", prerequisites: [] } };
   const prompts: string[] = [];
   const sourceInputMaxBytes = fileLimit * additional.length;
@@ -140,6 +142,34 @@ test("GitHub 拆单按固定提交校验来源与编辑范围，草稿错误只�
   assert.equal(prompts.length, 16);
 });
 
+type SplitCall = { prompt: string; schema: unknown };
+function planningDispatch(repo: string, context: TestContext, response: readonly unknown[] | (() => unknown[]), {
+  github = true, sourceInputMaxBytes = qualitySourceInputBytes({}),
+} = {}) {
+  const calls: SplitCall[] = [];
+  const effects = { executions: 0, auditWrites: 0 };
+  const dispatch = createLocalDispatch(repo, 2, {
+    split({ prompt, outputSchema }) {
+      calls.push({ prompt, schema: outputSchema });
+      const tickets = typeof response === "function" ? response() : response;
+      return { finished: Promise.resolve("completed"), close() {}, answerQuestions: () => false,
+        output: () => JSON.stringify(github ? { tickets, batchAcceptance: [] } : { tickets }) };
+    },
+    execute() {
+      effects.executions++;
+      assert.fail("准备草稿不能启动执行");
+    },
+    record() {
+      effects.auditWrites++;
+      return true;
+    },
+    qualityReviewer: passingQualityReview,
+    sourceInputMaxBytes,
+  });
+  context.after(async () => { await dispatch.close(); });
+  return { dispatch, calls, effects };
+}
+
 test("固定提交上的工单编辑范围", async t => {
   const repo = await mkdtemp(join(tmpdir(), "souflow-ticket-edit-range-"));
   t.after(() => rm(repo, { recursive: true, force: true }));
@@ -177,36 +207,14 @@ test("固定提交上的工单编辑范围", async t => {
   const baseTicket = draft[0];
   assert.ok(baseTicket);
   const ticket = (paths: string[], sources = [guide]) => ({
-    ...baseTicket, editPaths: paths, sources, validation,
+    ...baseTicket, title: "feat(tasks): 新增成员待办列表",
+    instructions: "问题：成员难以找到已确认的待办。\n\n改动：在已有入口展示成员待办。\n\n不做什么：仅调整待办查询与展示。",
+    editPaths: paths, sources, validation,
     delivery: { outcome: "用户确认纪要后收到一条待办", priorityReason: "先交付可独立验收的确认行为", prerequisites: [] },
   });
 
-  type SplitCall = { prompt: string; schema: unknown };
-  function controlledDispatch(context: TestContext, tickets: readonly unknown[], {
-    github = true, sourceInputMaxBytes = qualitySourceInputBytes({}),
-  } = {}) {
-    const calls: SplitCall[] = [];
-    const effects = { executions: 0, auditWrites: 0 };
-    const dispatch = createLocalDispatch(repo, 2, {
-      split({ prompt, outputSchema }) {
-        calls.push({ prompt, schema: outputSchema });
-        return { finished: Promise.resolve("completed"), close() {}, answerQuestions: () => false,
-          output: () => JSON.stringify(github ? { tickets, batchAcceptance: [] } : { tickets }) };
-      },
-      execute() {
-        effects.executions++;
-        assert.fail("准备草稿不能启动执行");
-      },
-      record() {
-        effects.auditWrites++;
-        return true;
-      },
-      qualityReviewer: passingQualityReview,
-      sourceInputMaxBytes,
-    });
-    context.after(async () => { await dispatch.close(); });
-    return { dispatch, calls, effects };
-  }
+  const controlledDispatch = (context: TestContext, tickets: readonly unknown[], options?: { github?: boolean; sourceInputMaxBytes?: number }) =>
+    planningDispatch(repo, context, tickets, options);
 
   function assertEditRange(call: SplitCall | undefined, promptRange: RegExp, maxItems: number) {
     assert.ok(call);
@@ -274,7 +282,7 @@ test("固定提交上的工单编辑范围", async t => {
     const flow = await frozenFlow();
     const first = ticket([firstPath]);
     for (const dependsOn of [[], ["T1"]]) {
-      const second = { ...ticket([firstPath]), id: "T2", title: "查看待办", instructions: "查看已确认的待办", dependsOn,
+      const second = { ...ticket([firstPath]), id: "T2", title: "feat(tasks): 显示成员已确认待办", dependsOn,
         delivery: { outcome: "用户可查看已确认的待办", priorityReason: "接入待办查询入口",
           prerequisites: dependsOn.map(id => ({ ticket: id, reason: "查询需要上游合入的待办读取接口" })) } };
       const { dispatch, calls } = controlledDispatch(context, [first, second]);
@@ -328,6 +336,95 @@ test("固定提交上的工单编辑范围", async t => {
       if (count === 4) assert.deepEqual(run.jobs.map(job => job.editPaths), [paths]);
       else assert.match(run.error ?? "", /1 到 4 个编辑文件/);
     }
+  });
+});
+
+test("GitHub 新工单标题和说明通过实际准备入口校验", async t => {
+  const repo = await mkdtemp(join(tmpdir(), "souflow-ticket-copy-"));
+  t.after(() => rm(repo, { recursive: true, force: true }));
+  const git = async (...args: string[]) => (await exec("git", ["-C", repo, ...args])).stdout.trim();
+  const path = "src/tasks.mts";
+  await git("init", "-q");
+  await mkdir(join(repo, "src"));
+  await writeFile(join(repo, path), "export const tasks = [];\n");
+  await git("add", ".");
+  await git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "--no-gpg-sign", "-qm", "freeze");
+  const revision = await git("rev-parse", "HEAD");
+  const flow = await readyQualityFlow();
+  flow.project = { plan: { status: "read", path }, repository: { revision, commits: [] }, github: { status: "read", repo: "owner/repo" } };
+  const instructions = "问题：成员难以找到自己的待办。\n\n改动：展示成员已确认的待办。\n\n不做什么：仅调整已有待办入口。";
+  const ticket = { id: "T1", title: "feat(tasks): 新增成员待办列表", instructions,
+    editPaths: [path], sources: [], criteria: ["AC-1"], dependsOn: [],
+    validation: [{ criterion: "AC-1", procedure: "成员登录后打开待办入口；刷新列表", expected: "仅显示该成员已确认的待办" }],
+    delivery: { outcome: "成员可以找到自己的待办", priorityReason: "先交付已有入口的列表", prerequisites: [] } };
+  const controlled = (context: TestContext, responses: unknown[]) => planningDispatch(repo, context, () => [responses.shift()]);
+  const titles = [
+    "fix(dispatch): 重试时保留测试失败位置",
+    "feat(tasks): 新增成员待办列表", "fix(tasks): 修复待办重复展示",
+    "refactor(tasks): 整理待办查询边界", "test(tasks): 验证待办成员隔离",
+    "docs(tasks): 说明待办使用方法", "chore(tasks): 配置待办检查命令",
+    "perf(tasks): 优化待办列表查询", "style(tasks): 统一待办列表样式",
+  ];
+  for (const title of titles) await t.test(`AC-1 合规标题 ${title}`, async context => {
+    const { dispatch, calls, effects } = controlled(context, [{ ...ticket, title }]);
+    const batch = await dispatch.planGitHub(flow, "valid-title");
+    assert.equal(calls.length, 1);
+    assert.equal(batch.tickets[0]?.title, title);
+    assert.equal(batch.tickets[0]?.instructions, instructions);
+    assert.deepEqual(batch.tickets[0]?.validation, ticket.validation);
+    assert.deepEqual(effects, { executions: 0, auditWrites: 0 });
+  });
+  const invalidTitles = [
+    "fix(tasks): 修复 src/tasks.mts", "fix(tasks): 待定", "任务 #123", "fix(tasks): 修复问题",
+    "build(tasks): 新增成员待办列表", "feat(待办): 新增成员待办列表",
+    `feat(tasks): 新增${"成员待办".repeat(30)}`, "feat(tasks): 新增工单 T1",
+    "feat(tasks): 新增成员待办\n列表",
+  ];
+  const exact = instructions.replace("成员难以找到自己的待办。", "问".repeat(450 - instructions.length + "成员难以找到自己的待办。".length));
+  assert.equal(exact.length, 450);
+  await t.test("AC-1 三段说明恰好 450 字一次通过", async context => {
+    const { dispatch, calls } = controlled(context, [{ ...ticket, instructions: exact }]);
+    const batch = await dispatch.planGitHub(flow, "exact-description");
+    assert.equal(batch.tickets[0]?.instructions, exact);
+    assert.equal(calls.length, 1);
+  });
+  const invalidCandidates = [
+    ...invalidTitles.map(title => ({ ...ticket, title })),
+    { ...ticket, instructions: `${exact}字` },
+    { ...ticket, instructions: "问题：成员难以找到待办。\n\n改动：展示成员待办。" },
+    { ...ticket, instructions: instructions.replace("成员难以找到自己的待办。", "   ") },
+    { ...ticket, instructions: instructions.replace("仅调整已有待办入口。", "AC-1 验收步骤与预期结果。") },
+    { ...ticket, instructions: instructions.replace("展示成员已确认的待办。", ticket.validation[0]?.procedure ?? "") },
+    { ...ticket, instructions: instructions.replace("展示成员已确认的待办。", ticket.validation[0]?.expected ?? "") },
+  ];
+  for (const [index, invalid] of invalidCandidates.entries()) await t.test(`AC-1 无效文案 ${index + 1} 只纠正一次并拒绝持续错误`, async context => {
+    const { dispatch, calls, effects } = controlled(context, [invalid, ticket, invalid, invalid]);
+    const batch = await dispatch.planGitHub(flow, "corrected-copy");
+    assert.equal(batch.tickets[0]?.title, ticket.title);
+    assert.equal(batch.tickets[0]?.instructions, instructions);
+    assert.equal(calls.length, 2);
+    assert.match(calls[1]?.prompt ?? "", /上一份草稿未用于授权：/);
+    await assert.rejects(dispatch.planGitHub(flow, "still-invalid-copy"), /工单校验未通过/);
+    assert.equal(calls.length, 4);
+    assert.deepEqual(dispatch.list(), []);
+    assert.deepEqual(effects, { executions: 0, auditWrites: 0 });
+  });
+  await t.test("AC-1 验收编号及操作预期保持原顺序，本地旧文案仍可读取", () => {
+    const second = { criterion: "AC-2", procedure: "成员刷新待办列表", expected: "已确认待办保持可见" };
+    const candidate = { ...ticket, criteria: ["AC-1", "AC-2"], validation: [...ticket.validation, second] };
+    const read = (value: unknown, github = true) => readDispatchTickets(JSON.stringify({ tickets: [value] }),
+      ["AC-1", "AC-2"], new Set([path]), "code", undefined, true, dispatchTicketOutputBytes({}), github);
+    assert.deepEqual(read(candidate)[0]?.validation, candidate.validation);
+    const short = { ...second, expected: "成功" };
+    const issue = { ...candidate, validation: [...ticket.validation, short],
+      instructions: instructions.replace("成员难以找到自己的待办。", "待办未成功保存。") };
+    assert.equal(read(issue)[0]?.validation?.[1]?.expected, "成功");
+    assert.throws(() => read({ ...candidate, criteria: ["AC-2", "AC-1"] }), /固定验收编号及顺序|每项验收引用/);
+    assert.throws(() => read({ ...candidate, validation: [second, ...ticket.validation] }), /固定验收编号及顺序|每项验收引用/);
+    assert.throws(() => read({ ...candidate, validation: [...ticket.validation, ...ticket.validation, second] }), /固定验收编号及顺序|每项验收引用/);
+    const legacy = { ...candidate, title: "查看待办", instructions: "按旧授权查看待办。" };
+    assert.equal(read(legacy, false)[0]?.title, legacy.title);
+    assert.equal(read(legacy, false)[0]?.instructions, legacy.instructions);
   });
 });
 
