@@ -118,7 +118,7 @@ function eventMarker(row: Readonly<FlowHistoryRow>, marker: string) {
     || fields.outcome === marker || (marker === "queued" && fields.queued === true);
 }
 
-function trialWaits(events: readonly LocatedEvent[], alias: Alias, hasConflict: boolean) {
+function trialWaits(events: readonly LocatedEvent[], alias: Alias, incomplete: boolean) {
   const intervals: Record<WaitKind, Interval[]> = { queue: [], startup: [], human: [] };
   const unknown: Array<{ kind: WaitKind; reason: string; event: string | null }> = [];
   const pairs: Array<{ kind: WaitKind; from: string | null; to: string | null; milliseconds: number }> = [];
@@ -218,11 +218,11 @@ function trialWaits(events: readonly LocatedEvent[], alias: Alias, hasConflict: 
   }
   function summarize(kind: WaitKind) {
     const knownMs = coveredMilliseconds(intervals[kind]);
-    return { knownMs, totalMs: hasConflict || unknown.some(item => item.kind === kind) ? null : knownMs };
+    return { knownMs, totalMs: incomplete || unknown.some(item => item.kind === kind) ? null : knownMs };
   }
   const knownMs = coveredMilliseconds([...intervals.queue, ...intervals.startup, ...intervals.human]);
   return { queue: summarize("queue"), startup: summarize("startup"), human: summarize("human"),
-    knownMs, totalMs: hasConflict || unknown.length ? null : knownMs, unknown, pairs };
+    knownMs, totalMs: incomplete || unknown.length ? null : knownMs, unknown, pairs };
 }
 
 function trialUsage(round: TrialRound, alias: Alias) {
@@ -230,9 +230,13 @@ function trialUsage(round: TrialRound, alias: Alias) {
   const owners = new Map<string, Set<string>>();
   const targets = new Map<string, { kind: "direct" | "shared"; target: string | null }>();
   const problems = new Set<string>();
+  if (!round.samples.length) problems.add("missing-usage-projection");
   for (const sample of round.samples) {
     if (!sample.usage?.length) problems.add("missing-usage-projection");
     for (const projection of sample.usage ?? []) {
+      if (!projection.direct.attempts.length && !projection.shared?.attempts.length) {
+        problems.add("missing-attempt-records");
+      }
       function add(kind: "direct" | "shared", target: string | number, attempt: TrialAttempt) {
         if (!present(attempt.id) || !["host", "device"].includes(attempt.origin)
           || (kind === "direct" ? !Number.isSafeInteger(target) || Number(target) <= 0 : !present(target))) {
@@ -285,6 +289,9 @@ function trialUsage(round: TrialRound, alias: Alias) {
 function trialEvents(round: TrialRound, alias: Alias) {
   const index = new Map<string, { value: LocatedEvent; conflict: boolean }>();
   const problems = new Set<string>();
+  if (!round.samples.length || round.samples.some(sample => !sample.events.length)) {
+    problems.add("missing-event-history");
+  }
   for (const sample of round.samples) {
     for (const event of sample.events) {
       if (!present(event.source) || !Number.isSafeInteger(event.row.id) || event.row.id <= 0) {
@@ -327,7 +334,20 @@ function trialEvents(round: TrialRound, alias: Alias) {
   }
   return { eventCount: events.length, conflicts, problems: [...problems],
     findings: Array.from(groups.values(), group => ({ ...group, count: group.occurrences.length })),
-    waits: trialWaits(events, alias, conflicts.length > 0 || problems.has("invalid-event-identity")) };
+    waits: trialWaits(events, alias, conflicts.length > 0 || problems.has("invalid-event-identity")
+      || problems.has("missing-event-history")) };
+}
+
+const centsPerCurrencyUnit = 100;
+
+function costInCents(value: number) {
+  // CNY 和 USD 均按样本四舍五入到分，按十进制数位判断半分进位。
+  if (value < 0.005) return 0;
+  if (value > Number.MAX_SAFE_INTEGER / centsPerCurrencyUnit) return Infinity;
+  const [whole, fraction = ""] = String(value).split(".");
+  const cents = Number(fraction.padEnd(2, "0").slice(0, 2));
+  const roundUp = Number(fraction[2] ?? "0") >= 5;
+  return Number(whole) * centsPerCurrencyUnit + cents + Number(roundUp);
 }
 
 function trialMetric(round: TrialRound | undefined, name: MetricName, alias: Alias) {
@@ -360,14 +380,18 @@ function trialMetric(round: TrialRound | undefined, name: MetricName, alias: Ali
       definition = currentDefinition;
       unit = metric.unit;
       direction = expectedDirection;
-      sum += metric.value;
+      sum += name === "totalCost" ? costInCents(metric.value) : metric.value;
     }
     return { sample: sampleId, value: valid && (name !== "totalCost" || metric.complete === true) ? metric.value : null,
       evidence: alias("evidence", metric.evidence) };
   });
-  if (!Number.isFinite(sum) || (unit === "count" && !Number.isSafeInteger(sum))) problems.add("metric-overflow");
-  const value = problems.size ? null : name === "quality" ? sum / observations.length : sum;
-  return { value, unit, definition, direction, aggregation: name === "quality" ? "mean" : "sum", observations, problems: [...problems] };
+  if (!Number.isFinite(sum) || ((unit === "count" || name === "totalCost") && !Number.isSafeInteger(sum))) {
+    problems.add("metric-overflow");
+  }
+  const aggregation = name === "quality" ? "mean" : "sum";
+  const aggregate = problems.size ? null : aggregation === "mean" ? sum / observations.length : sum;
+  const value = aggregate !== null && name === "totalCost" ? aggregate / centsPerCurrencyUnit : aggregate;
+  return { aggregate, summary: { value, unit, definition, direction, aggregation, observations, problems: [...problems] } };
 }
 
 function trialRoundSummary(round: TrialRound | undefined, alias: Alias) {
@@ -420,17 +444,19 @@ export function analyzeTrialEvidence(input: TrialEvidenceInput) {
     if (!round) continue;
     for (const problem of round.problems) problems.add(problem);
     for (const problem of round.audit.problems) {
-      if (problem !== "missing-finding-link") problems.add(problem);
+      if (problem !== "missing-finding-link" && problem !== "missing-event-history") problems.add(problem);
     }
     if (round.modelUsage.counts.conflict) problems.add("usage-conflict");
   }
   function compare(name: MetricName) {
-    const before = trialMetric(input.baseline, name, alias), after = trialMetric(input.trial, name, alias);
+    const { aggregate: beforeValue, summary: before } = trialMetric(input.baseline, name, alias);
+    const { aggregate: afterValue, summary: after } = trialMetric(input.trial, name, alias);
     const reasons = new Set([...problems, ...before.problems, ...after.problems]);
     if (before.definition !== after.definition) reasons.add("mismatched-metric-definition");
     if (before.unit !== after.unit) reasons.add("mismatched-unit");
     if (before.direction !== after.direction) reasons.add("mismatched-direction");
-    const delta = !reasons.size && before.value !== null && after.value !== null ? after.value - before.value : null;
+    const delta = !reasons.size && beforeValue !== null && afterValue !== null
+      ? (afterValue - beforeValue) / (name === "totalCost" ? centsPerCurrencyUnit : 1) : null;
     const degraded = delta === null ? null : before.direction === "higher" ? delta < 0 : delta > 0;
     return { before, after, delta, degraded, problems: [...reasons] };
   }

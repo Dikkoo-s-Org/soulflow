@@ -46,6 +46,34 @@ function withFinding(event: EvidenceEvent, reason: NonNullable<EvidenceEvent["fi
       issue: "private-issue", reverification: "private-reverification" } } };
 }
 
+function recordedZeroSample(id: string, interventions: number): EvidenceSample {
+  return evidenceSample(id, interventions, {
+    events: [
+      evidenceEvent(1, 10, "request.submitted", { queued: true }, null),
+      evidenceEvent(2, 10, "flow.resumed", { reason: "admission-claimed" }),
+      evidenceEvent(3, 10, "phase.started"),
+    ],
+    usage: [{ issue: 386, direct: { attempts: [evidenceAttempt("zero", 0)] } }],
+  });
+}
+
+test("AC-1 离线分析区分缺失的等待和用量记录与有凭据的零值", () => {
+  const result = analyzeTrialEvidence(pairedEvidence(evidenceSample("pair", 10), recordedZeroSample("pair", 3)));
+  assert.equal(result.baseline?.audit.waits.knownMs, 0);
+  assert.equal(result.baseline?.audit.waits.totalMs, null);
+  assert.equal(result.baseline?.audit.waits.queue.totalMs, null);
+  assert.equal(result.baseline?.audit.waits.startup.totalMs, null);
+  assert.equal(result.baseline?.audit.waits.human.totalMs, null);
+  assert.ok(result.baseline?.audit.problems.includes("missing-event-history"));
+  assert.equal(result.baseline?.modelUsage.known?.totalTokens, 0);
+  assert.equal(result.baseline?.modelUsage.total, null);
+  assert.ok(result.baseline?.modelUsage.problems.includes("missing-attempt-records"));
+  assert.equal(result.trial?.audit.waits.totalMs, 0);
+  assert.equal(result.trial?.audit.waits.pairs.length, 2);
+  assert.equal(result.trial?.modelUsage.counts.recorded, 1);
+  assert.equal(result.trial?.modelUsage.total?.totalTokens, 0);
+});
+
 test("AC-1 离线分析按事件身份去重，区分排队、领取后启动和显式人工响应，并合并交叠时间", () => {
   const queued = withFinding(evidenceEvent(1, 0, "request.submitted", { queued: true, text: "private-dialogue" }, null), "planning-wait");
   const events: EvidenceEvent[] = [queued, structuredClone(queued),
@@ -195,6 +223,57 @@ test("AC-2 离线分析保留失败配对样本，分别计算四项指标和 10
   assert.equal(result.automaticPromotion, false);
   assert.equal(result.automaticSwitch, false);
   assert.equal(result.acceptance, "pending-human-review");
+});
+
+function costSample(id: string, value: number): EvidenceSample {
+  const sample = evidenceSample(id, 1);
+  const totalCost = sample.metrics.totalCost;
+  assert.ok(totalCost);
+  return { ...sample, metrics: { ...sample.metrics, totalCost: { ...totalCost, value } } };
+}
+
+test("AC-2 小数成本样本重排后差值为零且无需回滚复核", () => {
+  const samples = [costSample("a", 0.3), costSample("b", 0.2), costSample("c", 0.1)];
+  const result = analyzeTrialEvidence({ baseline: evidenceRound("before", samples),
+    trial: evidenceRound("after", [...samples].reverse()) });
+  const cost = result.comparison.metrics.totalCost;
+  assert.equal(cost.before.value, 0.6);
+  assert.equal(cost.after.value, 0.6);
+  assert.equal(cost.delta, 0);
+  assert.equal(cost.degraded, false);
+  assert.deepEqual(result.comparison.regressions, []);
+  assert.equal(result.rollback.status, "not-requested");
+});
+
+test("AC-2 半分成本逐样本四舍五入并按整数分计算差值", () => {
+  const baseline = evidenceRound("before", [costSample("a", 1.005), costSample("b", 0.005)]);
+  const trial = evidenceRound("after", [costSample("a", 1.015), costSample("b", 0.005)]);
+  const cost = analyzeTrialEvidence({ baseline, trial }).comparison.metrics.totalCost;
+  assert.equal(cost.before.value, 1.02);
+  assert.equal(cost.after.value, 1.03);
+  assert.equal(cost.delta, 0.01);
+  assert.equal(cost.degraded, true);
+});
+
+test("AC-2 四项指标可比较时仍要求每个样本有事件历史和用量记录", () => {
+  const before = recordedZeroSample("pair", 10);
+  const after = recordedZeroSample("pair", 3);
+  const complete = analyzeTrialEvidence(pairedEvidence(before, after));
+  assert.equal(complete.evidenceComplete, true);
+
+  const missingHistory = analyzeTrialEvidence(pairedEvidence(before, { ...after, events: [] }));
+  assert.equal(missingHistory.trial?.modelUsage.total?.totalTokens, 0);
+  assert.equal(missingHistory.comparison.comparable, true);
+  assert.equal(missingHistory.evidenceComplete, false);
+
+  const emptyProjection = { issue: 387, direct: { attempts: [] }, shared: { flowId: "flow", attempts: [] } };
+  for (const usage of [[emptyProjection], [...(after.usage ?? []), emptyProjection]]) {
+    const missingUsage = analyzeTrialEvidence(pairedEvidence(before, { ...after, usage }));
+    assert.equal(missingUsage.trial?.audit.waits.totalMs, 0);
+    assert.equal(missingUsage.trial?.modelUsage.total, null);
+    assert.equal(missingUsage.comparison.comparable, true);
+    assert.equal(missingUsage.evidenceComplete, false);
+  }
 });
 
 test("AC-2 离线分析零基线不计算降幅，缺少整轮时保留已知单轮数据", () => {
