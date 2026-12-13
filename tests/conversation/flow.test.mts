@@ -268,6 +268,50 @@ test("stops on invalid output and discards work completed after reset", async ()
   assert.deepEqual(old.outputs, []);
 });
 
+test("AC-1 各规划阶段的最终 JSON 提示说明字段限制和精简建议", async t => {
+  const prompts: string[] = [];
+  const manager = createConversationFlows(async (flow, phase, targets, planText) => {
+    prompts.push(makePhasePrompt(flow, phase, targets, planText));
+    return phase.fields.map(field => `产物 ${field}`);
+  }, 1);
+  const flow = manager.begin("核对规划产物的字段长度限制");
+  assert.ok(flow);
+  await manager.settled();
+  assert.equal(flow.status, "ready");
+  assert.equal(prompts.length, phases.length);
+
+  for (const [index, phase] of phases.entries()) {
+    await t.test(`[AC-1] [Issue #442] ${phase.title} 的最终格式提示保留指定键并说明逐字段上限`, () => {
+      const format = prompts[index]?.split("\n\n").at(-1);
+      assert.ok(format);
+      assert.ok(format.startsWith(`最终只返回 JSON 对象，键为 ${JSON.stringify(phase.fields)}，每个值都是非空字符串。`));
+      assert.ok(format.includes(`每个字段独立按 JavaScript 字符串长度（UTF-16 代码单元）计量，不得超过 ${maxArtifactTextLength} 个代码单元。`));
+      assert.match(format, /建议删除重复内容，保留验收编号、操作和预期结果。/);
+    });
+  }
+});
+
+test("AC-2 含非 BMP 字符的规划字段按 UTF-16 代码单元校验长度边界", async t => {
+  const nonBmp = "😀";
+  assert.equal(nonBmp.length, 2);
+  const atLimit = nonBmp + "a".repeat(maxArtifactTextLength - 2);
+  assert.equal(atLimit.length, maxArtifactTextLength);
+
+  for (const phase of phases) {
+    for (const target of phase.fields) {
+      await t.test(`[AC-2] [Issue #442] ${phase.title} 的「${target}」达到上限时完整通过，超出一个代码单元时拒绝`, () => {
+        const fields = Object.fromEntries([...phase.fields].reverse().map(field => [field, `有效产物 ${field}`]));
+        fields[target] = atLimit;
+        assert.deepEqual(readPhaseOutput(phase, JSON.stringify(fields)), phase.fields.map(field => fields[field]));
+
+        fields[target] = atLimit + "a";
+        assert.equal(fields[target].length, maxArtifactTextLength + 1);
+        assert.equal(readPhaseOutput(phase, JSON.stringify(fields)), undefined);
+      });
+    }
+  }
+});
+
 test("AC-1 旧解析接口继续按字段顺序返回有效文本，对无效产物返回 undefined", () => {
   const [research] = phases;
   assert.ok(research);

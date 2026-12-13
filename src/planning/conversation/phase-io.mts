@@ -41,7 +41,7 @@ export function makePhasePrompt(flow: Flow, phase: Phase, targets: readonly Phas
     ] : []),
     `已有产物：${JSON.stringify(flow.outputs)}`,
     `本阶段预定的产物及来源版本：${JSON.stringify(targets)}`,
-    `最终只返回 JSON 对象，键为 ${JSON.stringify(phase.fields)}，每个值都是非空字符串。`,
+    `最终只返回 JSON 对象，键为 ${JSON.stringify(phase.fields)}，每个值都是非空字符串。每个字段独立按 JavaScript 字符串长度（UTF-16 代码单元）计量，不得超过 ${maxArtifactTextLength} 个代码单元。建议删除重复内容，保留验收编号、操作和预期结果。`,
   ].join("\n\n");
 }
 
