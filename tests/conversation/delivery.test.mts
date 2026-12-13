@@ -28,6 +28,7 @@ async function replaySample(): Promise<ReplaySample> {
   return { flow, editableFiles: [{ path: "tests/format.test.mts", text: "export {};" }],
     readOnlySources: { "src/format.mts": "export {};" }, inputComplete: true,
     scope: { criteria: ["AC-1 空字符串返回空结果"], dependencies: [], risks: [], risk: "low" },
+    acceptanceConfirmed: true,
     preflight: { planning: "fixed-planner", review: "fixed-reviewer" } };
 }
 
@@ -177,13 +178,29 @@ test("AC-1 不完整输入、非测试编辑、依赖、风险及范围冲突均
   assert.match(result.pairs[0]?.experiment.attempts[0]?.failure ?? "", /依据不完整/);
 });
 
-test("AC-1 风险明确为低时，缺少具体说明或待确认的验收条件仍采用完整流程", async () => {
+test("AC-1 调用方未确认时，内容具体的验收条件仍走完整流程", async () => {
+  const legacy = await replaySample();
+  delete legacy.acceptanceConfirmed;
+  const samples = [legacy, { ...legacy, acceptanceConfirmed: false }];
+  const callbacks = replayCallbacks();
+  const { pairs, statistics } = await replayPlanning(samples, callbacks.run, callbacks.review);
+  assert.equal(statistics.eligible, 0);
+  assert.deepEqual(callbacks.counts(), { planning: 20, reviews: 4 });
+  for (const pair of pairs) {
+    assert.deepEqual(pair.reasons, ["调用方尚未确认冻结的验收条件"]);
+    assert.deepEqual(pair.experiment.attempts.map(attempt => attempt.strategy), ["full"]);
+    assert.equal(pair.experiment.completed, true);
+  }
+});
+
+test("AC-1 已标为确认的验收条件缺少说明、结果待定或仍在提问时走完整流程", async () => {
   const sample = await replaySample();
   const samples = [["AC-1"], ["**AC-1**、AC-2"], ["AC-1 x"], ["AC-1 待定"], ["AC-1 预期结果：待确认"],
     ["AC-1 TBD"], ["AC-1 空字符串的预期结果待确认"], ["AC-1 空字符串的返回值仍待确认，需产品答复"],
     ["AC-1 空字符串返回空结果（待确认）"], ["AC-1 For empty input, expected result is TBD"],
+    ["AC-1 空字符串的预期结果尚未确定"], ["AC-1 空字符串应该返回什么？"],
     ["AC-1 空字符串返回空结果", "AC-2 待补充"]]
-    .map(criteria => ({ ...sample, scope: { ...sample.scope, criteria, risk: "low" as const } }));
+    .map(criteria => ({ ...sample, acceptanceConfirmed: true, scope: { ...sample.scope, criteria } }));
   const callbacks = replayCallbacks();
   const { pairs, statistics } = await replayPlanning(samples, callbacks.run, callbacks.review);
   assert.equal(statistics.eligible, 0);
@@ -195,12 +212,13 @@ test("AC-1 风险明确为低时，缺少具体说明或待确认的验收条件
   }
 });
 
-test("AC-1 将待确认明确写为预期显示状态时允许简版", async () => {
+test("AC-1 调用方确认界面应显示“待确认”字样时允许简版", async () => {
   const sample = await replaySample();
-  sample.scope.criteria = ["AC-1 空字符串显示“待确认”状态"];
+  sample.scope.criteria = ["AC-1 空字符串时，界面显示“待确认”字样"];
   const callbacks = replayCallbacks();
   const { pairs } = await replayPlanning([sample], callbacks.run, callbacks.review);
   assert.equal(pairs[0]?.eligible, true);
+  assert.deepEqual(pairs[0]?.reasons, []);
   assert.equal(pairs[0]?.experiment.attempts[0]?.strategy, "compact");
   assert.equal(pairs[0]?.experiment.completed, true);
 });

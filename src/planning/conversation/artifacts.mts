@@ -64,6 +64,8 @@ export type ReplaySample = {
   readOnlySources: Readonly<Record<string, string>>;
   inputComplete: boolean;
   scope: Partial<Omit<ReplayScope, "paths">>;
+  // 调用方核清冻结样本的每项验收条件后才标记为 true。
+  acceptanceConfirmed?: boolean;
   // 调用方沿用现有 CLI 预检，记录除规划策略外固定的运行配置标识。
   preflight?: { planning: string; review: string };
 };
@@ -130,14 +132,17 @@ function replayDifference(expected: ReplayScope, actual: ReplayScope | undefined
   return differences;
 }
 
-function replayCriterionExplicit(criterion: string) {
-  const description = criterion.replace(/\bAC-\d+\b/gi, "")
+function replayCriterionContradictsConfirmation(criterion: string) {
+  // 确认来自调用方，这里只拦截空壳条件、显式待定项和未回答的问题。
+  const text = criterion.replace(/\bAC-\d+\b/gi, "").trim();
+  if (/[?？]$/u.test(text)) return true;
+  const description = text
     .replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, "")
     .replace(/^(?:(?:验收条件|验收标准|预期结果|结果)\s*[：:]?\s*|(?:acceptance criteria|expected result)\s*:\s*)/iu, "");
-  return /\p{L}/u.test(description) && !/^\p{L}$/u.test(description)
-    && !/(?:^|(?:验收(?:条件|标准)|预期(?:结果|行为)?|结果|返回值|输出值)\s*[：:]?\s*|[（(]\s*)(?:(?:仍|尚|有)\s*)?(?:待定|待明确|待补充|待(?:产品)?确认|未定|未明确|未知|暂无)(?:$|[\s，。；、：:（）()])/u.test(description)
-    && !/^(?:正常|通过|完成|tbd|tbc|todo|pending|unknown|unspecified|to be (?:determined|confirmed|defined)|n\/a)(?:$|\s*[:（(])/iu.test(description)
-    && !/\b(?:acceptance criteria|expected (?:result|behaviou?r|output)|return value)\s*:?\s*(?:(?:is|are|still)\s+)*(?:tbd|tbc|todo|pending|unknown|unspecified|to be (?:determined|confirmed|defined))\b/iu.test(description);
+  return !/\p{L}/u.test(description) || /^\p{L}$/u.test(description)
+    || /(?:^|(?:验收(?:条件|标准)|预期(?:结果|行为)?|结果|返回值|输出值)\s*[：:]?\s*|[（(]\s*)(?:(?:仍|尚|有)\s*)?(?:待定|待明确|待补充|待(?:产品)?确认|未(?:定|确定|明确)|未知|暂无)(?:$|[\s，。；、：:（）()])/u.test(description)
+    || /^(?:正常|通过|完成|tbd|tbc|todo|pending|unknown|unspecified|to be (?:determined|confirmed|defined)|n\/a)(?:$|\s*[:（(])/iu.test(description)
+    || /\b(?:acceptance criteria|expected (?:result|behaviou?r|output)|return value)\s*:?\s*(?:(?:is|are|still)\s+)*(?:tbd|tbc|todo|pending|unknown|unspecified|to be (?:determined|confirmed|defined))\b/iu.test(description);
 }
 
 function replayAdmission(sample: ReplaySample) {
@@ -153,7 +158,8 @@ function replayAdmission(sample: ReplaySample) {
     && Object.values(sample.readOnlySources).every(text => typeof text === "string");
   if (!complete) reasons.push("冻结输入或仓库来源不完整");
   if (!replayScopeComplete(expected)) reasons.push("范围、风险、依赖或验收条件未明确");
-  else if (!expected.criteria.every(replayCriterionExplicit)) {
+  else if (sample.acceptanceConfirmed !== true) reasons.push("调用方尚未确认冻结的验收条件");
+  else if (expected.criteria.some(replayCriterionContradictsConfirmation)) {
     reasons.push("验收条件缺少具体说明或仍待确认");
   }
   if (paths.length !== 1 || !file || typeof file.text !== "string"
