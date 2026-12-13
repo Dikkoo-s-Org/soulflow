@@ -483,7 +483,9 @@ test("[AC-2] [Issue #383] 恢复回执身份不符或同版本复核失败时，
   assert.equal(retry.queueReview(claim, f.tracker, f.tracker.delivery, true), true);
   assert.equal(retry.currentDeliveryReview(claim), undefined);
   await Promise.all(retry.pending());
-  assert.deepEqual(retry.currentDeliveryReview(claims.get(claim.number)!), receipt);
+  const reviewed = claims.get(claim.number);
+  assert.ok(reviewed);
+  assert.deepEqual(retry.currentDeliveryReview(reviewed), receipt);
 });
 
 test("旧包不阻塞新提交的正常复核，复核中材料变化不能保存旧通过结果", async t => {
