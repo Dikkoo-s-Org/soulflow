@@ -39,7 +39,8 @@ export function createIssueDeliveryReviews({ claims, delivery, repo, signal, max
     const { observed, verification } = reviewObservation(c);
     const receipt = lastReview(c, observed)?.receipt;
     const proof = receipt?.key.verification;
-    if (!proof || (verification === `verified:${proof.digest}` && Date.parse(proof.expiresAt) > verificationNow())) return receipt;
+    // 校验器已用自身时钟核对有效期，预加载证明可能使用自定义时钟。
+    if (!proof || (verification === `verified:${proof.digest}` && Number.isFinite(Date.parse(proof.expiresAt)))) return receipt;
   }
   const repairTarget = (c: Claim) => activeReviewScope(c) && canManageRepairIssues(c, connectionFor(c.claimedBy))
     ? repairAcceptanceTarget(c, lastReview(c, reviewVersion(c))?.receipt) : undefined;
@@ -173,10 +174,11 @@ export function createIssueDeliveryReviews({ claims, delivery, repo, signal, max
               && key.pull === c.pull?.number && key.head === c.pull?.head && key.issueRevision === c.approval?.issueRevision
               && key.plan.id === c.approval?.planId && key.plan.version === c.approval?.version;
             const expiresAt = proof ? Date.parse(proof.expiresAt) : undefined;
+            const verified = !!proof && verification === `verified:${proof.digest}`;
             const isCurrent = current && !failed && row === latestReview && matches
-              && (!proof || (expiresAt !== undefined && now < expiresAt && verification === `verified:${proof.digest}`));
+              && (!proof || (verified && Number.isFinite(expiresAt)));
             return { ...receipt, ...(row.recordedAt ? { recordedAt: row.recordedAt } : {}), current: isCurrent,
-              ...(expiresAt !== undefined && now >= expiresAt ? { verificationExpired: true } : {}) };
+              ...(!verified && expiresAt !== undefined && now >= expiresAt ? { verificationExpired: true } : {}) };
           }) };
       });
   }

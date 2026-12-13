@@ -189,7 +189,7 @@ test("交付复核按当前头和工单版本保存，旧提交回执保留为�
     assert.equal((await run(restored))?.reviews[0]?.current, false);
     linked = true;
     remotePull = { ...initialPull, head: nextHead };
-    await t.test("[AC-2] 换提交后重核失败保留历史，恢复后只标记新回执且隔离其他成员", async () => {
+    await t.test("[AC-2] [Issue #383] 换提交后重核失败保留历史，恢复后只标记新回执且隔离其他成员", async () => {
       networkFailure = true;
       const failed = await run(restored);
       assert.ok(failed);
@@ -213,7 +213,7 @@ test("交付复核按当前头和工单版本保存，旧提交回执保留为�
   } finally { await restored.close(); }
 });
 
-test("[AC-1] 同一对话逐单展示只读补证文字，保留普通结论且不从引文和历史推断通过", async () => {
+test("[AC-1] [Issue #383] 同一对话逐单展示只读补证文字，保留普通结论且不从引文和历史推断通过", async () => {
   const { renderDeliveryReviews } = await import(new URL("../../../src/workbench/public/quality-details.mjs", import.meta.url).href);
   class Element {
     tag: string;

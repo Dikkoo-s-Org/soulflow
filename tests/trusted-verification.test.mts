@@ -6,7 +6,7 @@ import { mkdir, mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promis
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import { issueRevision, type DeliveryTracker, type IssueDetail } from "../src/connections/issue-tracker.mts";
 import { type DeliveryReviewer, type DeliveryReviewScope, reviewDelivery } from "../src/planning/delivery-review.mts";
 import { createWorkbenchServer } from "../src/workbench/demo-server.mts";
@@ -223,7 +223,7 @@ test("部分或失败材料不能被模型或普通 passingTests 报成完整通
   assert.equal((await reviewer(f.claim, f.tracker, f.tracker.delivery, new AbortController().signal))?.status, "block");
 });
 
-test("[AC-1] 专项计数区分同文件的其他工单用例并保留全角冒号和独立集成结果", async t => {
+test("[AC-1] [Issue #383] 专项计数区分同文件的其他工单用例并保留全角冒号和独立集成结果", async t => {
   const f = await fixture(t);
   const config = await f.write({ ...f.bundle, results: f.bundle.results.map((row, index) => ({ ...row,
     outcome: index ? "fail" : "partial", facts: `夹具观测 PRIVATE_FACT_${index}` })) });
@@ -290,7 +290,7 @@ test("[AC-1] 专项计数区分同文件的其他工单用例并保留全角冒�
   assert.deepEqual(old, { testAttribution, commands: [], unattributed: true, criteria: noTests });
 });
 
-test("[AC-2] 跨仓、复核期间更换 PR 提交和模型自行声明证明均不能取得有效证明", async t => {
+test("[AC-2] [Issue #383] 跨仓、复核期间更换 PR 提交和模型自行声明证明均不能取得有效证明", async t => {
   const f = await fixture(t), config = await f.write();
   const trusted = { repo: "a/b", bundle: loadTrustedVerification(config, f.root, () => f.now) };
   let calls = 0;
@@ -351,7 +351,7 @@ test("同一提交的关联编号回读", async t => {
     { name: "保存前回读返回错误工单编号", wrongRead: 2 },
   ];
   for (const { name, wrongPull, wrongRead } of cases) {
-    await t.test(`[AC-2] ${name}时不保存回执与摘要`, async () => {
+    await t.test(`[AC-2] [Issue #383] ${name}时不保存回执与摘要`, async () => {
       let stored = f.claim;
       let reads = 0, calls = 0;
       let returnedWrongNumber = false, savedReview = false;
@@ -425,15 +425,20 @@ test("旧包不阻塞新提交的正常复核，复核中材料变化不能保�
   assert.equal(await duringReview(f.claim, f.tracker, f.tracker.delivery, new AbortController().signal), undefined);
 });
 
-test("[AC-2] 同一业务头的证明按有效期停用并区分材料篡改，重复轮询复用回执", async t => {
+async function checkVerificationExpiry(t: TestContext, source: "configs" | "bundle") {
   const f = await fixture(t);
   let stored = f.claim, calls = 0, now = f.now;
+  let wallNow = f.now;
+  t.mock.method(Date, "now", () => wallNow);
+  const clock = () => now;
   const run: DeliveryReviewer = (axis, packet, signal) => { calls++; return mockReview(axis, packet, signal); };
   for (const generation of [0, 1, 2]) {
     const config = generation ? await f.write({ ...f.bundle, results: f.bundle.results.map(row => ({ ...row,
       outcome: generation === 1 ? "partial" : "pass", facts: `${row.facts}，版本 ${generation}` })) }) : undefined;
-    const reviewer = createGitHubDeliveryReviewer(f.root, () => scope, run,
-      config ? { repo: "a/b", configs: config, now: () => now } : undefined);
+    const bundle = config && source === "bundle" ? loadTrustedVerification(config, f.root, clock) : undefined;
+    const reviewer = createGitHubDeliveryReviewer(f.root, () => scope, run, bundle
+      ? { repo: "a/b", bundle, now: clock }
+      : config ? { repo: "a/b", configs: config, now: clock } : undefined);
     const build = () => createIssueDispatch(f.tracker, { load: () => [stored], save(_id, value) { stored = value; return true; } },
       async () => assert.fail(), () => true, 1, new Map(), { specs: new Map(), conversation: true, pollMs: 60_000, prepare: async () => assert.fail(),
         review: reviewer, reviewScopeCurrent: () => true });
@@ -454,6 +459,23 @@ test("[AC-2] 同一业务头的证明按有效期停用并区分材料篡改，�
         const expiry = Date.parse(f.bundle.expiresAt);
         const status = () => dispatch.reviewStatus("flow", "member")[0];
         const proofRow = () => status()?.reviews.find(row => row.key.verification?.digest === config.sha256);
+        if (bundle) {
+          const legacyReviewer = createGitHubDeliveryReviewer(f.root, () => scope, run, { repo: "a/b", bundle });
+          const { createIssueDeliveryReviews } = await import("../src/workbench/issue/reviews.mts");
+          const legacy = createIssueDeliveryReviews({
+            claims: new Map([[stored.number, stored]]), delivery: { review: legacyReviewer, reviewScopeCurrent: () => true },
+            repo: f.tracker.repo, signal: new AbortController().signal, maxActive: 1, connectionFor: () => f.tracker,
+            save: () => assert.fail(), log: () => true, permits: () => true, syncDelivery: async () => assert.fail(),
+          });
+          wallNow = expiry + 1;
+          try {
+            assert.equal(legacy.currentDeliveryReview(stored)?.key.verification?.digest, config.sha256);
+            const current = legacy.reviewStatus("flow", "member")[0]?.reviews.find(row => row.current);
+            assert.equal(current?.key.verification?.digest, config.sha256);
+            assert.equal(current?.verificationExpired, undefined);
+            assert.equal(calls, 6);
+          } finally { wallNow = f.now; }
+        }
         for (const offset of [-1, 0, 1]) {
           now = expiry + offset;
           assert.equal(status()?.head, f.head);
@@ -461,15 +483,19 @@ test("[AC-2] 同一业务头的证明按有效期停用并区分材料篡改，�
           assert.equal(proofRow()?.current, offset < 0);
           assert.equal(proofRow()?.verificationExpired, offset < 0 ? undefined : true);
           assert.equal(status()?.verificationInactive, offset < 0 ? undefined : true);
-          assert.equal(status()?.reviews.some(row => row.current), offset < 0);
+
+          const expectedCount = offset < 0 ? 3 : 4;
+          await dispatch.refresh();
+          for (let n = 0; n < 100 && stored.deliveryReviews?.length !== expectedCount; n++) await delay(10);
+          const active = status()?.reviews.find(row => row.current);
+          assert.ok(active);
+          assert.equal(active.status, offset < 0 ? "pass" : "block");
+          assert.equal(active.key.verification?.digest, offset < 0 ? config.sha256 : undefined);
+          await dispatch.refresh();
+          assert.equal(stored.deliveryReviews?.length, expectedCount);
+          assert.equal(status()?.reviews.find(row => row.current)?.packetId, active.packetId);
+          assert.equal(calls, offset < 0 ? 6 : 8);
         }
-        await dispatch.refresh();
-        for (let n = 0; n < 100 && stored.deliveryReviews?.length !== 4; n++) await delay(10);
-        assert.equal(stored.deliveryReviews?.length, 4);
-        assert.equal(status()?.reviews.find(row => row.current)?.status, "block");
-        assert.equal(status()?.reviews.find(row => row.current)?.key.verification, undefined);
-        assert.equal(proofRow()?.verificationExpired, true);
-        assert.equal(calls, 8);
 
         now = expiry - 1;
         assert.equal(proofRow()?.current, true);
@@ -486,9 +512,14 @@ test("[AC-2] 同一业务头的证明按有效期停用并区分材料篡改，�
       }
     } finally { await dispatch.close(); }
   }
-});
+}
 
-test("[AC-2] 双包摘要随回执保存恢复，重启或调换顺序不重跑，换版只重跑对应工单", async t => {
+for (const source of ["configs", "bundle"] as const) {
+  test(`[AC-2] [Issue #383] ${source} 接入按有效期停用证明并复用回执，区分材料篡改`,
+    t => checkVerificationExpiry(t, source));
+}
+
+test("[AC-2] [Issue #383] 双包摘要随回执保存恢复，重启或调换顺序不重跑，换版只重跑对应工单", async t => {
   const a = await fixture(t), b = await fixture(t, 17);
   a.git("fetch", "-q", b.root, b.integration);
   const configA = await a.write(), configB = await b.write();

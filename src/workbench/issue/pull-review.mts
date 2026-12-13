@@ -67,11 +67,13 @@ export type ReviewEvidenceSummary = Omit<ReturnType<typeof summarizeEvidence>, "
 };
 
 export type IssueDeliveryReviewerWithClock = ReviewIssueDelivery & { verificationNow?: () => number };
-type TrustedReview = { repo: string } & ({ bundle: TrustedVerification } | { configs: TrustedVerificationConfigs; now: () => number });
+type TrustedReview = { repo: string } & (
+  // 预加载证明使用自定义时钟时，调用方可传入同一时钟，用于标记历史回执过期。
+  { bundle: TrustedVerification; now?: () => number } | { configs: TrustedVerificationConfigs; now: () => number });
 
 export function createGitHubDeliveryReviewer(workspace: string, getScope: (claim: Claim) => DeliveryReviewScope | undefined,
   reviewer: DeliveryReviewer, trusted?: TrustedReview): IssueDeliveryReviewerWithClock {
-  const verificationNow = trusted && "now" in trusted ? trusted.now : Date.now;
+  const verificationNow = trusted?.now ?? Date.now;
   const bundle = trusted && ("bundle" in trusted ? trusted.bundle : loadTrustedVerifications(trusted.configs, workspace, verificationNow));
   const observe = (claim: Claim, force = false) => trusted && bundle?.observe(trusted.repo, claim, getScope(claim), force);
   const review: IssueDeliveryReviewerWithClock = async (claim, connection, remote, signal) => {
