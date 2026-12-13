@@ -190,6 +190,34 @@ async function acceptanceFixture(t: TestContext, body: string[], containerRoot =
   return { path, status: result.status, output: result.stdout, native };
 }
 
+test("AC-2 · 断言消息中的仿造行号和普通异常的同名错误码不能充当断言定位", async t => {
+  const result = await acceptanceFixture(t, [
+    'test("消息", () => {',
+    '  assert.fail("SENSITIVE\\n    at " + import.meta.url + ":987:234");',
+    '});',
+    'test("空消息", () => {',
+    '  assert.fail("");',
+    '});',
+  ]);
+  assert.equal(result.status, 1);
+  assert.deepEqual(JSON.parse(result.output), [6, 9].map(line => ({ path: result.path, line, column: 10 })));
+  const mixed = await acceptanceFixture(t, [...ordinaryAssertion,
+    'test("普通异常", () => { throw Object.assign(Error("SENSITIVE"), { code: "ERR_ASSERTION" }); });']);
+  assert.equal(mixed.status, 1);
+  assert.equal(mixed.output, "null");
+});
+
+test("AC-2 · 测试结束后的未捕获异常和拒绝也属于混合失败", async t => {
+  for (const body of ['throw Error("SENSITIVE")', 'Promise.reject(Error("SENSITIVE"))']) {
+    const mixed = await acceptanceFixture(t, [...ordinaryAssertion,
+      `test("异步", () => { setImmediate(() => { ${body}; }); });`]);
+    assert.equal(mixed.status, 1);
+    assert.equal(mixed.native.counts.failed, 1);
+    assert.equal(mixed.native.counts.passed, 1);
+    assert.equal(mixed.output, "null");
+  }
+});
+
 test("AC-1 · 同次专项采集普通和嵌套断言，成功回执保留原生统计及叶子上限", async t => {
   for (const [body, line, column, failed] of [
     [ordinaryAssertion, 6, 10, 1], [nestedAssertion, 7, 12, 2],
@@ -228,9 +256,10 @@ test("AC-1 · 同次专项采集普通和嵌套断言，成功回执保留原生
   });
 });
 
-test("AC-1 · TODO 实际断言失败时保留普通通过回执及原生成功统计", async t => {
+test("AC-1 · TODO 或主动跳过后抛错仍保留普通通过回执及原生成功统计", async t => {
   const result = await acceptanceFixture(t, [
-    'test("AC-1 · 普通通过", () => { assert.equal(200, 200); });',
+    'test("AC-1 · 普通通过", () => {});',
+    'test("AC-1 · 主动跳过 SENSITIVE_SKIP", t => { t.skip(); throw Error("SENSITIVE"); });',
     'test("AC-1 · 待办 SENSITIVE_NAME", { todo: "尚待实现" }, () => {',
     '  assert.equal("SENSITIVE_ACTUAL", "SENSITIVE_EXPECTED");',
     '});',
@@ -238,16 +267,14 @@ test("AC-1 · TODO 实际断言失败时保留普通通过回执及原生成功�
   assert.equal(result.status, 0);
   assert.equal(result.native.success, true);
   assert.equal(result.native.todoFailures, 1);
-  const { tests, passed: passedTotal, failed, skipped, todo, cancelled } = result.native.counts;
-  assert.deepEqual({ tests, passed: passedTotal, failed, skipped, todo, cancelled }, {
-    tests: 2, passed: 1, failed: 0, skipped: 0, todo: 1, cancelled: 0,
-  });
+  assert.equal(result.native.counts.tests, 3);
+  assert.equal(result.native.counts.cancelled, 0);
   const passed = [{ path: result.path, name: "AC-1 · 普通通过" }];
   assert.deepEqual(JSON.parse(result.output), {
     nodeVersion: process.version, passed, success: true, counts: result.native.counts,
   });
   assert.deepEqual(readFocusedTests(result.output, [result.path]), {
-    nodeVersion: process.version, passed, focusedCounts: { passed: 1, failed: 0, skipped: 0, todo: 1 },
+    nodeVersion: process.version, passed, focusedCounts: { passed: 1, failed: 0, skipped: 1, todo: 1 },
   });
   assert.doesNotMatch(result.output, /SENSITIVE|ERR_ASSERTION|stack/);
 });
@@ -273,7 +300,7 @@ test("AC-2 · 专项失败入口只安全补充完整报告，保留原失败分
       retryContext = request.untrustedContext;
       throw stopped;
     },
-    accountOptions: {} as Parameters<typeof runLocalProposal>[0]["accountOptions"],
+    accountOptions: {},
     number: 1,
     flowId: undefined,
     workspace: process.cwd(),
@@ -285,7 +312,11 @@ test("AC-2 · 专项失败入口只安全补充完整报告，保留原失败分
     instructions: "修正专项断言。",
     createFiles: [],
     acceptanceTestInstruction: "验证专项行为。",
-    retryInstruction: { "check-failed": "根据诊断修正测试。" } as Parameters<typeof runLocalProposal>[0]["retryInstruction"],
+    retryInstruction: {
+      "check-failed": "根据诊断修正测试。",
+      format: "", match: "", size: "", empty: "", scope: "", redacted: "", apply: "", unavailable: "",
+      "device-failed": "", "device-interrupted": "", "receipt-too-large": "",
+    },
     diagnostic: undefined,
     untrustedContext: {},
     previousCandidate: undefined,
@@ -298,9 +329,7 @@ test("AC-2 · 专项失败入口只安全补充完整报告，保留原失败分
   }), (error: unknown) => error === stopped);
   assert.ok(retryContext);
   assert.deepEqual(JSON.parse(retryContext), { previousFailureDiagnostics: diagnostics });
-  const previousFailureDiagnostics = JSON.parse(retryContext).previousFailureDiagnostics;
-  assert.deepEqual(previousFailureDiagnostics, diagnostics);
-  assert.doesNotMatch(JSON.stringify({ previousFailureDiagnostics, failure: valid.failure }),
+  assert.doesNotMatch(JSON.stringify(valid.failure),
     /SENSITIVE|普通|stack|actual|expected|console/);
   const row = { path: result.path, line: 6, column: 10 };
   const duplicate = focusedIssueCheckFailure({ ...error, stdout: JSON.stringify([row, row]) }, signal, [result.path]);
@@ -350,8 +379,9 @@ test("AC-2 · 共享收集器拒绝缺失重复矛盾汇总、取消、混合失
   const acceptanceUrl = new URL("../../src/execution/issue/acceptance-reporter.mjs", import.meta.url).href;
   const file = join(process.cwd(), "tests/collector.test.mjs");
   const location = { path: "tests/collector.test.mjs", line: 7, column: 5 };
-  const error = { failureType: "testCodeFailure", cause: { code: "ERR_ASSERTION",
-    stack: `SENSITIVE_ASSERTION\n    at TestContext.<anonymous> (${file}:7:5)` } };
+  const error = { failureType: "testCodeFailure", cause: {
+    name: "AssertionError", code: "ERR_ASSERTION", message: "SENSITIVE_ASSERTION",
+    stack: `AssertionError [ERR_ASSERTION]: SENSITIVE_ASSERTION\n    at TestContext.<anonymous> (${file}:7:5)` } };
   const failure = { type: "test:fail", data: { file, details: { type: "test", error } } };
   const parent = { type: "test:fail", data: { file,
     details: { type: "test", error: { failureType: "subtestsFailed" } } } };

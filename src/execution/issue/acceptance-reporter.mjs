@@ -21,9 +21,9 @@ export default async function* acceptanceReporter(events) {
       matches.set(JSON.stringify([path, data.name]), { path, name: data.name });
     } else if (type === "test:summary" && data.file === undefined) {
       // 全局统计包含未标注编号及超过收录上限的测试，不能从叶子记录推算。
-      summary = summary === undefined ? { success: data.success, counts: data.counts } : null;
+      summary = { success: data.success, counts: data.counts };
     }
   }
-  yield JSON.stringify(summary?.success === true && !assertions.failed
+  yield JSON.stringify(assertions.success
     ? { nodeVersion: process.version, passed: [...matches.values()], ...summary } : assertions.result());
 }

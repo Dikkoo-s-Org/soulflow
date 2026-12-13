@@ -15,12 +15,18 @@ function biomeDiagnostics(report) {
   });
 }
 
-function assertionLocation(file, stack) {
+function assertionLocation(file, cause) {
+  if (cause?.name !== "AssertionError" || cause.code !== "ERR_ASSERTION") return;
+  const { stack, message } = cause;
   if (typeof file !== "string" || !isAbsolute(file) || typeof stack !== "string") return;
+  // 消息可能含有看似合法的栈帧。只解析 Node 序列化的完整消息之后的部分。
+  if (typeof message !== "string") return;
+  const header = `AssertionError [ERR_ASSERTION]${message ? `: ${message}` : ""}\n`;
+  if (!stack.startsWith(header)) return;
   const path = relative(process.cwd(), file);
   if (!/^tests\/(?:[a-zA-Z0-9_.-]+\/)*[a-zA-Z0-9_.-]+\.test\.[cm]?[jt]s$/.test(path)) return;
   const url = pathToFileURL(file).href;
-  for (const frame of stack.split(/\r?\n/)) {
+  for (const frame of stack.slice(header.length).split(/\r?\n/)) {
     if (!frame.startsWith("    at ")) continue;
     const match = /((?:file:\/\/\/|\/)[^()]+):([1-9]\d*):([1-9]\d*)\)?$/.exec(frame);
     if (!match || (match[1] !== file && match[1] !== url)) continue;
@@ -34,22 +40,22 @@ function assertionLocation(file, stack) {
 export function createAssertionCollector() {
   const failures = [];
   const observed = { tests: 0, passed: 0, failed: 0, skipped: 0, todo: 0, cancelled: 0 };
+  let fileDiagnostic = false;
   let summarized = false;
   let invalid = false;
-  let failed = false;
   return {
-    get failed() { return failed; },
+    get success() { return summarized && !invalid && observed.failed === 0; },
     collect(type, data) {
-      // TODO 内的断言失败仍计入待办，不能阻断原生成功回执。
-      if (type === "test:fail" && !data.todo) failed = true;
       if (invalid) return;
-      if (type === "test:summary" && data.file === undefined) {
+      // Node 22 把测试结束后的异常挂在文件起点，不追加失败计数。
+      // 与同位置的普通诊断无法区分时，保留原失败，不推断为纯断言。
+      if (type === "test:diagnostic" && data.nesting === 0 && data.file && data.line === 1 && data.column === 1) {
+        fileDiagnostic = true;
+      } else if (type === "test:summary" && data.file === undefined) {
         const counts = data.counts;
-        if (summarized || data.success !== false || !counts
+        if (summarized || data.success !== (observed.failed === 0) || !counts
           || !Object.keys(observed).every(key =>
-            Number.isSafeInteger(counts[key]) && counts[key] === observed[key])
-          || counts.failed < 1 || counts.cancelled !== 0
-          || counts.tests !== counts.passed + counts.failed + counts.skipped + counts.todo + counts.cancelled) {
+            Number.isSafeInteger(counts[key]) && counts[key] === observed[key])) {
           invalid = true;
           return;
         }
@@ -66,25 +72,18 @@ export function createAssertionCollector() {
           const status = data.skip ? "skipped" : data.todo ? "todo" : type === "test:pass" ? "passed" : "failed";
           observed.tests++;
           observed[status]++;
-          if (!Number.isSafeInteger(observed.tests)) {
-            invalid = true;
-            return;
-          }
         }
-        if (type === "test:pass" || data.todo) return;
-        if (data.skip) {
-          invalid = true;
-          return;
-        }
+        // 主动跳过或待办后仍可能抛错，Node 将这些事件计入跳过或待办。
+        if (type === "test:pass" || data.skip || data.todo) return;
         if (error?.failureType === "subtestsFailed") return;
         const location = details.type === "test" && error?.failureType === "testCodeFailure"
-          && error.cause?.code === "ERR_ASSERTION" ? assertionLocation(data.file, error.cause.stack) : undefined;
+          ? assertionLocation(data.file, error.cause) : undefined;
         if (!location || failures.length >= 16) invalid = true;
         else failures.push(location);
       }
     },
     result() {
-      return summarized && !invalid && failures.length > 0 ? failures : null;
+      return summarized && !invalid && !fileDiagnostic && observed.failed > 0 && failures.length > 0 ? failures : null;
     },
   };
 }
