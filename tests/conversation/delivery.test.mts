@@ -172,6 +172,21 @@ test("AC-1 不完整输入、非测试编辑、依赖、风险及范围冲突均
   assert.match(result.pairs[0]?.experiment.attempts[0]?.failure ?? "", /依据不完整/);
 });
 
+test("AC-1 风险明确为低时，仅有编号的验收条件仍禁止简版", async () => {
+  const sample = await replaySample();
+  const samples = [["AC-1"], ["**AC-1**、AC-2"], ["AC-1 空字符串返回空结果", "AC-2"]]
+    .map(criteria => ({ ...sample, scope: { ...sample.scope, criteria, risk: "low" as const } }));
+  const callbacks = replayCallbacks();
+  const { pairs, statistics } = await replayPlanning(samples, callbacks.run, callbacks.review);
+  assert.equal(statistics.eligible, 0);
+  assert.equal(callbacks.counts().planning, samples.length * 10);
+  for (const pair of pairs) {
+    assert.deepEqual(pair.reasons, ["验收条件缺少编号之外的说明"]);
+    assert.equal(pair.experiment.attempts[0]?.strategy, "full");
+    assert.equal(pair.experiment.completed, true);
+  }
+});
+
 test("AC-1 范围、依赖、风险或验收变化从冻结输入完整重跑一次，保留首次复核及回退失败", async () => {
   const sample = await replaySample();
   const expected = replayEvidence(sample);
@@ -340,6 +355,45 @@ test("AC-2 模拟凭据验证同批配对、中位数、首次通过率、返工
   assert.ok(result.statistics.missing.some(item => item.id === "different" && item.reason.includes("配置")));
   assert.equal(result.statistics.targetReduction, 0.5);
   assert.equal(result.statistics.recommendExpansion, false);
+});
+
+test("AC-2 首次复核通过但范围冲突时，耗时达标也禁止推荐扩大试验", async t => {
+  const sample = await replaySample();
+  const expectedScope = replayEvidence(sample);
+  let elapsed = 0;
+  t.mock.method(performance, "now", () => elapsed);
+  // 用模拟凭据和时钟覆盖推荐条件，实测需使用真实调用回执。
+  for (const fallbackVerdict of [undefined, "pass", "block"] as const) {
+    const callbacks = replayCallbacks();
+    const { pairs, statistics } = await replayPlanning([sample], async (input, signal) => {
+      elapsed += input.stages.length === 3 ? 5 : 10;
+      const result = await callbacks.run(input, signal);
+      assert.ok(result.receipt);
+      return { ...result, receipt: { ...result.receipt, source: "real" } };
+    }, async (input, signal) => {
+      const result = await callbacks.review(input, signal);
+      assert.ok(result.receipt);
+      const reviewNumber = callbacks.counts().reviews;
+      return { ...result, receipt: { ...result.receipt, source: "real" },
+        verdict: reviewNumber === 3 ? fallbackVerdict ?? result.verdict : result.verdict,
+        scope: fallbackVerdict && reviewNumber === 2 ? { ...expectedScope, paths: ["tests/other.test.mts"] } : expectedScope };
+    });
+    const experiment = pairs[0]?.experiment;
+    assert.ok(experiment?.completed);
+    assert.equal(statistics.validPairs, 1);
+    assert.deepEqual(statistics.missing, []);
+    assert.equal(statistics.comparison.reduction, 0.5);
+    assert.equal(statistics.comparison.experimentQuality.passRate, 1);
+    assert.equal(experiment.firstReview?.verdict, "pass");
+    if (fallbackVerdict) {
+      assert.equal(experiment.attempts.length, 2);
+      assert.deepEqual(experiment.attempts[0]?.drift, ["编辑范围"]);
+      assert.deepEqual(experiment.firstReview, experiment.attempts[0]?.review);
+      assert.equal(experiment.attempts[1]?.review?.verdict, fallbackVerdict);
+      assert.equal(experiment.attempts[1]?.drift, undefined);
+    }
+    assert.equal(statistics.recommendExpansion, fallbackVerdict === undefined);
+  }
 });
 
 test("AC-2 模拟回退配对单列成本，无回退子集使用相同配对且首次修订不被覆盖", async () => {

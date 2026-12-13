@@ -143,6 +143,9 @@ function replayAdmission(sample: ReplaySample) {
     && Object.values(sample.readOnlySources).every(text => typeof text === "string");
   if (!complete) reasons.push("冻结输入或仓库来源不完整");
   if (!replayScopeComplete(expected)) reasons.push("范围、风险、依赖或验收条件未明确");
+  else if (expected.criteria.some(criterion => !/\p{L}/u.test(criterion.replace(/\bAC-\d+\b/gi, "")))) {
+    reasons.push("验收条件缺少编号之外的说明");
+  }
   if (paths.length !== 1 || !file || typeof file.text !== "string"
     || !/^(?:[^/]+\/)*[^/]+\.(?:test|spec)\.[cm]?[jt]sx?$/.test(file.path)
     || file.path.split("/").some(part => part === "." || part === ".." || part.includes("\\"))) {
@@ -374,5 +377,7 @@ export async function replayPlanning(samples: readonly ReplaySample[], run: Repl
       fallback: replayUsage(fallbackAttempts.flatMap(attempt => attempt.calls)) },
     fallbackElapsedMs: fallbackAttempts.reduce((sum, attempt) => sum + attempt.elapsedMs, 0),
     targetReduction: 0.5, recommendExpansion: !signal.aborted && missing.length === 0 && eligible === valid.length
-      && groups.every(group => group.completed) && qualityMaintained && comparison.reduction !== null && comparison.reduction >= 0.5 } };
+      && groups.every(group => group.completed && group.attempts.every(attempt => !attempt.drift?.length))
+      && fallbackAttempts.every(attempt => attempt.review?.verdict !== "block")
+      && qualityMaintained && comparison.reduction !== null && comparison.reduction >= 0.5 } };
 }
