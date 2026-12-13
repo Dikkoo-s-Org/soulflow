@@ -200,7 +200,8 @@ test("AC-2 多工单分别展示缺失结论、整体证据不完整和复核进
     { ...ticket(25, { status: "incomplete" }), reviews: [], unavailable: true },
     ticket(26, { status: "incomplete" }),
     ticket(27, { status: "block", implementation: { ...implementation, status: "block", summary: "实现缺少回归测试" } })]);
-  const sections = outerText(details).split("Issue #");
+  // 补证文字也带有工单号，只用包含提交短号的工单标题分段。
+  const sections = outerText(details).split(/Issue #(?=\d+ · PR #\d+ · [a-f0-9]{8} ·)/);
   assert.match(sections[1] ?? "", /21 · PR #121 · 12345678 · 证据不完整[\s\S]*代码与测试质量 · 通过[\s\S]*缺少需求复核结论/);
   assert.match(sections[2] ?? "", /22 · PR #122 · 12345678 · 有阻塞[\s\S]*缺少实现复核结论[\s\S]*AC-2 · 有阻塞 · 缺少手机验证/);
   assert.match(sections[3] ?? "", /23 · PR #123 · 12345678 · 证据不完整[\s\S]*缺少实现复核结论[\s\S]*需求与验收 · 1 项通过/);
