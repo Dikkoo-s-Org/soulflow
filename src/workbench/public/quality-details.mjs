@@ -60,9 +60,13 @@ export function renderDeliveryReviews(details, node, flowId, entries, acceptRepa
 
   details.append(node("summary", "", "交付复核"));
   for (const entry of entries) {
-    const current = entry.reviews.find(review => review.current);
-    const state = entry.running ? "正在复核" : current ? reviewStates[current.status] : entry.unavailable ? "证据暂不可用" : "等待复核";
+    const current = entry.reviews.find(review => review.current === true
+      && review.key.issue === entry.number && review.key.pull === entry.pull && review.key.head === entry.head);
+    const progress = entry.running ? "正在复核" : entry.unavailable ? "证据暂不可用" : "";
+    const state = [progress, current && reviewStates[current.status]].filter(Boolean).join(" · ") || "等待复核";
     details.append(node("p", "", `Issue #${entry.number} · PR #${entry.pull} · ${entry.head.slice(0, 8)} · ${state}`));
+    if (current) renderCurrentReview(details, node, current);
+    else details.append(node("p", "", "暂无与当前工单、PR 和提交匹配的复核结论。"));
     if (entry.acceptRepairs) {
       const button = node("button", "button", "确认交付验收");
       button.type = "button";
@@ -90,13 +94,41 @@ export function renderDeliveryReviews(details, node, flowId, entries, acceptRepa
     }
     for (const review of [...entry.reviews].reverse()) {
       const row = node("details");
-      const when = review.current ? "当前" : "历史";
+      const when = review === current ? "当前" : "历史";
       row.append(node("summary", "", `${when} · ${review.key.head.slice(0, 8)} · 计划 v${review.key.plan.version} · ${reviewStates[review.status]}`));
       row.append(reviewAxis(node, "代码与测试质量", review.implementation ? [["实现", review.implementation]] : []),
         reviewAxis(node, "需求与验收", (review.requirements?.criteria ?? []).map(check => [check.criterion, check])));
       details.append(row);
     }
   }
+}
+
+function renderCurrentReview(details, node, review) {
+  const { implementation, requirements } = review;
+  details.append(node("p", "archive-text", implementation
+    ? `代码与测试质量 · ${reviewStates[implementation.status]} · ${implementation.summary}`
+    : "代码与测试质量 · 缺少实现复核结论。"));
+
+  const criteria = requirements?.criteria ?? [];
+  if (!criteria.length) {
+    details.append(node("p", "", "需求与验收 · 缺少需求复核结论。"));
+    return;
+  }
+  const blocked = criteria.filter(check => check.status === "block");
+  if (!blocked.length) {
+    details.append(node("p", "", `需求与验收 · ${criteria.length} 项通过`));
+    return;
+  }
+  const findings = node("ul");
+  for (const { criterion, summary, evidence } of blocked) {
+    // 引文未保留证据类型、关联验收项和验证结果，不能从引用编号推断验证归属。
+    const onlyCriterion = evidence.length > 0 && evidence.every(({ ref }) => ref === `criterion:${criterion}`);
+    const hint = onlyCriterion
+      ? "仅有验收原文，请补充当前提交对应的实际验证证据。"
+      : "请核对当前提交与该验收项的实际验证依据。若仅完成部分验证，请补齐剩余验证及证据。";
+    findings.append(node("li", "archive-text", `${criterion} · 有阻塞 · ${summary} · ${hint}`));
+  }
+  details.append(node("p", "", `需求与验收 · ${blocked.length} 项有阻塞`), findings);
 }
 
 function reviewAxis(node, title, findings) {
