@@ -24,6 +24,12 @@ import { createIssueDeliveryReviews } from "./reviews.mts";
 import { queueWorkerRecovery, workerScope } from "./recovery/worker.mts";
 import { createIssueAutoMerge, type AutoMergeDispatchOptions } from "./auto-merge.mts";
 
+export class GitHubCandidateReadError extends Error {
+  constructor(stage: "list" | "body") {
+    super(stage === "list" ? "查询 GitHub 候选工单清单失败，可以重试。" : "读取 GitHub 候选工单正文失败，可以重试。");
+  }
+}
+
 export type { Claim } from "../../delivery/issue/state.mts";
 export { IssueActionError, type IssueDeliveryOptions } from "./contracts.mts";
 
@@ -224,14 +230,25 @@ export function createIssueDispatch(tracker: IssueTracker, store: Checkpoint<Sto
     },
     async suggest(number?: number) {
       if (!delivery?.conversation) return [];
-      const rows = (await tracker.candidates(new Set(claims.keys()), number === undefined ? undefined : new Set([number])))
-        .filter(row => number === undefined || row.number === number);
+      let listed: Awaited<ReturnType<IssueTracker["candidates"]>>;
+      try {
+        listed = await tracker.candidates(new Set(claims.keys()), number === undefined ? undefined : new Set([number]));
+      } catch {
+        throw new GitHubCandidateReadError("list");
+      }
+      const rows = listed.filter(row => number === undefined || row.number === number);
       const available: IssueDetail[] = [];
       const limit = 8;
       let offset = 0;
       while (offset < rows.length && available.length < limit) {
         const batch = rows.slice(offset, offset + limit - available.length);
-        const issues = await Promise.all(batch.map(row => tracker.read(row.number)));
+        let issues: IssueDetail[];
+        try {
+          issues = await Promise.all(batch.map(row => tracker.read(row.number)));
+        } catch {
+          // 任一正文缺失都会使本轮候选不完整，不能继续选单。
+          throw new GitHubCandidateReadError("body");
+        }
         available.push(...issues.filter((issue, index) => issue.number === batch[index]?.number && planningEligible(issue)));
         offset += batch.length;
       }
