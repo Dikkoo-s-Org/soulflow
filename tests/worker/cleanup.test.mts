@@ -41,11 +41,19 @@ test("AC-3 关闭期间照常报告清理失败，审计写入失败时写入运
   }
 });
 
-test("AC-3 只清理未派发的准备目录，保留已发出派单的目录与回执", async () => {
-  const root = await mkdtemp(join(tmpdir(), "souflow-queue-prepare-"));
+async function openQueueWorkspace() {
   const fixture = await queueFixture([1]);
+  const root = await mkdtemp(join(tmpdir(), "souflow-queue-prepare-"));
   const session = fixture.open();
   const stop = new AbortController();
+  async function close() {
+    stop.abort();
+    try {
+      await session.close();
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  }
   try {
     const seed = join(root, "seed");
     const artifactRoot = join(root, "artifacts");
@@ -58,12 +66,15 @@ test("AC-3 只清理未派发的准备目录，保留已发出派单的目录与
     git("add", ".");
     git("commit", "-m", "approved base");
     const { repo, issueRevision: approvedIssueRevision, plan } = fixture.work(1);
+    let modelStarts = 0;
     const developerOptions = {
       root: artifactRoot, image: "node:22", timeoutMs: workerTimeout, workers: session.workers,
-      startTask: () => assert.fail("设备工单不得启动本机模型"),
+      startTask: () => {
+        modelStarts++;
+        return assert.fail("设备工单不得启动本机模型");
+      },
     };
     const monitor = createDispatchMonitor("fixture");
-    const prepare = createIssueDeveloper(monitor, developerOptions);
     const request: QueuePrepare = {
       number: 1, spec: { baseRevision: git("rev-parse", "HEAD"), files: [fileFor(1)], dependsOn: [], instructions: "开发 1" },
       branch: "feat/1-fixture", upstream: [], requireDevice: true, deferIfNoDevice: true,
@@ -74,6 +85,46 @@ test("AC-3 只清理未派发的准备目录，保留已发出派单的目录与
         async publish() { return assert.fail("未完成检查不得发布"); },
       },
     };
+    return { fixture, session, stop, artifactRoot, monitor, developerOptions, request, modelStarts: () => modelStarts, close };
+  } catch (error) {
+    await close();
+    throw error;
+  }
+}
+
+test("AC-1 真实设备派单保留原指令和授权文件，要求在真正验证行为的最末层用例名称中标注 AC 编号", async () => {
+  const { fixture, session, stop, monitor, developerOptions, request, modelStarts, close } = await openQueueWorkspace();
+  try {
+    const instructions = "保留队列原有行为。\nAC-1 验证设备领取工单后的状态。";
+    const device = queueDevice("a");
+    const poll = session.workers.poll(device, stop.signal);
+    const prepare = createIssueDeveloper(monitor, developerOptions);
+    const prepared = assert.rejects(prepare({ ...request, spec: { ...request.spec, instructions } },
+      () => {}, stop.signal), IssueVerificationUncertain);
+    const offer = await nextOffer(poll);
+    assert.equal(await acceptOffer(session.workers, device, offer), 200);
+    stop.abort();
+    await prepared;
+
+    assert.ok(offer.work.instructions.startsWith(`${instructions}\n`));
+    const guidance = offer.work.instructions.slice(instructions.length + 1);
+    assert.match(guidance, /在获授权的测试文件里验证实际行为/);
+    assert.match(guidance, /测试名标注其真正验证的 AC 编号，沿用工单里的编号格式/);
+    assert.match(guidance, /Node 嵌套子测试必须在真正验证对应行为的最末层用例名称中按原格式标注 AC 编号/);
+    assert.match(guidance, /禁止只标父级/);
+    assert.match(guidance, /不要给无关测试加编号/);
+    assert.deepEqual(offer.work.files.map(file => file.path), request.spec.files);
+    assert.deepEqual(offer.work.files, fixture.work(1).files);
+    assert.equal(modelStarts(), 0);
+  } finally {
+    await close();
+  }
+});
+
+test("AC-3 只清理未派发的准备目录，保留已发出派单的目录与回执", async () => {
+  const { fixture, session, stop, artifactRoot, monitor, developerOptions, request, close } = await openQueueWorkspace();
+  try {
+    const prepare = createIssueDeveloper(monitor, developerOptions);
     await assert.rejects(prepare(request, () => {}, stop.signal), IssueDeviceUnavailable);
     assert.deepEqual(await readdir(artifactRoot), []);
     assert.equal(fixture.attempts.size, 0);
@@ -99,8 +150,6 @@ test("AC-3 只清理未派发的准备目录，保留已发出派单的目录与
     assert.equal(fixture.attempts.get(offer.id)?.state, "interrupted");
     assert.equal((await readdir(artifactRoot)).length, 2);
   } finally {
-    stop.abort();
-    await session.close();
-    await rm(root, { recursive: true, force: true });
+    await close();
   }
 });
