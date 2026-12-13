@@ -98,7 +98,7 @@ export function createWorkbenchSession({ clearMemberState, showSnapshot, showUna
     }
   }
 
-  async function post(path, answers) {
+  async function post(path, answers, owns = () => true) {
     if (busy) return;
     busy = true;
     cycle += 1;
@@ -116,10 +116,11 @@ export function createWorkbenchSession({ clearMemberState, showSnapshot, showUna
       const snapshot = await response.json();
       if (!acceptResponse(requestId)) return false;
       applySnapshot(snapshot);
-      setError(response.ok ? "" : snapshot.error, !response.ok);
+      // 应用快照可能切换成员，更新提示前需要再次确认操作归属。
+      if (owns()) setError(response.ok ? "" : snapshot.error, !response.ok);
       return response.ok;
     } catch {
-      if (requestId > latestResponse) setError("发送失败，请刷新页面核对答复状态。", true);
+      if (requestId > latestResponse && owns()) setError("发送失败，请刷新页面核对答复状态。", true);
       return false;
     } finally {
       busy = false;

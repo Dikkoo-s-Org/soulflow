@@ -61,6 +61,7 @@ const dispatch = createDispatchPanel(node, post, openDecisions);
 const monitor = createMonitorView(node, selectFlow, reportView);
 const github = createGithubPanel(node, reportView);
 const decisionView = createDecisionView(node, actionButton, post, { detail, feedback, dialog, queue, select(id) {
+  if (selected !== id) decisionView.leave();
   selected = id;
   setError();
   render();
@@ -187,7 +188,7 @@ function openDecisions(kind) {
   const { requests, member } = state;
   const pending = pendingDecisions(requests, member, selectedFlow);
   selected = (pending.find(item => item.kind === kind && item.flowId === selectedFlow) ?? pending[0])?.id;
-  feedback.textContent = "";
+  decisionView.leave();
   setError();
   render();
   dialog.showModal();
@@ -272,6 +273,7 @@ function render() {
 }
 
 function clearMemberState() {
+  setError();
   ticketDrafts.clear();
   archiveReferences.clearMemberState();
   audit.invalidate?.();
@@ -284,7 +286,6 @@ function clearMemberState() {
   decisionView.clear();
   selected = undefined;
   selectedFlow = undefined;
-  feedback.textContent = "";
 }
 
 function showUnauthorized() {
@@ -367,6 +368,8 @@ document.querySelector("#open-decisions").addEventListener("click", () => {
 });
 document.querySelector("#close-decision").addEventListener("click", () => dialog.close());
 dialog.addEventListener("close", () => {
+  // 浏览器可能在弹窗重新打开后才派发上一次的关闭事件。
+  if (!dialog.open) decisionView.leave();
   reportView();
   if (visibleBoardTab === "optimize") void audit.refresh();
 });
