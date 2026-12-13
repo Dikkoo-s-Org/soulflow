@@ -5,7 +5,11 @@ import { type DeliveryReviewer, reviewDelivery } from "../../../src/planning/del
 import { createGitHubDeliveryReviewer } from "../../../src/workbench/issue/pull-review.mts";
 import { createIssueDispatch, type Claim } from "../../../src/workbench/issue/dispatch.mts";
 import { loadTrustedVerifications } from "../../../src/workbench/trusted-verification.mts";
-import { issueRunReceipt } from "../../../src/execution/candidate/issue.mts";
+import { randomUUID } from "node:crypto";
+import type { TestedDeviceAttempt } from "../../../src/delivery/execution-contracts.mts";
+import { createIssueDevelopment } from "../../../src/workbench/issue/development.mts";
+import { workerScope } from "../../../src/workbench/issue/recovery/worker.mts";
+import { deviceRunReceipt, issueRunReceipt } from "../../../src/execution/candidate/issue.mts";
 import { candidateAuthorization } from "../../../src/workbench/issue/recovery/issue-candidate.mts";
 import { createIssueDeliveryReviews } from "../../../src/workbench/issue/reviews.mts";
 import { sha, scope, fixture, mockReview } from "./fixtures.mts";
@@ -350,7 +354,7 @@ test("[AC-2] [Issue #383] 恢复回执身份不符或同版本复核失败时，
   assert.deepEqual(retry.currentDeliveryReview(reviewed), receipt);
 });
 
-async function localReview(t: Parameters<typeof fixture>[0]) {
+async function localReview(t: Parameters<typeof fixture>[0], devices?: Parameters<typeof createGitHubDeliveryReviewer>[4]) {
   const f = await fixture(t);
   const { approval, delivery, target, pull } = f.claim;
   assert.ok(approval?.quality && delivery && target && pull);
@@ -386,7 +390,7 @@ async function localReview(t: Parameters<typeof fixture>[0]) {
       const proof = packet.evidence.find(e => e.kind === "verification" && e.criteria.includes("AC-1"));
       return JSON.stringify({ criteria: [{ criterion: "AC-1", status: proof ? "pass" : "block", summary: "逐项核验",
         evidence: [{ ref: "criterion:AC-1", quote: "设备上线" }, ...(proof ? [{ ref: proof.id, quote: name }] : [])] }] });
-    });
+    }, undefined, devices);
   return { ...f, current, first, foreign, candidate, checked, upstream, review, remote };
 }
 
@@ -486,4 +490,153 @@ test("[AC-2] [Issue #460] 同头改候选、换单、换头和异步换证使旧
   assert.equal(open().currentDeliveryReview(await run(c))?.status, "block");
   claims.delete(9);
   assert.equal(open().currentDeliveryReview(await run(c))?.status, "block");
+});
+
+async function deviceReviewFixture(t: Parameters<typeof fixture>[0]) {
+  let live: TestedDeviceAttempt | undefined;
+  const queries: number[] = [];
+  const devices = { testedPatch: (input: { issue: number }) => { queries.push(input.issue); return live; } };
+  const f = await localReview(t, devices);
+  const { current, checked, first, upstream, tracker } = f;
+  const { issueCandidates: _local, ...raw } = current;
+  const attempt = { id: randomUUID(), revision: f.head, patch: sha("device") };
+  live = attempt;
+  const proof = workerScope(tracker.repo, raw);
+  assert.ok(proof);
+  const spec = raw.delivery;
+  const deviceWait = { version: 1 as const, offered: attempt.id, binding: sha("offered") };
+  const sign = (result: typeof checked, tree = first.tree) => ({ ...result, deviceRunReceipt: deviceRunReceipt(result, attempt, tree,
+    { issue: raw.number, proof, spec, authorization: candidateAuthorization(raw, upstream) }) });
+  const claim = { ...raw, deviceWait, checked: sign(checked) };
+  const dependency = (number: number, mergeCommit: string): Claim => ({ ...raw, number, pull: { ...raw.pull, state: "MERGED", mergeCommit } });
+  const claims = new Map<number, Claim>([[3, dependency(3, f.head)], [9, dependency(9, f.integration)], [claim.number, claim]]);
+  return { ...f, claim, attempt, devices, sign, claims, queries, change: (next?: TestedDeviceAttempt) => { live = next; } };
+}
+
+test("[AC-1] [Issue #462] 待发布重启比对实际设备回执与 Git 对象，复核只计本单本次测试", async t => {
+  const f = await deviceReviewFixture(t);
+  const { claim: c, checked, sign, review, devices, queries, claims, tracker, remote } = f;
+  const test = checked.validation.passed[0];
+  assert.ok(test);
+  const extra = "tests/outside.test.mts";
+  const mixed = sign({ ...checked, validation: { ...checked.validation, testFiles: [test.path, extra], passed: [
+    test, test, { ...test, path: extra }, { ...test, name: test.name.replace("#7", "#8") },
+    { ...test, name: test.name.replace("AC-1", "AC-9") },
+  ] } });
+  let calls = 0;
+  const open = () => createIssueDeliveryReviews({
+    claims, delivery: { ...devices, review: (...args) => { calls++; return review(...args); }, reviewScopeCurrent: () => true },
+    repo: tracker.repo, signal: new AbortController().signal, maxActive: 1, connectionFor: () => tracker,
+    save: x => { claims.set(x.number, x); }, log: () => true, permits: () => false, syncDelivery: async () => {},
+  });
+  let current: Claim = { ...c, checked: mixed };
+  for (let i = 0; i < 2; i++) {
+    claims.set(c.number, current);
+    const service = open();
+    service.queueReview(current, tracker, remote, false);
+    await Promise.all(service.pending());
+    current = JSON.parse(JSON.stringify(claims.get(c.number)));
+    const row = service.currentDeliveryReview(current);
+    assert.ok(row && "evidenceSummary" in row);
+    assert.equal(row.status, "pass");
+    assert.partialDeepStrictEqual(row.evidenceSummary, { criteria: [{ passedTests: 1 }], deviceRun: {
+      attemptId: f.attempt.id, tree: f.first.tree, head: c.pull.head, patchDigest: f.attempt.patch,
+    } });
+    assert.doesNotMatch(JSON.stringify(row.evidenceSummary), /"binding"|"patch"|"output"/);
+    assert.equal(current.deliveryReviews?.length, 1);
+  }
+  assert.equal(calls, 1);
+  assert.ok(queries.length && queries.every(n => n === c.number));
+  const legacy: Claim = { ...current, checked, state: "CLOSED", pull: { ...c.pull, state: "MERGED" } };
+  claims.set(c.number, legacy);
+  const restored = open();
+  assert.equal(restored.currentDeliveryReview(legacy), undefined);
+  restored.queueReview(legacy, tracker, remote, false);
+  await Promise.all(restored.pending());
+  assert.equal(calls, 1);
+  await publishDevice(f, c.checked, 1);
+});
+
+async function publishDevice(f: Awaited<ReturnType<typeof deviceReviewFixture>>, checked: Claim["checked"], count: number,
+  beforePublish?: () => void, offline = false) {
+  const { claim: c, claims, tracker, devices, queries } = f;
+  const { pull, target, ...rest } = c;
+  const claim: Claim = { ...rest, pulls: [], phase: "readyToPublish", prepared: { ...target, base: "main",
+    workspace: f.root, executionRevision: f.head, ...(checked ? { checked } : {}) } };
+  delete claim.checked;
+  claims.set(c.number, JSON.parse(JSON.stringify(claim)));
+  let published = 0;
+  const connection = { ...tracker, read: async (n: number) => {
+    beforePublish?.();
+    return { ...await tracker.read(n), pulls: [] };
+  }, delivery: { ...tracker.delivery, publish: async () => { published++; return pull; } } };
+  const develop = createIssueDevelopment({
+    delivery: { ...(offline ? { hasAnyWorkerAttempt: () => true, executionMode: "local" as const } : { ...devices, executionMode: "device" as const }),
+      specs: new Map(), pollMs: 1000, reviewScopeCurrent: () => true,
+      prepare: async () => assert.fail("恢复时不应重新生成补丁") },
+    claims, abortSignal: new AbortController().signal, connectionFor: () => connection, permits: () => true,
+    stillAssignee: () => true, save: x => { claims.set(x.number, x); }, recordDeferredCleanup: () => assert.fail(),
+    saveStoppedAndRetry: (_owner, stopped) => { claims.set(stopped.number, stopped); },
+  });
+  const restored = claims.get(c.number);
+  assert.ok(restored);
+  queries.length = 0;
+  await develop(restored, c.delivery, f.upstream);
+  assert.equal(published, count);
+  assert.equal(claims.get(c.number)?.phase, count ? "submitted" : "uncertain");
+  if (count) assert.deepEqual(queries, [c.number, c.number]);
+}
+
+test("[AC-2] [Issue #462] 错误或孤立设备凭据不发布也不计通过，异步换证丢弃旧结果", async t => {
+  const f = await deviceReviewFixture(t);
+  const { claim: c, attempt, tracker, remote, review, checked, devices, claims, change } = f;
+  const bad = { ...c.checked, passingTests: ["other"] };
+  for (const invalid of [bad, checked, f.sign(checked, f.head), { ...c.checked, head: f.head },
+    { ...checked, deviceRunReceipt: { ...c.checked.deviceRunReceipt, binding: sha("other") } }]) {
+    await publishDevice(f, invalid, 0);
+  }
+  await publishDevice(f, undefined, 0);
+  await publishDevice(f, undefined, 0, undefined, true);
+  await publishDevice(f, c.checked, 0, () => change({ ...attempt, id: randomUUID() }));
+  const check = async (input: Claim) => {
+    const row = await review(input, tracker, remote, new AbortController().signal, f.upstream);
+    assert.ok(row && "evidenceSummary" in row);
+    assert.equal(row.status, "block");
+    assert.partialDeepStrictEqual(row.evidenceSummary, { criteria: [{ passedTests: 0 }] });
+  };
+  for (const live of [undefined, { ...attempt, id: randomUUID() }, { ...attempt, revision: f.integration }, { ...attempt, patch: sha("other") }]) {
+    change(live);
+    await publishDevice(f, c.checked, 0);
+    await check(c);
+  }
+  change(attempt);
+  await check({ ...c, checked: bad });
+  await check({ ...c, checked });
+  await check({ ...c, requestId: "other" });
+  await check({ ...c, deviceWait: { ...c.deviceWait, offered: randomUUID() } });
+  let saves = 0;
+  const service = createIssueDeliveryReviews({ claims, delivery: { ...devices, review, reviewScopeCurrent: () => true },
+    repo: tracker.repo, signal: new AbortController().signal, maxActive: 1, connectionFor: () => tracker,
+    save: x => { saves++; claims.set(x.number, x); }, log: () => true, permits: () => false, syncDelivery: async () => {},
+  });
+  const run = async (mutate?: () => void) => {
+    claims.set(c.number, c);
+    service.queueReview(c, tracker, remote, false);
+    mutate?.();
+    await Promise.all(service.pending());
+  };
+  await run();
+  const saved = claims.get(c.number);
+  assert.ok(saved);
+  assert.equal(service.currentDeliveryReview(saved)?.status, "pass");
+  assert.equal(service.currentDeliveryReview({ ...saved, checked: bad }), undefined);
+  assert.equal(service.currentDeliveryReview({ ...saved, reviewFix: { from: c.pull.head, state: "running" } })?.status, "pass");
+  assert.equal(service.currentDeliveryReview({ ...saved, localCandidateRecovery: { revision: f.head, sha256: sha("other") } }), undefined);
+  assert.equal(service.currentDeliveryReview({ ...saved, pull: { ...c.pull, head: f.head } }), undefined);
+  change();
+  assert.equal(service.currentDeliveryReview(saved), undefined);
+  change(attempt);
+  await run(() => claims.set(c.number, { ...c, checked: bad }));
+  await run(() => change({ ...attempt, id: randomUUID() }));
+  assert.equal(saves, 1);
 });

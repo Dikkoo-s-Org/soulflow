@@ -47,11 +47,24 @@ export type IssueRunReceipt = {
   head: string;
   resultDigest: string;
 };
+export type TestedDeviceAttempt = { id: string; patch: string; revision: string };
+export type TestedDevicePatch = (scope: WorkerProof & { issue: number }) => TestedDeviceAttempt | undefined;
+export type DeviceRunReceipt = {
+  version: 1;
+  binding: string;
+  attemptId: string;
+  patchDigest: string;
+  tree: string;
+  executionRevision: string;
+  head: string;
+  resultDigest: string;
+};
 export type CheckedIssue = {
   head: string;
   passingTests: string[];
   validation?: DeliveryValidation;
   runReceipt?: IssueRunReceipt;
+  deviceRunReceipt?: DeviceRunReceipt;
 };
 export type PreparedDelivery = DeliveryTarget & { workspace: string; base: string; executionRevision?: string; checked?: CheckedIssue };
 export const deliveryFailureStages = ["preflight", "checkout", "codex", "dependencies", "patch", "tests", "commit", "publish", "legacy", "device"] as const;

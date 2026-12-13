@@ -38,5 +38,5 @@ export async function remoteProposal({
     });
   if (result.phase === "failed") throw new IssueDeliveryFailed(workerDeliveryFailure(result));
   if (result.phase !== "tested") throw new IssueVerificationUncertain("needs-reconciliation");
-  return { output: result.output, patch: result.patch };
+  return { id: result.id, output: result.output, patch: result.patch };
 }

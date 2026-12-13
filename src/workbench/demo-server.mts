@@ -235,9 +235,14 @@ function createSingleWorkbenchServer(receiptDelay?: number, live?: LiveOptions, 
         ...(createFilesAllowed ? { createFilesAllowed } : {}),
         ...(codexAccounts ? { codexAccounts } : {}), ...(deliveryWorkers ? { workers: deliveryWorkers } : {}),
       });
+      const deviceEvidence: Pick<IssueDeliveryOptions, "testedPatch" | "hasAnyWorkerAttempt"> = remoteLink?.code
+        ? { testedPatch: remoteLink.code.testedPatch, hasAnyWorkerAttempt: remoteLink.code.hasAnyAttempt }
+        : offlineWorkerHistory ? { testedPatch: () => undefined, hasAnyWorkerAttempt: (repo, issue) => offlineWorkerHistory.some(attempt =>
+          attempt.repo.toLowerCase() === repo.toLowerCase() && attempt.issue === issue) } : {};
       const review: ReviewIssueDelivery | undefined = live && issueDelivery && issueTracker
         ? issueDelivery.review ?? createGitHubDeliveryReviewer(live[0], claim => reviewScope?.(claim),
-          createCodexDeliveryReviewer(live[0], issueDelivery.timeoutMs, qualityModel ?? issueDelivery.planningModel, readOnly), trustedVerification)
+          createCodexDeliveryReviewer(live[0], issueDelivery.timeoutMs, qualityModel ?? issueDelivery.planningModel, readOnly),
+          trustedVerification, deviceEvidence)
         : undefined;
       const scopedReview = repository && review
         ? Object.assign(repository.limit(review), review.version ? { version: review.version } : {}) : review;
@@ -258,9 +263,8 @@ function createSingleWorkbenchServer(receiptDelay?: number, live?: LiveOptions, 
           ...(issueDelivery.reviewFixes ? { reviewFixes: issueDelivery.reviewFixes } : {}),
           ...(issueDelivery.reviewIntegrationRetry ? { reviewIntegrationRetry: issueDelivery.reviewIntegrationRetry } : {}),
           ...(issueDelivery.sourceRefresh ? { sourceRefresh: issueDelivery.sourceRefresh } : {}),
-          ...(remoteLink?.code ? { hasWorkerAttempt: remoteLink.code.hasAttempt, hasAnyWorkerAttempt: remoteLink.code.hasAnyAttempt }
-            : offlineWorkerHistory ? { hasAnyWorkerAttempt: (repo, issue) => offlineWorkerHistory.some(attempt =>
-              attempt.repo.toLowerCase() === repo.toLowerCase() && attempt.issue === issue) } : {}),
+          ...deviceEvidence,
+          ...(remoteLink?.code ? { hasWorkerAttempt: remoteLink.code.hasAttempt } : {}),
           ...(publishIssues ? { publishRepair: publishIssues } : {}),
           isStageBackfillIssue: (key, number) => readStageBackfillIssue(issueTracker.repo, key, number)
             || (!!issueTracker.remoteRepo && readStageBackfillIssue(issueTracker.remoteRepo, key, number)),

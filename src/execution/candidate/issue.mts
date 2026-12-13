@@ -9,7 +9,8 @@ import { gitFileMode, isGitFileMode } from "../../connections/git/file-mode.mts"
 import { gitSha1Pattern } from "../../connections/git/object-id.mts";
 import { assertGitPathMissing } from "../../connections/git/sources.mts";
 import { isCandidateArtifactId, type IssueCandidate } from "../../delivery/candidate-evidence.mts";
-import type { CheckedIssue, IssueRunReceipt, PreparedDelivery, WorkerProof } from "../../delivery/execution-contracts.mts";
+import type { CheckedIssue, IssueRunReceipt, TestedDeviceAttempt, PreparedDelivery, WorkerProof } from "../../delivery/execution-contracts.mts";
+import { uuidPattern } from "../../audit/checkpoint-validation.mts";
 import { deliveryPath, validateCreateFiles, type DeliverySpec } from "../../delivery/plan.mts";
 import { sha256Hex, sha256HexPattern } from "../../integrity/sha256.mts";
 import { maxEdits, readEditableFile, readLocalCodePatch, type LocalCodePatch } from "../local-code-changes.mts";
@@ -178,8 +179,35 @@ function verifyCandidateRecords(scope: Omit<Scope, "round" | "head">, candidates
   }
 }
 
+type DeviceRunScope = Pick<Scope, "issue" | "proof" | "spec"> & { authorization: string };
+
+export function deviceRunReceipt(checked: CheckedIssue, attempt: TestedDeviceAttempt,
+  tree: string, scope: DeviceRunScope): NonNullable<CheckedIssue["deviceRunReceipt"]> {
+  const { head } = checked;
+  const { id: attemptId, patch: patchDigest, revision: executionRevision } = attempt;
+  if (!uuidPattern.test(attemptId) || !sha256HexPattern.test(patchDigest)
+    || !sha256HexPattern.test(scope.authorization) || !gitSha1Pattern.test(tree) || !gitSha1Pattern.test(head)) throw invalid();
+  const { resultDigest } = issueRunReceipt(checked, patchDigest, tree, executionRevision);
+  const approvedScope = binding({ ...scope, head: executionRevision, round: 1 });
+  const receiptBinding = sha256Hex(JSON.stringify([approvedScope, scope.authorization, attemptId, patchDigest, tree, head, resultDigest]));
+  return { version: 1, binding: receiptBinding, attemptId, patchDigest, tree, executionRevision, head, resultDigest };
+}
+
+export function verifyDeviceRun(checked: CheckedIssue | undefined, head: string, executionRevision: string | undefined,
+  scope: DeviceRunScope, attempt: TestedDeviceAttempt | undefined,
+  dispatch: { deviceWait?: { offered?: string }; recoveryDispatchAttempt?: string }) {
+  const receipt = checked?.deviceRunReceipt;
+  if (!receipt || !checked || checked.head !== head || !attempt || executionRevision !== attempt.revision
+    || (dispatch.deviceWait?.offered !== undefined && dispatch.deviceWait.offered !== attempt.id)
+    || (dispatch.recoveryDispatchAttempt !== undefined && dispatch.recoveryDispatchAttempt !== attempt.id)
+    || Object.hasOwn(checked, "runReceipt") || !Array.isArray(checked.passingTests)
+    || checked.passingTests.some(name => typeof name !== "string")
+    || !isDeepStrictEqual(receipt, deviceRunReceipt(checked, attempt, receipt.tree, scope))) throw invalid();
+  return receipt;
+}
+
 // 回读 Git 对象可以核对受检提交，恢复时无需重新运行模型或应用补丁。
-async function verifyPreparedCommit(prepared: PreparedDelivery, child: IssueCandidate, signal: AbortSignal) {
+export async function verifyPreparedCommit(prepared: PreparedDelivery, child: { tree: string }, signal: AbortSignal) {
   const { head, workspace, executionRevision } = prepared;
   if (!executionRevision || !gitSha1Pattern.test(head) || prepared.checked?.head !== head
     || !gitSha1Pattern.test(child.tree)) throw invalid();

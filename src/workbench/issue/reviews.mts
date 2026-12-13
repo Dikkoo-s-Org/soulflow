@@ -4,7 +4,7 @@ import { issuePublisher, issueRevision, type IssueTracker } from "../../connecti
 import type { Claim } from "../../delivery/issue/state.mts";
 import { readRepairDecision, repairDecisionCard, repairFromReceipt } from "./repair/proposal.mts";
 import type { IssueDeliveryOptions, SaveIssueClaim } from "./contracts.mts";
-import { issueReviewRun } from "./pull-review.mts";
+import { issueReviewDeviceRun, issueReviewRun } from "./pull-review.mts";
 import { acceptRepairDelivery, canManageRepairIssues, repairPublication,
   repairAcceptanceTarget, reusableRepair, sameAcceptedPull, type RepairRound } from "./repair/lifecycle.mts";
 
@@ -17,7 +17,7 @@ function requiresAttributionReview(row: NonNullable<Claim["deliveryReviews"]>[nu
 
 export function createIssueDeliveryReviews({ claims, delivery, repo, signal, maxActive, connectionFor, save, log, permits, syncDelivery }: {
   claims: ReadonlyMap<number, Claim>;
-  delivery: Pick<IssueDeliveryOptions, "publishRepair" | "review" | "reviewScopeCurrent"> | undefined;
+  delivery: Pick<IssueDeliveryOptions, "publishRepair" | "review" | "reviewScopeCurrent" | "testedPatch" | "hasAnyWorkerAttempt"> | undefined;
   repo: string;
   signal: AbortSignal;
   maxActive: number;
@@ -40,11 +40,17 @@ export function createIssueDeliveryReviews({ claims, delivery, repo, signal, max
       const pull = dependency?.number === number ? dependency.pull : undefined;
       return pull?.state === "MERGED" ? pull.mergeCommit ?? "" : "";
     });
-    const localRun = issueReviewRun(c, () => connectionFor(c.claimedBy).repo, upstream);
+    const memberRepo = () => connectionFor(c.claimedBy).repo;
+    const localRun = issueReviewRun(c, memberRepo, upstream);
+    const deviceRepo = Object.hasOwn(c.checked ?? {}, "deviceRunReceipt") || c.deviceWait?.offered || c.recoveryDispatchAttempt
+      || c.attemptedCheckedRecovery || delivery?.hasAnyWorkerAttempt?.(repo, c.number) ? memberRepo() : repo;
+    const deviceRun = issueReviewDeviceRun(c, deviceRepo, upstream, delivery);
     const observed = JSON.stringify([c.pull?.number, c.pull?.head, c.pull?.baseName, c.approval, c.observedIssueRevision,
       c.observedReviewLink, c.checked?.head === c.pull?.head ? c.checked : undefined,
-      ...(verification ? [verification] : []), ...(localRun ? [localRun] : [])]);
-    return { observed, verification, upstream, runRepo: localRun?.repo };
+      ...(verification ? [verification] : []), ...(localRun ? [localRun] : []), ...(deviceRun ? [deviceRun.digest] : [])]);
+    return { observed, verification, upstream,
+      legacyDevice: !!deviceRun && !Object.hasOwn(c.checked ?? {}, "deviceRunReceipt"),
+      runRepo: localRun?.repo ?? (deviceRun ? deviceRepo : undefined) };
   };
   const reviewVersion = (c: Claim) => reviewObservation(c).observed;
   const lastReview = (c: Claim, observed: string) => [...(c.deliveryReviews ?? [])].reverse().find(row => row.observed === observed);
@@ -110,6 +116,9 @@ export function createIssueDeliveryReviews({ claims, delivery, repo, signal, max
     if (observation.runRepo !== undefined && observation.runRepo !== connection.repo) return true;
     const { observed } = observation;
     const previous = lastReview(c, observed);
+    // 旧设备回执只能展示历史。升级后轮询已关闭工单时，避免重新调用模型。
+    if (observation.legacyDevice && !retry && !previous && (c.state !== "OPEN" || c.pull.state !== "OPEN")
+      && c.deliveryReviews?.some(({ receipt }) => receipt.key.pull === c.pull?.number && receipt.key.head === c.pull?.head)) return true;
     if (previous && requiresAttributionReview(previous) && (c.state !== "OPEN" || c.pull.state !== "OPEN")) {
       // 已合并的受管续修可能还在等成员验收。旧回执只用于识别待办，验收必须等新复核。
       if (!retry || c.repairAcceptance || !canManageRepairIssues(c, connection)

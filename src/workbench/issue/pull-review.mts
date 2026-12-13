@@ -9,7 +9,8 @@ import type { Claim } from "../../delivery/issue/state.mts";
 import { loadTrustedVerifications, type TrustedVerification, type TrustedVerificationConfigs } from "../trusted-verification.mts";
 import { deliveryValidationEvidence } from "./validation-evidence.mts";
 import { gitSha1Pattern } from "../../connections/git/object-id.mts";
-import { verifyIssueRun } from "../../execution/candidate/issue.mts";
+import { verifyDeviceRun, verifyIssueRun } from "../../execution/candidate/issue.mts";
+import type { IssueDeliveryOptions } from "./contracts.mts";
 import { sha256Hex, sha256HexPattern } from "../../integrity/sha256.mts";
 import { amendedSpec } from "./amendment/record.mts";
 import { candidateAuthorization } from "./recovery/issue-candidate.mts";
@@ -86,8 +87,40 @@ function summarizeEvidence(scope: DeliveryReviewScope, tests: ReturnType<typeof 
   };
 }
 
+type DeviceEvidence = Pick<IssueDeliveryOptions, "testedPatch" | "hasAnyWorkerAttempt">;
+type DeviceReceipt = NonNullable<NonNullable<Claim["checked"]>["deviceRunReceipt"]>;
+
+export function issueReviewDeviceRun(claim: Claim, repo: string, upstream: readonly string[] | undefined, devices?: DeviceEvidence) {
+  const { checked, pull, target, reviewFix, localCandidateRecovery } = claim;
+  const hasReceipt = Object.hasOwn(checked ?? {}, "deviceRunReceipt");
+  if (!hasReceipt && (Object.hasOwn(checked ?? {}, "runReceipt") || claim.issueCandidates?.length || localCandidateRecovery
+    || reviewFix?.state === "complete" && reviewFix.pendingHead === pull?.head)) return;
+  const proof = workerScope(repo, claim);
+  const attempt = proof && devices?.testedPatch?.(proof);
+  if (!hasReceipt && !attempt && !claim.deviceWait?.offered && !claim.recoveryDispatchAttempt
+    && !claim.attemptedCheckedRecovery && !devices?.hasAnyWorkerAttempt?.(repo, claim.number)) return;
+  const spec = amendedSpec(claim);
+  const revisions = upstream ?? (spec?.dependsOn.length === 0 ? [] : undefined);
+  let receipt: DeviceReceipt | undefined;
+  if (hasReceipt && proof && spec?.baseRevision && pull?.head && target?.head === pull.head && revisions
+    && revisions.length === spec.dependsOn.length && revisions.every(sha => gitSha1Pattern.test(sha))
+    && !claim.issueCandidates?.length && !localCandidateRecovery && (!reviewFix || reviewFix.from === pull.head)) {
+    try {
+      receipt = verifyDeviceRun(checked, pull.head, checked?.deviceRunReceipt?.executionRevision,
+        { issue: claim.number, proof, spec, authorization: candidateAuthorization(claim, revisions) }, attempt, claim);
+    } catch {
+      // 设备证据失效时，仍可独立核对其他验收材料。
+    }
+  }
+  const digest = sha256Hex(JSON.stringify([repo, claim.number, target?.head, pull?.head, spec, proof, revisions,
+    claim.deviceWait?.offered, claim.recoveryDispatchAttempt, claim.attemptedCheckedRecovery,
+    hasReceipt, !!receipt, checked, attempt, revisions && candidateAuthorization(claim, revisions)]));
+  return { digest, receipt };
+}
+
 export type ReviewEvidenceSummary = Omit<ReturnType<typeof summarizeEvidence>, "testAttribution"> & {
   testAttribution: "file-and-criterion-id-only" | "issue-and-criterion-id";
+  deviceRun?: Omit<DeviceReceipt, "binding">;
 };
 
 export type IssueDeliveryReviewerWithClock = ReviewIssueDelivery & { verificationNow?: () => number };
@@ -96,7 +129,7 @@ type TrustedReview = { repo: string } & (
   { bundle: TrustedVerification; now?: () => number } | { configs: TrustedVerificationConfigs; now: () => number });
 
 export function createGitHubDeliveryReviewer(workspace: string, getScope: (claim: Claim) => DeliveryReviewScope | undefined,
-  reviewer: DeliveryReviewer, trusted?: TrustedReview): IssueDeliveryReviewerWithClock {
+  reviewer: DeliveryReviewer, trusted?: TrustedReview, devices?: DeviceEvidence): IssueDeliveryReviewerWithClock {
   const verificationNow = trusted?.now ?? Date.now;
   const bundle = trusted && ("bundle" in trusted ? trusted.bundle : loadTrustedVerifications(trusted.configs, workspace, verificationNow));
   const observe = (claim: Claim, force = false) => trusted && bundle?.observe(trusted.repo, claim, getScope(claim), force);
@@ -105,6 +138,8 @@ export function createGitHubDeliveryReviewer(workspace: string, getScope: (claim
     const scope = getScope(claim);
     if (!scope || !approval?.quality || !delivery?.baseRevision || !pull?.head || !remote.reviewChanges) return;
     const localRun = issueReviewRun(claim, () => connection.repo, upstream);
+    const observeDevice = () => issueReviewDeviceRun(claim, connection.repo, upstream, devices);
+    const device = observeDevice();
     const external = observe(claim, true);
     if (external && trusted?.repo.toLowerCase() !== connection.repo.toLowerCase()) return;
     const issue = await connection.read(claim.number);
@@ -117,10 +152,16 @@ export function createGitHubDeliveryReviewer(workspace: string, getScope: (claim
     for (const [path, text] of Object.entries(rules)) evidence.push({ id: `rule:${path}`, kind: "rule", text });
     if (external?.evidence) evidence.push(...external.evidence);
     const changedFiles = new Set(files.map(file => file.path));
-    const checked = localRun?.valid === false ? undefined : claim.checked;
-    const tests = deliveryValidationEvidence(checked, pull.head, scope, changedFiles, claim.number);
+    const checked = localRun?.valid === false || device && !device.receipt ? undefined : claim.checked;
+    const spec = device?.receipt && amendedSpec(claim);
+    const testScope = spec ? { ...scope, files: scope.files.filter(path => spec.files.includes(path) || spec.createFiles?.includes(path)) } : scope;
+    const tests = deliveryValidationEvidence(checked, pull.head, testScope, changedFiles, claim.number);
     evidence.push(...tests.evidence);
-    const evidenceSummary = summarizeEvidence(scope, tests, external?.verification ? external.evidence ?? [] : []);
+    const evidenceSummary: ReviewEvidenceSummary = summarizeEvidence(scope, tests, external?.verification ? external.evidence ?? [] : []);
+    if (device?.receipt) {
+      const { binding: _binding, ...deviceRun } = device.receipt;
+      evidenceSummary.deviceRun = deviceRun;
+    }
     const receipt = await reviewDelivery({
       key: { repo: connection.repo, issue: claim.number, issueRevision: approval.issueRevision, pull: pull.number,
         head: pull.head, mergeBase, plan: { id: approval.planId, version: approval.version, quality: approval.quality },
@@ -134,7 +175,7 @@ export function createGitHubDeliveryReviewer(workspace: string, getScope: (claim
     if (latest.number !== claim.number || issueRevision(latest) !== approval.issueRevision
       || !latest.pulls.some(other => other.number === pull.number)
       || readBack?.number !== pull.number || readBack.head !== pull.head || readBack.baseName !== pull.baseName || !getScope(claim)
-      || observe(claim, true)?.version !== external?.version) return;
+      || observe(claim, true)?.version !== external?.version || observeDevice()?.digest !== device?.digest) return;
     // 与原回执共用保存前检查和版本，摘要不参与模型输入及复核判定。
     const reviewed = { ...receipt, evidenceSummary };
     return reviewed;
