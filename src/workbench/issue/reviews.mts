@@ -7,6 +7,13 @@ import type { IssueDeliveryOptions, SaveIssueClaim } from "./contracts.mts";
 import { acceptRepairDelivery, canManageRepairIssues, repairPublication,
   repairAcceptanceTarget, reusableRepair, sameAcceptedPull, type RepairRound } from "./repair/lifecycle.mts";
 
+const evidencePolicy = "issue-leaf-v1";
+
+// 旧摘要已按双编号计数，但复核曾仅按 AC 放行。保留原观察身份，避免中断既有阻塞及修复链。
+function requiresAttributionReview(row: NonNullable<Claim["deliveryReviews"]>[number]) {
+  return row.receipt.status === "pass" && row.evidencePolicy !== evidencePolicy;
+}
+
 export function createIssueDeliveryReviews({ claims, delivery, repo, signal, maxActive, connectionFor, save, log, permits, syncDelivery }: {
   claims: ReadonlyMap<number, Claim>;
   delivery: Pick<IssueDeliveryOptions, "publishRepair" | "review" | "reviewScopeCurrent"> | undefined;
@@ -38,7 +45,7 @@ export function createIssueDeliveryReviews({ claims, delivery, repo, signal, max
   function currentReview(c: Claim, { observed, verification } = reviewObservation(c)) {
     if (!activeReviewScope(c) || reviewUnavailable.get(c.number) === observed) return;
     const row = lastReview(c, observed);
-    if (!row) return;
+    if (!row || requiresAttributionReview(row)) return;
     const { key } = row.receipt;
     if (key.repo.toLowerCase() !== repo.toLowerCase() || key.issue !== c.number
       || key.pull !== c.pull?.number || key.head !== c.pull?.head || key.issueRevision !== c.approval?.issueRevision
@@ -93,6 +100,12 @@ export function createIssueDeliveryReviews({ claims, delivery, repo, signal, max
     if (!activeReviewScope(c)) return true;
     const observation = reviewObservation(c);
     const { observed } = observation;
+    const previous = lastReview(c, observed);
+    if (previous && requiresAttributionReview(previous) && (c.state !== "OPEN" || c.pull.state !== "OPEN")) {
+      // 已合并的受管续修可能还在等成员验收。旧回执只用于识别待办，验收必须等新复核。
+      if (!retry || c.repairAcceptance || !canManageRepairIssues(c, connection)
+        || !repairAcceptanceTarget(c, previous.receipt)) return true;
+    }
     const prior = currentReview(c, observation)?.receipt;
     if (prior && (!retry || prior.implementation && prior.requirements)) return true;
     if (reviewUnavailable.get(c.number) === observed && !retry) return true;
@@ -109,7 +122,7 @@ export function createIssueDeliveryReviews({ claims, delivery, repo, signal, max
       const latest = claims.get(c.number);
       if (!latest || signal.aborted || reviewVersion(latest) !== observed || !activeReviewScope(latest)) return;
       if (!receipt) { unavailable(); return; }
-      save({ ...latest, deliveryReviews: [...(latest.deliveryReviews ?? []), { observed, receipt, recordedAt: Date.now() }] },
+      save({ ...latest, deliveryReviews: [...(latest.deliveryReviews ?? []), { observed, receipt, evidencePolicy, recordedAt: Date.now() }] },
         `delivery-review-${receipt.status}`);
       reviewUnavailable.delete(c.number);
     }).catch(unavailable).finally(() => { reviewJobs.delete(c.number); });
