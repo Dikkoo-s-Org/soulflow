@@ -25,6 +25,7 @@ test("独立工单只凭当前失败回执在原批准提交恢复一次", async
       const options = { delivery: {
         ...(scenario === "no-request" ? {} : { sourceRefresh }),
         recoverDeviceTestAttempts: new Set([sourceRefresh.attemptId]),
+        // 此处模拟旧版显式恢复查询，未提供真实开工回执、候选补丁和隔离诊断，不能作为自动续派的验收证据。
         failedWorkerAttempt: () => ({ id: attempt, failureStage: "tests" as const }),
         reviewScopeCurrent: () => scenario !== "revoked-scope",
       }, async checkout(request: QueuePrepare) {
