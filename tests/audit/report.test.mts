@@ -162,8 +162,7 @@ test("AC-1 离线分析标记身份冲突、缺失关联、倒置时间及未确
   }
   assert.equal(audit.findings[0]?.occurrences[0]?.links.reverification, null);
   assert.ok(audit.findings[0]?.occurrences[0]?.missingLinks.includes("reverification"));
-  assert.equal(result.comparison.reductionPercent, null);
-  assert.ok(result.comparison.problems.includes("event-conflict"));
+  assert.ok(audit.problems.includes("event-conflict"));
 });
 
 test("AC-1 离线分析跨工单共享回执只计一次，保留设备、纠正、失败续派和记录为零的尝试", () => {
@@ -410,6 +409,30 @@ test("AC-2 离线分析逐项检查指标定义、单位和质量方向，错配
   assert.ok(result.comparison.metrics.quality.problems.includes("mismatched-direction"));
   assert.equal(result.comparison.reductionPercent, null);
   assert.equal(result.comparison.metrics.quality.degraded, null);
+});
+
+test("AC-2 审计事件冲突时，新增失败仍触发回滚复核", () => {
+  const before = recordedZeroSample("pair", 10);
+  const after = recordedZeroSample("pair", 3);
+  const result = analyzeTrialEvidence(pairedEvidence(before, {
+    ...after,
+    outcome: "failed",
+    events: [...after.events,
+      evidenceEvent(4, 11, "validation.failed"),
+      evidenceEvent(4, 12, "validation.failed"),
+    ],
+  }));
+
+  assert.ok(result.trial?.audit.problems.includes("event-conflict"));
+  assert.equal(result.trial?.audit.waits.totalMs, null);
+  assert.equal(result.evidenceComplete, false);
+  assert.equal(result.comparison.comparable, true);
+  assert.equal(result.comparison.reductionPercent, 70);
+  assert.deepEqual(result.comparison.regressions, []);
+  const pair = result.trial?.samples[0]?.pair;
+  assert.ok(pair);
+  assert.deepEqual(result.comparison.newlyFailed, [pair]);
+  assert.equal(result.rollback.status, "unconfirmed");
 });
 
 test("AC-2 用量冲突时，新增失败和指标退化仍各自触发回滚复核", () => {
