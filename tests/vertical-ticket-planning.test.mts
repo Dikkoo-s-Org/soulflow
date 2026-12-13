@@ -52,6 +52,8 @@ test("整单引文纠正仅在 GitHub 启用，第二轮仍校验所有验收与
     { name: "本地单轮", local: true, responses: [mismatch], error: /scope\.evidence\[0\]\.quote/ },
     { name: "开工后取消", cancel: true, responses: [mismatch], error: /复核已取消/ },
     { name: "修正后全量通过", correctionField: scopeCorrectionField, responses: [mismatch, valid] },
+    { name: "AC-2 纠正后仍须提供全部结论", correctionField: scopeCorrectionField,
+      responses: [mismatch, { ...valid, verification: undefined }], error: /缺少 verification/ },
     {
       name: "AC-1 第一张工单引文纠正后整单通过",
       correctionField: /breakdown\[0\]\.evidence\[0\]\.quote/,
@@ -403,4 +405,62 @@ test("本地和 GitHub 工单复核都核对开工条件与未执行的验收", 
     assert.match(qualityBlock(blocked), /缺少可信成员身份和读取授权/);
     assert.equal(qualityCurrent(blocked, fixture.flow, tickets), false);
   }
+});
+
+test("AC-4 会话失败、截止关闭和取消均结束本轮复核", { timeout: 3000 }, async () => {
+  const { tickets, packet: frozen } = await deviceTicketPlan();
+  const packet = frozen(tickets);
+  const output = qualityReviewOutput(packet);
+  const controller = new AbortController();
+  const failure = Error("整单会话失败");
+  let calls = 0;
+  const failed = createCodexQualityReviewer(process.cwd(), undefined, 5000, () => {
+    calls++;
+    return { finished: Promise.reject(failure), close() {}, output: () => undefined };
+  });
+  await assert.rejects(reviewQuality(packet, tickets, failed, controller.signal), error => error === failure);
+  assert.equal(calls, 1);
+
+  const expired = Error("截止关闭未完成的复核会话");
+  calls = 0;
+  const timed = createCodexQualityReviewer(process.cwd(), undefined, 10, () => {
+    calls++;
+    let close = () => {};
+    const finished = new Promise<never>((_resolve, reject) => { close = () => reject(expired); });
+    return { finished, close, output: () => undefined };
+  });
+  const keepAlive = setTimeout(() => {}, 3000);
+  try {
+    await assert.rejects(reviewQuality(packet, tickets, timed, controller.signal), error => error === expired);
+  } finally {
+    clearTimeout(keepAlive);
+  }
+  assert.equal(calls, 1);
+
+  calls = 0;
+  const cancellable = createCodexQualityReviewer(process.cwd(), undefined, 5000, () => {
+    calls++;
+    let close = () => {};
+    const finished = new Promise<"completed">(resolve => { close = () => resolve("completed"); });
+    return { finished, close, output: () => JSON.stringify(output) };
+  });
+  const pending = reviewQuality(packet, tickets, cancellable, controller.signal);
+  controller.abort();
+  await assert.rejects(pending, error => error === controller.signal.reason);
+  assert.equal(calls, 1);
+});
+
+test("AC-5 原调用签名可以取得当前批次的有效回执", async () => {
+  const { flow, tickets, packet: frozen } = await deviceTicketPlan();
+  const packet = frozen(tickets);
+  const output = qualityReviewOutput(packet);
+  const signal = new AbortController().signal;
+  const reviewer = async (received: typeof packet, cancellation: AbortSignal, flowId?: string) => {
+    assert.equal(received, packet);
+    assert.equal(cancellation, signal);
+    assert.equal(flowId, undefined);
+    return JSON.stringify(output);
+  };
+  const receipt = await reviewQuality(packet, tickets, reviewer, signal);
+  assert.equal(qualityCurrent(receipt, flow, tickets), true);
 });

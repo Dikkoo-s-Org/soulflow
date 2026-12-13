@@ -64,7 +64,10 @@ function readBreakdown(raw: unknown, packet: QualityPacket) {
 function readQualityReceipt(output: string | undefined, packet: QualityPacket, flowDigest: string, batchDigest: string): QualityReceipt {
   const parsed = reviewObject(JSON.parse(output ?? "null"));
   const planned = packet.tickets.some(ticket => ticket.delivery);
-  if (!parsed || Object.keys(parsed).length !== dimensions.length + Number(planned)) {
+  const required = planned ? [...dimensions, "breakdown"] : dimensions;
+  const missing = parsed && required.find(key => !Object.hasOwn(parsed, key));
+  if (missing) throw Error(`质量复核未返回完整结果，缺少 ${missing}，可以重试。`);
+  if (!parsed || Object.keys(parsed).length !== required.length) {
     throw Error("质量复核未返回完整结果，可以重试。");
   }
   const entries = dimensions.map(key => {
