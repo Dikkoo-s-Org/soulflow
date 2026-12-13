@@ -39,6 +39,50 @@ test("[AC-3] [Issue #451] 设备池拒绝越界重复位置，合法回执可重
   assert.deepEqual(restarted.failedAttempt(work)?.isolation, receipt.isolation);
 });
 
+test("[AC-2] [Issue #453] 设备池拒绝越界类型和静态检查回执且不写入，合法回执可重放和恢复", async t => {
+  const { checkpoint, audit } = database();
+  let writes = 0;
+  const store: typeof checkpoint = { ...checkpoint, save(...args) {
+    writes += 1;
+    return checkpoint.save(...args);
+  } };
+  const devices = new Set([first.id]);
+  const pool = createCodeWorkerPool(store, devices);
+  t.after(pool.close);
+  const signal = new AbortController().signal;
+  const pending = pool.execute(work, signal, 3000, () => {}, revalidate);
+  const delivery = await pool.poll(first, signal);
+  assert.ok(delivery.status === 200 && delivery.offer);
+  const { id, digest } = delivery.offer;
+  assert.equal(pool.receipt(first, { id, digest, at: 100, phase: "accepted" }), 200);
+  const failed = (diagnostics: string[]) => readCodeReceipt({ id, digest, at: 101, phase: "failed", failureStage: "tests",
+    isolation: { step: "quality", outcome: "exit", exitCode: 1, diagnostics } });
+  const state = () => JSON.stringify([writes, checkpoint.load(), audit]);
+  const accepted = state();
+  const allowed = "src/worker.mts:3:4 TS2322";
+  for (const outside of ["src/private.mts:1:2 TS2345", "src/private.mts:5:6 BIOME:error:lint/suspicious/noExplicitAny"]) {
+    const invalid = failed([allowed, outside]);
+    assert.ok(invalid?.phase === "failed");
+    assert.equal(pool.receipt(first, invalid), 422);
+    assert.equal(state(), accepted);
+    assert.equal(pool.failedAttempt(work), undefined);
+  }
+  const receipt = failed([allowed, "src/worker.mts:7:8 BIOME:warning:lint/suspicious/noExplicitAny"]);
+  assert.ok(receipt?.phase === "failed");
+  assert.equal(pool.receipt(first, receipt), 200);
+  assert.deepEqual(await pending, receipt);
+  assert.deepEqual(checkpoint.load()[0]?.receipt?.isolation, receipt.isolation);
+  const saved = state();
+  assert.equal(pool.receipt(first, receipt), 200);
+  assert.equal(state(), saved);
+  pool.close();
+  const restarted = createCodeWorkerPool(store, devices);
+  t.after(restarted.close);
+  assert.deepEqual(restarted.failedAttempt(work)?.isolation, receipt.isolation);
+  assert.equal(restarted.receipt(first, receipt), 200);
+  assert.equal(state(), saved);
+});
+
 test("只有最近一条与原审批匹配的设备失败回执可用于恢复", async t => {
   const { checkpoint, audit } = database();
   const devices = new Set([first.id]);
@@ -53,7 +97,7 @@ test("只有最近一条与原审批匹配的设备失败回执可用于恢复",
   const { id, digest } = delivery.offer;
   assert.equal(pool.receipt(first, { id, digest, at: 100, phase: "accepted" }), 200);
   const isolation = { step: "quality", outcome: "exit", exitCode: 2,
-    diagnostics: ["src/example.mts:3:4 TS2322"] } as const;
+    diagnostics: ["src/worker.mts:3:4 TS2322"] } as const;
   const [authorizedFile] = work.files;
   assert.ok(authorizedFile);
   const candidateFiles = [{ path: authorizedFile.path, before: authorizedFile.sha256, after: contentDigest("updated"), mode: 0o100644 as const }];

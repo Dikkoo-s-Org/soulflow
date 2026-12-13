@@ -1,7 +1,153 @@
 import assert from "node:assert/strict";
+import { mkdtemp, readdir, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
 import { readCodeWorkerConfig } from "../src/config/runtime.mts";
-import { diagnoseIsolationFailure, readIsolationEvidence } from "../src/execution/isolation-evidence.mts";
+import { diagnoseIsolationFailure, readIsolationEvidence, validIsolationDiagnostics, type IsolationEvidence } from "../src/execution/isolation-evidence.mts";
+import { createIssueDeveloper, IssueDeliveryFailed, IssueDeliverySourcesChanged } from "../src/execution/issue/deliver.mts";
+import { focusedIssueCheckFailure, issueCheckFailure } from "../src/execution/issue/isolation.mts";
+
+test("[AC-1] [Issue #453] 混合诊断只披露精确获批的安全位置并保留原退出分类", () => {
+  const signal = new AbortController().signal;
+  const files = ["src/worker.mts", "tests/worker.test.mts"];
+  const raw = "src/worker.mts(3,4): error TS2322: private detail";
+  const structured = "SOUFLOW_DIAGNOSTIC src/worker.mts:5:6 TS2345";
+  const biome = "SOUFLOW_DIAGNOSTIC tests/worker.test.mts:7:8 BIOME:warning:lint/suspicious/noExplicitAny";
+  const outside = [
+    "src/private.mts(1,2): error TS2322: private detail",
+    "SOUFLOW_DIAGNOSTIC src/worker.mts.extra.mts:3:4 TS2345",
+    "SOUFLOW_DIAGNOSTIC tests/private.test.mts:5:6 BIOME:error:lint/suspicious/noExplicitAny",
+  ];
+  const read = (lines: string[], approved?: readonly string[]) =>
+    diagnoseIsolationFailure({ code: 2, stdout: lines.join("\n") }, false, signal, 512, approved);
+  const hidden = { step: "quality", outcome: "exit", exitCode: 2, diagnosticsIncomplete: true };
+  const diagnostics = ["src/worker.mts:3:4 TS2322", "src/worker.mts:5:6 TS2345",
+    "tests/worker.test.mts:7:8 BIOME:warning:lint/suspicious/noExplicitAny"];
+  assert.deepEqual(read([...outside, raw, structured, biome, raw, structured,
+    "SOUFLOW_DIAGNOSTIC src/worker.mts:3:4 TS2322"], files), { ...hidden, diagnostics });
+  assert.deepEqual(read(outside, files), hidden);
+  assert.deepEqual(read([raw, structured, biome], []), hidden);
+  assert.deepEqual(read([raw, structured, biome]), { step: "quality", outcome: "exit", exitCode: 2, diagnostics });
+  for (const invalid of [
+    "src/../private.mts(1,2): error TS2322: detail",
+    "SOUFLOW_DIAGNOSTIC src/../private.mts:1:2 TS2322",
+    "src/worker.mts(0,2): error TS2322: detail",
+    "src/worker.mts(1,9007199254740992): error TS2322: detail",
+    "SOUFLOW_DIAGNOSTIC src/worker.mts:1:0 TS2322",
+    "SOUFLOW_DIAGNOSTIC src/worker.mts:9007199254740992:2 BIOME:error:lint/suspicious/noExplicitAny",
+    "SOUFLOW_DIAGNOSTIC src/worker.mts:1:2 TS2322 private detail",
+  ]) {
+    assert.deepEqual(read([invalid], [...files, "src/../private.mts"]), hidden);
+  }
+  const duplicate = 'SOUFLOW_JSCPD [["src/worker.mts:1-3","src/worker.mts:5-7"]]';
+  assert.deepEqual(diagnoseIsolationFailure({ code: 1, stdout: duplicate }, false, signal, 512),
+    { ...hidden, exitCode: 1 });
+});
+
+test("[AC-1] [Issue #453] 越界项不占用十六条或字节预算，合规项仍受原上限约束", () => {
+  const signal = new AbortController().signal;
+  const approved = "src/worker.mts";
+  const allowed = "src/worker.mts(21,2): error TS2322: detail";
+  const many = Array.from({ length: 16 }, (_, index) => `src/other.mts(${index + 1},1): error TS2345: detail`);
+  const large = "SOUFLOW_DIAGNOSTIC src/other.mts:1:2 BIOME:error:lint/suspicious/noExplicitAny";
+  for (const [prefix, limit] of [[many, 1024], [[large], 80]] as const) {
+    const error = { code: 1, stdout: [...prefix, allowed].join("\n") };
+    const result = diagnoseIsolationFailure(error, false, signal, limit, [approved]);
+    assert.deepEqual(result, { step: "quality", outcome: "exit", exitCode: 1, diagnosticsIncomplete: true,
+      diagnostics: ["src/worker.mts:21:2 TS2322"] });
+    const bounded = diagnoseIsolationFailure(error, false, signal, limit, [approved, "src/other.mts"]);
+    assert.equal(bounded.diagnosticsIncomplete, true);
+    assert.equal(bounded.diagnostics?.length, prefix.length);
+    assert.equal(bounded.diagnostics?.includes("src/worker.mts:21:2 TS2322"), false);
+    assert.ok(Buffer.byteLength(JSON.stringify(bounded.diagnostics)) <= limit);
+  }
+});
+
+test("[AC-1] [Issue #453] 生产检查缺少范围时隐藏位置，专项诊断及断言只使用本次测试文件", () => {
+  const signal = new AbortController().signal;
+  const path = "tests/worker.test.mts";
+  const error = { code: 1, stdout: [
+    "src/worker.mts(1,2): error TS2322: detail",
+    "tests/other.test.mts(3,4): error TS2345: detail",
+    `SOUFLOW_DIAGNOSTIC ${path}:5:6 BIOME:error:lint/suspicious/noExplicitAny`,
+  ].join("\n") };
+  const missing = issueCheckFailure(error, false, signal).failure;
+  assert.deepEqual(missing, { stage: "tests", reason: "check-failed",
+    isolation: { step: "quality", outcome: "exit", exitCode: 1, diagnosticsIncomplete: true } });
+  const focused = focusedIssueCheckFailure(error, signal, [path]).failure;
+  assert.deepEqual(focused, { ...missing, isolation: { ...missing.isolation,
+    diagnostics: [`${path}:5:6 BIOME:error:lint/suspicious/noExplicitAny`] } });
+  const assertion = (file: string) => focusedIssueCheckFailure({ code: 1,
+    stdout: JSON.stringify([{ path: file, line: 9, column: 2 }]) }, signal, [path]).failure.isolation;
+  assert.deepEqual(assertion(path)?.diagnostics, [`${path}:9:2 TEST:ERR_ASSERTION`]);
+  assert.equal(assertion("tests/other.test.mts")?.diagnostics, undefined);
+  assert.equal(issueCheckFailure(error, true, signal).failure.isolation?.diagnostics, undefined);
+});
+
+test("[AC-2] [Issue #453] 本机重试入口允许获批修改和新建文件的诊断继续，越界回执在开工前被拒绝", async t => {
+  const modified = "src/worker.mts";
+  const created = "tests/worker.test.mts";
+  const readOnly = "src/execution/code-worker/pool.mts";
+  const otherCreation = "tests/other.test.mts";
+  const root = await mkdtemp(join(tmpdir(), "souflow-isolation-retry-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const events: string[] = [];
+  type Monitor = Parameters<typeof createIssueDeveloper>[0];
+  const monitor = {
+    begin(_input: Parameters<Monitor["begin"]>[0]) {
+      events.push("begin");
+      return { finish(state: string) { events.push(state); } };
+    },
+  } as Monitor;
+  const prepare = createIssueDeveloper(monitor, {
+    root, image: "unused-test-image", timeoutMs: 1000, createFilesAllowed: [created, otherCreation],
+  });
+  type RetryInput = Parameters<typeof prepare>[0];
+  const checkoutReached = new IssueDeliveryFailed({ stage: "checkout", reason: "unavailable" });
+  const publisher: Pick<RetryInput["publisher"], "checkout"> = {
+    async checkout() {
+      events.push("checkout");
+      throw checkoutReached;
+    },
+  };
+  const signal = new AbortController().signal;
+  const connected = {} as Parameters<typeof prepare>[1];
+  const spec: Pick<RetryInput["spec"], "files" | "createFiles" | "sourcePaths" | "baseRevision" | "instructions"> = {
+    files: [modified], createFiles: [created], sourcePaths: [readOnly], baseRevision: "a".repeat(40),
+    instructions: "重试隔离质量检查失败的工单。",
+  };
+  const retry = (isolation: IsolationEvidence) => prepare({
+    number: 453, flowId: "isolation-retry", planVersion: 1, branch: "issue-453", upstream: [],
+    publisher: publisher as RetryInput["publisher"], spec: spec as RetryInput["spec"],
+    previousFailure: { stage: "tests", reason: "check-failed", isolation },
+  }, connected, signal);
+  const evidence = { step: "quality", outcome: "exit", exitCode: 1, diagnostics: [
+    "src/worker.mts:1:2 TS2322",
+    "tests/worker.test.mts:3:4 BIOME:error:lint/suspicious/noExplicitAny",
+  ] } as const;
+  for (const line of ["src/private.mts:1:2 TS2322", "src/private.mts:3:4 BIOME:warning:lint/suspicious/noExplicitAny",
+    `${readOnly}:5:6 TS2345`, `${otherCreation}:7:8 TEST:ERR_ASSERTION`]) {
+    const mixed = { ...evidence, diagnostics: [...evidence.diagnostics, line], diagnosticsIncomplete: true as const };
+    assert.deepEqual(readIsolationEvidence(mixed), mixed);
+    await assert.rejects(retry(mixed), IssueDeliverySourcesChanged);
+    assert.deepEqual(events, []);
+    assert.deepEqual(await readdir(root), []);
+  }
+
+  await assert.rejects(retry(evidence), error => error === checkoutReached);
+  assert.deepEqual(events, ["begin", "checkout", "failed"]);
+});
+
+test("[AC-2] [Issue #453] 无名单回读兼容旧数据并独立解析跨路径 TS2322", () => {
+  const evidence = diagnoseIsolationFailure({ code: 2,
+    stdout: "src/example.mts(3,4): error TS2322: private detail" }, false, new AbortController().signal, 512);
+  assert.deepEqual(evidence, { step: "quality", outcome: "exit", exitCode: 2,
+    diagnostics: ["src/example.mts:3:4 TS2322"] });
+  assert.deepEqual(readIsolationEvidence(evidence), evidence);
+  assert.equal(validIsolationDiagnostics(evidence), true);
+  assert.equal(validIsolationDiagnostics(evidence, ["src/worker.mts"]), false);
+});
 
 test("[AC-2] [Issue #451] 两端按授权独立筛选，越界位置在失败回执和重读结果中均不可见", () => {
   const left = "src/code/a.mts:1-8";

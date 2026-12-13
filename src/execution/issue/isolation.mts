@@ -55,7 +55,7 @@ async function runIssueContainer(workspace: string, image: string, signal: Abort
   } finally { await exec("docker", ["rm", "-f", name], { timeout: cleanupTimeout }).catch(() => undefined); }
 }
 
-function issueCheckFailure(error: unknown, install: boolean, deadline: AbortSignal, files?: readonly string[]) {
+export function issueCheckFailure(error: unknown, install: boolean, deadline: AbortSignal, files: readonly string[] = []) {
   const isolation = diagnoseIsolationFailure(error, install, deadline, undefined, files);
   return new IssueDeliveryFailed({
     stage: install ? "dependencies" : "tests",
@@ -171,7 +171,7 @@ async function standardIssueTest(workspace: string, revision: string, signal: Ab
 
 // 专项只消费同一次执行的完整报告；定位失败不会改变原隔离失败分类。
 export function focusedIssueCheckFailure(error: unknown, deadline: AbortSignal, testFiles: readonly string[]) {
-  const failure = issueCheckFailure(error, false, deadline);
+  const failure = issueCheckFailure(error, false, deadline, testFiles);
   const isolation = failure.failure.isolation;
   const failed = error as { code?: unknown; killed?: unknown; signal?: unknown; stdout?: unknown } | null;
   if (deadline.aborted || failed?.code !== 1 || failed.killed === true || failed.signal != null
