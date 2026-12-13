@@ -67,7 +67,17 @@ test("损坏的对话状态能定位到 SQLite 行，且整区校验前不回写
       const insert = writer.prepare("INSERT INTO workbench_checkpoints (area, id, version, payload) VALUES (?, ?, ?, ?)");
       const restore = () => createConversationFlows(async () => undefined, 1, audit.record, undefined, checkpoint);
       const remove = writer.prepare("DELETE FROM workbench_checkpoints WHERE area = ? AND id = ?");
+      assert.throws(() => checkpoint.load(() => { throw Error("fixture-private-payload"); }),
+        (error: Error) => error.message.endsWith('id="original" version=1 field=payload')
+          && !error.message.includes("fixture-private-payload"));
+      insert.run("flows", "broken", 1, '{"secret":"fixture-private-payload"');
+      assert.throws(restore, (error: Error) => error.message.endsWith('id="broken" version=1 field=payload')
+        && !error.message.includes("fixture-private-payload"));
+      remove.run("flows", "broken");
+      assert.deepEqual(checkpoint.load()[0], old);
       for (const { flow, field } of [
+        { flow: old.flow, field: "flow.id" },
+        { flow: { ...old.flow, id: "broken", source: { ...old.flow.source, id: " " } }, field: "flow.source" },
         { flow: { id: "broken" }, field: "flow.prompt" },
         { flow: { ...old.flow, id: "broken", project: {} }, field: "flow.project.plan" },
         { flow: { ...old.flow, id: "broken", project: {
@@ -81,7 +91,7 @@ test("损坏的对话状态能定位到 SQLite 行，且整区校验前不回写
         remove.run("flows", "broken");
       }
       insert.run("flows", "future", 9007199254740993n, "{}");
-      assert.throws(restore, /版本不兼容。area="flows" id="future" version=9007199254740993/);
+      assert.throws(restore, /版本不兼容。area="flows" id="future" version=9007199254740993 field=version/);
       remove.run("flows", "future");
       restore();
       assert.equal(checkpoint.load()[0]?.flow.status, "interrupted");
