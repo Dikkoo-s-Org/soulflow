@@ -17,6 +17,364 @@ import { createConversationDelivery, type IssueProposal } from "../../src/workbe
 import type { Claim, } from "../../src/workbench/issue/dispatch.mts";
 import { passingQualityReview, readyQualityFlow, validation } from "../fixtures/planning-quality.mts";
 import { makeIssue, available, route, readable, up, down } from "./fixtures/batch.mts";
+import { replayPlanning, type ReplayReceipt, type ReplayReview, type ReplayRun, type ReplaySample,
+  type ReplayScope } from "../../src/planning/conversation/artifacts.mts";
+
+async function replaySample(): Promise<ReplaySample> {
+  const flow = await readyQualityFlow("为现有格式化函数补充边界测试");
+  flow.project = { repository: { revision: "a".repeat(40), commits: [] },
+    plan: { status: "read" }, github: { status: "read", repo: "example/format" } };
+  flow.clarifications = [{ cardId: "card", questionId: "question", question: "测试范围", answer: "仅补充空字符串用例" }];
+  return { flow, editableFiles: [{ path: "tests/format.test.mts", text: "export {};" }],
+    readOnlySources: { "src/format.mts": "export {};" }, inputComplete: true,
+    scope: { criteria: ["AC-1 空字符串返回空结果"], dependencies: [], risks: [], risk: "low" },
+    preflight: { planning: "fixed-planner", review: "fixed-reviewer" } };
+}
+
+function replayEvidence(sample: Pick<ReplaySample, "editableFiles" | "scope">): ReplayScope {
+  return { paths: sample.editableFiles.map(file => file.path), criteria: sample.scope.criteria ?? [],
+    dependencies: sample.scope.dependencies ?? [], risks: sample.scope.risks ?? [], risk: sample.scope.risk ?? "high" };
+}
+
+function replayCallbacks() {
+  let planning = 0, reviews = 0;
+  const receipt = (role: "planning" | "review"): ReplayReceipt => ({ id: randomUUID(), source: "fixture",
+    configuration: role === "planning" ? "fixed-planner" : "fixed-reviewer", usage: { inputTokens: 7, outputTokens: 3 } });
+  const run: ReplayRun = async ({ stages }) => {
+    planning++;
+    await setImmediate();
+    const fields = stages.flatMap(({ phase }) => phase.fields.map(field => [field, `已核对${field}`]));
+    return { text: JSON.stringify(Object.fromEntries(fields)), receipt: receipt("planning") };
+  };
+  const review: ReplayReview = async ({ sample, flow }) => {
+    reviews++;
+    assert.equal(flow.outputs.length, 5);
+    assert.equal(Object.isFrozen(flow.outputs), true);
+    assert.equal(Object.isFrozen(flow.outputs[0]?.artifacts), true);
+    assert.equal(Object.isFrozen(sample.readOnlySources), true);
+    return { verdict: "pass", reason: "逐项复核通过", receipt: receipt("review"), scope: replayEvidence(sample) };
+  };
+  return { run, review, counts: () => ({ planning, reviews }) };
+}
+
+test("AC-1 合格样本合并前三阶段，保留六类产物、历史版本、澄清和来源并隔离两组", async () => {
+  const sample = await replaySample();
+  const original = structuredClone(sample);
+  const callbacks = replayCallbacks();
+  const batches: string[][] = [];
+  const run: ReplayRun = async (input, signal) => {
+    batches.push(input.stages.map(stage => stage.phase.title));
+    assert.equal(input.sample.flow.prompt, original.flow.prompt);
+    assert.equal(input.flow.prompt, original.flow.prompt);
+    assert.deepEqual(input.sample.readOnlySources, original.readOnlySources);
+    input.sample.flow.prompt = "回调中的修改";
+    input.flow.outputs.length = 0;
+    return callbacks.run(input, signal);
+  };
+  const { pairs, statistics } = await replayPlanning([sample], run, callbacks.review);
+  assert.deepEqual(callbacks.counts(), { planning: 8, reviews: 2 });
+  assert.deepEqual(batches.map(batch => batch.length), [1, 1, 1, 1, 1, 3, 1, 1]);
+  assert.deepEqual(batches[5], ["调研", "需求澄清", "技术选型"]);
+  assert.deepEqual(sample, original);
+  assert.equal(statistics.compactCompleted, 1);
+  const pair = pairs[0];
+  assert.ok(pair?.eligible);
+  const baseline = pair.baseline.attempts[0], experiment = pair.experiment.attempts[0];
+  assert.ok(baseline && experiment);
+  assert.notEqual(baseline.outputs, experiment.outputs);
+  assert.deepEqual(baseline.outputs, experiment.outputs);
+  const artifacts = experiment.outputs.flatMap(output => output.artifacts);
+  assert.deepEqual(artifacts.map(item => item.kind), ["research", "requirements", "technology", "prd", "development-plan", "ticket-drafts"]);
+  const previous = original.flow.outputs.flatMap(output => output.artifacts);
+  for (const artifact of artifacts) {
+    const old = previous.find(item => item.kind === artifact.kind);
+    assert.ok(old);
+    assert.equal(artifact.version, old.version + 1);
+    assert.deepEqual(artifact.replaces, { id: old.id, version: old.version });
+    assert.deepEqual(artifact.clarificationInputs, [{ cardId: "card", questionId: "question" }]);
+    assert.deepEqual(artifact.repositorySource, { repo: "example/format", revision: "a".repeat(40) });
+    assert.ok(artifact.sections.every(section => section.text === `已核对${section.title}`));
+  }
+  const ref = (kind: string) => {
+    const artifact = artifacts.find(item => item.kind === kind);
+    assert.ok(artifact);
+    return { id: artifact.id, version: artifact.version };
+  };
+  assert.deepEqual(artifacts[0]?.upstream, [{ id: original.flow.source.id, version: original.flow.source.version }]);
+  assert.deepEqual(artifacts[1]?.upstream, [ref("research")]);
+  assert.deepEqual(artifacts[2]?.upstream, [ref("requirements")]);
+  assert.deepEqual(artifacts[3]?.upstream, [ref("requirements")]);
+  assert.deepEqual(artifacts[4]?.upstream, [ref("prd"), ref("technology")]);
+  assert.deepEqual(artifacts[5]?.upstream, [ref("development-plan")]);
+  assert.equal(pair.experiment.firstReview?.verdict, "pass");
+  assert.equal(currentDevelopmentPlan(sample.flow)?.version, currentDevelopmentPlan(original.flow)?.version);
+});
+
+test("AC-1 历史快照恢复后沿用最新版本，回放与复核不改变原会话及发起者", async () => {
+  const sample = await replaySample();
+  const previous = sample.flow.outputs.flatMap(output => output.artifacts);
+  sample.flow.planHistory = previous.map(artifact => ({ ...artifact, version: artifact.version + 2 }));
+  sample.flow.requestedBy = "original-member";
+  const restored: ReplaySample = JSON.parse(JSON.stringify(sample));
+  const snapshot = structuredClone(restored);
+  const callbacks = replayCallbacks();
+  const result = await replayPlanning([restored], callbacks.run, async (input, signal) => {
+    assert.equal(input.flow.requestedBy, "original-member");
+    assert.equal(Object.hasOwn(input, "strategy"), false);
+    assert.equal(Object.hasOwn(input, "calls"), false);
+    assert.throws(() => Object.defineProperty(input.flow, "requestedBy", { value: "other" }));
+    return callbacks.review(input, signal);
+  });
+  assert.deepEqual(restored, snapshot);
+  assert.equal(result.statistics.failed, 0);
+  for (const group of [result.pairs[0]?.baseline, result.pairs[0]?.experiment]) {
+    assert.ok(group?.completed);
+    const attempt = group.attempts[0];
+    assert.ok(attempt);
+    for (const artifact of attempt.outputs.flatMap(output => output.artifacts)) {
+      const old = snapshot.flow.planHistory?.find(item => item.kind === artifact.kind);
+      assert.ok(old);
+      assert.equal(artifact.version, old.version + 1);
+      assert.deepEqual(artifact.replaces, { id: old.id, version: old.version });
+    }
+  }
+});
+
+test("AC-1 不完整输入、非测试编辑、依赖、风险及范围冲突均禁止简版", async () => {
+  const original = await replaySample();
+  const samples: ReplaySample[] = [
+    { ...original, inputComplete: false },
+    { ...original, editableFiles: [{ path: "tests/new.test.mts" }] },
+    { ...original, editableFiles: [{ path: "src/format.mts", text: "" }], readOnlySources: {} },
+    { ...original, editableFiles: [...original.editableFiles, { path: "tests/other.test.mts", text: "" }] },
+    { ...original, editableFiles: [{ path: "../format.test.mts", text: "" }] },
+    { ...original, editableFiles: [] },
+    { ...original, scope: { ...original.scope, criteria: [] } },
+    { ...original, scope: { ...original.scope, dependencies: ["#12"] } },
+    { ...original, scope: { ...original.scope, risks: ["迁移"] } },
+    { ...original, scope: { criteria: ["AC-1"], dependencies: [], risks: [] } },
+    { ...original, scope: { ...original.scope, risk: "medium" } },
+    { ...original, readOnlySources: { "tests/format.test.mts": "冲突" } },
+    ...["权限", "并发", "迁移"].map(risk => ({ ...original, flow: { ...original.flow, prompt: `补充${risk}测试` } })),
+  ];
+  const callbacks = replayCallbacks();
+  const result = await replayPlanning(samples, callbacks.run, callbacks.review);
+  assert.equal(result.statistics.eligible, 0);
+  assert.equal(callbacks.counts().planning, samples.length * 10);
+  for (const pair of result.pairs) {
+    assert.ok(pair.reasons.length);
+    assert.equal(pair.experiment.attempts[0]?.strategy, "full");
+    assert.equal(pair.experiment.fallback, null);
+    assert.equal(pair.baseline.attempts[0]?.calls.filter(call => call.role === "planning").length, 5);
+    assert.equal(pair.experiment.attempts[0]?.calls.filter(call => call.role === "planning").length, 5);
+  }
+  assert.equal(result.pairs[0]?.experiment.completed, false);
+  assert.match(result.pairs[0]?.experiment.attempts[0]?.failure ?? "", /依据不完整/);
+});
+
+test("AC-1 范围、依赖、风险或验收变化从冻结输入完整重跑一次，保留首次复核及回退失败", async () => {
+  const sample = await replaySample();
+  const expected = replayEvidence(sample);
+  for (const change of [{ paths: ["tests/other.test.mts"] }, { dependencies: ["#2"] },
+    { risks: ["并发"] }, { risk: "high" as const }, { criteria: ["AC-2"] }]) {
+    const callbacks = replayCallbacks();
+    const starts: number[] = [];
+    const result = await replayPlanning([sample], async (input, signal) => {
+      if (input.stages[0]?.phase.title === "调研") starts.push(input.flow.outputs.length);
+      return callbacks.run(input, signal);
+    }, async (input, signal) => {
+      const answer = await callbacks.review(input, signal);
+      if (callbacks.counts().reviews === 2) return { ...answer, verdict: "revise", scope: { ...expected, ...change } };
+      return answer;
+    });
+    const group = result.pairs[0]?.experiment;
+    assert.ok(group);
+    assert.deepEqual(starts, [0, 0, 0]);
+    assert.deepEqual(callbacks.counts(), { planning: 13, reviews: 3 });
+    assert.equal(group.attempts.length, 2);
+    assert.ok(group.attempts[0]?.drift?.length);
+    assert.equal(group.firstReview?.verdict, "revise");
+    assert.equal(group.attempts[1]?.review?.verdict, "pass");
+    assert.equal(group.elapsedMs, group.attempts[0]?.review?.elapsedMs);
+    assert.equal(group.completed, true);
+    assert.equal(group.usage.totalTokens, 100);
+    assert.equal(group.fallback?.usage.totalTokens, 60);
+    assert.equal(result.statistics.usage.fallback.totalTokens, 60);
+    assert.equal(result.statistics.fallbackCount, 1);
+    assert.equal(result.statistics.failures.length, 1);
+  }
+  const callbacks = replayCallbacks();
+  const failed = await replayPlanning([sample], async (input, signal) => {
+    if (callbacks.counts().planning === 8) throw new Error("完整重跑失败");
+    const answer = await callbacks.run(input, signal);
+    return callbacks.counts().planning === 8 ? { ...answer, scope: { ...expected, paths: ["tests/other.test.mts"] } } : answer;
+  }, callbacks.review);
+  assert.equal(failed.pairs[0]?.experiment.completed, false);
+  assert.equal(failed.statistics.failures.length, 2);
+  assert.match(failed.statistics.failures[0]?.reason ?? "", /编辑范围/);
+  assert.match(failed.statistics.failures[1]?.reason ?? "", /完整重跑失败/);
+  assert.equal(failed.statistics.validPairs, 0);
+});
+
+test("AC-1 字段异常、复核缺证和取消均保留失败并停止相应调用", async () => {
+  const sample = await replaySample();
+  for (const text of ["{}", "非 JSON", JSON.stringify({ 场景与已有依据: "x".repeat(6001), 待核实事项: "正常" })]) {
+    const callbacks = replayCallbacks();
+    const result = await replayPlanning([sample], async () => ({ text }), callbacks.review);
+    assert.equal(result.statistics.failed, 2);
+    assert.equal(callbacks.counts().reviews, 0);
+    assert.match(result.statistics.failures[0]?.reason ?? "", /字段/);
+  }
+  const callbacks = replayCallbacks();
+  const missing = await replayPlanning([sample], callbacks.run, async () => ({ verdict: "pass", reason: "没有范围依据" }));
+  assert.equal(missing.pairs[0]?.baseline.completed, false);
+  assert.equal(missing.pairs[0]?.experiment.attempts.length, 2);
+  assert.equal(missing.statistics.validPairs, 0);
+  assert.ok(missing.statistics.missing.some(item => item.reason.includes("独立范围")));
+  const controller = new AbortController();
+  let calls = 0;
+  const cancelled = await replayPlanning([sample, sample], async (input, signal) => {
+    assert.equal(signal, controller.signal);
+    calls++;
+    controller.abort();
+    return callbacks.run(input, signal);
+  }, async () => assert.fail("取消后不得复核"), controller.signal);
+  assert.equal(calls, 1);
+  assert.equal(cancelled.statistics.validPairs, 0);
+  assert.equal(cancelled.statistics.failures.length, 4);
+  assert.ok(cancelled.statistics.failures.every(item => item.reason === "已取消"));
+});
+
+test("AC-1 独立复核异常不覆盖已生成产物，完整流程范围不符时阻塞", async () => {
+  const sample = await replaySample();
+  const callbacks = replayCallbacks();
+  const failed = await replayPlanning([sample], callbacks.run, async () => { throw new Error("复核回调失败"); });
+  assert.equal(failed.statistics.failed, 2);
+  assert.equal(failed.pairs[0]?.baseline.attempts[0]?.outputs.length, 5);
+  assert.equal(failed.pairs[0]?.experiment.attempts.length, 1);
+  assert.ok(failed.statistics.failures.every(item => item.reason.includes("复核回调失败")));
+  const changed = await replayPlanning([sample], callbacks.run, async (input, signal) => ({
+    ...await callbacks.review(input, signal), scope: { ...replayEvidence(sample), dependencies: ["#2"] },
+  }));
+  assert.equal(changed.pairs[0]?.baseline.attempts.length, 1);
+  assert.equal(changed.pairs[0]?.experiment.attempts.length, 2);
+  assert.equal(changed.statistics.failed, 2);
+  assert.equal(changed.statistics.failures.length, 3);
+  assert.equal(changed.statistics.recommendExpansion, false);
+});
+
+test("AC-2 合并调用只计一次，替身、缺失用量、重复凭据与零分母不能形成实测结论", async () => {
+  const sample = await replaySample();
+  const callbacks = replayCallbacks();
+  const fixture = await replayPlanning([sample], callbacks.run, callbacks.review);
+  assert.equal(fixture.statistics.usage.baseline.planning.uniqueCalls, 5);
+  assert.equal(fixture.statistics.usage.experiment.planning.uniqueCalls, 3);
+  assert.equal(fixture.statistics.usage.experiment.review.uniqueCalls, 1);
+  assert.equal(fixture.statistics.usage.experiment.total.totalTokens, 40);
+  assert.equal(fixture.statistics.usage.total.totalTokens, 100);
+  assert.equal(fixture.statistics.validPairs, 0);
+  assert.equal(fixture.statistics.comparison.reduction, null);
+  assert.equal(fixture.statistics.comparison.baselineQuality.passRate, null);
+  assert.equal(fixture.statistics.comparison.experimentQuality.reworkRate, null);
+  assert.equal(fixture.statistics.recommendExpansion, false);
+  const missing = await replayPlanning([sample], async (input, signal) => {
+    const result = await callbacks.run(input, signal);
+    return { ...result, receipt: { id: "duplicate", source: "fixture", configuration: "fixed-planner" } };
+  }, callbacks.review);
+  assert.equal(missing.statistics.usage.total.totalTokens, null);
+  assert.equal(missing.statistics.usage.baseline.planning.uniqueCalls, 1);
+  assert.ok(missing.statistics.missing.some(item => item.reason.includes("重复")));
+  assert.ok(missing.statistics.missing.some(item => item.reason.includes("用量")));
+  const duplicate = await replayPlanning([sample], async (input, signal) => {
+    const answer = await callbacks.run(input, signal);
+    assert.ok(answer.receipt);
+    return { ...answer, receipt: { ...answer.receipt, id: "same-call" } };
+  }, callbacks.review);
+  assert.equal(duplicate.statistics.usage.total.totalTokens, 30);
+  assert.equal(duplicate.statistics.usage.total.uniqueCalls, 3);
+  assert.equal(duplicate.statistics.validPairs, 0);
+  const empty = await replayPlanning([], callbacks.run, callbacks.review);
+  assert.equal(empty.statistics.comparison.baselineMs, null);
+  assert.equal(empty.statistics.withoutFallback.experimentMs, null);
+  assert.equal(empty.statistics.usage.total.totalTokens, null);
+  assert.equal(empty.statistics.recommendExpansion, false);
+});
+
+test("AC-2 模拟凭据验证同批配对、中位数、首次通过率、返工率及配置变化排除", async () => {
+  const sample = await replaySample();
+  const samples = ["one", "two", "three", "different"].map(id => ({ ...sample, flow: { ...sample.flow, id } }));
+  const callbacks = replayCallbacks();
+  const seen = new Set<string>();
+  // 仅模拟已预检的回执结构，测试中的耗时和用量不作为真实对照结果。
+  const result = await replayPlanning(samples, async (input, signal) => {
+    const answer = await callbacks.run(input, signal);
+    assert.ok(answer.receipt);
+    const configuration = input.flow.id === "different" && input.stages.length === 3 ? "changed" : "fixed-planner";
+    return { ...answer, receipt: { ...answer.receipt, source: "real", configuration } };
+  }, async (input, signal) => {
+    const answer = await callbacks.review(input, signal);
+    assert.ok(answer.receipt);
+    const experiment = seen.has(input.flow.id);
+    seen.add(input.flow.id);
+    const verdict = !experiment || input.flow.id === "one" ? "pass" : input.flow.id === "two" ? "revise" : "block";
+    return { ...answer, verdict, receipt: { ...answer.receipt, source: "real" } };
+  });
+  const { comparison, withoutFallback } = result.statistics;
+  assert.equal(result.statistics.total, 4);
+  assert.equal(result.statistics.eligible, 4);
+  assert.equal(result.statistics.validPairs, 3);
+  assert.equal(withoutFallback.count, 3);
+  assert.equal(comparison.baselineQuality.passRate, 1);
+  assert.equal(comparison.experimentQuality.passRate, 1 / 3);
+  assert.equal(comparison.experimentQuality.reworkRate, 1 / 3);
+  assert.equal(comparison.experimentQuality.conclusions, 3);
+  assert.equal(comparison.experimentQuality.blocked, 1);
+  for (const arm of ["baseline", "experiment"] as const) {
+    const times = result.pairs.slice(0, 3).map(pair => {
+      const elapsedMs = pair[arm].elapsedMs;
+      assert.ok(elapsedMs !== null && elapsedMs >= 0);
+      return elapsedMs;
+    });
+    assert.equal(arm === "baseline" ? comparison.baselineMs : comparison.experimentMs, times.sort((a, b) => a - b)[1]);
+  }
+  assert.ok(result.statistics.missing.some(item => item.id === "different" && item.reason.includes("配置")));
+  assert.equal(result.statistics.targetReduction, 0.5);
+  assert.equal(result.statistics.recommendExpansion, false);
+});
+
+test("AC-2 模拟回退配对单列成本，无回退子集使用相同配对且首次修订不被覆盖", async () => {
+  const sample = await replaySample();
+  const samples = ["fallback", "regular"].map(id => ({ ...sample, flow: { ...sample.flow, id } }));
+  const callbacks = replayCallbacks();
+  const result = await replayPlanning(samples, async (input, signal) => {
+    const answer = await callbacks.run(input, signal);
+    assert.ok(answer.receipt);
+    return { ...answer, receipt: { ...answer.receipt, source: "real" } };
+  }, async (input, signal) => {
+    const answer = await callbacks.review(input, signal);
+    assert.ok(answer.receipt);
+    const changed = callbacks.counts().reviews === 2;
+    return { ...answer, receipt: { ...answer.receipt, source: "real" }, verdict: changed ? "revise" : "pass",
+      scope: changed ? { ...replayEvidence(sample), paths: ["tests/other.test.mts"] } : replayEvidence(sample) };
+  });
+  const { statistics, pairs } = result;
+  assert.equal(statistics.validPairs, 2);
+  assert.equal(statistics.comparison.count, 2);
+  assert.equal(statistics.withoutFallback.count, 1);
+  assert.equal(statistics.withoutFallback.baselineMs, pairs[1]?.baseline.elapsedMs);
+  assert.equal(statistics.withoutFallback.experimentMs, pairs[1]?.experiment.elapsedMs);
+  assert.equal(statistics.comparison.experimentQuality.reworkRate, 0.5);
+  assert.equal(statistics.withoutFallback.experimentQuality.reworkRate, 0);
+  assert.equal(statistics.usage.experiment.total.totalTokens, 140);
+  assert.equal(statistics.usage.fallback.totalTokens, 60);
+  assert.equal(statistics.fallbackElapsedMs, pairs[0]?.experiment.fallback?.elapsedMs);
+  assert.equal(statistics.recommendExpansion, false);
+  for (const arm of ["baseline", "experiment"] as const) {
+    const first = pairs[0]?.[arm].elapsedMs, second = pairs[1]?.[arm].elapsedMs;
+    assert.ok(typeof first === "number" && typeof second === "number");
+    assert.equal(arm === "baseline" ? statistics.comparison.baselineMs : statistics.comparison.experimentMs, (first + second) / 2);
+  }
+});
 
 test("实际源码复核请求逐上游收到已核验的指定交接凭据", async () => {
   const flow = await readyQualityFlow();
