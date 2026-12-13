@@ -66,6 +66,45 @@ export function ticketSchema(kind: DispatchKind, routeModels: boolean, review: b
 
 export class RetryableTicketDraftError extends TicketValidationError {}
 
+const issueTypes = ["feat", "fix", "refactor", "test", "docs", "chore", "perf", "style"];
+const sections = ["问题", "改动", "不做什么"];
+const descriptionLimit = 450;
+export const issueWritingGuide = [
+  `标题用 type(scope): 中文动作和具体对象或可观察结果，按用途选择 ${issueTypes.join("/")}，模块用小写英文，可用连字符分词。`,
+  "例如 fix(dispatch): 重试时保留测试失败位置。单行不超过 100 字，不用编号、路径、角色或占位语代替具体改动。",
+  `instructions 依次写${sections.map(label => `“${label}：”`).join("、")}三个短段，段间空一行，含标签和换行共不超过 ${descriptionLimit} 字。`,
+  "面向非技术读者，讲清现有问题对谁有什么影响、具体改变和保留的边界。避免重复目标、文件清单、授权流程和开工套话。不要虚构事实。",
+  "操作和预期只在 validation 中各写一次，criteria 和 validation 都按固定验收项的原编号及顺序填写。",
+].join("");
+
+function validateIssueText(ticket: Ticket, criteria: readonly string[]) {
+  const { id, title, instructions, validation = [] } = ticket;
+  const match = /^([a-z]+)\([a-z]+(?:-[a-z]+)*\): (\S[^\r\n\0\u2028\u2029]*)$/u.exec(title);
+  const subject = match?.[2] ?? "";
+  // 具体语义留给拆单复核，避免用固定动词表拒绝“重试时保留…”等自然表达。
+  if (!issueTypes.includes(match?.[1] ?? "") || subject.trim() !== subject || !/\p{Script=Han}/u.test(subject)
+    || [...subject].length < 4 || /#\d+|\b(?:T\d+|AC-\d+|TODO|TBD)\b|待定|占位|[@/\\]/i.test(subject)
+    || /^(?:修复|处理|解决|修改|完善|优化)(?:问题|工单|任务|功能|代码|缺陷)$/u.test(subject)) {
+    throw new RetryableTicketDraftError(`工单校验未通过：${id} 标题须写明类型、英文模块、中文动作和对象，不能用编号占位或换行。`);
+  }
+  const paragraphs = instructions.split(/\r?\n\r?\n/);
+  // 短预期（如“成功”）也可能是问题描述的一部分，只检查完整句子。
+  const sentences = new Set(instructions.split(/[：。！？；\r\n]/u).map(text => text.trim()).filter(Boolean));
+  const repeated = (value: string) => sentences.has(value.replace(/[。！？；]$/u, "").trim());
+  if (instructions.length > descriptionLimit || paragraphs.length !== sections.length
+    || sections.some((label, index) => {
+      const text = paragraphs[index] ?? "";
+      return !text.startsWith(`${label}：`) || !text.slice(label.length + 1).trim() || /[\r\n\0]/.test(text);
+    }) || /\bAC-\d+\b|验收步骤[：:]|预期结果[：:]/.test(instructions)
+    || validation.some(({ procedure, expected }) => repeated(procedure) || repeated(expected))) {
+    throw new RetryableTicketDraftError(`工单校验未通过：${id} 请用${sections.join("、")}三段短句，段间空一行，合计不超过 ${descriptionLimit} 字，验收仅写入 validation。`);
+  }
+  if (ticket.criteria.some((key, i) => i > 0 && criteria.indexOf(key) <= criteria.indexOf(ticket.criteria[i - 1] ?? ""))
+    || validation.some(({ criterion }, i) => criterion !== ticket.criteria[i])) {
+    throw new RetryableTicketDraftError(`工单校验未通过：${id} 的 criteria 和 validation 必须沿用固定验收编号及顺序。`);
+  }
+}
+
 export function assertTicketOutputSize(bytes: number, maxBytes: number) {
   if (bytes > maxBytes) throw new TicketValidationError(`工单校验未通过：返回的工单方案超过传输字节上限（${bytes} / ${maxBytes} 字节）。`);
 }
@@ -82,7 +121,10 @@ export function readDispatchTickets(text: string | undefined, criteria: readonly
   const tickets = candidates.map(candidate => {
     const item = object(candidate);
     if (!item || typeof item.id !== "string" || !identifiers([item.id], 1)) throw new TicketValidationError("返回的工单 ID 无效。");
-    if (!boundedText(item.title, 100) || !boundedText(item.instructions, 2000)) throw new TicketValidationError("返回的工单标题或说明无效。");
+    if (!boundedText(item.title, 100) || !boundedText(item.instructions, 2000)) {
+      if (github) throw new RetryableTicketDraftError(`工单校验未通过：${item.id} 的 GitHub 标题或说明无效。按同一计划修正标题和三段说明，不得删减验收。`);
+      throw new TicketValidationError("返回的工单标题或说明无效。");
+    }
     if (!identifiers(item.criteria, maxAcceptanceCriteria) || !identifiers(item.dependsOn, maxTicketDependencies)) throw new TicketValidationError("返回的工单验收引用或依赖 ID 无效。");
     const sources = item.sources;
     if (!Array.isArray(sources) || sources.length > 4 || new Set(sources).size !== sources.length
@@ -95,7 +137,10 @@ export function readDispatchTickets(text: string | undefined, criteria: readonly
     }
     const ticket: Ticket = { id: item.id, title: item.title, instructions: item.instructions, criteria: item.criteria, dependsOn: item.dependsOn, sources };
     if (review) ticket.validation = readVerification(item.validation, ticket.criteria, ticket.id, criteria);
-    if (github) ticket.delivery = readTicketDelivery(item.delivery, ticket.id, ticket.dependsOn);
+    if (github) {
+      validateIssueText(ticket, criteria);
+      ticket.delivery = readTicketDelivery(item.delivery, ticket.id, ticket.dependsOn);
+    }
     if (routing) {
       const { difficulty, routingReason } = item;
       if ((difficulty !== "routine" && difficulty !== "advanced") || !boundedText(routingReason, 240)) {
