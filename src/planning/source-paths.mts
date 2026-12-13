@@ -3,7 +3,7 @@ import { deliveryPath } from "../connections/git/ticket-files.mts";
 import type { IssueDetail } from "../connections/issue-tracker.mts";
 
 const markdown = new MarkdownIt();
-const separator = /[\s、，。；：！？（）【】,;()|]+|:(?!\/\/)/u;
+const separator = /[\s、，。；：！？（）【】,;|]+/u;
 
 function pathsInInline(tokens: readonly Token[], add: (text: string) => void) {
   // Markdown 已将链接地址、标题和定义与可见内容分离。裸 URL 可能横跨多个行内代码片段。
@@ -11,8 +11,9 @@ function pathsInInline(tokens: readonly Token[], add: (text: string) => void) {
   let codes: string[] = [];
   function flush() {
     if (!word.includes("://")) {
-      if (!codes.length) add(word.replace(/[.:!?]+$/u, ""));
-      else if (codes.length === 1 && /^\p{Script=Han}*[.!?]?$/u.test(word)) add(codes[0] ?? "");
+      if (!codes.length) {
+        for (const part of word.split(/[():]/u)) add(part.replace(/[.!?]+$/u, ""));
+      } else if (codes.length === 1 && /^[\p{Script=Han}():]*[.!?]?$/u.test(word)) add(codes[0] ?? "");
     }
     word = "";
     codes = [];

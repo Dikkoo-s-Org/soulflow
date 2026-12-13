@@ -3,7 +3,7 @@ import type { IssueDetail } from "../connections/issue-tracker.mts";
 
 const markdown = new MarkdownIt();
 type Reference = { number: number; pull: boolean; dependency: boolean };
-const declaration = /^\s*(?:前置工单|依赖|depends on)(?=\s|[:：#]|$)\s*[:：]?\s*/iu;
+const declaration = /^\s*(?:前置工单|依赖(?:于|工单|项)?|depends on)(?=\s|[:：#]|$)\s*[:：]?\s*/iu;
 const reference = /https?:\/\/[^\s，。；、（）〈〉<>,;\p{Script=Han}]+|(?<![\w./#-])(?:([\w.-]+\/[\w.-]+))?#([1-9]\d*)\b/giu;
 
 function githubTarget(value: string) {
@@ -34,26 +34,50 @@ function referenceLines(children: readonly Token[]) {
   return [...lines, line];
 }
 
-export function issueReferences(body: string, repositories: ReadonlySet<string>) {
-  const result: Reference[] = [];
+function* referenceFields(body: string) {
   let quotes = 0;
+  let pendingList = false;
+  let listLevel: number | undefined;
   for (const block of markdown.parse(body, {})) {
     if (block.type === "blockquote_open") quotes++;
     if (block.type === "blockquote_close") quotes--;
-    if (block.type !== "inline" || quotes) continue;
+    if (quotes) {
+      // 发布器会把草稿正文整体放入引用块。保留参考资料，不把引用内容提升为前置。
+      if (block.type === "inline") {
+        for (const value of referenceLines(block.children ?? [])) yield { declared: false, value };
+      }
+      pendingList = false;
+      continue;
+    }
+    if (pendingList && block.type.endsWith("_list_open")) listLevel = block.level;
+    if (block.type.endsWith("_list_close") && block.level === listLevel) listLevel = undefined;
+    if (block.type !== "paragraph_close" && block.type !== "heading_close") pendingList = false;
+    if (block.type !== "inline") continue;
+    let continuation = false;
     for (const line of referenceLines(block.children ?? [])) {
       const field = declaration.exec(line);
       const value = line.slice(field?.[0].length ?? 0);
-      const stop = value.search(/^(?:none\b|无(?=$|[\s，,。；;]))|(?:^|[\s，,。；;])(?:参考|另见|相关|参见|see\b)/iu);
-      for (const match of value.matchAll(reference)) {
-        const target = match[2] ? {
-          repo: match[1]?.toLowerCase(), number: Number(match[2]),
-          pull: /(?:\bPR|pull request)\s*$/iu.test(value.slice(0, match.index)),
-        } : githubTarget(match[0].replace(/[.,;:)]+$/u, ""));
-        if (!target || (target.repo && !repositories.has(target.repo)) || !Number.isSafeInteger(target.number)) continue;
-        const dependency = !!field && !target.pull && (stop < 0 || match.index < stop);
-        result.push({ number: target.number, pull: target.pull, dependency });
-      }
+      const continues = continuation && /^\s*(?:#|https:\/\/)/iu.test(value);
+      const declared = !!field || continues || listLevel !== undefined;
+      pendingList = !!field && !value.trim();
+      continuation = pendingList || continues;
+      yield { declared, value };
+    }
+  }
+}
+
+export function issueReferences(body: string, repositories: ReadonlySet<string>) {
+  const result: Reference[] = [];
+  for (const { declared, value } of referenceFields(body)) {
+    const stop = value.search(/^(?:none\b|无(?=$|[\s，,。；;（(]))|(?:^|[\s，,。；;（(])(?:参考|另见|相关|参见|see\b)/iu);
+    for (const match of value.matchAll(reference)) {
+      const target = match[2] ? {
+        repo: match[1]?.toLowerCase(), number: Number(match[2]),
+        pull: /(?:\bPR|pull request)\s*$/iu.test(value.slice(0, match.index)),
+      } : githubTarget(match[0].replace(/[.,;:)]+$/u, ""));
+      if (!target || (target.repo && !repositories.has(target.repo)) || !Number.isSafeInteger(target.number)) continue;
+      const dependency = declared && !target.pull && (stop < 0 || match.index < stop);
+      result.push({ number: target.number, pull: target.pull, dependency });
     }
   }
   return result;
