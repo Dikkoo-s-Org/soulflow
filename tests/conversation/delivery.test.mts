@@ -180,7 +180,9 @@ test("AC-1 不完整输入、非测试编辑、依赖、风险及范围冲突均
 test("AC-1 风险明确为低时，缺少具体说明或待确认的验收条件仍采用完整流程", async () => {
   const sample = await replaySample();
   const samples = [["AC-1"], ["**AC-1**、AC-2"], ["AC-1 x"], ["AC-1 待定"], ["AC-1 预期结果：待确认"],
-    ["AC-1 TBD"], ["AC-1 空字符串返回空结果", "AC-2 待补充"]]
+    ["AC-1 TBD"], ["AC-1 空字符串的预期结果待确认"], ["AC-1 空字符串的返回值仍待确认，需产品答复"],
+    ["AC-1 空字符串返回空结果（待确认）"], ["AC-1 For empty input, expected result is TBD"],
+    ["AC-1 空字符串返回空结果", "AC-2 待补充"]]
     .map(criteria => ({ ...sample, scope: { ...sample.scope, criteria, risk: "low" as const } }));
   const callbacks = replayCallbacks();
   const { pairs, statistics } = await replayPlanning(samples, callbacks.run, callbacks.review);
@@ -191,6 +193,16 @@ test("AC-1 风险明确为低时，缺少具体说明或待确认的验收条件
     assert.equal(pair.experiment.attempts[0]?.strategy, "full");
     assert.equal(pair.experiment.completed, true);
   }
+});
+
+test("AC-1 将待确认明确写为预期显示状态时允许简版", async () => {
+  const sample = await replaySample();
+  sample.scope.criteria = ["AC-1 空字符串显示“待确认”状态"];
+  const callbacks = replayCallbacks();
+  const { pairs } = await replayPlanning([sample], callbacks.run, callbacks.review);
+  assert.equal(pairs[0]?.eligible, true);
+  assert.equal(pairs[0]?.experiment.attempts[0]?.strategy, "compact");
+  assert.equal(pairs[0]?.experiment.completed, true);
 });
 
 test("AC-1 范围、依赖、风险或验收变化从冻结输入完整重跑一次，保留首次复核及回退失败", async () => {
@@ -237,20 +249,25 @@ test("AC-1 范围、依赖、风险或验收变化从冻结输入完整重跑一
   assert.equal(failed.statistics.validPairs, 0);
 });
 
-test("AC-1、AC-2 范围变化与无效响应同时出现时仅完整重跑一次，并保留原始失败与调用成本", async t => {
+test("AC-1、AC-2 范围变化与无效响应并存时完整重跑一次，保留失败、成本和首次复核缺证", async t => {
   const sample = await replaySample();
   const changed = { ...replayEvidence(sample), paths: ["tests/other.test.mts"] };
   for (const role of ["planning", "review"] as const) {
     await t.test(role === "planning" ? "产物字段无效" : "复核结论无效", async () => {
       const callbacks = replayCallbacks();
+      // 模拟配置匹配且用量齐全的凭据，验证首次结论本身对配对的影响。
       const { pairs, statistics } = await replayPlanning([sample], async (input, signal) => {
         const result = await callbacks.run(input, signal);
-        if (role === "planning" && input.stages.length === 3) return { ...result, text: "{}", scope: changed };
-        return result;
+        assert.ok(result.receipt);
+        const answer = { ...result, receipt: { ...result.receipt, source: "real" as const } };
+        if (role === "planning" && input.stages.length === 3) return { ...answer, text: "{}", scope: changed };
+        return answer;
       }, async (input, signal) => {
         const result = await callbacks.review(input, signal);
-        if (role === "review" && callbacks.counts().reviews === 2) return { ...result, reason: " ", scope: changed };
-        return result;
+        assert.ok(result.receipt);
+        const answer = { ...result, receipt: { ...result.receipt, source: "real" as const } };
+        if (role === "review" && callbacks.counts().reviews === 2) return { ...answer, reason: " ", scope: changed };
+        return answer;
       });
       const experiment = pairs[0]?.experiment;
       assert.ok(experiment?.completed);
@@ -271,6 +288,21 @@ test("AC-1、AC-2 范围变化与无效响应同时出现时仅完整重跑一�
       assert.equal(statistics.fallbackCount, 1);
       assert.equal(statistics.usage.fallback.totalTokens, 60);
       assert.equal(experiment.usage.totalTokens, role === "planning" ? 70 : 100);
+      if (role === "review") {
+        assert.equal(experiment.firstReview, undefined);
+        assert.equal(experiment.elapsedMs, null);
+        const missingReason = "首次独立复核缺少有效结论";
+        assert.deepEqual(experiment.missing, [missingReason]);
+        assert.deepEqual(statistics.missing, [{ id: sample.flow.id, arm: "experiment", reason: missingReason }]);
+        assert.equal(statistics.validPairs, 0);
+        assert.equal(statistics.comparison.experimentQuality.passRate, null);
+      } else {
+        assert.deepEqual(experiment.firstReview, fallback.review);
+        assert.equal(experiment.elapsedMs, fallback.review?.elapsedMs);
+        assert.deepEqual(statistics.missing, []);
+        assert.equal(statistics.validPairs, 1);
+        assert.equal(statistics.comparison.experimentQuality.passRate, 1);
+      }
     });
   }
 });
@@ -359,7 +391,7 @@ test("AC-2 合并调用只计一次，替身、缺失用量、重复凭据与零
   assert.equal(empty.statistics.recommendExpansion, false);
 });
 
-test("AC-2 模拟凭据验证同批配对、中位数、首次通过率、返工率及配置变化排除", async () => {
+test("AC-2 配置变化的样本不计入配对耗时、质量和用量，全部调用成本仍可核对", async () => {
   const sample = await replaySample();
   const samples = ["one", "two", "three", "different"].map(id => ({ ...sample, flow: { ...sample.flow, id } }));
   const callbacks = replayCallbacks();
@@ -383,6 +415,13 @@ test("AC-2 模拟凭据验证同批配对、中位数、首次通过率、返工
   assert.equal(result.statistics.eligible, 4);
   assert.equal(result.statistics.validPairs, 3);
   assert.equal(withoutFallback.count, 3);
+  assert.equal(comparison.usage.baseline.total.totalTokens, 180);
+  assert.equal(comparison.usage.experiment.total.totalTokens, 120);
+  assert.equal(comparison.usage.baseline.planning.uniqueCalls, 15);
+  assert.equal(comparison.usage.experiment.planning.uniqueCalls, 9);
+  assert.deepEqual(withoutFallback.usage, comparison.usage);
+  assert.equal(result.statistics.usage.baseline.total.totalTokens, 240);
+  assert.equal(result.statistics.usage.experiment.total.totalTokens, 160);
   assert.equal(comparison.baselineQuality.passRate, 1);
   assert.equal(comparison.experimentQuality.passRate, 1 / 3);
   assert.equal(comparison.experimentQuality.reworkRate, 1 / 3);
@@ -463,6 +502,10 @@ test("AC-2 模拟回退配对单列成本，无回退子集使用相同配对且
   assert.equal(statistics.withoutFallback.experimentMs, pairs[1]?.experiment.elapsedMs);
   assert.equal(statistics.comparison.experimentQuality.reworkRate, 0.5);
   assert.equal(statistics.withoutFallback.experimentQuality.reworkRate, 0);
+  assert.equal(statistics.comparison.usage.baseline.total.totalTokens, 120);
+  assert.equal(statistics.comparison.usage.experiment.total.totalTokens, 140);
+  assert.equal(statistics.withoutFallback.usage.baseline.total.totalTokens, 60);
+  assert.equal(statistics.withoutFallback.usage.experiment.total.totalTokens, 40);
   assert.equal(statistics.usage.experiment.total.totalTokens, 140);
   assert.equal(statistics.usage.fallback.totalTokens, 60);
   assert.equal(statistics.fallbackElapsedMs, pairs[0]?.experiment.fallback?.elapsedMs);

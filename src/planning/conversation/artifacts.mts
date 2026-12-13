@@ -135,8 +135,9 @@ function replayCriterionExplicit(criterion: string) {
     .replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, "")
     .replace(/^(?:(?:验收条件|验收标准|预期结果|结果)\s*[：:]?\s*|(?:acceptance criteria|expected result)\s*:\s*)/iu, "");
   return /\p{L}/u.test(description) && !/^\p{L}$/u.test(description)
-    && !/^(?:待定|待明确|待补充|待(?:产品)?确认|未定|未明确|未知|暂无)(?:$|[\s，。；、：:（(])/u.test(description)
-    && !/^(?:正常|通过|完成|tbd|tbc|todo|pending|unknown|unspecified|to be (?:determined|confirmed|defined)|n\/a)(?:$|\s*[:（(])/iu.test(description);
+    && !/(?:^|(?:验收(?:条件|标准)|预期(?:结果|行为)?|结果|返回值|输出值)\s*[：:]?\s*|[（(]\s*)(?:(?:仍|尚|有)\s*)?(?:待定|待明确|待补充|待(?:产品)?确认|未定|未明确|未知|暂无)(?:$|[\s，。；、：:（）()])/u.test(description)
+    && !/^(?:正常|通过|完成|tbd|tbc|todo|pending|unknown|unspecified|to be (?:determined|confirmed|defined)|n\/a)(?:$|\s*[:（(])/iu.test(description)
+    && !/\b(?:acceptance criteria|expected (?:result|behaviou?r|output)|return value)\s*:?\s*(?:(?:is|are|still)\s+)*(?:tbd|tbc|todo|pending|unknown|unspecified|to be (?:determined|confirmed|defined))\b/iu.test(description);
 }
 
 function replayAdmission(sample: ReplaySample) {
@@ -289,8 +290,9 @@ async function replayGroup(sample: ReplaySample, admission: ReturnType<typeof re
   if (compact && first.drift?.length && !signal.aborted) {
     attempts.push(await replayAttempt(structuredClone(sample), admission, "full", run, review, signal, start));
   }
-  // 首次复核的计时和结论不会被完整重跑覆盖，回退成本另外保存。
-  const firstReview = attempts.find(attempt => attempt.review)?.review;
+  // 首次复核按实际发起的调用确定，结论无效时仍保留这次调用的位置。
+  const firstReviewAttempt = attempts.find(attempt => attempt.calls.some(call => call.role === "review"));
+  const firstReview = firstReviewAttempt?.review;
   const calls = attempts.flatMap(attempt => attempt.calls);
   const fallback = attempts[1];
   const missing: string[] = [];
@@ -303,7 +305,7 @@ async function replayGroup(sample: ReplaySample, admission: ReturnType<typeof re
     if (replayUsage([call]).totalTokens === null) missing.push(`${prefix}缺少有效用量`);
     if (call.role === "review" && !replayScopeComplete(call.scope)) missing.push(`${prefix}缺少独立范围复核证据`);
   }
-  if (!firstReview) missing.push("缺少首次独立复核结论");
+  if (!firstReview) missing.push(firstReviewAttempt ? "首次独立复核缺少有效结论" : "缺少首次独立复核结论");
   const last = fallback ?? first;
   return { attempts, firstReview, elapsedMs: firstReview?.elapsedMs ?? null, missing,
     completed: !last.failure && !!last.review, usage: replayUsage(calls),
@@ -329,12 +331,19 @@ function replayMedian(groups: readonly ReplayGroup[]) {
   return lower === undefined || upper === undefined ? null : (lower + upper) / 2;
 }
 
+function replayArmUsage(groups: readonly ReplayGroup[]) {
+  const calls = groups.flatMap(group => group.attempts.flatMap(attempt => attempt.calls));
+  return { total: replayUsage(calls), planning: replayUsage(calls.filter(call => call.role === "planning")),
+    review: replayUsage(calls.filter(call => call.role === "review")) };
+}
+
 function replayComparison(pairs: readonly { baseline: ReplayGroup; experiment: ReplayGroup }[]) {
   const baseline = pairs.map(pair => pair.baseline), experiment = pairs.map(pair => pair.experiment);
   const baselineMs = replayMedian(baseline), experimentMs = replayMedian(experiment);
   return { count: pairs.length, baselineMs, experimentMs,
     reduction: baselineMs !== null && baselineMs > 0 && experimentMs !== null ? (baselineMs - experimentMs) / baselineMs : null,
-    baselineQuality: replayQuality(baseline), experimentQuality: replayQuality(experiment) };
+    baselineQuality: replayQuality(baseline), experimentQuality: replayQuality(experiment),
+    usage: { baseline: replayArmUsage(baseline), experiment: replayArmUsage(experiment) } };
 }
 
 /** 在调用方完成预检后回放冻结样本，不读取工作区、不发布或修改原会话。 */
@@ -371,11 +380,6 @@ export async function replayPlanning(samples: readonly ReplaySample[], run: Repl
       ? [{ id: pair.id, arm, attempt: index + 1, reason: attempt.failure }] : [])));
   const missing = pairs.flatMap(pair => (["baseline", "experiment"] as const).flatMap(arm =>
     pair[arm].missing.map(reason => ({ id: pair.id, arm, reason }))));
-  const armUsage = (arm: "baseline" | "experiment") => {
-    const calls = pairs.flatMap(pair => pair[arm].attempts.flatMap(attempt => attempt.calls));
-    return { total: replayUsage(calls), planning: replayUsage(calls.filter(call => call.role === "planning")),
-      review: replayUsage(calls.filter(call => call.role === "review")) };
-  };
   const fallbackAttempts = pairs.flatMap(pair => pair.experiment.attempts.slice(1));
   const qualityMaintained = comparison.count > 0 && comparison.experimentQuality.passed >= comparison.baselineQuality.passed
     && comparison.experimentQuality.revised <= comparison.baselineQuality.revised
@@ -383,7 +387,8 @@ export async function replayPlanning(samples: readonly ReplaySample[], run: Repl
   return { pairs, statistics: { total: pairs.length, eligible, validPairs: valid.length,
     compactCompleted: pairs.filter(pair => pair.eligible && pair.experiment.completed && !pair.experiment.fallback).length,
     fallbackCount: fallbackAttempts.length, failed: groups.filter(group => !group.completed).length, failures, missing,
-    comparison, withoutFallback, usage: { baseline: armUsage("baseline"), experiment: armUsage("experiment"),
+    comparison, withoutFallback, usage: {
+      baseline: replayArmUsage(pairs.map(pair => pair.baseline)), experiment: replayArmUsage(pairs.map(pair => pair.experiment)),
       total: replayUsage(groups.flatMap(group => group.attempts.flatMap(attempt => attempt.calls))),
       fallback: replayUsage(fallbackAttempts.flatMap(attempt => attempt.calls)) },
     fallbackElapsedMs: fallbackAttempts.reduce((sum, attempt) => sum + attempt.elapsedMs, 0),
