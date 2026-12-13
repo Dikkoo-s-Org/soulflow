@@ -129,7 +129,7 @@ test("隔离检查保留 TAP 回执，自选报告格式的子测试不受影响
   assert.deepEqual(passingAcceptanceTests(output), ["[AC-1] 保留测试回执"]);
 });
 
-test("交付复核按当前头和工单版本保存，旧提交回执保留为历史", async () => {
+test("交付复核按当前头和工单版本保存，旧提交回执保留为历史", async t => {
   const originalHead = "a".repeat(40);
   const nextHead = "b".repeat(40);
   const hash = "c".repeat(64);
@@ -189,16 +189,104 @@ test("交付复核按当前头和工单版本保存，旧提交回执保留为�
     assert.equal((await run(restored))?.reviews[0]?.current, false);
     linked = true;
     remotePull = { ...initialPull, head: nextHead };
-    networkFailure = true;
-    assert.equal((await run(restored))?.unavailable, true);
-    networkFailure = false;
-    assert.deepEqual((await run(restored))?.reviews.map(item => [item.status, item.current]), [["block", false], ["incomplete", true]]);
+    await t.test("[AC-2] 换提交后重核失败保留历史，恢复后只标记新回执且隔离其他成员", async () => {
+      networkFailure = true;
+      const failed = await run(restored);
+      assert.ok(failed);
+      assert.equal(failed.unavailable, true);
+      assert.equal(failed.reviewFailed, true);
+      assert.equal(failed.issueUrl, "https://github.com/a/b/issues/47");
+      assert.equal(failed.planVersion, 1);
+      assert.deepEqual(failed.reviews.map(row => [row.key.head, row.current]), [[originalHead, false]]);
+      assert.equal(failed.reviews[0]?.evidenceSummary, undefined);
+      assert.deepEqual(restored.reviewStatus("flow", "other"), []);
+      networkFailure = false;
+      const recovered = await run(restored);
+      assert.equal(recovered?.reviewFailed, undefined);
+      assert.deepEqual(recovered?.reviews.map(item => [item.status, item.current]), [["block", false], ["incomplete", true]]);
+    });
     body = "已经修改过的工单";
     const updated = await run(restored);
     assert.equal(updated?.unavailable, true);
     assert.equal(updated?.reviews.some(item => item.current), false);
     assert.deepEqual(seen, [originalHead, nextHead, nextHead]);
   } finally { await restored.close(); }
+});
+
+test("[AC-1] 同一对话逐单展示只读补证文字，保留普通结论且不从引文和历史推断通过", async () => {
+  const { renderDeliveryReviews } = await import(new URL("../../../src/workbench/public/quality-details.mjs", import.meta.url).href);
+  class Element {
+    tag: string;
+    content: string;
+    constructor(tag: string, content = "") {
+      this.tag = tag;
+      this.content = content;
+    }
+    dataset: Record<string, string> = {};
+    children: Element[] = [];
+    value = "";
+    href = "";
+    readOnly = false;
+    append(...children: Element[]) { this.children.push(...children); }
+    replaceChildren() { this.children = []; }
+    all(): Element[] { return [this, ...this.children.flatMap(child => child.all())]; }
+    addEventListener() { assert.fail("选取补证文字不应注册发送或审批操作"); }
+  }
+  const node = (tag: string, _className?: string, content?: string) => new Element(tag, content);
+  const details = node("details");
+  const entries = [47, 48].map((number, index) => {
+    const head = (index ? "b" : "a").repeat(40);
+    const key = { issue: number, pull: number + 6, head, plan: { version: index + 1 },
+      verification: { integration: (index ? "d" : "c").repeat(40), observedAt: "2026-11-28T09:00:00Z", expiresAt: "2026-11-29T09:00:00Z" } };
+    const finding = { status: "pass", summary: "模型声称全部通过", evidence: [{ ref: "verification:77", quote: "来源不明" }] };
+    return { number, pull: key.pull, head, issueUrl: `https://github.com/a/b/issues/${number}`,
+      reviews: [{ key, status: "pass", current: false, verificationExpired: true },
+        { key, current: true, status: "block", implementation: finding, requirements: { criteria: [{ ...finding, criterion: "AC-1" }] },
+          evidenceSummary: { commands: [{ step: "check", exitCode: 0 }], unattributed: true, skipped: 2,
+            criteria: [{ criterion: "AC-1", description: `工单要求${number}`, passedTests: index, outcome: index ? "partial" : "fail" },
+              { criterion: "AC-2", description: "尚未运行", passedTests: 0 }] } }] };
+  });
+  renderDeliveryReviews(details, node, "flow", entries, () => assert.fail());
+  const elements = details.all();
+  const texts = elements.filter(item => item.tag === "textarea");
+  assert.equal(texts.length, 2);
+  for (const [index, text] of texts.entries()) {
+    const entry = entries[index];
+    assert.ok(entry);
+    assert.equal(text.readOnly, true);
+    assert.ok(text.value.includes(entry.issueUrl));
+    assert.ok(text.value.includes(`Issue #${entry.number} · PR #${entry.pull} · 计划 v${index + 1}`));
+    assert.ok(text.value.includes(entry.head));
+    assert.ok(text.value.includes((index ? "d" : "c").repeat(40)));
+    assert.ok(text.value.includes(`AC-1 · 验收要求摘要 · 工单要求${entry.number}`));
+    assert.ok(text.value.includes(index ? "部分完成" : "失败"));
+    assert.match(text.value, /有效期至 2026-11-29T09:00:00.000Z/);
+    assert.match(text.value, /专项通过不能抵消此结果/);
+    assert.match(text.value, /AC-2 · 验收要求摘要 · 尚未运行\n缺少可归属的专项通过记录 · 缺少该项受控集成证明/);
+    assert.match(text.value, /维护者请核对原工单/);
+    assert.match(text.value, /既有受控清单/);
+    assert.doesNotMatch(text.value, /模型声称|verification:77|来源不明/);
+    assert.ok(!text.value.includes(`工单要求${index ? 47 : 48}`));
+  }
+  assert.deepEqual(elements.filter(item => item.tag === "a").map(item => item.href), entries.map(entry => entry.issueUrl));
+  const content = elements.map(item => item.content).join("\n");
+  assert.match(content, /npm run check · 退出码 0/);
+  assert.match(content, /历史 · 证明已过期/);
+  assert.match(content, /此回执未记录依据摘要/);
+  assert.match(content, /模型声称全部通过/);
+  assert.match(content, /代码与测试质量/);
+  assert.match(content, /需求与验收/);
+  assert.equal(elements.some(item => item.tag === "button"), false);
+  const failed = entries.map(entry => ({ ...entry, reviewFailed: true, verificationInactive: true,
+    reviews: entry.reviews.map(review => ({ ...review, current: false })) }));
+  renderDeliveryReviews(details, node, "flow", failed, () => assert.fail());
+  const drafts = details.all().filter(item => item.tag === "textarea");
+  assert.equal(drafts.length, 2);
+  for (const draft of drafts) {
+    assert.match(draft.value, /本轮复核失败/);
+    assert.match(draft.value, /受控证明已失效/);
+    assert.doesNotMatch(draft.value, /工单要求|受控集成提交|专项通过 1 个用例/);
+  }
 });
 
 test("超长复核阻塞保留完整结论，禁止只授权部分修复", () => {

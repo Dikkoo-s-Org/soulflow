@@ -61,8 +61,19 @@ export function renderDeliveryReviews(details, node, flowId, entries, acceptRepa
   details.append(node("summary", "", "交付复核"));
   for (const entry of entries) {
     const current = entry.reviews.find(review => review.current);
-    const state = entry.running ? "正在复核" : current ? reviewStates[current.status] : entry.unavailable ? "证据暂不可用" : "等待复核";
+    const state = entry.running ? "正在复核" : entry.reviewFailed ? "复核失败" : current ? reviewStates[current.status]
+      : entry.unavailable ? "证据暂不可用" : "等待复核";
     details.append(node("p", "", `Issue #${entry.number} · PR #${entry.pull} · ${entry.head.slice(0, 8)} · ${state}`));
+    if (entry.issueUrl) {
+      const link = node("a", "", `查看原工单 #${entry.number}`);
+      link.href = entry.issueUrl;
+      link.target = "_blank";
+      link.rel = "noopener noreferrer";
+      details.append(link);
+    }
+    if (entry.reviewFailed) details.append(node("p", "archive-text", "本轮复核失败，已保留历史记录。历史结论不能作为本轮证明。"));
+    if (entry.verificationInactive) details.append(node("p", "archive-text", "受控证明已失效或版本不匹配，请维护者核对材料、提交及有效期。"));
+    details.append(reviewEvidence(node, current, entry));
     if (entry.acceptRepairs) {
       const button = node("button", "button", "确认交付验收");
       button.type = "button";
@@ -90,13 +101,83 @@ export function renderDeliveryReviews(details, node, flowId, entries, acceptRepa
     }
     for (const review of [...entry.reviews].reverse()) {
       const row = node("details");
-      const when = review.current ? "当前" : "历史";
+      const when = review.current ? "当前" : review.verificationExpired ? "历史 · 证明已过期" : "历史 · 本轮无效";
       row.append(node("summary", "", `${when} · ${review.key.head.slice(0, 8)} · 计划 v${review.key.plan.version} · ${reviewStates[review.status]}`));
+      if (!review.current) row.append(reviewEvidence(node, review));
       row.append(reviewAxis(node, "代码与测试质量", review.implementation ? [["实现", review.implementation]] : []),
         reviewAxis(node, "需求与验收", (review.requirements?.criteria ?? []).map(check => [check.criterion, check])));
       details.append(row);
     }
   }
+}
+
+const commandLabels = { install: "npm ci --ignore-scripts", focused: "node --test", hardcoding: "npm run check:hardcoding",
+  check: "npm run check", jest: "Jest 专项检查" };
+const proofLabels = { pass: "通过", partial: "部分完成", fail: "失败" };
+
+function reviewEvidence(node, review, entry) {
+  const section = node("div", "archive-text");
+  const key = review?.key;
+  const summary = review?.evidenceSummary;
+  const proof = key?.verification;
+  const lines = [];
+  const line = text => {
+    section.append(node("p", "archive-text", text));
+    lines.push(text);
+  };
+  const number = entry?.number ?? key.issue;
+  const pull = entry?.pull ?? key.pull;
+  const version = entry?.planVersion ?? key?.plan.version;
+  line(`Issue #${number} · PR #${pull} · ${version === undefined ? "计划版本待核对" : `计划 v${version}`}`);
+  line(`业务提交 ${entry?.head ?? key.head}`);
+  if (entry?.issueUrl) lines.push(entry.issueUrl);
+  if (proof) {
+    line(`受控集成提交 ${proof.integration}`);
+    const timestamp = value => Number.isFinite(Date.parse(value)) ? new Date(value).toISOString() : "待核对";
+    line(`运行时间 ${timestamp(proof.observedAt)} · 有效期至 ${timestamp(proof.expiresAt)}`);
+  }
+  if (!review) {
+    line(entry.reviewFailed ? "本轮复核失败，缺少当前版本的有效回执。" : "当前版本尚无可用复核依据。");
+  } else if (!summary) {
+    line("此回执未记录依据摘要，请核对原始复核记录。不能从引文序号或模型描述推断通过。");
+  } else {
+    line("通用命令仅说明检查过程，验收原文仅说明要求。");
+    for (const command of summary.commands) {
+      const label = Object.hasOwn(commandLabels, command.step) ? commandLabels[command.step] : "其他检查";
+      line(`${label} · 退出码 ${Number.isInteger(command.exitCode) ? command.exitCode : "待核对"}`);
+    }
+    if (!summary.commands.length) line("未记录该提交的检查命令。");
+    if (summary.skipped) line(`记录了 ${summary.skipped} 项跳过或待办，未计入通过。`);
+    if (summary.unattributed) line("部分用例缺少可靠的文件或验收编号归属，未计入专项通过，请维护者核对。");
+    const list = node("ul");
+    for (const item of summary.criteria) {
+      const requirement = `${item.criterion} · 验收要求摘要 · ${item.description}`;
+      const tests = item.passedTests ? `${entry ? "当前" : "当时"}专项通过 ${item.passedTests} 个用例` : "缺少可归属的专项通过记录";
+      const outcome = proof && Object.hasOwn(proofLabels, item.outcome) ? item.outcome : undefined;
+      const integration = outcome ? `受控集成结果 · ${proofLabels[outcome]}` : "缺少该项受控集成证明";
+      const warning = item.uncertain ? "证明归属待核对" : outcome === "partial" || outcome === "fail"
+        ? "需补齐或修复后重新核验，专项通过不能抵消此结果" : "";
+      const facts = [tests, integration, warning].filter(Boolean).join(" · ");
+      const row = node("li", "archive-text", requirement);
+      row.append(node("p", "archive-text", facts));
+      list.append(row);
+      lines.push(requirement, facts);
+    }
+    section.append(list);
+    line("跳过、待办、未运行和范围外用例不能证明通过。归属不明的引文请核对原记录。");
+  }
+  if (entry) {
+    if (entry.verificationInactive) line("受控证明已失效或版本不匹配。请核对有效期和材料摘要。");
+    line("维护者请核对原工单、业务提交和验收编号，补充实际运行结果，通过既有受控清单更新证明并重新复核。集成结果仅对应所列集成提交，最终验收由获授权成员独立确认。");
+    const label = node("label", "archive-text", "脱敏补证文字（可选取复制，不会发送或提交）");
+    const text = node("textarea", "archive-text");
+    text.readOnly = true;
+    text.rows = 7;
+    text.value = lines.join("\n");
+    label.append(text);
+    section.append(label);
+  }
+  return section;
 }
 
 function reviewAxis(node, title, findings) {
