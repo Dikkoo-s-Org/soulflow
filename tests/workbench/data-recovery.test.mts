@@ -51,6 +51,30 @@ test("生成版的仓库来源固定在产物本身并跨两次重规划和重�
   } finally { reopened.close(); }
 });
 
+test("AC-6 恢复前拒绝同成员重复受理键，其他成员可使用相同标识", () => {
+  const audit = openActivityStore();
+  try {
+    const store = audit.checkpoint<StoredFlow>("flows");
+    const requestId = randomUUID();
+    function write(id: string, memberId: string, status: "running" | "queued" | "interrupted") {
+      assert.ok(store.save(id, { flow: { id, title: "恢复夹具", prompt: "不应写入错误", requestedBy: memberId,
+        status, outputs: [], source: { id: `${id}/request`, kind: "request", version: 1, upstream: [] } },
+        admission: { memberId, requestId, promptSha256: "a".repeat(64) } }));
+    }
+    const restore = () => createConversationFlows(async () => undefined, 1, audit.record, undefined, store);
+    write("first", "one", "running");
+    for (const state of ["queued", "interrupted"] as const) {
+      write("second", "one", state);
+      assert.throws(restore, (error: Error) => error.message.endsWith('id="second" field=admission.requestId')
+        && !error.message.includes(requestId) && !error.message.includes("不应写入错误"));
+      assert.equal(store.load()[0]?.flow.status, "running");
+    }
+    write("second", "two", "queued");
+    assert.equal(restore().list().length, 2);
+    assert.equal(store.load()[0]?.flow.status, "interrupted");
+  } finally { audit.close(); }
+});
+
 test("损坏的对话状态能定位到 SQLite 行，且整区校验前不回写旧记录", async () => {
   const directory = await mkdtemp(join(tmpdir(), "souflow-invalid-checkpoint-"));
   const database = join(directory, "workbench.sqlite");

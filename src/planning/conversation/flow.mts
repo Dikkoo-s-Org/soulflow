@@ -63,6 +63,16 @@ export function createConversationFlows(runPhase: RunPhase, limit: number, recor
 
   // 先读完并校验整区，避免后面的坏行导致前面的运行中对话被部分改写。
   const storedFlows = store?.load(storedFlowField) ?? [];
+  // 不同对话可能占用同一受理键，逐行结构校验无法发现这种损坏。
+  const restoredKeys = new Set<string>();
+  for (const { flow, admission } of storedFlows) {
+    if (!admission) continue;
+    const key = JSON.stringify([admission.memberId, admission.requestId]);
+    if (restoredKeys.has(key)) {
+      throw Error(`无法恢复重复的受理记录。area="flows" id=${JSON.stringify(flow.id)} field=admission.requestId`);
+    }
+    restoredKeys.add(key);
+  }
   for (const { flow, planText, admission } of storedFlows) {
     if (admission) admissions.set(flow.id, { flow, admission });
     if (planText) planTexts.set(flow.id, planText);
