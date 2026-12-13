@@ -160,9 +160,10 @@ async function standardIssueTest(workspace: string, revision: string, signal: Ab
       || typeof scripts.test !== "string"
       || ["precheck", "postcheck", "pretest", "posttest"].some(name => Object.hasOwn(scripts, name))) return;
     // 只识别仓库使用的标准 Node 测试命令，将已识别参数直接传给 Node。
-    const command = /^node (?:(--experimental-strip-types) )?--test (["'])(tests\/\*\*\/\*\.test\.mts)\2$/.exec(scripts.test);
-    if (!command?.[3] || command[0] !== scripts.test) return;
-    return { script: scripts.test, node: ["node", ...(command[1] ? ["--experimental-strip-types"] : []), "--test"], glob: command[3],
+    const command = /^node (?:(--experimental-strip-types) )?--test (?:(--test-concurrency=2) )?(["'])(tests\/\*\*\/\*\.test\.mts)\3$/.exec(scripts.test);
+    if (!command?.[4] || command[0] !== scripts.test) return;
+    const [, stripTypes, concurrency, , glob] = command;
+    return { script: scripts.test, node: ["node", ...(stripTypes ? [stripTypes] : []), "--test", ...(concurrency ? [concurrency] : [])], glob,
       hardcoding: scripts["check:hardcoding"] === "node scripts/check-hardcoding.mjs" };
   } catch { return; }
 }
