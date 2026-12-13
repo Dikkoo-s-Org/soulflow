@@ -1,13 +1,55 @@
 import type { ReviewIssueDelivery } from "./contracts.mts";
 export type { ReviewIssueDelivery } from "./contracts.mts";
 import { scrubAuditText } from "../../audit/redaction.mts";
-import { issueRevision, } from "../../connections/issue-tracker.mts";
+import { issueRevision } from "../../connections/issue-tracker.mts";
 import { qualitySources } from "../../connections/git/sources.mts";
 import { type DeliveryEvidence, type DeliveryReviewer, type DeliveryReviewScope,
   reviewDelivery } from "../../planning/delivery-review.mts";
 import type { Claim } from "../../delivery/issue/state.mts";
 import { loadTrustedVerifications, type TrustedVerification, type TrustedVerificationConfigs } from "../trusted-verification.mts";
 import { deliveryValidationEvidence } from "./validation-evidence.mts";
+import { gitSha1Pattern } from "../../connections/git/object-id.mts";
+import { verifyIssueRun } from "../../execution/candidate/issue.mts";
+import { sha256Hex, sha256HexPattern } from "../../integrity/sha256.mts";
+import { amendedSpec } from "./amendment/record.mts";
+import { candidateAuthorization } from "./recovery/issue-candidate.mts";
+import { workerScope } from "./recovery/worker.mts";
+
+// 旧设备和无候选的历史记录没有本机凭据。兼容路径不能吞掉显式存在但损坏的凭据。
+export function issueReviewRun(claim: Claim, connectionRepo: () => string, upstream?: readonly string[]) {
+  const { checked, issueCandidates: candidates, localCandidateRecovery: recovery, reviewFix, target, pull } = claim;
+  const hasReceipt = !!checked && Object.hasOwn(checked, "runReceipt");
+  if (!hasReceipt && (candidates === undefined || Array.isArray(candidates) && !candidates.length)) return;
+  const head = pull?.head;
+  const spec = amendedSpec(claim);
+  if (!hasReceipt && head && checked?.head === head && target?.head === head
+    && ((reviewFix?.state === "complete" && reviewFix.pendingHead === head)
+      || (recovery && recovery.revision === spec?.baseRevision && !spec?.createFiles?.length && sha256HexPattern.test(recovery.sha256)))) return;
+
+  const repo = connectionRepo();
+  const proof = workerScope(repo, claim);
+  const dependencies = spec?.dependsOn;
+  const revisions = upstream ?? (dependencies?.length === 0 ? [] : undefined);
+  const authorization = revisions && revisions.length === dependencies?.length && revisions.every(sha => gitSha1Pattern.test(sha))
+    ? candidateAuthorization(claim, revisions) : undefined;
+  // 摘要同时覆盖原始候选内容和存储的 digest，同头内容变化也必须使观察版本失效。
+  const digest = sha256Hex(JSON.stringify([repo, claim.number, target?.head, spec, authorization, revisions,
+    claim.retryCount, candidates, hasReceipt, checked?.runReceipt]));
+  const candidate = Array.isArray(candidates) ? candidates.at(-1) : undefined;
+  if (hasReceipt && candidate && candidates && head && target?.head === head && proof && spec?.baseRevision && authorization) {
+    const parent = candidates.length === 2 ? candidates[0] : undefined;
+    try {
+      if (!parent || parent.authorization !== undefined || !revisions?.length) {
+        verifyIssueRun(checked, head, candidate.head, { issue: claim.number, proof, spec, authorization },
+          candidates, (claim.retryCount ?? 0) + 1, parent);
+        return { repo, digest, valid: true };
+      }
+    } catch {
+      // 损坏的本机凭据不参与计数，独立可信证明仍由原路径核对。
+    }
+  }
+  return { repo, digest, valid: false };
+}
 
 function publicCriterion(text: string) {
   const value = scrubAuditText(text).trim().replace(/\s+/gu, " ");
@@ -58,10 +100,11 @@ export function createGitHubDeliveryReviewer(workspace: string, getScope: (claim
   const verificationNow = trusted?.now ?? Date.now;
   const bundle = trusted && ("bundle" in trusted ? trusted.bundle : loadTrustedVerifications(trusted.configs, workspace, verificationNow));
   const observe = (claim: Claim, force = false) => trusted && bundle?.observe(trusted.repo, claim, getScope(claim), force);
-  const review: IssueDeliveryReviewerWithClock = async (claim, connection, remote, signal) => {
+  const review: IssueDeliveryReviewerWithClock = async (claim, connection, remote, signal, upstream) => {
     const { approval, delivery, pull } = claim;
     const scope = getScope(claim);
     if (!scope || !approval?.quality || !delivery?.baseRevision || !pull?.head || !remote.reviewChanges) return;
+    const localRun = issueReviewRun(claim, () => connection.repo, upstream);
     const external = observe(claim, true);
     if (external && trusted?.repo.toLowerCase() !== connection.repo.toLowerCase()) return;
     const issue = await connection.read(claim.number);
@@ -74,7 +117,8 @@ export function createGitHubDeliveryReviewer(workspace: string, getScope: (claim
     for (const [path, text] of Object.entries(rules)) evidence.push({ id: `rule:${path}`, kind: "rule", text });
     if (external?.evidence) evidence.push(...external.evidence);
     const changedFiles = new Set(files.map(file => file.path));
-    const tests = deliveryValidationEvidence(claim.checked, pull.head, scope, changedFiles, claim.number);
+    const checked = localRun?.valid === false ? undefined : claim.checked;
+    const tests = deliveryValidationEvidence(checked, pull.head, scope, changedFiles, claim.number);
     evidence.push(...tests.evidence);
     const evidenceSummary = summarizeEvidence(scope, tests, external?.verification ? external.evidence ?? [] : []);
     const receipt = await reviewDelivery({

@@ -5,6 +5,9 @@ import { type DeliveryReviewer, reviewDelivery } from "../../../src/planning/del
 import { createGitHubDeliveryReviewer } from "../../../src/workbench/issue/pull-review.mts";
 import { createIssueDispatch, type Claim } from "../../../src/workbench/issue/dispatch.mts";
 import { loadTrustedVerifications } from "../../../src/workbench/trusted-verification.mts";
+import { issueRunReceipt } from "../../../src/execution/candidate/issue.mts";
+import { candidateAuthorization } from "../../../src/workbench/issue/recovery/issue-candidate.mts";
+import { createIssueDeliveryReviews } from "../../../src/workbench/issue/reviews.mts";
 import { sha, scope, fixture, mockReview } from "./fixtures.mts";
 
 test("部分或失败材料不能被模型或普通 passingTests 报成完整通过，缺失 AC 也不能补勾", async t => {
@@ -188,7 +191,6 @@ test("[AC-2] [Issue #383] 跨仓、复核期间更换 PR 提交和模型自行�
   assert.equal(receipt.requirements, undefined);
   assert.doesNotMatch(JSON.stringify(receipt.evidenceSummary), /outcome|approved|digest/);
 
-  const { createIssueDeliveryReviews } = await import("../../../src/workbench/issue/reviews.mts");
   const operations = createIssueDeliveryReviews({
     claims: new Map([[f.claim.number, f.claim]]), delivery: { review: forged, reviewScopeCurrent: () => true },
     repo: f.tracker.repo, signal, maxActive: 1, connectionFor: () => f.tracker,
@@ -268,7 +270,6 @@ test("同一提交的关联编号回读", async t => {
 
 test("[AC-2] [Issue #383] 恢复回执身份不符或同版本复核失败时，展示、业务读取和修复验收均拒绝该回执", async t => {
   const f = await fixture(t);
-  const { createIssueDeliveryReviews } = await import("../../../src/workbench/issue/reviews.mts");
   assert.ok(f.claim.pull);
   const pull = { ...f.claim.pull, state: "MERGED", mergeCommit: f.integration };
   const original: Claim = { ...f.claim, pull };
@@ -347,4 +348,142 @@ test("[AC-2] [Issue #383] 恢复回执身份不符或同版本复核失败时，
   const reviewed = claims.get(claim.number);
   assert.ok(reviewed);
   assert.deepEqual(retry.currentDeliveryReview(reviewed), receipt);
+});
+
+async function localReview(t: Parameters<typeof fixture>[0]) {
+  const f = await fixture(t);
+  const { approval, delivery, target, pull } = f.claim;
+  assert.ok(approval?.quality && delivery && target && pull);
+  const path = "tests/device.test.mts";
+  const name = `[AC-1] [Issue #${f.claim.number}] 设备上线`;
+  const upstream = [f.integration, f.head];
+  const spec = { ...delivery, files: [...scope.files, path], dependsOn: [9, 3] };
+  const claim = { ...f.claim, delivery: spec, pull: { ...pull, head: f.integration }, target: { ...target, head: f.integration } };
+  const checked = { head: f.integration, passingTests: [name], validation: {
+    commands: [{ step: "focused" as const, exitCode: 0 as const }], testFiles: [path], passed: [{ path, name }], skipped: [],
+  } };
+  // 独立组装发布后留下的记录，复核侧拿不到候选工作区或补丁文件。
+  const candidate = (round: number, parentDigest?: string, issue = claim.number) => {
+    const binding = sha(JSON.stringify([issue, f.tracker.repo, approval.issueRevision, approval.flowId, approval.version,
+      approval.quality?.flowDigest, approval.quality?.batchDigest, f.head, round, spec.baseRevision, spec.instructions,
+      spec.files, spec.createFiles, spec.dependsOn, spec.sourcePaths, spec.sourceFrom, spec.basePlanPath]));
+    const record = { version: 1 as const, artifact: `issue-${issue}-run${round}`, head: f.head, tree: f.git("rev-parse", "HEAD^{tree}"),
+      round, binding, sha256: sha("patch"), files: [{ path, before: sha("old"), after: sha(name), mode: 0o100644 as const }],
+      authorization: candidateAuthorization(claim, upstream), ...(parentDigest ? { parentDigest } : {}) };
+    return { ...record, digest: sha(JSON.stringify(record)) };
+  };
+  const first = candidate(1);
+  const other = candidate(1, undefined, 8);
+  const foreign = { issueCandidates: [other], checked: { ...checked,
+    runReceipt: issueRunReceipt(checked, other.digest, other.tree, other.head) } };
+  const current = { ...claim, approval, issueCandidates: [first],
+    checked: { ...checked, runReceipt: issueRunReceipt(checked, first.digest, first.tree, first.head) } };
+  const remote = { ...f.tracker.delivery, find: async () => claim.pull,
+    reviewChanges: async () => ({ mergeBase: f.head, files: [{ path, diff: "+test" }, { path: "src/device.mts", diff: "+guarded" }] }) };
+  const review = createGitHubDeliveryReviewer(f.root, () => ({ ...scope, files: spec.files, criteria: scope.criteria.slice(0, 1) }),
+    async (axis, packet, signal) => {
+      if (axis === "implementation") return mockReview(axis, packet, signal);
+      const proof = packet.evidence.find(e => e.kind === "verification" && e.criteria.includes("AC-1"));
+      return JSON.stringify({ criteria: [{ criterion: "AC-1", status: proof ? "pass" : "block", summary: "逐项核验",
+        evidence: [{ ref: "criterion:AC-1", quote: "设备上线" }, ...(proof ? [{ ref: proof.id, quote: name }] : [])] }] });
+    });
+  return { ...f, current, first, foreign, candidate, checked, upstream, review, remote };
+}
+
+test("[AC-1] [Issue #460] 复核按本机候选、认领、上游和运行结果取证，保留独立来源", async t => {
+  const { current: c, first, foreign, candidate, checked, upstream, review, remote, tracker, head, integration } = await localReview(t);
+  const receipt = c.checked.runReceipt;
+  async function check(label: string, input: Claim, count: number, revisions: string[] | null = upstream, repo = tracker.repo) {
+    const calls = { read: 0, changes: 0, find: 0 };
+    const row = await review(input, { ...tracker, repo, read: number => { calls.read++; return tracker.read(number); } }, {
+      ...remote, reviewChanges: () => { calls.changes++; return remote.reviewChanges(); },
+      find: () => { calls.find++; return remote.find(); },
+    }, new AbortController().signal, revisions ?? undefined);
+    assert.deepEqual(calls, { read: 2, changes: 1, find: 1 }, label);
+    assert.ok(row && "evidenceSummary" in row, label);
+    assert.partialDeepStrictEqual(row.evidenceSummary, { criteria: [{ passedTests: count }] }, label);
+    assert.equal(row.status, count ? "pass" : "block", label);
+  }
+  await check("完整", c, 1);
+  await check("整套移用其他工单的候选与凭据", { ...c, ...foreign }, 0);
+  const child = candidate(2, first.digest);
+  const retry = { ...c, retryCount: 1, issueCandidates: [first, child],
+    checked: { ...checked, runReceipt: issueRunReceipt(checked, child.digest, child.tree, head) } };
+  await check("续修", retry, 1);
+  await check("缺父候选", { ...retry, issueCandidates: [child] }, 0);
+  await check("父候选内容", { ...retry, issueCandidates: [{ ...first, sha256: sha("other") }, child] }, 0);
+  await check("仓库", c, 0, upstream, "other/repo");
+  await check("缺上游", c, 0, null);
+  await check("乱序", c, 0, [...upstream].reverse());
+  await check("认领", { ...c, requestId: "changed" }, 0);
+  await check("批准", { ...c, approval: { ...c.approval, version: 2 } }, 0);
+  await check("范围", { ...c, delivery: { ...c.delivery, instructions: "changed" } }, 0);
+  await check("轮次", { ...c, retryCount: 1 }, 0);
+  await check("目标头", { ...c, target: { ...c.target, head } }, 0);
+  await check("检查结果", { ...c, checked: { ...c.checked, passingTests: [] } }, 0);
+  for (const runReceipt of [null, {}, { ...receipt, executionRevision: integration }, { ...receipt, tree: head },
+    { ...receipt, resultDigest: sha("other") }, { ...receipt, head }, { ...receipt, candidateDigest: sha("issue-8") }]) {
+    const stored: Claim = JSON.parse(JSON.stringify({ ...c, checked: { ...checked, runReceipt } }));
+    await check(JSON.stringify(runReceipt), stored, 0);
+  }
+  const { issueCandidates: _removed, ...orphan } = c;
+  await check("孤立凭据", orphan, 0);
+  await check("无凭据", { ...c, checked }, 0);
+  await check("旧记录和设备", { ...orphan, checked }, 1);
+  await check("人工复验", { ...c, checked, localCandidateRecovery: { revision: head, sha256: sha("manual") } }, 1);
+  const fix = { state: "complete" as const, from: head, pendingHead: integration };
+  await check("PR 续修", { ...c, checked, reviewFix: fix }, 1);
+  await check("旧 PR 续修", { ...c, checked, reviewFix: { ...fix, pendingHead: head } }, 0);
+});
+
+test("[AC-2] [Issue #460] 同头改候选、换单、换头和异步换证使旧结论失效，原样重启只复用一次", async t => {
+  const { current: c, first, foreign, checked, tracker, review, remote, head, integration } = await localReview(t);
+  const dependency = (number: number, mergeCommit: string): Claim => ({ ...c, number, pull: { ...c.pull, state: "MERGED", mergeCommit } });
+  const claims = new Map<number, Claim>([[3, dependency(3, head)], [9, dependency(9, integration)], [c.number, c]]);
+  let calls = 0, saves = 0;
+  let member = tracker;
+  const open = () => createIssueDeliveryReviews({
+    claims, delivery: { review: (...args) => { calls++; return review(...args); }, reviewScopeCurrent: () => true },
+    repo: tracker.repo, signal: new AbortController().signal, maxActive: 1, connectionFor: () => member,
+    save: claim => { saves++; claims.set(claim.number, claim); }, log: () => true, permits: () => false, syncDelivery: async () => {},
+  });
+  const run = async (input: Claim, change?: () => void) => {
+    claims.set(c.number, input);
+    const service = open();
+    service.queueReview(input, tracker, remote, false);
+    change?.();
+    await Promise.all(service.pending());
+    const stored = claims.get(c.number);
+    assert.ok(stored);
+    return stored;
+  };
+  const saved = await run(c);
+  assert.equal(open().currentDeliveryReview(saved)?.status, "pass");
+  member = { ...tracker, repo: tracker.repo.toUpperCase() };
+  assert.equal(open().currentDeliveryReview(saved), undefined);
+  await run(c);
+  assert.deepEqual([calls, saves], [1, 1], "排队连接与成员连接不一致时不启动复核");
+  member = tracker;
+  const tampered = { ...saved, issueCandidates: [{ ...first, files: [] }] };
+  const changed = { ...saved, ...foreign };
+  for (const input of [tampered, changed, { ...saved, pull: { ...c.pull, head } }, { ...saved, checked }]) {
+    assert.equal(open().currentDeliveryReview(input), undefined);
+    assert.equal(input.deliveryReviews?.length, 1);
+  }
+  const rejected = await run(tampered);
+  assert.equal(open().currentDeliveryReview(rejected)?.status, "block");
+  assert.equal(rejected.deliveryReviews?.length, 2);
+  const restored = await run(JSON.parse(JSON.stringify({ ...rejected, issueCandidates: [first] })));
+  assert.equal(open().currentDeliveryReview(await run(restored))?.status, "pass");
+  assert.deepEqual([calls, saves], [2, 2]);
+  for (const change of [() => claims.set(c.number, changed), () => claims.set(c.number, tampered),
+    () => claims.set(c.number, { ...c, approval: { ...c.approval, version: 2 } }), () => claims.set(9, dependency(9, head))]) {
+    await run(c, change);
+    assert.equal(saves, 2);
+  }
+  assert.equal(calls, 6);
+  claims.set(9, { ...c, number: 9, pull: { ...c.pull, state: "OPEN", mergeCommit: integration } });
+  assert.equal(open().currentDeliveryReview(await run(c))?.status, "block");
+  claims.delete(9);
+  assert.equal(open().currentDeliveryReview(await run(c))?.status, "block");
 });
