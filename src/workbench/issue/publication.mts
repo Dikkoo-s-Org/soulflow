@@ -1,4 +1,5 @@
 import { sha256HexPattern, sha256Hex } from "../../integrity/sha256.mts";
+import { TicketValidationError } from "../../planning/tickets/errors.mts";
 import { scrubAuditText } from "../../audit/redaction.mts";
 import type { Checkpoint } from "../../audit/contracts.mts";
 import type { GitHubIssueEvent } from "../../delivery/issue/events.mts";
@@ -31,12 +32,12 @@ function render(batch: PlannedIssueBatch, draft: PlannedIssueDraft, marker: stri
 
 export function preparePlannedIssues(batch: PlannedIssueBatch, repo: string) {
   const drafts = new Map(batch.drafts.map(draft => [draft.id, draft]));
-  if (drafts.size !== batch.drafts.length) throw Error("工单校验未通过：工单编号重复。");
+  if (drafts.size !== batch.drafts.length) throw new TicketValidationError("工单校验未通过：工单编号重复。");
   const remaining = new Set(drafts.keys());
   const sorted: PlannedIssueDraft[] = [];
   while (remaining.size) {
     const ready = batch.drafts.filter(draft => remaining.has(draft.id) && draft.dependsOn.every(id => !remaining.has(id) && drafts.has(id)));
-    if (!ready.length) throw Error("工单校验未通过：依赖缺失或有环。");
+    if (!ready.length) throw new TicketValidationError("工单校验未通过：依赖缺失或有环。");
     for (const draft of ready) {
       remaining.delete(draft.id);
       sorted.push(draft);
@@ -49,7 +50,7 @@ export function preparePlannedIssues(batch: PlannedIssueBatch, repo: string) {
     const maximum = render(batch, draft, marker, draft.dependsOn.map(() => "9".repeat(maxIssueNumberCharacters)));
     if (!maximum.title || /[\r\n\0]/.test(maximum.title) || maximum.body.includes("\0")
       || maximum.body.length > maxIssueBodyCharacters || draft.body.includes("<!-- souflow-issue:")) {
-      throw Error(`工单校验未通过：${draft.id} 的 Issue 标题、正文或发布标记无效。`);
+      throw new TicketValidationError(`工单校验未通过：${draft.id} 的 Issue 标题、正文或发布标记无效。`);
     }
     return { draft, key, marker };
   });

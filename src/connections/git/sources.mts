@@ -1,4 +1,5 @@
 import { gitSha1Pattern, gitObjectIdPattern } from "./object-id.mts";
+import { GitSourceError } from "./errors.mts";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { scrubAuditText } from "../../audit/redaction.mts";
@@ -76,7 +77,7 @@ export function createPlanningFileCatalog(workspace: string) {
       catalog.delete(path);
     }
     if (selected.length > planningCatalogLimit) {
-      throw Error(`工单校验未通过：正文声明了 ${selected.length} 个合规文件，选单目录上限为 ${planningCatalogLimit} 个。`);
+      throw new GitSourceError(`工单校验未通过：正文声明了 ${selected.length} 个合规文件，选单目录上限为 ${planningCatalogLimit} 个。`);
     }
     for (const entry of catalog.values()) {
       if (selected.length === planningCatalogLimit) break;
@@ -88,7 +89,7 @@ export function createPlanningFileCatalog(workspace: string) {
 
 export async function qualitySources(workspace: string, revision: string, paths: readonly string[], signal: AbortSignal,
   inputMaxBytes = qualitySourceInputBytes(), fileMaxBytes = qualitySourceFileBytes()) {
-  if (!gitObjectIdPattern.test(revision)) throw Error("工单校验未通过：缺少固定仓库提交。");
+  if (!gitObjectIdPattern.test(revision)) throw new GitSourceError("工单校验未通过：缺少固定仓库提交。");
   const candidates = [...new Set(paths)].filter(qualitySourcePath);
   const timeout = qualitySourceGitTimeoutMs();
   const git = (args: string[]) => exec("git", ["-C", workspace, ...args], {

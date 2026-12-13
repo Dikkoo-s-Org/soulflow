@@ -1,4 +1,5 @@
 import { sha256HexPattern } from "../../../integrity/sha256.mts";
+import { TicketValidationError } from "../errors.mts";
 import { scrubAuditText } from "../../../audit/redaction.mts";
 import type { Flow } from "../../conversation/state.mts";
 import { qualityReviewLimits } from "./policy.mts";
@@ -28,7 +29,7 @@ export function acceptanceCriteria(flow: Flow) {
   return text.split(/\r?\n/).map(line => line.trim()).filter(Boolean).map((text, i) => ({ id: `AC-${i + 1}`, text }));
 }
 
-class VerificationMappingError extends Error {}
+class VerificationMappingError extends TicketValidationError {}
 
 export function readVerification(raw: unknown, criteria: readonly string[], ticket?: string, allowed?: readonly string[]) {
   const subject = ticket ? `工单 ${ticket} ` : "";

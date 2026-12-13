@@ -1,4 +1,5 @@
 import { maxAcceptanceCriteria } from "./quality/policy.mts";
+import { TicketValidationError } from "./errors.mts";
 import { scrubAuditText } from "../../audit/redaction.mts";
 import { dispatchTicketOutputBytes } from "../../config/runtime.mts";
 import { deliveryPlanMaxFiles, validateCreateFiles } from "../../delivery/plan.mts";
@@ -63,10 +64,10 @@ export function ticketSchema(kind: DispatchKind, routeModels: boolean, review: b
   };
 }
 
-export class RetryableTicketDraftError extends Error {}
+export class RetryableTicketDraftError extends TicketValidationError {}
 
 export function assertTicketOutputSize(bytes: number, maxBytes: number) {
-  if (bytes > maxBytes) throw Error(`工单校验未通过：返回的工单方案超过传输字节上限（${bytes} / ${maxBytes} 字节）。`);
+  if (bytes > maxBytes) throw new TicketValidationError(`工单校验未通过：返回的工单方案超过传输字节上限（${bytes} / ${maxBytes} 字节）。`);
 }
 
 export function readDispatchTickets(text: string | undefined, criteria: readonly string[], evidence: ReadonlySet<string>,
@@ -75,14 +76,14 @@ export function readDispatchTickets(text: string | undefined, criteria: readonly
   createPolicy?: Partial<CreateFilesPolicy>): Ticket[] {
   if (text) assertTicketOutputSize(Buffer.byteLength(text), ticketOutputMaxBytes);
   const candidates = parse(text)?.tickets;
-  if (!Array.isArray(candidates)) throw Error("返回的工单结构无效。");
+  if (!Array.isArray(candidates)) throw new TicketValidationError("返回的工单结构无效。");
   const policy = allowsCreateFiles(kind, github, createPolicy) ? createPolicy : undefined;
   const creationRequests = new Map<string, unknown>();
   const tickets = candidates.map(candidate => {
     const item = object(candidate);
-    if (!item || typeof item.id !== "string" || !identifiers([item.id], 1)) throw Error("返回的工单 ID 无效。");
-    if (!boundedText(item.title, 100) || !boundedText(item.instructions, 2000)) throw Error("返回的工单标题或说明无效。");
-    if (!identifiers(item.criteria, maxAcceptanceCriteria) || !identifiers(item.dependsOn, maxTicketDependencies)) throw Error("返回的工单验收引用或依赖 ID 无效。");
+    if (!item || typeof item.id !== "string" || !identifiers([item.id], 1)) throw new TicketValidationError("返回的工单 ID 无效。");
+    if (!boundedText(item.title, 100) || !boundedText(item.instructions, 2000)) throw new TicketValidationError("返回的工单标题或说明无效。");
+    if (!identifiers(item.criteria, maxAcceptanceCriteria) || !identifiers(item.dependsOn, maxTicketDependencies)) throw new TicketValidationError("返回的工单验收引用或依赖 ID 无效。");
     const sources = item.sources;
     if (!Array.isArray(sources) || sources.length > 4 || new Set(sources).size !== sources.length
       || (kind === "report" && !sources.length && !item.dependsOn.length)
@@ -90,7 +91,7 @@ export function readDispatchTickets(text: string | undefined, criteria: readonly
       if (github) {
         throw new RetryableTicketDraftError(`工单校验未通过：${item.id} 的 sources 只能从冻结版本的 availableSources 逐字选取最多 4 个不同路径，无资料时填空数组。`);
       }
-      throw Error("工单校验未通过（资料必须引用冻结版本中的普通文件或前置报告）。");
+      throw new TicketValidationError("工单校验未通过（资料必须引用冻结版本中的普通文件或前置报告）。");
     }
     const ticket: Ticket = { id: item.id, title: item.title, instructions: item.instructions, criteria: item.criteria, dependsOn: item.dependsOn, sources };
     if (review) ticket.validation = readVerification(item.validation, ticket.criteria, ticket.id, criteria);
@@ -98,24 +99,24 @@ export function readDispatchTickets(text: string | undefined, criteria: readonly
     if (routing) {
       const { difficulty, routingReason } = item;
       if ((difficulty !== "routine" && difficulty !== "advanced") || !boundedText(routingReason, 240)) {
-        throw Error("返回的工单缺少有效的任务难度或理由。");
+        throw new TicketValidationError("返回的工单缺少有效的任务难度或理由。");
       }
       ticket.modelRoute = { difficulty, reason: scrubAuditText(routingReason), requestedModel: routing[difficulty] };
     }
     // 未开放的入口仍兼容旧草稿的空清单，报告工单也必须先检查该字段。
     if (!policy && item.createFiles !== undefined && (!Array.isArray(item.createFiles) || item.createFiles.length !== 0)) {
-      throw Error("工单校验未通过（当前入口未获准提交新建文件清单）。");
+      throw new TicketValidationError("工单校验未通过（当前入口未获准提交新建文件清单）。");
     }
     if (kind === "report") return ticket;
     const paths = item.editPaths;
     const limit = maxEditPaths(github);
     if (!Array.isArray(paths) || paths.length < minEditPaths || paths.length > limit) {
-      throw Error(`工单校验未通过（代码工单必须列出 ${minEditPaths} 到 ${limit} 个编辑文件）。`);
+      throw new TicketValidationError(`工单校验未通过（代码工单必须列出 ${minEditPaths} 到 ${limit} 个编辑文件）。`);
     }
     const approvedPaths = new Set<string>();
     for (const path of paths) {
       if (typeof path !== "string" || !editable.has(path) || path.split("/").some(part => part.startsWith(".")) || approvedPaths.has(path.toLowerCase())) {
-        throw Error("工单校验未通过（编辑文件必须来自冻结的仓库，且不能被重复分配）。");
+        throw new TicketValidationError("工单校验未通过（编辑文件必须来自冻结的仓库，且不能被重复分配）。");
       }
       approvedPaths.add(path.toLowerCase());
     }
@@ -128,7 +129,7 @@ export function readDispatchTickets(text: string | undefined, criteria: readonly
     if (github && errors.every(error => /^(missing-criteria|uncovered|unknown-criterion):/.test(error))) {
       throw new RetryableTicketDraftError(`${message} 每张新工单须填写它能独立验证的验收编号及步骤。一个编号可以由多张新工单各验证一部分，但不能同时归到新工单和另行验收。支持性改动可以并入交付该用户结果的工单，原计划验收条件必须完整保留。`);
     }
-    throw Error(message);
+    throw new TicketValidationError(message);
   }
   if (github) {
     validateDeliveryOrder(tickets);
@@ -167,7 +168,7 @@ export function readDispatchTickets(text: string | undefined, criteria: readonly
       for (const earlier of tickets.slice(0, index)) {
         if (earlier.editPaths?.some(path => paths.has(path.toLowerCase()))
           && !ancestry.get(earlier.id)?.includes(ticket) && !ancestry.get(ticket.id)?.includes(earlier)) {
-          throw Error("工单校验未通过（可并行执行的工单不能重复分配编辑文件）。");
+          throw new TicketValidationError("工单校验未通过（可并行执行的工单不能重复分配编辑文件）。");
         }
       }
     }

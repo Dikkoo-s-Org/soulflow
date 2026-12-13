@@ -1,3 +1,4 @@
+import { TicketValidationError } from "../../planning/tickets/errors.mts";
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import type { Checkpoint } from "../../audit/contracts.mts";
@@ -139,7 +140,7 @@ export function createConversationDelivery(github: Pick<ReturnType<typeof create
           track(next) { draft = next; },
           publicationValidator(owner) {
             const connection = planned?.connection(owner);
-            if (!connection?.creation) throw Error("工单校验未通过：当前 GitHub 连接不支持创建 Issue。");
+            if (!connection?.creation) throw new TicketValidationError("工单校验未通过：当前 GitHub 连接不支持创建 Issue。");
             return (proposal, tickets) => { preparePlannedIssues(publicationBatch(proposal, tickets), connection.repo); };
           },
         });

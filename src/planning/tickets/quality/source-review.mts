@@ -1,3 +1,4 @@
+import { TicketValidationError } from "../errors.mts";
 import { sha256Hex } from "../../../integrity/sha256.mts";
 import { prepareVerifiedDraft } from "./acceptance.mts";
 import { findingFields, readFinding, ReviewFindingFormatError } from "./finding.mts";
@@ -55,7 +56,7 @@ export async function reviewTicketSources(batch: TicketSourceContext, ticket: Qu
   handoff?: TicketSourcePacket["handoff"], flowId?: string, usage?: TicketSourceUsage): Promise<TicketSourceFinding> {
   const paths = [...new Set([...ticket.paths, ...(ticket.sources ?? [])])];
   const missing = paths.filter(path => !Object.hasOwn(sources, path));
-  if (missing.length) throw Error(`工单校验未通过：${ticket.id} 的固定源码未完整读入（${missing.join("、")}）。`);
+  if (missing.length) throw new TicketValidationError(`工单校验未通过：${ticket.id} 的固定源码未完整读入（${missing.join("、")}）。`);
   const references = Object.fromEntries(paths.map(path => [`repo:${path}`, sources[path] ?? ""]));
   const packet: TicketSourcePacket = { revision: batch.revision, ticket, references, ...(handoff ? { handoff } : {}),
     plan: batch.planning.documents.find(document => document.kind === "development-plan"),

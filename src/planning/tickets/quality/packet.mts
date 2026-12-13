@@ -1,5 +1,6 @@
 import { maxAcceptanceCriteria } from "./policy.mts";
 import { gitObjectIdPattern } from "../../../connections/git/object-id.mts";
+import { TicketValidationError } from "../errors.mts";
 import { sha256Hex } from "../../../integrity/sha256.mts";
 import type { Flow } from "../../conversation/state.mts";
 import { ticketDeliveryLines, type TicketDelivery } from "../delivery.mts";
@@ -24,7 +25,7 @@ export type DraftCorrection = { findings: string; tickets: readonly QualityTicke
 
 function planningDocuments(flow: Flow) {
   if (flow.status !== "ready" || flow.source.kind !== "request" || !flow.source.id || !Number.isSafeInteger(flow.source.version) || flow.source.version < 1
-    || flow.source.upstream.length || !flow.prompt.trim()) throw Error("工单校验未通过：缺少有效原始需求。");
+    || flow.source.upstream.length || !flow.prompt.trim()) throw new TicketValidationError("工单校验未通过：缺少有效原始需求。");
   const artifacts = flow.outputs.flatMap(output => output.artifacts);
   const byKind = new Map<string, { id: string; version: number }>([["request", flow.source]]);
   const ids = new Set([flow.source.id]);
@@ -36,7 +37,7 @@ function planningDocuments(flow: Flow) {
       || artifact.version < 1 || !artifact.sections.length || artifact.sections.some(section => !section.text.trim())
       || artifact.upstream.length !== upstream.length
       || upstream.some(parent => !parent || artifact.upstream.filter(item => item.id === parent.id && item.version === parent.version).length !== 1)) {
-      throw Error(`工单校验未通过：${kind} 的当前版本、正文或上游引用不完整。`);
+      throw new TicketValidationError(`工单校验未通过：${kind} 的当前版本、正文或上游引用不完整。`);
     }
     byKind.set(kind, artifact);
     ids.add(artifact.id);
@@ -46,7 +47,7 @@ function planningDocuments(flow: Flow) {
   const plan = byKind.get("development-plan");
   if (drafts.length > 1 || drafts.some(draft => !draft.id || ids.has(draft.id) || !Number.isSafeInteger(draft.version) || draft.version < 1
     || draft.upstream.length !== 1 || draft.upstream[0]?.id !== plan?.id || draft.upstream[0]?.version !== plan?.version)) {
-    throw Error("工单校验未通过：草稿引用的开发计划已经变化。");
+    throw new TicketValidationError("工单校验未通过：草稿引用的开发计划已经变化。");
   }
   return { source: flow.source, request: flow.prompt, clarifications: flow.clarifications, documents: [...documents, ...drafts],
     criteria: acceptanceCriteria(flow), project: flow.project };
@@ -65,7 +66,7 @@ export function qualityPacket(flow: Flow, revision: string, id: string, tickets:
   const errors = validateTicketPlan(criteria.filter(item => !outsideTickets.has(item)), tickets);
   if (errors.length || planning.criteria.length > maxAcceptanceCriteria || !gitObjectIdPattern.test(revision)
     || (flow.project?.repository && flow.project.repository.revision !== revision)) {
-    throw Error(`工单校验未通过：${errors.join("、") || "验收项或仓库版本不匹配"}。`);
+    throw new TicketValidationError(`工单校验未通过：${errors.join("、") || "验收项或仓库版本不匹配"}。`);
   }
   for (const ticket of tickets) readVerification(ticket.validation, ticket.criteria, ticket.id);
   // 批次中的结构工单引用当前计划，即使改版后旧的文字草稿已移入历史。

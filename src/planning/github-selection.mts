@@ -2,6 +2,7 @@ import { maxAcceptanceCriteria } from "./tickets/quality/policy.mts";
 import { gitSha1Pattern } from "../connections/git/object-id.mts";
 import { declaredDependencies } from "./issue-references.mts";
 import { declaredSourcePaths } from "./source-paths.mts";
+import { TicketValidationError } from "./tickets/errors.mts";
 import { scrubAuditText } from "../audit/redaction.mts";
 import { issueRevision, type IssueDetail } from "../connections/issue-tracker.mts";
 import { parseDeliveryPlan } from "../delivery/plan.mts";
@@ -77,7 +78,7 @@ export function readGitHubSelection(output: string | undefined, issues: readonly
   if (errors.length && errors.every(error => error.startsWith("uncovered:"))) {
     throw new IssueCoverageGap(errors.map(error => error.slice("uncovered:".length)));
   }
-  if (errors.length) throw Error(`工单校验未通过：${errors.join("、")}。`);
+  if (errors.length) throw new TicketValidationError(`工单校验未通过：${errors.join("、")}。`);
   return selections;
 }
 
@@ -105,7 +106,7 @@ export function createGitHubSelector(workspace: string, options: { model?: strin
     const files = new Set(catalog.filter(entry => entry.size <= editLimit).map(entry => entry.path));
     const readable = new Set(catalog.map(entry => entry.path));
     const criteria = acceptanceCriteria(flow);
-    if (!criteria.length || criteria.length > maxAcceptanceCriteria) throw Error("工单校验未通过：缺少本轮验收项，或验收范围过大。");
+    if (!criteria.length || criteria.length > maxAcceptanceCriteria) throw new TicketValidationError("工单校验未通过：缺少本轮验收项，或验收范围过大。");
     const candidateNumbers = [...new Set(candidates.map(issue => issue.number))];
     const allowNew = options.newIssues && !discoveredIssue;
     const outputSchema = allowNew ? { ...schema, required: [...schema.required, "intent"],
@@ -146,7 +147,7 @@ export function createGitHubSelector(workspace: string, options: { model?: strin
       if (intent === "new" && !selected.length) return "new" as const;
       if (!selected.length && coverageGap) throw coverageGap;
       if ((intent === "none" && !selected.length) || intent === "existing") return selected;
-      throw Error("工单校验未通过：选单意图与返回工单不一致。");
+      throw new TicketValidationError("工单校验未通过：选单意图与返回工单不一致。");
     }, error => {
       if (!allowNew || !(error instanceof IssueCoverageGap)) return;
       coverageGap = error;

@@ -1,3 +1,4 @@
+import { QualityReviewError } from "./errors.mts";
 import { sha256Hex } from "../../integrity/sha256.mts";
 import type { Flow } from "../conversation/state.mts";
 import { prepareVerifiedDraft } from "./quality/acceptance.mts";
@@ -49,13 +50,13 @@ export function qualityReviewOutputBytes(packet: QualityPacket) {
 
 function readBreakdown(raw: unknown, packet: QualityPacket) {
   const remaining = new Set(packet.tickets.map(ticket => ticket.id));
-  if (!Array.isArray(raw) || raw.length !== remaining.size) throw Error("质量复核缺少逐单拆分结论，可以重试。");
+  if (!Array.isArray(raw) || raw.length !== remaining.size) throw new QualityReviewError("质量复核缺少逐单拆分结论，可以重试。");
   return raw.map((row, index) => {
     const ticket = reviewObject(row)?.ticket;
-    if (typeof ticket !== "string" || !remaining.delete(ticket)) throw Error("质量复核的逐单结论未对应本轮工单。");
+    if (typeof ticket !== "string" || !remaining.delete(ticket)) throw new QualityReviewError("质量复核的逐单结论未对应本轮工单。");
     const finding = readFinding(row, packet, qualityReviewLimits.breakdownReferences, `breakdown[${index}]`);
     if (!finding.evidence.some(({ ref }) => ref === `ticket:${ticket}`)) {
-      throw Error(`质量复核未引用 ${ticket} 的拆分依据。`);
+      throw new QualityReviewError(`质量复核未引用 ${ticket} 的拆分依据。`);
     }
     return { ticket, ...finding };
   });
@@ -66,15 +67,15 @@ function readQualityReceipt(output: string | undefined, packet: QualityPacket, f
   const planned = packet.tickets.some(ticket => ticket.delivery);
   const required = planned ? [...dimensions, "breakdown"] : dimensions;
   const missing = parsed && required.find(key => !Object.hasOwn(parsed, key));
-  if (missing) throw Error(`质量复核未返回完整结果，缺少 ${missing}，可以重试。`);
+  if (missing) throw new QualityReviewError(`质量复核未返回完整结果，缺少 ${missing}，可以重试。`);
   if (!parsed || Object.keys(parsed).length !== required.length) {
-    throw Error("质量复核未返回完整结果，可以重试。");
+    throw new QualityReviewError("质量复核未返回完整结果，可以重试。");
   }
   const entries = dimensions.map(key => {
     const finding = readFinding(parsed[key], packet, qualityReviewLimits.references[key], key);
     if (finding.status === "pass" && key === "verification" && packet.planning.criteria.some(({ id }) =>
       !finding.evidence.some(item => item.ref === `batch-test:${id}` || item.ref.startsWith("test:") && item.ref.endsWith(`:${id}`)))) {
-      throw Error("质量复核未给出每项验收的验证依据，可以重试。");
+      throw new QualityReviewError("质量复核未给出每项验收的验证依据，可以重试。");
     }
     return [key, finding] as const;
   });
@@ -84,7 +85,7 @@ function readQualityReceipt(output: string | undefined, packet: QualityPacket, f
     const supported = new Set(related.filter(item => reviewed.some(({ ref, quote }) => ref === `github:issue:${item.issue}`
       && (item.basis.includes(quote) || quote.includes(item.basis)))).map(item => item.issue));
     const missing = related.find(item => !supported.has(item.issue));
-    if (missing) throw Error(`质量复核未引用 ${missing.criterion} 的关联 Issue 正文，可以重试。`);
+    if (missing) throw new QualityReviewError(`质量复核未引用 ${missing.criterion} 的关联 Issue 正文，可以重试。`);
   }
   const { source, documents } = packet.planning;
   return { policy: qualityPolicyVersion, flowDigest, batchDigest,
