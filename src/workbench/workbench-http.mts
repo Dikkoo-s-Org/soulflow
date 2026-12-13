@@ -264,6 +264,7 @@ export function createWorkbenchRequestHandler({ address, getAddress, memberFor, 
             if (!isRequestId(input.requestId)) return send(422, { error: "请提供有效的需求请求标识。" });
             const result = flows.enqueue(prompt, githubActor, input.requestId);
             if (result === 409) return send(409, { error: "此请求标识已用于其他需求内容。" });
+            if (result === 422) return send(422, { error: "需求正文包含无效的 Unicode 字符。" });
             if (result === 503) return send(503, { error: "暂时无法保存需求。" });
             return send(202, { flowId: result, status: "queued" });
           }

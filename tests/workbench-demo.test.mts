@@ -13,6 +13,7 @@ import { fileURLToPath } from "node:url";
 import { runInNewContext } from "node:vm";
 import test, { type TestContext } from "node:test";
 import { currentDevelopmentPlan, type Flow, maxArtifactTextLength } from "../src/planning/conversation-flow.mts";
+import { scrubAuditText } from "../src/audit/redaction.mts";
 import type { createLocalDispatch } from "../src/execution/local-dispatch.mts";
 import { createWorkbenchServer } from "../src/workbench/demo-server.mts";
 import type { createDecisionDemo } from "../src/workbench/demo-state.mts";
@@ -267,7 +268,7 @@ test("AC-1 AC-2 AC-3 AC-4 AC-5 AC-6 持久化受理、成员隔离、容量与�
   const path = "/api/workflows";
   const post = (input: object, who = a) => server.post(path, input, server.url, who);
   const plain = { prompt: "旧需求" };
-  const body = { prompt: "  新需求🎯  ", requestId: randomUUID() };
+  const body = { prompt: "  新需求🎯\uFFFD  ", requestId: randomUUID() };
   async function queue(input = body, who = a, status = 202) {
     const res = await post(input, who);
     assert.equal(res.status, status);
@@ -335,11 +336,16 @@ test("AC-1 AC-2 AC-3 AC-4 AC-5 AC-6 持久化受理、成员隔离、容量与�
   const id = await accept();
   assert.equal(await queue({ ...body, prompt: body.prompt.trim() }), id);
   await queue({ ...body, prompt: "改文" }, a, 409);
+  await queue({ ...body, prompt: body.prompt.replace("\uFFFD", "\uD800") }, a, 422);
+  assert.equal(await queue(), id);
   const secret = { requestId: randomUUID(), prompt: ["OPENAI_API_KEY", "synthetic-first"].join("=") };
   const other = { ...secret, prompt: secret.prompt.replace("first", "second") };
+  assert.notEqual(secret.prompt, other.prompt);
   const hidden = await queue(secret);
+  const scrubbed = check(hidden, secret);
+  assert.doesNotMatch(scrubbed, /synthetic-first|synthetic-second/);
+  assert.equal(scrubAuditText(other.prompt), scrubbed);
   await queue(other, a, 409);
-  assert.doesNotMatch(check(hidden, secret), /synthetic-first/);
   assert.equal(await queue(secret), hidden);
   const second = await queue(body, b);
   assert.notEqual(second, id);
@@ -358,6 +364,15 @@ test("AC-1 AC-2 AC-3 AC-4 AC-5 AC-6 持久化受理、成员隔离、容量与�
   await server.close();
   // 模拟进程在旧流程运行中退出，保留同库已提交的带键回执。
   db.prepare("UPDATE workbench_checkpoints SET payload = json_set(payload, '$.flow.status', 'running') WHERE id = ?").run(snapshot.flowId);
+  const duplicateId = randomUUID();
+  db.prepare(`INSERT INTO workbench_checkpoints (area, id, version, payload)
+    SELECT area, ?, version, json_set(payload, '$.flow.id', ?, '$.flow.source.id', ?)
+    FROM workbench_checkpoints WHERE id = ?`).run(duplicateId, duplicateId, `${duplicateId}/request`, id);
+  const running = rows.get(snapshot.flowId);
+  assert.ok(running);
+  await assert.rejects(launch, /成员的受理键重复/);
+  assert.deepEqual(rows.get(snapshot.flowId), running);
+  db.prepare("DELETE FROM workbench_checkpoints WHERE id = ?").run(duplicateId);
   server = await launch();
   const flows = (await server.read(a)).flows;
   assert.equal(flows.find(f => f.id === snapshot.flowId)?.status, "interrupted");

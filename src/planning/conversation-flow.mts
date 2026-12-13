@@ -335,7 +335,9 @@ export function createConversationFlows(runPhase: RunPhase, limit: number, recor
     reopenReady() {
       for (const flow of flows) if (flow.status === "ready") onReady?.(flow, planTexts.get(flow.id));
     },
-    enqueue(input: string, actor: string, requestId: string): string | 409 | 503 {
+    enqueue(input: string, actor: string, requestId: string): string | 409 | 422 | 503 {
+      // Unicode 模式下该范围只匹配孤立代理项，避免 UTF-8 编码将它们与 U+FFFD 混淆。
+      if (/[\uD800-\uDFFF]/u.test(input)) return 422;
       if (!store) return 503;
       const text = input.trim();
       const promptSha256 = createHash("sha256").update(text, "utf8").digest("hex");
