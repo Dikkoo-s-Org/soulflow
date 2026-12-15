@@ -27,7 +27,7 @@ function close(server: Server) {
   });
 }
 
-test("real App Server question replies reach their originating sessions through HTTP", {
+test("[AC-4] [Issue #499] native question sessions suppress inherited search tools while routing HTTP replies", {
   skip: process.env.SOULFLOW_TEST_NATIVE_CODEX !== "1" && "需设置 SOULFLOW_TEST_NATIVE_CODEX=1",
   timeout: 30_000,
 }, async t => {
@@ -37,6 +37,7 @@ test("real App Server question replies reach their originating sessions through 
   const stageRequests = new Set<string>();
   let nextResponse = 0;
   let disabledRequests = 0;
+  const observedToolLists: { type?: string; name?: string }[][] = [];
   const model = "gpt-6.1-sol";
   const provider = createServer(async (request, response) => {
     if (request.url === "/disabled-mcp") disabledRequests++;
@@ -48,7 +49,11 @@ test("real App Server question replies reach their originating sessions through 
     try {
       const chunks: Buffer[] = [];
       for await (const chunk of request) chunks.push(chunk);
-      const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as { input?: { type: string; output?: unknown }[] };
+      const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as {
+        input?: { type: string; output?: unknown }[];
+        tools?: { type?: string; name?: string }[];
+      };
+      observedToolLists.push(body.tools ?? []);
       const output = body.input?.find(item => item.type === "function_call_output");
       const input = JSON.stringify(body.input ?? []);
       const phase = phases.find(entry => input.includes(`阶段「${entry.title}」`));
@@ -97,6 +102,7 @@ test("real App Server question replies reach their originating sessions through 
       command: [
         "codex", "--disable", "apps", "--disable", "plugins", "--disable", "hooks",
         "-c", `model=${JSON.stringify(model)}`, "-c", 'model_provider="souflow_fixture"',
+        "-c", 'web_search="live"',
         "-c", `model_providers.souflow_fixture={name="Soulflow fixture",base_url="${endpoint}/${session}/v1",requires_openai_auth=false,request_max_retries=0,stream_max_retries=0}`,
         "-c", `mcp_servers.souflow_test={command=${JSON.stringify(process.execPath)},args=${JSON.stringify(["-e", markerProgram])}}`,
         "-c", `mcp_servers.souflow_http={url="${endpoint}/disabled-mcp"}`,
@@ -105,7 +111,16 @@ test("real App Server question replies reach their originating sessions through 
     });
   }]);
   const origin = await listen(server);
-  t.after(() => assert.equal(disabledRequests, 0));
+  t.after(() => {
+    assert.equal(disabledRequests, 0);
+    assert.ok(observedToolLists.length > 0, "原生 App Server 必须实际发送模型请求");
+    for (const tools of observedToolLists) {
+      assert.ok(tools.every(tool =>
+        !/^web_search(?:_|$)/.test(tool.type ?? "")
+        && !/^(?:web(?:\.run)?|web_search(?:_.*)?)$/.test(tool.name ?? "")),
+      "继承的 live 搜索不得进入规划模型的实际工具列表");
+    }
+  });
   const post = (url: string, body: object) => fetch(origin + url, {
     method: "POST", headers: { origin, "Content-Type": "application/json" }, body: JSON.stringify(body),
   });

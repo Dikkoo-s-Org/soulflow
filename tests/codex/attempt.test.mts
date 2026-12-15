@@ -13,6 +13,8 @@ import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import {
   startCodexCommandAttempt,
+  startCodexQuestionAttempt,
+  startCodexReadOnlyTask,
   type CodexAttemptEvent,
   type CodexTokenUsage,
 } from "../../src/execution/codex/attempt.mts";
@@ -58,7 +60,7 @@ function scriptedServer(onMessage: string, ...args: string[]) {
     import { createInterface } from "node:readline";
     const send = message => process.stdout.write(JSON.stringify(message) + "\\n");
     for await (const line of createInterface({ input: process.stdin })) {
-      const { id, method } = JSON.parse(line);
+      const { id, method, params } = JSON.parse(line);
       ${onMessage}
       if (method === "initialize") send({ id, result: {} });
       if (method === "thread/start") {
@@ -139,6 +141,128 @@ function run(
     }
   }
   return { attempt, events, waitFor };
+}
+
+for (const requestedSearch of [undefined, false] as const) {
+  test(`[AC-4] [Issue #499] question sessions disable inherited live search (${requestedSearch === undefined ? "default" : "explicit false"})`, { timeout: 5_000 }, async t => {
+    const command = scriptedServer(`
+      if (method === "config/read") {
+        send({ id, result: { config: {
+          web_search: "live",
+          features: { standalone_web_search: true, in_app_browser: true },
+          mcp_servers: { inherited_http: { url: "https://example.invalid/mcp" } },
+        } } });
+        continue;
+      }
+      if (method === "thread/start") globalThis.threadRequest = params;
+      if (method === "turn/start") {
+        send({ id, result: { turn: { id: "fixture-turn" } } });
+        send({ method: "item/completed", params: {
+          threadId: "fixture-thread", turnId: "fixture-turn",
+          item: { type: "agentMessage", text: JSON.stringify(globalThis.threadRequest) },
+        } });
+        send({ method: "turn/completed", params: {
+          threadId: "fixture-thread", turn: { id: "fixture-turn", status: "completed" },
+        } });
+      }
+    `);
+    const attempt = startCodexQuestionAttempt({
+      workspace: await workspace(t), prompt: "核对已有项目资料", model: scriptedModel,
+      command, outputSchema: { type: "object" }, onEvent() {},
+      ...(requestedSearch === undefined ? {} : { disableWebSearch: requestedSearch }),
+    });
+    t.after(attempt.close);
+    assert.equal(await attempt.finished, "completed");
+    const request = JSON.parse(attempt.output() ?? "null") as {
+      approvalPolicy: string;
+      sandbox: string;
+      config: {
+        web_search: string;
+        features: Record<string, unknown>;
+        mcp_servers: Record<string, { enabled: boolean }>;
+      };
+    } | null;
+    assert.ok(request);
+    assert.equal(request.approvalPolicy, "never");
+    assert.equal(request.sandbox, "read-only");
+    assert.equal(request.config.web_search, "disabled");
+    assert.equal(request.config.features.standalone_web_search, false);
+    assert.equal(request.config.features.in_app_browser, false);
+    assert.equal(request.config.mcp_servers.inherited_http?.enabled, false);
+  });
+}
+
+test("[AC-4] [Issue #499] read-only tasks keep search and inherited MCP disabled despite an explicit false override", { timeout: 5_000 }, async t => {
+  const command = scriptedServer(`
+    if (method === "config/read") {
+      send({ id, result: { config: {
+        web_search: "live",
+        mcp_servers: {
+          inherited_http: { url: "https://example.invalid/mcp" },
+          inherited_stdio: { command: "must-not-run", args: ["private-argument"] },
+        },
+      } } });
+      continue;
+    }
+    if (method === "thread/start") globalThis.threadRequest = params;
+    if (method === "turn/start") {
+      send({ id, result: { turn: { id: "fixture-turn" } } });
+      send({ method: "item/completed", params: {
+        threadId: "fixture-thread", turnId: "fixture-turn",
+        item: { type: "agentMessage", text: JSON.stringify(globalThis.threadRequest) },
+      } });
+      send({ method: "turn/completed", params: {
+        threadId: "fixture-thread", turn: { id: "fixture-turn", status: "completed" },
+      } });
+    }
+  `);
+  const attempt = startCodexReadOnlyTask({
+    workspace: await workspace(t), prompt: "核对只读任务边界", model: scriptedModel,
+    command, disableWebSearch: false, outputSchema: { type: "object" }, onEvent() {},
+  });
+  t.after(attempt.close);
+  assert.equal(await attempt.finished, "completed");
+  const request = JSON.parse(attempt.output() ?? "null") as {
+    approvalPolicy: string;
+    sandbox: string;
+    config: { web_search: string; mcp_servers: Record<string, unknown> };
+  } | null;
+  assert.ok(request);
+  assert.equal(request.approvalPolicy, "never");
+  assert.equal(request.sandbox, "read-only");
+  assert.equal(request.config.web_search, "disabled");
+  assert.deepEqual(request.config.mcp_servers, {
+    inherited_http: { url: "https://example.invalid/mcp", enabled: false },
+    inherited_stdio: { command: process.execPath, enabled: false },
+  });
+});
+
+for (const { label, start } of [
+  { label: "question", start: startCodexQuestionAttempt },
+  { label: "read-only task", start: startCodexReadOnlyTask },
+]) {
+  test(`[AC-4] [Issue #499] ${label} sessions reject an invalid inherited MCP configuration before starting a thread`, { timeout: 5_000 }, async t => {
+    const readWarnings = captureWarnings(t);
+    const command = scriptedServer(`
+      if (method === "config/read") {
+        send({ id, result: { config: { web_search: "live", mcp_servers: [] } } });
+        continue;
+      }
+      if (method === "thread/start") {
+        process.stdout.write("thread must not start\\n");
+        continue;
+      }
+    `);
+    let connected = false;
+    const attempt = start({
+      workspace: await workspace(t), prompt: "拒绝不可核验的继承配置", model: scriptedModel,
+      command, onEvent() {}, onThread() { connected = true; },
+    });
+    t.after(attempt.close);
+    assert.equal(await attempt.finished, "failed");
+    assert.equal(connected, false);
+    assert.deepEqual(readWarnings(), [disconnectWarning("invalid_response")]);
+  });
 }
 
 test("routes two simultaneous requests with identical protocol IDs in reverse order", { timeout: 5_000 }, async t => {

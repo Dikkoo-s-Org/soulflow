@@ -288,8 +288,13 @@ function startAttempt(options: Options, mode: "commands" | "questions" | "local-
           skill_search: false, code_mode: false, sleep_tool: false, tool_suggest: false,
           request_permissions_tool: false, standalone_web_search: false, untrusted_as_tool_output: true,
         } } : {}),
-        ...(mode === "questions" && options.untrustedContext ? { features: { untrusted_as_tool_output: true } } : {}),
-        ...(mode === "local-task" || options.disableWebSearch ? { web_search: "disabled" } : {}),
+        ...(mode === "questions" ? { features: {
+          standalone_web_search: false,
+          in_app_browser: false,
+          ...(options.untrustedContext ? { untrusted_as_tool_output: true } : {}),
+        } } : {}),
+        // 此处仅处理非命令会话，调用方的 false 和继承配置均不能解除禁搜。
+        web_search: "disabled",
       });
     });
   }

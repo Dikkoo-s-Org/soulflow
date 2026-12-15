@@ -197,7 +197,8 @@ export function createCodexInbox(workspace: string, options: {
       const fields = step?.phase.fields;
       attempt = startAttempt({ workspace, prompt, onEvent, answerMaxLength, admissionGroup: flowId,
         ...(flowId ? { issueUsage: { stage: "planning", flowId } } : {}),
-        ...(step?.flow.project ? { disableWebSearch: true } : {}),
+        // 隔离检索与原文回执尚不可核验，规划会话统一禁搜。
+        disableWebSearch: true,
         ...(step?.sourceInput ? { untrustedContext: step.sourceInput } : {}),
         ...(monitored ? { onThread: monitored.connected, onAccount: monitored.account } : {}),
         onModel: model => {
