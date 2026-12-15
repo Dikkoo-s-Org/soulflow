@@ -185,6 +185,37 @@ export function deliveryReviewEligibility(target: Pick<DeliveryReviewKey, "repo"
   return { eligible: status === "pass" && reasons.length === 0, reasons };
 }
 
+function hasNonblankText(value: unknown) {
+  return typeof value === "string" && value.trim().length > 0;
+}
+
+/** 调用方负责核验真实来源、当前复核范围及引用有效期。草稿中的摘要是未经信任的纯文本。 */
+export function projectExperienceDraft(target: Pick<DeliveryReviewKey, "repo" | "issue" | "pull" | "head">,
+  receipt: DeliveryReviewReceipt | undefined, now = Date.now()) {
+  if (!receipt || receipt.key.issue !== target.issue || !deliveryReviewEligibility(target, receipt).eligible) return;
+
+  const { key, packetId, implementation, requirements } = receipt;
+  if (!implementation || !requirements || !hasNonblankText(packetId) || !hasNonblankText(implementation.summary)) return;
+
+  const { verification } = key;
+  if (verification !== undefined) {
+    if (!verification || !hasNonblankText(verification.observedAt) || !hasNonblankText(verification.expiresAt)) return;
+    const observedAt = Date.parse(verification.observedAt);
+    const expiresAt = Date.parse(verification.expiresAt);
+    if (!(observedAt <= now && now < expiresAt)) return;
+  }
+
+  const seen = new Set<string>();
+  const criteria: { criterion: string; summary: string }[] = [];
+  for (const { criterion, summary } of requirements.criteria) {
+    if (!hasNonblankText(criterion) || seen.has(criterion) || !hasNonblankText(summary)) return;
+    seen.add(criterion);
+    criteria.push({ criterion, summary });
+  }
+  const { repo, issue, pull, head } = key;
+  return { status: "pending" as const, repo, issue, pull, head, packetId, summary: implementation.summary, criteria };
+}
+
 export function deliveryReviewPacketId(packet: DeliveryReviewPacket) {
   return sha256Hex(JSON.stringify(packet));
 }
