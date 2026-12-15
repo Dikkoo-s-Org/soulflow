@@ -185,6 +185,47 @@ export function deliveryReviewEligibility(target: Pick<DeliveryReviewKey, "repo"
   return { eligible: status === "pass" && reasons.length === 0, reasons };
 }
 
+function hasNonblankText(value: unknown) {
+  return typeof value === "string" && value.trim().length > 0;
+}
+
+function proofTime(value: unknown) {
+  // 证明与工作台时钟共用毫秒精度，不允许解析时截断更小的时间单位。
+  const instant = /^\d{4}-\d{2}-\d{2}T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d{1,3})?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/;
+  if (typeof value !== "string" || !instant.test(value)) return NaN;
+  // Date.parse 会把不存在的日期顺延到下月，按证明自身的日历日期单独核对。
+  const day = value.slice(0, 10);
+  const midnight = Date.parse(day);
+  if (!Number.isFinite(midnight) || !new Date(midnight).toISOString().startsWith(day)) return NaN;
+  return Date.parse(value);
+}
+
+/** 调用方负责核验真实来源、当前复核范围及引用有效期。草稿中的摘要是未经信任的纯文本。 */
+export function projectExperienceDraft(target: Pick<DeliveryReviewKey, "repo" | "issue" | "pull" | "head">,
+  receipt: DeliveryReviewReceipt | undefined, now = Date.now()) {
+  if (!receipt || receipt.key.issue !== target.issue || !deliveryReviewEligibility(target, receipt).eligible) return;
+
+  const { key, packetId, implementation, requirements } = receipt;
+  if (!implementation || !requirements || !hasNonblankText(packetId) || !hasNonblankText(implementation.summary)) return;
+
+  const { verification } = key;
+  if (verification !== undefined) {
+    const observedAt = proofTime(verification?.observedAt);
+    const expiresAt = proofTime(verification?.expiresAt);
+    if (!(observedAt <= now && now < expiresAt)) return;
+  }
+
+  const seen = new Set<string>();
+  const criteria: { criterion: string; summary: string }[] = [];
+  for (const { criterion, summary } of requirements.criteria) {
+    if (!hasNonblankText(criterion) || seen.has(criterion) || !hasNonblankText(summary)) return;
+    seen.add(criterion);
+    criteria.push({ criterion, summary });
+  }
+  const { repo, issue, pull, head } = key;
+  return { status: "pending" as const, repo, issue, pull, head, packetId, summary: implementation.summary, criteria };
+}
+
 export function deliveryReviewPacketId(packet: DeliveryReviewPacket) {
   return sha256Hex(JSON.stringify(packet));
 }
