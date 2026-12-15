@@ -75,6 +75,8 @@ test("开发说明中的名称与多项示例不改变开发意图", async t => 
     "请开发模式切换。验收时，选择只调研后应显示说明。",
     "请开发模式切换。验收时，用户选择只调研，系统应仅生成调研报告。",
     "请开发模式切换。用户点击只调研，界面不应出现派发按钮。",
+    "请开发模式切换。验收时，用户输入只调研，系统应显示说明。",
+    "请开发模式切换。示例：用户提交需求，系统提示请只调研。",
     "请开发模式切换。场景：只调研，不建单。",
     "请开发模式切换。验收示例：1. 快速规划；2. 只调研。",
     "请开发模式切换。示例：1) 快速规划; 2) 深度规划; 3) 只调研。",
@@ -184,6 +186,7 @@ test("纯调研请求在完成、重开与重试后均无交付副作用", async
     "本轮只调研，不开发。请查明系统为什么不只调研，还会自动建单。",
     "本轮只调研，不开发。请分析流程为何不只调研，还会派发。",
     "本轮只调研，不开发。请查明系统为何自动切换到深度规划。",
+    "本轮只调研，不开发。示例：用户提交需求，系统提示请深度规划。",
     "本轮只调研，不开发。请分析用户为什么改为完整规划。",
     "本轮只调研，不开发。为什么系统会自动开始深度规划？",
     "开发模式切换。验收时，用户选择深度规划。本轮请只调研。",
@@ -409,11 +412,14 @@ test("自适应规划使用首次调研结果", async t => {
   ];
   const cases = [
     ...["请调研故障原因，不修复。", "调研可行性，不新增功能。", "调研失败原因，不要添加按钮。",
-      "请调研故障原因，不要修复或新增功能。", "调研可行性，不开发、建单或派发。"].map(prompt => ({
+      "请调研故障原因，不要修复或新增功能。", "请调研故障原因，不要修复旧功能或新增功能。",
+      "调研可行性，不开发、建单或派发。"].map(prompt => ({
       issue: 498, name: prompt, prompt, decision: planningDecision({ intent: "research-only" }), ac: 2,
       formal: true, steps: ["research"],
     })),
     { issue: 498, name: "否定一个动作不抵消后续开发请求", prompt: "不要新增功能，修复已有按钮。",
+      decision: planningDecision({ intent: "research-only" }), ac: 1, formal: false, steps: full },
+    { issue: 498, name: "并列否定不跨分句", prompt: "不要修复旧功能，但请修改提示或新增按钮。",
       decision: planningDecision({ intent: "research-only" }), ac: 1, formal: false, steps: full },
     ...development.flatMap(prompt => ["", planningDecision({ intent: "research-only" })].map(decision => ({
       issue: 498, name: `${prompt}（${decision ? "错误判断" : "无判断"}）`, prompt, decision, ac: 1, formal: false, steps: full,

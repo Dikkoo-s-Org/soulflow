@@ -90,7 +90,8 @@ function requestedDepth(prompt: string) {
     const directed = /(?:请|本次|本轮|这次|现在|帮我|务必)(?:先|暂时|只需|仅需|希望|请|帮忙|帮我|你)*$/u.test(clause);
     // 逗号也可连接多个示例。仅在示例之后另起明确的本轮要求时切回指令语境。
     const example = /(?:示例|例子|例如|比如|验收|用例|输入|引文|引用|样例|文案|名称|标题|标签|按钮名|显示名|文字|文本)[^\n。！？；，,]*[：:]\s*([^\n]*)$/u.exec(context);
-    const separateRequest = (directed || /^(?:先|暂时|先暂时)$/u.test(clause)) && /[，,]/u.test(example?.[1] ?? "");
+    const standalone = /^(?:请|本次|本轮|这次|现在|帮我|务必|先|暂时|只需|仅需|希望|帮忙|你)+$/u.test(clause);
+    const separateRequest = standalone && /[，,]/u.test(example?.[1] ?? "");
     // “针对登录场景”给出调研对象。单独出现“场景”不能把后面的请求当作示例。
     const topic = /^(?:请|本次|本轮|这次|现在|帮我|务必|先)*(?:针对|对于|关于|围绕|就|面向)[^：:]+$/u.test(clause);
     if (isDescriptiveList(before)
@@ -113,7 +114,7 @@ function requestedDepth(prompt: string) {
     if (!directed && /(?:比较|对比|介绍|分析|解释|总结|了解|讨论|说明)(?:一下)?(?:[^。！？；，,;!?]*(?:与|和|跟|及))?$/u.test(subject)) continue;
     if (!research) {
       // 指定只调研后，提到另一种模式不改变授权范围。必须有明确的切换动作。
-      const explicitRequest = requestsPlanningChange(subject) || (directed && /请|帮我|务必/u.test(subject));
+      const explicitRequest = requestsPlanningChange(subject) || (standalone && /请|帮我|务必/u.test(subject));
       if (depth === "research-only" && !explicitRequest) continue;
       if (/^\s*(?:与|和|跟|及|还是|相比|的|有哪|是什|是否|为何|为什么|能否)/u.test(after)) continue;
       // “请深度规划如何改进”中，“如何改进”是规划内容。
@@ -121,7 +122,7 @@ function requestedDepth(prompt: string) {
     }
     // 同样是“按钮不显示”，规定展示行为和追问故障原因有不同的范围。
     if (!directed) {
-      const interaction = /(?:选择|选中|点击|勾选|按下|切换到)$/u.test(clause);
+      const interaction = /(?:选择|选中|点击|勾选|按下|切换到|输入|键入|填写)$/u.test(clause);
       if (interaction && (/用户|使用者|成员|系统|验收|示例/u.test(context) || /^(?:后|时|选项|按钮|模式|入口)/u.test(after))) continue;
       if (/^(?:时(?:不|应|需|要|可|，)|等检查)/u.test(after)) continue;
       const description = /^的?(?:模式|按钮|选项|功能|场景|入口)(?:应|需|要|将|可|不|在|显示|展示|必须)/u.test(after);
@@ -137,8 +138,10 @@ function hasDevelopmentAction(prompt: string) {
   const actions = /(?:(不需要|不要|无需|不用|禁止|不得|不|别)\s*(?:再|进行|自动)*)?(?:实现|开发|修改|交付|建单|派发|提交|规划|修复|新增|添加)/gu;
   let negatedEnd: number | undefined;
   for (const action of prompt.matchAll(actions)) {
-    // 仅紧邻的并列动作继承否定，逗号或转折后的独立请求重新判断。
-    const joined = negatedEnd !== undefined && /^\s*(?:或(?:者)?|和|与|及|以及|、)\s*$/u.test(prompt.slice(negatedEnd, action.index));
+    // “不修复旧功能或新增功能”中的宾语不终止否定，分句和转折则重新判断。
+    const between = prompt.slice(negatedEnd ?? 0, action.index);
+    const joined = negatedEnd !== undefined && !/[，,。！？；;!?\n]|但是|但请|不过|然而|改为|改成/u.test(between)
+      && /(?:或(?:者)?|和|与|及|以及|、)\s*$/u.test(between);
     if (!action[1] && !joined) return true;
     negatedEnd = action.index + action[0].length;
   }
