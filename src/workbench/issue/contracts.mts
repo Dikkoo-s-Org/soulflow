@@ -4,7 +4,7 @@ import type { DeviceWaitPolicy } from "../../delivery/device-wait.mts";
 import type { DeliveryFailure, PrepareIssue } from "../../delivery/execution-contracts.mts";
 import type { Claim } from "../../delivery/issue/state.mts";
 import type { DeliverySpec } from "../../delivery/plan.mts";
-import type { FailedWorkerAttempt, WorkerFailureScope } from "../../execution/code-worker/attempt.mts";
+import type { FailedWorkerAttempt, WorkerAttempt, WorkerFailureScope } from "../../execution/code-worker/attempt.mts";
 import type { SourceHandoff } from "../../execution/issue/source-handoff.mts";
 import type { PatchIssue } from "../../execution/local-code-changes.mts";
 import type { InspectRepairCandidate } from "../../execution/candidate/repair-inspection.mts";
@@ -37,6 +37,10 @@ export type IssueDeliveryOptions = DeviceWaitPolicy & { specs: ReadonlyMap<numbe
   reviewIntegrationRetry?: ReviewIntegrationRetry;
   sourceRefresh?: ApprovedSourceRefresh;
   hasWorkerAttempt?: (repo: string, issue: number) => boolean;
+  automaticWorkerRepair?: {
+    authorized: (claim: Claim) => boolean;
+    attemptsForIssue: (repo: string, issue: number) => readonly WorkerAttempt[];
+  };
   testedPatch?: import("../../delivery/execution-contracts.mts").TestedDevicePatch;
   publishRepair?: ReturnType<typeof createPlannedIssuePublication>;
   isStageBackfillIssue?: (key: string, number: number) => boolean;

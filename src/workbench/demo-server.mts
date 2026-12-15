@@ -271,6 +271,13 @@ function createSingleWorkbenchServer(receiptDelay?: number, live?: LiveOptions, 
           ...(issueDelivery.reviewIntegrationRetry ? { reviewIntegrationRetry: issueDelivery.reviewIntegrationRetry } : {}),
           ...(issueDelivery.sourceRefresh ? { sourceRefresh: issueDelivery.sourceRefresh } : {}),
           ...deviceEvidence,
+          ...(deliveryWorkers ? { automaticWorkerRepair: {
+            authorized(claim): boolean {
+              return issuePlanning?.automaticRepairAuthorized(claim,
+                flows.list().find(flow => flow.id === claim.approval?.flowId)) === true;
+            },
+            attemptsForIssue: deliveryWorkers.attemptsForIssue,
+          } } : {}),
           ...(remoteLink?.code ? { hasWorkerAttempt: remoteLink.code.hasAttempt } : {}),
           ...(publishIssues ? { publishRepair: publishIssues } : {}),
           isStageBackfillIssue: (key, number) => readStageBackfillIssue(issueTracker.repo, key, number)

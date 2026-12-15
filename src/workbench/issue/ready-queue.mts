@@ -26,7 +26,7 @@ type Options = {
   save: (claim: Claim, event: string) => void;
   permits: (actor: string) => boolean;
   hasAvailableDevice: ((repo: string, issue: number, flowId: string, requiredFileBytes?: number) => boolean) | undefined;
-  develop: ReturnType<typeof createIssueDevelopment>;
+  develop: (automatic: ReturnType<typeof queueWorkerRecovery>["automatic"]) => ReturnType<typeof createIssueDevelopment>;
 };
 
 export function createIssueReadyQueue({ tracker, delivery, claims, signal, maxActive, jobs, deliveries, pendingRequest,
@@ -52,12 +52,13 @@ export function createIssueReadyQueue({ tracker, delivery, claims, signal, maxAc
       // 切换模式后保留未启动的本机授权，直到本机执行恢复。
       if ((item.delivery?.createFiles?.length || item.failure?.issueCandidateDigest !== undefined || item.issueCandidates?.length)
         && delivery.executionMode !== "local") continue;
-      const { claim: c, ready: receiptReady } = queueWorkerRetry(item);
-      if (!c.delivery || c.requestId === pendingRequest()) continue;
+      if (item.requestId === pendingRequest()) continue;
+      const { claim: c, ready: receiptReady, automatic } = queueWorkerRetry(item);
+      if (!c.delivery) continue;
       const claimTracker = connectionFor(c.claimedBy);
-      const requested = delivery.sourceRefresh;
+      const requested = (automatic ?? delivery).sourceRefresh;
       const retryApprovedBase = receiptReady && retriesApprovedDeviceBase(c, requested);
-      const refresh = !startedSourceRefresh && requested && (delivery.reviewSourceHandoff || retryApprovedBase)
+      const refresh = (automatic || !startedSourceRefresh) && requested && (delivery.reviewSourceHandoff || retryApprovedBase)
         && (c.pendingWorkerAttempt
           ? receiptReady
           : !requested.attemptId && matchesSourceRefresh(c, requested) && delivery.reviewScopeCurrent?.(c)
@@ -117,10 +118,11 @@ export function createIssueReadyQueue({ tracker, delivery, claims, signal, maxAc
       if (selected !== c) save(selected, localCandidate ? "local-candidate-recheck" : retryApprovedBase ? "approved-base-retry"
         : refresh ? "approved-source-refresh" : recoverCheckedHead ? "checked-recovery-queued" : checkSources ? "dependency-source-checking"
         : c.retriedWorkerAttempt ? "worker-redispatched" : upstream.length ? "woken" : "dispatched");
-      if (refresh) startedSourceRefresh = true;
+      if (refresh && !automatic) startedSourceRefresh = true;
       deliveries.add(c.number);
       if (deviceQueueCursor !== undefined) deviceQueueCursor = c.number;
-      const job = develop(selected, amendedSpec(c) ?? c.delivery, upstream.map(pull => pull?.mergeCommit ?? ""), recoverCheckedHead, deferIfNoDevice, localCandidate)
+      const job = develop(automatic)(selected, amendedSpec(c) ?? c.delivery, upstream.map(pull => pull?.mergeCommit ?? ""),
+        recoverCheckedHead, deferIfNoDevice, localCandidate)
         .then(bytes => {
           if (bytes === undefined || !deviceWait) {
             deviceFileNeeds.delete(c.number);
@@ -135,7 +137,7 @@ export function createIssueReadyQueue({ tracker, delivery, claims, signal, maxAc
         deliveries.delete(c.number);
         const pending = claims.get(c.number)?.pendingWorkerAttempt;
         const scope = workerScope(tracker.repo, c);
-        if (refresh?.attemptId && pending === refresh.attemptId && scope
+        if (!automatic && refresh?.attemptId && pending === refresh.attemptId && scope
           && workerRecoveryAttemptId(delivery, scope, c) === refresh.attemptId) startedSourceRefresh = false;
       });
     }

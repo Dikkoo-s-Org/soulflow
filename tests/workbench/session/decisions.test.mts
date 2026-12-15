@@ -34,6 +34,37 @@ for (const [kind, label] of [
   });
 }
 
+test("原 GitHub 审批卡的修复复选框", async t => {
+  for (const scenario of ["checked", "unchecked", "unavailable"] as const) {
+    await t.test(`[AC-1] [Issue #471] 决策详情只提交实际勾选的修复授权 ${scenario}`, async () => {
+      const page = await loadWorkbenchPage("", { decisions: true });
+      const card = decisionCard("repair", "github-authorization");
+      const questions = card.questions.map(question => question.id === "choice"
+        ? { ...question, id: "authorization", allowSameScopeRepair: scenario !== "unavailable" } : question);
+      await page.take()(200, decisionSnapshot([{ ...card, questions }]));
+      page.open();
+      const checkboxes = [...page.detail.querySelectorAll("input")].filter(input => input.type === "checkbox");
+      assert.equal(checkboxes.length, scenario === "unavailable" ? 0 : 1);
+      const checkbox = checkboxes[0];
+      if (checkbox) {
+        assert.equal(checkbox.checked, false);
+        const explanation = checkbox.parent?.querySelector(".option-description").textContent;
+        assert.match(explanation ?? "", /每张独立设备工单可额外派发一次.*最多调用 Codex 两次/);
+        checkbox.checked = scenario === "checked";
+      }
+      const details = page.decision();
+      details.choose();
+      details.fill("原卡决定");
+      details.enter();
+      const path = "/api/decisions/repair/answer";
+      const answers = { authorization: "同意", note: "原卡决定",
+        ...(scenario === "checked" ? { allowSameScopeRepair: true } : {}) };
+      assert.deepEqual(page.calls, [{ path, answers }]);
+      await page.take(path)(200, decisionSnapshot([]));
+    });
+  }
+});
+
 for (const advance of [true, false]) {
   test(`AC-2 成功快照${advance ? "自动前进至下一张卡" : "进入空列表"}后保留完成提示`, async () => {
     const page = await loadWorkbenchPage("", { decisions: true });

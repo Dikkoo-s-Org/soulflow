@@ -162,7 +162,7 @@ export function createIssueDispatch(tracker: IssueTracker, store: Checkpoint<Sto
     if (abort.signal.aborted) return;
     candidates = available.map(item => observeRemoteIssue({ ...item, pulls: [] }));
   }
-  const develop = createIssueDevelopment({ delivery, claims, abortSignal: abort.signal, connectionFor,
+  const issueDevelopment = (options = delivery) => createIssueDevelopment({ delivery: options, claims, abortSignal: abort.signal, connectionFor,
     save, permits, stillAssignee,
     saveStoppedAndRetry: (owner, stopped, event) => saveStopped(owner, stopped, event, true),
     recordDeferredCleanup(c, artifact) {
@@ -173,11 +173,13 @@ export function createIssueDispatch(tracker: IssueTracker, store: Checkpoint<Sto
       }
     },
   });
+  const develop = issueDevelopment();
   const claiming = createIssueClaims({ claims, jobs, maxActive, delivery, allowedIssues, signal: abort.signal,
     connectionFor, permits, save, saveStopped, log, verify, dispatchReady: () => dispatchReady() });
   const dispatchReady = createIssueReadyQueue({
     tracker, delivery, claims, signal: abort.signal, maxActive, jobs, deliveries, pendingRequest: claiming.pendingRequest,
-    dispatchReviewFix, queueWorkerRetry, connectionFor, save, permits, hasAvailableDevice, develop,
+    dispatchReviewFix, queueWorkerRetry, connectionFor, save, permits, hasAvailableDevice,
+    develop: automatic => automatic ? issueDevelopment(automatic) : develop,
   });
 
   const polling = createIssueDeliveryPoll({ claims, delivery, signal: abort.signal, connectionFor,
@@ -212,6 +214,7 @@ export function createIssueDispatch(tracker: IssueTracker, store: Checkpoint<Sto
     snapshot: (canClaim: boolean, actor?: string) => issueDispatchSnapshot(tracker.repo, claims, candidates, canClaim, delivery, actor, usage),
     enableCandidatePlanning(plan: NonNullable<typeof planCandidates>) { planCandidates = plan; },
     permits,
+    deviceRepair: delivery?.executionMode === "device" && !!delivery.automaticWorkerRepair,
     amendmentClaim(number: number) { const c = claims.get(number); return c && structuredClone(c); },
     amendmentCandidate: amendments.candidate, authorizeAmendment: amendments.authorize,
     repairCards: reviews.repairCards, hasRepair: reviews.hasRepair, answerRepair: reviews.answerRepair,
