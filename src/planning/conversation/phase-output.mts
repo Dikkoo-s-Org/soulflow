@@ -102,7 +102,9 @@ function requestedDepth(prompt: string) {
       // 指定只调研后，提到另一种模式不改变授权范围。必须有明确的切换动作。
       const switchMode = /(?:改为|转为|改成|切换到|开始|请进行)$/u.test(subject);
       if (depth === "research-only" && !directed && !switchMode) continue;
-      if (/^\s*(?:与|和|跟|及|还是|相比|的|有哪|是什|怎么|如何|是否|为何|为什么|能否)/u.test(after)) continue;
+      if (/^\s*(?:与|和|跟|及|还是|相比|的|有哪|是什|是否|为何|为什么|能否)/u.test(after)) continue;
+      // “请深度规划如何改进”中，“如何改进”是规划内容。
+      if (!directed && !switchMode && /^\s*(?:怎么|如何)/u.test(after)) continue;
     }
     // “只调研按钮应显示”描述按钮，“只调研按钮失效的原因”仍是明确的范围限制。
     if (!directed

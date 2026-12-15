@@ -124,17 +124,23 @@ test("开发说明中的名称与多项示例不改变开发意图", async t => 
       });
     }
   }
-  await t.test("[AC-1] [Issue #498] 示例结束后的独立深度规划指令仍然生效", async child => {
-    const { calls, runPhase } = planningFixture(child, () => planningDecision());
-    const manager = createConversationFlows(runPhase, 1);
-    const flow = manager.begin("本轮只调研，不开发。示例：\n- 快速规划\n- 深度规划\n本次请深度规划这个需求。");
-    assert.ok(flow);
-    await manager.settled();
-    assert.equal(flow.status, "ready");
-    assert.equal(flow.planning?.route, "full");
-    assert.equal(calls.length, 5);
-    assert.ok(flow.outputs.flatMap(output => output.artifacts).some(artifact => artifact.kind === "development-plan"));
-  });
+  for (const prompt of [
+    "本轮只调研，不开发。示例：\n- 快速规划\n- 深度规划\n本次请深度规划这个需求。",
+    "请深度规划如何改进设备调度。",
+    "本轮只调研，不开发。现在请深度规划如何改进设备调度。",
+  ]) {
+    await t.test(`[AC-1] [Issue #498] 独立深度规划指令生效：${prompt}`, async child => {
+      const { calls, runPhase } = planningFixture(child, () => planningDecision());
+      const manager = createConversationFlows(runPhase, 1);
+      const flow = manager.begin(prompt);
+      assert.ok(flow);
+      await manager.settled();
+      assert.equal(flow.status, "ready");
+      assert.equal(flow.planning?.route, "full");
+      assert.equal(calls.length, 5);
+      assert.ok(flow.outputs.flatMap(output => output.artifacts).some(artifact => artifact.kind === "development-plan"));
+    });
+  }
 });
 
 test("纯调研请求在完成、重开与重试后均无交付副作用", async t => {
@@ -153,6 +159,7 @@ test("纯调研请求在完成、重开与重试后均无交付副作用", async
     "开发按钮的验收示例：快速规划，深度规划，请只调研，不要开发。",
     "输入：项目计划，先只调研，不要开发。",
     "本轮只调研，不开发。深度规划有哪些风险？",
+    "本轮只调研，不开发。深度规划如何工作？",
     "本轮只调研，不开发。深度规划可能造成什么问题？",
     "本轮只调研，不开发。完整规划有什么限制？",
     "请只调研深度规划的使用场景，不要开发。",
