@@ -6,8 +6,8 @@ import { verifyCandidatePatch } from "../../src/execution/candidate/patch.mts";
 import { workerDeliveryFailure } from "../../src/execution/code-worker/attempt.mts";
 import { contentDigest, readCodeReceipt } from "../../src/execution/code-worker/protocol.mts";
 import { createCodeWorkerPool } from "../../src/execution/code-worker/pool.mts";
-import { fileText, memory, startOffer, acceptOffer, base, finishOffer, id, nextOffer, queueDevice, queueFixture, type QueuePrepare,
-  queueRepo, revision, workerTimeout } from "./fixtures.mts";
+import { fileFor, fileText, memory, startOffer, acceptOffer, base, finishOffer, id, nextOffer, queueDevice, queueFixture, type QueuePrepare,
+  queueRepo, revision, submitTestedOffer, workerTimeout } from "./fixtures.mts";
 
 test("独立工单只凭当前失败回执在原批准提交恢复一次", async t => {
   for (const scenario of ["approved", "no-request", "wrong-attempt", "wrong-revision", "changed-owner", "revoked-scope"] as const) {
@@ -87,20 +87,25 @@ test("独立工单只凭当前失败回执在原批准提交恢复一次", async
 });
 
 async function originalFailure(scenario: string) {
-  const fixture = await queueFixture([1]);
+  const assertion = scenario.startsWith("assertion");
+  const typeMismatch = ["typescript", "not-authorized", "old-error"].includes(scenario);
+  const oldError = scenario === "old-error" || scenario === "assertion-old-error";
+  const path = assertion ? "tests/queue.test.mts" : fileFor(1);
+  const above = assertion ? [
+    'import assert from "node:assert/strict"; import test from "node:test";',
+    `test("previous", () => assert.equal(1, ${oldError ? 2 : 1}));`,
+  ] : [];
+  const sourceLine = assertion ? 'test("ready", () => assert.equal(typeof false, "boolean"));'
+    : typeMismatch ? "export const ready: boolean = false;" : fileText.trimEnd();
+  const below = !assertion && oldError ? ["export const previous: number = true;"] : [];
+  const beforeLines = [...above, sourceLine, ...below];
+  const before = [...beforeLines, ""].join("\n");
+  const fixture = await queueFixture([1], base, new Map([[1, { path, text: before }]]));
   const original = fixture.claims.get("1");
   assert.ok(original?.approval && original.delivery);
   const device = queueDevice("a");
   const pool = createCodeWorkerPool(memory(fixture.attempts), new Set([device.id]));
   const work = fixture.work(1);
-  const source = work.files[0];
-  assert.ok(source);
-  const assertion = scenario === "assertion";
-  const path = assertion ? "tests/queue.test.mts" : source.path;
-  const oldError = scenario === "old-error";
-  const before = oldError ? `${fileText}export const previous: number = true;\n` : fileText;
-  work.files = [{ ...source, path, sha256: contentDigest(before), bytes: Buffer.byteLength(before) }];
-  work.context = JSON.stringify({ editableFiles: [{ path, text: before }], readOnlySources: {} });
   const signal = AbortSignal.timeout(workerTimeout);
   try {
     const poll = pool.poll(device, signal);
@@ -110,16 +115,21 @@ async function originalFailure(scenario: string) {
     const offer = await nextOffer(poll);
     assert.equal(await acceptOffer(pool, device, offer), 200);
     const sessionId = scenario === "not-started" ? "old-thread" : startOffer(pool, device, offer);
-    const replacement = scenario === "syntax" ? "" : scenario === "typo" ? "({workable:true}).workabl" : "true";
-    const after = before.replace("false", replacement);
+    const replacement = scenario === "syntax" ? "" : scenario === "typo" ? "({workable:true}).workabl"
+      : (assertion || typeMismatch) && !oldError ? '"true"' : "true";
+    const changedLine = sourceLine.replace("false", replacement);
+    const after = [...above, changedLine, ...below, ""].join("\n");
     const candidateFiles = [{ path, before: contentDigest(before), after: contentDigest(after), mode: 0o100644 }];
     const candidatePatch = [`diff --git a/before/${path} b/after/${path}`, `--- a/before/${path}`, `+++ b/after/${path}`,
-      oldError ? "@@ -1,2 +1,2 @@" : "@@ -1 +1 @@", "-export const ready = false;", `+export const ready = ${replacement};`,
-      ...(oldError ? [" export const previous: number = true;"] : []), ""].join("\n");
+      `@@ -1,${beforeLines.length} +1,${beforeLines.length} @@`,
+      ...above.map(line => ` ${line}`), `-${sourceLine}`, `+${changedLine}`, ...below.map(line => ` ${line}`), ""].join("\n");
     const code = assertion ? "TEST:ERR_ASSERTION" : scenario === "environment" ? "TS2307"
       : scenario === "syntax" ? "TS1109" : scenario === "typo" ? "TS2551" : "TS2322";
+    const diagnosticLine = oldError ? 2 : above.length + 1;
+    const column = assertion ? (beforeLines[diagnosticLine - 1]?.indexOf("assert.equal") ?? -1) + 1 : 14;
+    assert.ok(column > 0);
     const failure = readCodeReceipt({ id: offer.id, digest: offer.digest, phase: "failed", at: 3, failureStage: "tests",
-      isolation: { step: "quality", outcome: "exit", exitCode: 1, diagnostics: [`${path}:${oldError ? 2 : 1}:14 ${code}`],
+      isolation: { step: "quality", outcome: "exit", exitCode: 1, diagnostics: [`${path}:${diagnosticLine}:${column} ${code}`],
         ...(scenario === "incomplete" ? { diagnosticsIncomplete: true } : {}) },
       candidateFiles, candidateDigest: contentDigest(JSON.stringify(candidateFiles)),
       ...(scenario === "missing-patch" ? {} : { candidatePatch, candidatePatchDigest: contentDigest(candidatePatch) }) });
@@ -131,7 +141,7 @@ async function originalFailure(scenario: string) {
     assert.ok(row?.receipt);
     if (scenario === "bad-digest") row.receipt.digest = "b".repeat(64);
     if (scenario === "conflicting-offer") fixture.attempts.set(id(4), { ...row, id: id(4), state: "cancelled" });
-    const delivery = { ...original.delivery, files: [path], dependsOn: scenario === "upstream" ? [2] : [] };
+    const delivery = scenario === "upstream" ? { ...original.delivery, dependsOn: [2] } : original.delivery;
     const failed = { ...original, delivery, phase: "deliveryFailed" as const, sessionId, failure: workerDeliveryFailure(failure) };
     if (scenario === "conflicting-failure") failed.failure.candidatePatchDigest = "a".repeat(64);
     fixture.claims.set("1", { ...failed, deviceWait: { version: 1, binding: deviceWaitBinding(queueRepo, failed), offered: offer.id } });
@@ -143,15 +153,24 @@ async function originalFailure(scenario: string) {
 }
 
 test("原卡授权的设备工单自动续派", async t => {
-  for (const scenario of ["typescript", "syntax", "typo", "old-error", "assertion", "not-authorized", "not-started", "missing-patch", "incomplete",
-    "bad-digest", "conflicting-failure", "environment", "conflicting-offer", "explicit-override", "wrong-owner", "upstream", "write-error",
-    "second-failure", "revoked"] as const) {
-    await t.test(`[AC-2] [Issue #471] 原提交上的一次设备续派 ${scenario}`, async () => {
+  const acceptanceNames: Readonly<Record<string, string | undefined>> = {
+    typescript: "[AC-1] [Issue #478] TS2322 在原批准提交续派一次并完成模拟发布",
+    assertion: "[AC-1] [Issue #478] TEST:ERR_ASSERTION 在原批准提交续派一次并完成模拟发布",
+    "not-authorized": "[AC-2] [Issue #478] TS2322 命中新增行但无自动修复授权时不续派",
+    "assertion-not-authorized": "[AC-2] [Issue #478] TEST:ERR_ASSERTION 命中新增行但无自动修复授权时不续派",
+    "old-error": "[AC-2] [Issue #478] TS2322 指向未修改的第二行时不续派",
+    "assertion-old-error": "[AC-2] [Issue #478] TEST:ERR_ASSERTION 指向未修改的第二行时不续派",
+  };
+  for (const scenario of ["typescript", "syntax", "typo", "old-error", "assertion", "not-authorized", "assertion-not-authorized",
+    "assertion-old-error", "not-started", "missing-patch", "incomplete", "bad-digest", "conflicting-failure", "environment", "conflicting-offer",
+    "explicit-override", "wrong-owner", "upstream", "write-error", "second-failure", "revoked"] as const) {
+    const acceptanceName = acceptanceNames[scenario];
+    await t.test(acceptanceName ?? `[AC-2] [Issue #471] 原提交上的一次设备续派 ${scenario}`, async () => {
       const { fixture, oldOffer, device, work, failed } = await originalFailure(scenario);
       assert.ok(failed.approval);
       const explicit = { issue: 1, requestId: failed.requestId, version: failed.approval.version,
         issueRevision: failed.approval.issueRevision, revision: base, attemptId: id(3) };
-      let authorized = scenario !== "not-authorized";
+      let authorized = scenario !== "not-authorized" && scenario !== "assertion-not-authorized";
       let pool: ReturnType<typeof createCodeWorkerPool>;
       const options = { delivery: {
         reviewScopeCurrent: () => true,
@@ -171,8 +190,8 @@ test("原卡授权的设备工单自动续派", async t => {
         pool = session.workers;
         return session;
       };
-      const expectedOffer = ["typescript", "syntax", "typo", "second-failure"].includes(scenario);
-      const prior = fixture.attempts.size;
+      const expectedOffer = ["typescript", "syntax", "typo", "assertion", "second-failure"].includes(scenario);
+      const originalAttempts = structuredClone(fixture.attempts);
       let interrupted: ReturnType<typeof fixture.claims.get>;
       const persist = fixture.claims.set.bind(fixture.claims);
       fixture.claims.set = (key, claim) => {
@@ -185,39 +204,64 @@ test("原卡授权的设备工单自动续派", async t => {
       const session = open();
       const polling = new AbortController();
       try {
-        // 断言场景使用真实测试文件路径，只核对入队，不让固定使用 src 文件的测试设备执行。
-        const poll = scenario === "assertion" ? undefined
-          : session.workers.poll(device, AbortSignal.any([polling.signal, AbortSignal.timeout(workerTimeout)]));
+        const deadline = AbortSignal.timeout(workerTimeout);
+        const poll = session.workers.poll(device, AbortSignal.any([polling.signal, deadline]));
         await Promise.all([session.dispatch.refresh(), session.dispatch.refresh()]);
         await setImmediate();
-        if (expectedOffer && poll) {
+        if (expectedOffer) {
           const offer = await nextOffer(poll);
+          assert.notEqual(offer.id, oldOffer);
           assert.deepEqual(offer.work, work);
+          assert.equal(offer.work.revision, base);
+          assert.equal(offer.digest, contentDigest(JSON.stringify(offer.work)));
+          assert.deepEqual([...fixture.attempts.keys()], [...originalAttempts.keys(), offer.id]);
+          assert.equal(fixture.attempts.get(offer.id)?.state, "offered");
           const resumed = fixture.claims.get("1");
           assert.equal(resumed?.recoveryDispatchAttempt, offer.id);
           assert.deepEqual(resumed?.recoveredWorkerAttempts, [oldOffer]);
           assert.equal(resumed?.pendingWorkerAttempt, undefined);
           assert.equal(resumed?.retryCount, 1);
+          assert.deepEqual(resumed?.approval, failed.approval);
+          assert.deepEqual(resumed?.delivery, failed.delivery);
           assert.equal(await acceptOffer(session.workers, device, offer), 200);
+          assert.equal(fixture.attempts.get(offer.id)?.state, "accepted");
+          assert.deepEqual(fixture.accepted, [offer.id]);
           if (scenario === "second-failure") {
             startOffer(session.workers, device, offer);
             assert.equal(session.workers.receipt(device, { id: offer.id, digest: offer.digest,
               at: 3, phase: "failed", failureStage: "tests" }), 200);
             await setImmediate();
           } else {
-            finishOffer(session.workers, device, offer);
+            const thread = startOffer(session.workers, device, offer);
+            assert.equal(fixture.attempts.get(offer.id)?.state, "started");
+            assert.equal(fixture.attempts.get(offer.id)?.receipt?.thread, thread);
+            assert.deepEqual(session.starts, [thread]);
+            const result = submitTestedOffer(session.workers, device, offer);
+            assert.deepEqual(result.edits, [{ path: failed.delivery.files[0], before: "false", after: "true" }]);
+            const tested = fixture.attempts.get(offer.id);
+            assert.equal(tested?.state, "tested");
+            assert.equal(tested?.receipt?.thread, thread);
+            assert.equal(tested?.receipt?.patch, contentDigest(JSON.stringify(result)));
+            assert.deepEqual(fixture.tested, [offer.id]);
             await session.waitForDelivery(1, AbortSignal.timeout(workerTimeout));
             assert.deepEqual(fixture.writes, [1]);
+            assert.deepEqual(fixture.attempts.get(oldOffer), originalAttempts.get(oldOffer));
           }
-        } else if (!poll) {
-          assert.equal(fixture.claims.get("1")?.pendingWorkerAttempt, oldOffer);
-          assert.equal(fixture.claims.get("1")?.retryCount, undefined);
-          return;
         } else {
+          assert.equal(deadline.aborted, false);
           polling.abort();
           assert.deepEqual(await poll, { status: 200, offer: null });
           assert.deepEqual(session.prepares, scenario === "write-error" || scenario === "revoked" ? [1] : []);
           assert.equal(fixture.claims.get("1")?.retryCount, undefined);
+          if (acceptanceName) {
+            assert.deepEqual(fixture.attempts, originalAttempts);
+            assert.equal(fixture.claims.get("1")?.pendingWorkerAttempt, undefined);
+            assert.equal(fixture.claims.get("1")?.recoveredWorkerAttempts, undefined);
+            assert.deepEqual(fixture.accepted, []);
+            assert.deepEqual(session.starts, []);
+            assert.deepEqual(fixture.tested, []);
+            assert.deepEqual(fixture.writes, []);
+          }
         }
       } finally { polling.abort(); await session.close(); }
       if (scenario === "write-error") {
@@ -225,13 +269,34 @@ test("原卡授权的设备工单自动续派", async t => {
         persist("1", interrupted);
         assert.equal([...fixture.attempts.values()].at(-1)?.state, "cancelled");
       }
+      const beforeRestart = {
+        attempts: structuredClone(fixture.attempts),
+        accepted: [...fixture.accepted], tested: [...fixture.tested], writes: [...fixture.writes],
+      };
       const restored = open();
+      const restartPolling = new AbortController();
       try {
+        const restartPoll = acceptanceName ? restored.workers.poll(device, restartPolling.signal) : undefined;
         await restored.dispatch.refresh();
         await setImmediate();
+        if (restartPoll) {
+          restartPolling.abort();
+          assert.deepEqual(await restartPoll, { status: 200, offer: null });
+        }
         assert.deepEqual(restored.prepares, []);
-        assert.equal(fixture.attempts.size, prior + Number(expectedOffer || scenario === "write-error"));
-      } finally { await restored.close(); }
+        assert.equal(fixture.attempts.size, originalAttempts.size + Number(expectedOffer || scenario === "write-error"));
+        if (acceptanceName) {
+          const claim = fixture.claims.get("1");
+          assert.equal(claim?.retryCount, expectedOffer ? 1 : undefined);
+          assert.equal(claim?.pendingWorkerAttempt, undefined);
+          assert.deepEqual(claim?.recoveredWorkerAttempts, expectedOffer ? [oldOffer] : undefined);
+          assert.deepEqual(fixture.attempts, beforeRestart.attempts);
+          assert.deepEqual(fixture.accepted, beforeRestart.accepted);
+          assert.deepEqual(restored.starts, []);
+          assert.deepEqual(fixture.tested, beforeRestart.tested);
+          assert.deepEqual(fixture.writes, beforeRestart.writes);
+        }
+      } finally { restartPolling.abort(); await restored.close(); }
     });
   }
 });
