@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { issueRevision } from "../../src/connections/issue-tracker.mts";
+import { nextTargets, selectPlanningRound } from "../../src/planning/conversation/phase-output.mts";
+import { phaseAt, planningPath, type PlanningRoute, type PlanningStep } from "../../src/planning/conversation/phases.mts";
 import { acceptanceCriteria, readVerification } from "../../src/planning/tickets/quality.mts";
 import { createConversationFlows, makePhasePrompt, readPhaseOutput, type Flow } from "../../src/planning/conversation/flow.mts";
 
@@ -160,4 +163,148 @@ test("AC-2 生产读取保留两项验收及各自验证记录，错误拆行和
   const swapped = verificationSamples.map(record => ({ ...record, expected: record.criterion === "AC-1"
     ? record.expected.replace("计数截图", "交互录像") : record.expected.replace("交互录像", "计数截图") }));
   assert.throws(() => assertVerificationOwnership(first.flow, swapped), assert.AssertionError);
+});
+
+const discussionPhases = [
+  { route: "full", step: "requirements", formalDelivery: false, artifacts: ["requirements"] },
+  { route: "full", step: "technology", formalDelivery: false, artifacts: ["technology"] },
+  { route: "standard-compare", step: "requirements-technology", formalDelivery: false, artifacts: ["requirements", "technology"] },
+  { route: "standard-clarify", step: "technology-documents", formalDelivery: false, artifacts: ["technology", "prd", "development-plan"] },
+  { route: "simple", step: "integrated-documents", formalDelivery: true, artifacts: ["requirements", "technology", "prd", "development-plan"] },
+  { route: "simple", step: "integrated-drafts", formalDelivery: false, artifacts: ["requirements", "technology", "prd", "development-plan", "ticket-drafts"] },
+] as const;
+
+function promptForStep(flow: Flow, route: PlanningRoute, step: PlanningStep, formalDelivery = false) {
+  const steps = planningPath(route, formalDelivery);
+  const ordinal = steps.indexOf(step);
+  assert.ok(ordinal >= 0, `${route}/${step}`);
+  const phase = phaseAt(ordinal, { steps });
+  assert.ok(phase);
+  // 这些受检阶段之前的步骤与样本完整路径的前序步骤一致。
+  const inputs = { ...flow, outputs: flow.outputs.slice(0, ordinal) };
+  const targets = nextTargets(inputs, phase);
+  return { phase, inputs, targets, prompt: makePhasePrompt(inputs, phase, targets) };
+}
+
+const discussionHeading = "重大选择讨论规则。";
+
+function assertDiscussionRules(prompt: string) {
+  const [instruction] = prompt.split("\n\n", 1);
+  assert.ok(instruction);
+  const sections = instruction.split(discussionHeading);
+  assert.equal(sections.length, 2, "首段阶段指令应恰好附加一次讨论规则");
+  const rules = sections[1];
+  assert.ok(rules);
+  assert.match(rules, /对照原始需求和有效答复/);
+  assert.match(rules, /区分负责人明确决定、代码现状、历史提案和助手推荐/);
+  assert.match(rules, /在写定方案前主动使用 request_user_input 征求负责人意见/);
+  assert.match(rules, /候选方案、推荐依据、各方案的代价，以及对权限、迁移和维护的相关影响/);
+  assert.match(rules, /已有实现、历史提案、助手推荐、沉默和超时均不能作为确认依据/);
+  assert.match(rules, /未获明确答复时将该选择保留为待决事项/);
+  return rules;
+}
+
+const draftAcceptance = "AC-1：打开入口，显示对应内容。";
+
+test("[AC-1] [Issue #487] 六个阶段各附加一次讨论规则并传递需求、历史工单与有效答复", async () => {
+  const request = "让各团队能检索内部知识。";
+  const { flow } = await planExample(request, "各团队能检索内部知识。", draftAcceptance);
+  assert.ok(flow.project);
+  const proposal = {
+    number: 42, title: "试点存储提案", body: "建议采用单仓存储。",
+    url: "https://github.com/example/planning/issues/42", truncated: false,
+  };
+  const project = {
+    ...flow.project,
+    github: { status: "read" as const, repo: "example/planning" },
+    issueCandidates: [{ ...proposal, revision: issueRevision(proposal) }],
+  };
+  const conversation = { ...flow, project, clarifications: [confirmedAnswer] };
+  const checkContext = (prompt: string) => {
+    const context = prompt.split("\n\n").slice(1);
+    assert.ok(context.includes(`原始需求：${JSON.stringify({ ...flow.source, text: request })}`));
+    assert.ok(context.includes(`已答澄清：${JSON.stringify([confirmedAnswer])}`));
+    assert.ok(context.includes(`本次读取的项目资料：${JSON.stringify(project)}`));
+  };
+  for (const { route, step, formalDelivery } of discussionPhases) {
+    const { prompt } = promptForStep(conversation, route, step, formalDelivery);
+    assertDiscussionRules(prompt);
+    checkContext(prompt);
+  }
+
+  const { phase, inputs, targets } = promptForStep(conversation, "full", "technology");
+  const previousPrompt = makePhasePrompt(inputs, {
+    ...phase,
+    instruction: "比较满足需求的技术方案与约束。影响交付的重大选择使用 request_user_input 确认；保留必要的假设。",
+  }, targets);
+  checkContext(previousPrompt);
+  assert.throws(() => assertDiscussionRules(previousPrompt), assert.AssertionError);
+});
+
+const architectureAnswer = {
+  cardId: "architecture", questionId: "storage", question: "长期采用哪种存储架构？", answer: "沿用单仓存储。",
+};
+const updatedArchitectureAnswer = { ...architectureAnswer, cardId: "architecture-update", answer: "改用独立存储服务。" };
+
+for (const { name, request, answers } of [
+  { name: "沿用原始需求中的明确架构", request: "增加消息归档，长期采用独立存储服务。", answers: [] },
+  { name: "沿用已有的明确答复", request: "允许运营人员查阅归档消息。", answers: [architectureAnswer] },
+  { name: "沿用同一问题上更新的明确答复", request: "允许团队查找归档的活动记录。", answers: [architectureAnswer, updatedArchitectureAnswer] },
+]) {
+  test(`[AC-2] [Issue #487] ${name}且无需重复提问`, async () => {
+    const { flow } = await planExample(request, request, draftAcceptance);
+    const { prompt } = promptForStep({ ...flow, clarifications: answers }, "simple", "integrated-documents", true);
+    assert.match(assertDiscussionRules(prompt), /沿用同一问题上较新的明确决定，无需重复提问/);
+    const context = prompt.split("\n\n").slice(1);
+    assert.ok(context.includes(`原始需求：${JSON.stringify({ ...flow.source, text: request })}`));
+    if (answers.length) assert.ok(context.includes(`已答澄清：${JSON.stringify(answers)}`));
+  });
+}
+
+const artifactContracts = {
+  requirements: { fields: ["目标与范围", "验收条件"], upstream: ["research"] },
+  technology: { fields: ["推荐方案", "依据与取舍"], upstream: ["requirements"] },
+  prd: { fields: ["PRD"], upstream: ["requirements"] },
+  "development-plan": { fields: ["开发计划"], upstream: ["prd", "technology"] },
+  "ticket-drafts": { fields: ["建议工单", "依赖与验证"], upstream: ["development-plan"] },
+} as const;
+
+test("[AC-2] [Issue #487] 常规实现直接处理且各阶段保留字段、产物顺序及上游引用", async () => {
+  const request = "给列表增加空状态提示，沿用现有实现。";
+  const { flow } = await planExample(request, request, draftAcceptance);
+  const originalArtifacts = flow.outputs.flatMap(output => output.artifacts);
+  for (const { route, step, formalDelivery, artifacts } of discussionPhases) {
+    const { phase, targets, prompt } = promptForStep(flow, route, step, formalDelivery);
+    assert.match(assertDiscussionRules(prompt), /常规实现直接处理/);
+    assert.match(prompt, /给列表增加空状态提示，沿用现有实现。/);
+    assert.deepEqual(phase.artifacts, artifacts, step);
+    assert.deepEqual(phase.fields, artifacts.flatMap<string>(kind => artifactContracts[kind].fields), step);
+    assert.deepEqual(targets.map(({ kind, upstream }) => ({ kind, upstream })), artifacts.map(kind => ({
+      kind,
+      upstream: artifactContracts[kind].upstream.map(source => {
+        const artifact = originalArtifacts.find(item => item.kind === source);
+        assert.ok(artifact, source);
+        return { id: artifact.id, version: artifact.version };
+      }),
+    })), step);
+  }
+});
+
+test("[AC-2] [Issue #487] 纯资料收集只生成调研目标且无负责人拍板要求", async () => {
+  const { flow } = await planExample("增加消息归档。", "支持消息归档。", draftAcceptance);
+  const research = { ...flow, prompt: "只调研消息归档的现状。", outputs: [] };
+  const planning = selectPlanningRound(research, 1, undefined, () => true);
+  assert.equal(planning.route, "research-only");
+  assert.deepEqual(planning.steps, ["research"]);
+  const { phase, targets, prompt } = promptForStep(research, planning.route, "research");
+  assert.deepEqual(phase.fields, ["场景与已有依据", "待核实事项"]);
+  assert.deepEqual(targets.map(({ kind, upstream }) => ({ kind, upstream })), [
+    { kind: "research", upstream: [{ id: research.source.id, version: research.source.version }] },
+  ]);
+  const [instruction] = prompt.split("\n\n", 1);
+  assert.ok(instruction);
+  assert.ok(!instruction.includes(discussionHeading));
+  assert.doesNotMatch(instruction, /request_user_input|征求负责人意见/);
+  const routine = promptForStep(flow, "full", "requirements");
+  assert.match(assertDiscussionRules(routine.prompt), /单纯收集资料无需负责人拍板/);
 });
