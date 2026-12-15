@@ -183,6 +183,14 @@ GitHub PR 差异按 UTF-8 字节计量，默认最多 320 KiB，可通过 `SOULF
 
 准备试用一种改进方法时，在 `--check-replay` 后加 `--require-candidate-change`。两侧候选值相同或只调整对象键顺序时，返回 `unchanged-candidate`。默认模式仍允许同配置校准。判断能否采用候选方法需要实际回放结果和独立复验。
 
+若两种配置可能生成相同内容，先对两侧实际产物分别计算 SHA-256，写入 `a.outputDigest` 和 `b.outputDigest`。用以下命令同时检查配置和输出是否变化。
+
+```sh
+node --experimental-strip-types src/workbench/demo-server.mts --check-replay --require-candidate-change --require-output-change < pair.json
+```
+
+`--require-output-change` 可单独配合 `--check-replay` 使用。两侧摘要都须为 64 位小写十六进制字符串。摘要相同时返回 `unchanged-output`，缺失或无效时返回 `missing` 或 `invalid-value` 并指出对应路径，如 `/b/outputDigest`。仅启用该选项时允许摘要不同，其他固定条件仍须一致。`outputDigest` 始终不能作为 `candidate`。命令只核对清单，不读取产物或启动回放。
+
 ## 同一条需求经过各阶段的样子
 
 | 产物 | 示例内容 |
