@@ -253,6 +253,8 @@ test("[AC-2] [Issue #491] 拒绝证明日期非法及当前时间超出证明有
     ["observedAt 小月越界", ["key", "verification"], row => { row.observedAt = "2026-11-31T00:00:00Z"; }, true],
     ["expiresAt 平年越界", ["key", "verification"], row => { row.expiresAt = "2027-02-29T00:00:00.000Z"; }, true],
     ["expiresAt 时钟越界", ["key", "verification"], row => { row.expiresAt = "2026-12-07T24:00:00Z"; }, true],
+    ["observedAt 超出毫秒精度", ["key", "verification"], row => { row.observedAt = "2026-12-03T12:34:56.7899Z"; }, true],
+    ["expiresAt 超出毫秒精度", ["key", "verification"], row => { row.expiresAt = "2026-12-03T12:34:56.7901Z"; }, true],
   ]);
   const observedAt = Date.parse("2026-12-01T00:00:00Z");
   const expiresAt = Date.parse("2026-12-08T00:00:00Z");

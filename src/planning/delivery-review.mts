@@ -190,7 +190,9 @@ function hasNonblankText(value: unknown) {
 }
 
 function proofTime(value: unknown) {
-  if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/.test(value)) return NaN;
+  // 证明与工作台时钟共用毫秒精度，不允许解析时截断更小的时间单位。
+  const instant = /^\d{4}-\d{2}-\d{2}T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d{1,3})?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/;
+  if (typeof value !== "string" || !instant.test(value)) return NaN;
   // Date.parse 会把不存在的日期顺延到下月，按证明自身的日历日期单独核对。
   const day = value.slice(0, 10);
   const midnight = Date.parse(day);
