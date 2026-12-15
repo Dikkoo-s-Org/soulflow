@@ -10,7 +10,152 @@ import { startCodexQuestionAttempt } from "../../src/execution/codex/attempt.mts
 import type { DispatchMonitor } from "../../src/execution/dispatch-monitor.mts";
 import { type Flow, phases } from "../../src/planning/conversation/flow.mts";
 import { createWorkbenchServer } from "../../src/workbench/demo-server.mts";
+import { publicResearchQuery } from "../../src/planning/conversation/phases.mts";
+import { checkResearchReferences } from "../../src/planning/conversation/phase-io.mts";
+import { createResearchPlanner } from "../../src/workbench/local-codex-runtime.mts";
+import { createCodexInbox } from "../../src/workbench/decisions/inbox.mts";
 import type { DecisionCard } from "../../src/workbench/decisions/demo.mts";
+
+test("[AC-4] 仅显式公开的首行可用于检索，项目约束、否定和凭据不外发", () => {
+  assert.equal(publicResearchQuery("公开调研：Python wait_for\n项目材料另起一行"), "Python wait_for");
+  for (const title of ["「深度规划」", "“深度规划”"]) {
+    assert.equal(publicResearchQuery(`公开调研：${title}与快速规划的区别\n本轮只调研，不开发。`), "深度规划与快速规划的区别");
+  }
+  assert.equal(publicResearchQuery("公开调研：未闭合的「深度规划"), undefined);
+  assert.equal(publicResearchQuery("公开调研：「内」部资料"), undefined);
+  for (const prompt of ["普通调研", "技术选型\n公开调研：项目", "公开调研：API key abc",
+    "公开调研：测试\n不要联网", "公开检索：内部资料", "公开调研：file:///root", "公开调研：测试\n仅离线核对",
+    "公开调研：测试\n禁止向外部发送任何内容", "公开调研：本地个人知识库里的方案",
+    "公开调研：测试\n禁止使用网络", "公开调研：测试\n请勿进行网络搜索",
+    "公开调研：测试\n仅限本地，不可联网", "公开调研：测试\n仅限仓内核对，禁止访问互联网"]) {
+    assert.equal(publicResearchQuery(prompt), undefined);
+  }
+});
+
+test("[AC-5] 题目含深度规划且后文限定只调研时不启动交付", async () => {
+  const { createConversationFlows } = await import("../../src/planning/conversation/flow.mts");
+  const inbox = createCodexInbox(process.cwd(), { limit: 1, answerMaxLength: 100,
+    startAttempt: () => assert.fail("意图冲突时不应外发") });
+  let offered = 0;
+  const manager = createConversationFlows(inbox.runPhase, 1, undefined, undefined, undefined, () => { offered++; return true; });
+  const flow = manager.begin("公开调研：深度规划与快速规划的区别\n本轮只调研，不开发。");
+  await manager.settled();
+  assert.ok(flow);
+  assert.equal(flow.status, "interrupted");
+  assert.equal(offered, 0);
+  assert.match(inbox.snapshot().lastMessage, /只调研指令冲突/u);
+  await inbox.close();
+});
+
+test("[AC-1] 证据编号和原文状态必须符合实际回执", () => {
+  const receipt = "E1 · 仅搜索结果 · 摘要\nE2 · 原文片段匹配 · 资料";
+  const original = "E1 尚未核实。E2 原文片段匹配。\n状态：原文片段匹配。";
+  assert.equal(checkResearchReferences(original, receipt), original);
+  const result = checkResearchReferences("E1 已读并证实。E92 已读并证实。" + original, receipt);
+  assert.doesNotMatch(result, /E92|已读并证实/u);
+  assert.ok(result.endsWith(original));
+  assert.match(result, /待核实/u);
+  assert.doesNotMatch(checkResearchReferences("[E1] 已核对原文。", receipt), /已核对/u);
+});
+
+const planningInput = {
+  workspace: process.cwd(), prompt: "本地材料", onEvent() {}, admissionGroup: "flow",
+  research: { query: "公开问题", receipt(_value: string) {} },
+};
+const completed = () => ({
+  finished: Promise.resolve("completed" as const), close() {}, output: () => "", answerQuestions: () => false,
+});
+
+test("[AC-1/4] 复核原文只访问命中且允许的地址，重启复用回执，未核实的推断不得当作原文", async t => {
+  const url = "https://github.com/nodejs/node/blob/main/README.md";
+  const other = "https://example.org/other";
+  const excerpt = "one exact excerpt from the original document";
+  const sources = [{ url, excerpt, finding: "可核对" }, { url: other, excerpt, finding: "不应采信" },
+    { url: "https://docs.python.org/unobserved", excerpt, finding: "未命中" }];
+  const fetches: string[] = [];
+  t.mock.method(globalThis, "fetch", async (input: URL, init: RequestInit) => {
+    fetches.push(input.href);
+    assert.equal(init.redirect, "error");
+    return new Response(excerpt);
+  });
+  let calls = 0;
+  const lookup: Parameters<typeof createResearchPlanner>[3] = query => {
+    calls++;
+    assert.equal(query, planningInput.research.query);
+    return { ...completed(), hits: new Map([url, other].map(value => [value, { url: value, title: "example for password: missing", snippet: "摘要" }])),
+      output: () => JSON.stringify({ sources }) };
+  };
+  let row: { id: string; digest: string; report?: string } | undefined;
+  const receipts: string[] = [];
+  for (let run = 0; run < 2; run++) {
+    const start = createResearchPlanner(options => {
+      assert.equal(options.disableWebSearch, true);
+      assert.equal(options.research, undefined);
+      assert.ok(options.prompt.includes("本地材料"));
+      assert.ok(options.untrustedContext?.includes("可核对"));
+      assert.doesNotMatch(options.untrustedContext ?? "", /不应采信|未命中/u);
+      return completed();
+    }, { load: () => row ? [row] : [], save(_, value) { row = value; return true; } }, undefined, lookup);
+    assert.equal(await start({ ...planningInput, research: { query: planningInput.research.query,
+      receipt: value => receipts.push(value) } }).finished, "completed");
+  }
+  assert.deepEqual(fetches, ["https://raw.githubusercontent.com/nodejs/node/main/README.md"]);
+  assert.equal(calls, 1);
+  assert.equal(receipts[0], receipts[1]);
+  assert.match(receipts[0] ?? "", /原文片段匹配.*SHA-256/u);
+  assert.match(receipts[0] ?? "", /原文未核实/u);
+});
+
+test("[AC-1] HTML 元数据、脚本与注释中的片段未出现在正文时不算已核实", async t => {
+  const url = "https://docs.python.org/example";
+  const excerpt = "only in the description but not the body";
+  t.mock.method(globalThis, "fetch", async () => new Response(
+    `<html><head><meta content="${excerpt}"></head><body><script>${excerpt}</script><!--${excerpt}--></body></html>`,
+    { headers: { "content-type": "text/html" } }));
+  const start = createResearchPlanner(completed, { load: () => [], save: () => true }, undefined, () => ({
+    ...completed(), hits: new Map([[url, { url, title: "摘要", snippet: excerpt }]]),
+    output: () => JSON.stringify({ sources: [{ url, excerpt }] }),
+  }));
+  let receipt = "";
+  await start({ ...planningInput, research: { query: "问题", receipt(value) { receipt = value; } } }).finished;
+  assert.match(receipt, /原文未核实/u);
+});
+
+test("[AC-4/5] 无需联网、意图无法保存、中断待核对和离线均不会重复检索", async () => {
+  let calls = 0;
+  const receipts: string[] = [];
+  const research = { query: "问题", receipt: (value: string) => receipts.push(value) };
+  for (const mode of ["无需联网", "写入失败", "未完成", "离线"]) {
+    const start = createResearchPlanner(completed, {
+      load: () => mode === "未完成" ? [{ id: "flow", digest: "other" }] : [],
+      save: () => mode !== "写入失败",
+    }, undefined, () => {
+      calls++;
+      return { ...completed(), hits: new Map(), finished: Promise.resolve("failed" as const) };
+    });
+    const task = start(mode === "无需联网" ? { workspace: process.cwd(), prompt: "本地", onEvent() {} }
+      : { ...planningInput, research });
+    assert.equal(await task.finished, "completed");
+  }
+  assert.equal(calls, 1);
+  assert.equal(receipts.length, 3);
+  assert.ok(receipts.slice(0, 2).every(text => text.includes("不重复外发")));
+  assert.match(receipts[2] ?? "", /未取得可核验/u);
+});
+
+test("[AC-4] 取消会关闭搜索且不会继续启动规划", async () => {
+  let opened = false;
+  const start = createResearchPlanner(() => { opened = true; return completed(); },
+    { load: () => [], save: () => true }, undefined, () => {
+      let stop!: () => void;
+      const finished = new Promise<"interrupted">(resolve => { stop = () => resolve("interrupted"); });
+      return { ...completed(), finished, hits: new Map(), close: stop };
+    });
+  const task = start(planningInput);
+  task.close();
+  assert.equal(await task.finished, "interrupted");
+  assert.equal(opened, false);
+});
 
 async function listen(server: Server) {
   server.listen(0, "127.0.0.1");
@@ -37,7 +182,9 @@ test("[AC-4] [Issue #499] native question sessions suppress inherited search too
   const stageRequests = new Set<string>();
   let nextResponse = 0;
   let disabledRequests = 0;
-  const observedToolLists: { type?: string; name?: string }[][] = [];
+  type Tool = { type?: string; name?: string; tools?: Tool[] };
+  const flatten = (tools: Tool[]): Tool[] => tools.flatMap(tool => [tool, ...flatten(tool.tools ?? [])]);
+  const observedToolLists: Tool[][] = [];
   const model = "gpt-6.1-sol";
   const provider = createServer(async (request, response) => {
     if (request.url === "/disabled-mcp") disabledRequests++;
@@ -50,10 +197,12 @@ test("[AC-4] [Issue #499] native question sessions suppress inherited search too
       const chunks: Buffer[] = [];
       for await (const chunk of request) chunks.push(chunk);
       const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as {
-        input?: { type: string; output?: unknown }[];
+        input?: { type: string; output?: unknown; tools?: { type?: string; name?: string }[] }[];
         tools?: { type?: string; name?: string }[];
       };
-      observedToolLists.push(body.tools ?? []);
+      // 新版 App Server 把部分工具随 input 的 additional_tools 项发送。
+      observedToolLists.push(flatten([...(body.tools ?? []),
+        ...(body.input ?? []).flatMap(part => part.type === "additional_tools" ? part.tools ?? [] : [])]));
       const output = body.input?.find(item => item.type === "function_call_output");
       const input = JSON.stringify(body.input ?? []);
       const phase = phases.find(entry => input.includes(`阶段「${entry.title}」`));
@@ -114,6 +263,7 @@ test("[AC-4] [Issue #499] native question sessions suppress inherited search too
   t.after(() => {
     assert.equal(disabledRequests, 0);
     assert.ok(observedToolLists.length > 0, "原生 App Server 必须实际发送模型请求");
+    assert.ok(observedToolLists.some(tools => tools.some(tool => /^request_user_input(?:_async)?$/.test(tool.name ?? ""))));
     for (const tools of observedToolLists) {
       assert.ok(tools.every(tool =>
         !/^web_search(?:_|$)/.test(tool.type ?? "")

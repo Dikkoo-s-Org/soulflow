@@ -29,7 +29,7 @@ import { createCodeWorkerPool, type WorkerAttempt } from "../execution/code-work
 import { readCodeWorkerConfig, runtimeInteger, runtimeTimeout } from "../config/runtime.mts";
 import { dispatchConcurrency as readDispatchConcurrency,
   githubExecutionMode as readGitHubExecutionMode, inputLimits as readInputLimits, workbenchLimits } from "../config/workbench.mts";
-import { createLocalCodexRuntime } from "./local-codex-runtime.mts";
+import { createLocalCodexRuntime, createResearchPlanner } from "./local-codex-runtime.mts";
 import { createIssueUsage } from "./issue/usage.mts";
 import { finishCodexTask } from "../execution/codex/admission.mts";
 import { startCodexQuestionAttempt } from "../execution/codex/attempt.mts";
@@ -176,7 +176,8 @@ function createSingleWorkbenchServer(receiptDelay?: number, live?: LiveOptions, 
       const deliveryWorkers = githubExecutionMode === "auto" && codeDevices?.size ? remoteLink?.code : undefined;
       if (database) bindWorkbench(audit, live ? resolve(live[0]) : "", !!memberFor);
       if (recovery && live && memberFor) ticketDrafts = createTicketDrafts(live[0], audit.checkpoint("ticket-drafts"));
-      const startQuestion = live?.[1] ?? startCodexQuestionAttempt;
+      const startQuestion = createResearchPlanner(live?.[1] ?? startCodexQuestionAttempt,
+        audit.checkpoint("public-research"), issueUsage);
       const codex = live ? createCodexInbox(live[0], {
         limit: limits.codex, answerMaxLength,
         record(event) {

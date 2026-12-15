@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { auditDecisionAnswers, scrubAuditText } from "../../audit/redaction.mts";
+import { publicResearchQuery } from "../../planning/conversation/phases.mts";
 import type { Checkpoint, RecordEvents } from "../../audit/contracts.mts";
 import type { CodexInboxEvent } from "../events.mts";
 import { readDecisionAnswers } from "../../decisions/questions.mts";
@@ -7,7 +8,7 @@ import { startCodexQuestionAttempt, type CodexAttemptEvent } from "../../executi
 import type { DispatchMonitor } from "../../execution/dispatch-monitor.mts";
 import { frozenPlanningInput } from "../frozen-planning-sources.mts";
 import { maxArtifactTextLength, clarificationOrigin, type Flow, makePhasePrompt, type Phase, type PhaseRunResult, type PhaseTarget } from "../../planning/conversation/flow.mts";
-import { parsePhaseOutput } from "../../planning/conversation/phase-io.mts";
+import { checkResearchReferences, conflictsWithResearchScope, parsePhaseOutput } from "../../planning/conversation/phase-io.mts";
 import type { DecisionCard } from "./demo.mts";
 
 type Attempt = ReturnType<typeof startCodexQuestionAttempt> & {
@@ -96,6 +97,7 @@ export function createCodexInbox(workspace: string, options: {
     let asked = false;
     let unanswered = false;
     let outputTooLong = false;
+    let researchReceipt = "";
     let attempt: Attempt;
     let parked = false;
     const waiting = new Map<string, DecisionCard>();
@@ -195,9 +197,12 @@ export function createCodexInbox(workspace: string, options: {
     };
     try {
       const fields = step?.phase.fields;
+      const query = step?.phase.title === "调研" && !step.flow.discoveredIssue && !step.flow.replan
+        ? publicResearchQuery(step.flow.prompt) : undefined;
       attempt = startAttempt({ workspace, prompt, onEvent, answerMaxLength, admissionGroup: flowId,
         ...(flowId ? { issueUsage: { stage: "planning", flowId } } : {}),
-        // 隔离检索与原文回执尚不可核验，规划会话统一禁搜。
+        ...(query && scrubAuditText(query) === query ? { research: { query, receipt(value) { researchReceipt = value; } } } : {}),
+        // 项目资料只进入禁搜的规划会话。
         disableWebSearch: true,
         ...(step?.sourceInput ? { untrustedContext: step.sourceInput } : {}),
         ...(monitored ? { onThread: monitored.connected, onAccount: monitored.account } : {}),
@@ -240,7 +245,15 @@ export function createCodexInbox(workspace: string, options: {
         if (interrupted) step.complete("interrupted");
         else if (outcome !== "completed") step.complete("execution-failed");
         else if (outputTooLong) step.complete("output-too-long");
-        else step.complete(parsePhaseOutput(step.phase, attempt.output()));
+        else {
+          const values = parsePhaseOutput(step.phase, attempt.output());
+          if (Array.isArray(values) && researchReceipt && values[1]) {
+            values[0] = checkResearchReferences(values[0] ?? "", researchReceipt);
+            values[1] = checkResearchReferences(values[1], researchReceipt) + "\n\n" + researchReceipt;
+            if (values.some(value => value.length > maxArtifactTextLength)) return step.complete("output-too-long");
+          }
+          step.complete(values);
+        }
       } else if (outcome !== "completed") lastMessage = `${session} 已结束，状态需核对。`;
       else if (!asked) lastMessage = `${session} 本轮未发出结构化提问。`;
     });
@@ -257,6 +270,10 @@ export function createCodexInbox(workspace: string, options: {
     begin,
     canBegin,
     async runPhase(flow: Flow, phase: Phase, targets: readonly PhaseTarget[], planText?: string) {
+      if (phase.title === "调研" && conflictsWithResearchScope(flow)) {
+        lastMessage = "公开题目与只调研指令冲突，已停止。请将题目中的规划指令放入中文引号后重试。";
+        return "interrupted";
+      }
       const sourceInput = await frozenPlanningInput(workspace, flow.project);
       const executionPhase = phase.title === "调研"
         ? { ...phase, fields: [...phase.fields, "规划判断"] } : phase;

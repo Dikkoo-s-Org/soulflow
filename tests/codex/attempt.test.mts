@@ -15,6 +15,7 @@ import {
   startCodexCommandAttempt,
   startCodexQuestionAttempt,
   startCodexReadOnlyTask,
+  startPublicLookup,
   type CodexAttemptEvent,
   type CodexTokenUsage,
 } from "../../src/execution/codex/attempt.mts";
@@ -142,6 +143,66 @@ function run(
   }
   return { attempt, events, waitFor };
 }
+
+test("[AC-1/4] 只有隔离的公开会话可搜索，只采纳同一轮工具实际提供的地址", async t => {
+  const command = scriptedServer(`
+    if (method === "config/read") send({ id, result: { config: { mcp_servers: { local: {} } } } });
+    if (method === "configRequirements/read") send({ id, result: { requirements: null } });
+    if (method === "thread/start") {
+      globalThis.thread = params;
+      send({ id, result: { thread: { id: "public" }, model: params.model || "fixture" } });
+      continue;
+    }
+    if (method === "turn/start") {
+      send({ id, result: { turn: { id: "turn" } } });
+      const item = (item, threadId = "public", turnId = "turn") =>
+        send({ method: "item/completed", params: { threadId, turnId, item } });
+      const search = path => ({ type: "webSearch", results: [
+        { type: "text_result", url: "https://example.org/" + path }, { type: "text_result", url: "http://example.org/" },
+        { type: "text_result", url: "https://example.org/?query=ignored" },
+      ] });
+      item(search("wrong"), "other");
+      item(search("old"), "public", "old");
+      item(search("accepted#part"));
+      item({ type: "agentMessage", text: JSON.stringify({ thread: globalThis.thread, turn: params }) });
+      send({ method: "turn/completed", params: { threadId: "public", turn: { id: "turn", status: "completed" } } });
+    }
+  `);
+  const lookup = startPublicLookup("公开问题", () => {}, command);
+  t.after(lookup.close);
+  assert.equal(await lookup.finished, "completed");
+  const { thread, turn } = JSON.parse(lookup.output() ?? "");
+  assert.notEqual(thread.cwd, process.cwd());
+  assert.equal(thread.sandbox, "read-only");
+  assert.equal(thread.approvalPolicy, "never");
+  assert.deepEqual(thread.environments, []);
+  assert.equal(thread.config.web_search, "live");
+  assert.equal(thread.config.project_doc_max_bytes, 0);
+  assert.equal(thread.config.mcp_servers.local.enabled, false);
+  for (const tool of ["shell_tool", "apps", "plugins", "hooks", "memories", "multi_agent"]) {
+    assert.equal(thread.config.features[tool], false);
+  }
+  assert.equal(turn.additionalContext, undefined);
+  assert.match(turn.input[0].text, /公开问题/u);
+  assert.deepEqual([...lookup.hits.keys()], ["https://example.org/accepted"]);
+});
+
+test("[AC-4] 禁搜、受管域名或机构策略不可确认时均不启动公开会话", async () => {
+  for (const [config, rules] of [
+    [{ web_search: "disabled" }, null], [{ tools: { web_search: { allowed_domains: ["github.com"] } } }, null],
+    [{}, { network: { allowedDomains: ["github.com"] } }], [{}, { allowedWebSearchModes: ["cached"] }], [{}, undefined],
+  ]) {
+    const command = scriptedServer(`
+      if (method === "config/read") send({ id, result: { config: ${JSON.stringify(config)} } });
+      if (method === "configRequirements/read") send({ id, result: { requirements: ${JSON.stringify(rules)} } });
+      if (method === "turn/start") {
+        send({ id, result: { turn: { id: "unexpected" } } });
+        send({ method: "turn/completed", params: { threadId: "fixture-thread", turn: { id: "unexpected", status: "completed" } } });
+      }
+    `);
+    assert.equal(await startPublicLookup("公开问题", () => {}, command).finished, "failed");
+  }
+});
 
 for (const requestedSearch of [undefined, false] as const) {
   test(`[AC-4] [Issue #499] question sessions disable inherited live search (${requestedSearch === undefined ? "default" : "explicit false"})`, { timeout: 5_000 }, async t => {
