@@ -1,0 +1,19 @@
+{
+  "exceptions": [
+    {
+      "rule": "prefix-group",
+      "file": "scripts/check-hardcoding.mjs",
+      "reason": "package.json 和 CI 直接调用的独立检查入口，实际规则已归入能力模块；保留可发现的命令名。"
+    },
+    {
+      "rule": "prefix-group",
+      "file": "scripts/check-module-layout.mjs",
+      "reason": "独立目录检查命令；实现归入 scripts/quality/layout，入口沿用现有调用方式。"
+    },
+    {
+      "rule": "prefix-group",
+      "file": "scripts/check-quality-regressions.mjs",
+      "reason": "package.json 和 CI 直接调用的独立检查入口，实际规则已归入 scripts/quality。"
+    }
+  ]
+}
