@@ -1,7 +1,75 @@
+import { issueRevision } from "../../connections/issue-tracker.mts";
+import { gitSha1Pattern } from "../../connections/git/object-id.mts";
 import { scrubAuditText } from "../../audit/redaction.mts";
 import { isRepositorySource } from "./checkpoint.mts";
-import { definitions } from "./phases.mts";
-import type { ArtifactKind, ArtifactVersion, ClarificationOrigin, Flow, Phase, PhaseTarget } from "./state.mts";
+import { definitions, planningPath, type PlanningRoute } from "./phases.mts";
+import type { ArtifactKind, ArtifactVersion, ClarificationOrigin, Flow, Phase, PhaseTarget, PlanningRound } from "./state.mts";
+import { hasRiskConflict, contradictsConfirmation } from "./replay/confirmation.mts";
+import { isRecord, isPositiveInteger } from "../../audit/checkpoint-validation.mts";
+
+function readPlanningDecision(input: string | undefined): (Record<string, unknown> & { reason: string }) | undefined {
+  try {
+    const value: unknown = JSON.parse(input ?? "");
+    if (isRecord(value) && typeof value.reason === "string" && value.reason.trim() && value.reason.length <= 200) {
+      return { ...value, reason: scrubAuditText(value.reason.trim()) };
+    }
+  } catch {
+    // 无法核实的判断由完整流程处理，原始候选内容无需落库。
+  }
+}
+
+function planningEvidenceMatches(flow: Flow, basis: unknown, issue: unknown) {
+  const { project, discoveredIssue } = flow;
+  if (hasRiskConflict(flow.prompt) || hasRiskConflict(flow.replan?.findings ?? "")) return false;
+  const frozen = gitSha1Pattern.test(project?.repository?.revision ?? "");
+  if (basis === "issue") {
+    if (!isPositiveInteger(issue) || project?.github.status !== "read" || !project.github.repo || !frozen) return false;
+    if (discoveredIssue && (discoveredIssue.number !== issue
+      || discoveredIssue.repo.toLowerCase() !== project.github.repo?.toLowerCase())) return false;
+    return !!project.issueCandidates?.some(candidate => candidate.number === issue && !candidate.truncated
+      && candidate.body?.trim() && candidate.revision === issueRevision({ title: candidate.title, body: candidate.body })
+      && !hasRiskConflict(candidate.title) && !hasRiskConflict(candidate.body));
+  }
+  if (discoveredIssue || issue !== null || /#\d+/u.test(flow.prompt)) return false;
+  if (basis === "request") return !!flow.prompt.trim() && !contradictsConfirmation(flow.prompt);
+  return basis === "repository" && frozen && project?.planningSources?.omitted === 0
+    && project.planningSources.files.length > 0 && project.planningSources.files.every(file => file.status === "read");
+}
+
+export function selectPlanningRound(flow: Flow, researchVersion: number, text: string | undefined,
+  canOfferDelivery: () => boolean): PlanningRound {
+  const decision = readPlanningDecision(text);
+  let route: PlanningRoute = "full";
+  let reason = "首次调研缺少一致、可核对的规划判断，采用完整流程。";
+  // 用户明确指定的入口优先于模型建议，避免判断字段缺失后继续交付。
+  const researchOnly = /^(?:请|本次|这次)?\s*(?:仅|只)(?:做)?调研(?:[，,。！!：:\s]|$)/u.test(flow.prompt.trim());
+  const deep = /^(?:请|本次|这次)?\s*(?:进行)?深度规划(?:[，,。！!：:\s]|$)/u.test(flow.prompt.trim());
+  if (researchOnly || (!deep && !flow.discoveredIssue && decision?.intent === "research-only")) {
+    route = "research-only";
+    reason = "本轮只调研，不创建或派发工单。";
+  } else if (deep || decision?.intent === "deep") {
+    reason = "需求明确要求深度规划，保留全部步骤。";
+  } else if (decision?.intent === "implementation") {
+    const { risk, permission, dependency, gap, technology, basis, issue } = decision;
+    if (risk === "high" || permission === "sensitive" || gap === "material") {
+      reason = `调研识别到高风险、权限事项或重大歧义，采用完整流程。${decision.reason}`;
+    } else if ((risk === "low" || risk === "standard") && permission === "unchanged" && dependency === "clear"
+      && (gap === "none" || gap === "clarify") && (technology === "settled" || technology === "compare")
+      && planningEvidenceMatches(flow, basis, issue)) {
+      if (risk === "low" && gap === "none" && technology === "settled") route = "simple";
+      if (risk === "standard") {
+        const clarify = gap === "clarify";
+        const compare = technology === "compare";
+        route = clarify && compare ? "standard-clarify-compare"
+          : clarify ? "standard-clarify" : compare ? "standard-compare" : "standard";
+      }
+      if (route !== "full") reason = basis === "issue" ? `已核对冻结工单 #${issue}。${decision.reason}` : decision.reason;
+    }
+  }
+  const formalDelivery = route !== "full" && route !== "research-only" && canOfferDelivery();
+  return { route, steps: planningPath(route, formalDelivery), researchVersion, completed: 1,
+    reason, ...(formalDelivery ? { formalDelivery: true } : {}) };
+}
 
 export function clarificationOrigin(flow: Flow, phase: Phase, targets: readonly PhaseTarget[]): ClarificationOrigin {
   const requirement = targets.find(target => target.kind === "requirements")

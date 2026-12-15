@@ -15,7 +15,45 @@ import type { Flow } from "../../src/planning/conversation/flow.mts";
 import type { StoredFlow } from "../../src/planning/conversation/state.mts";
 import { createWorkbenchServer } from "../../src/workbench/demo-server.mts";
 import type { DecisionCard } from "../../src/workbench/decisions/demo.mts";
+import { start } from "../fixtures/workbench/demo.mts";
 import { element } from "../fixtures/workbench/element.mts";
+
+test("[Issue #473] [AC-1] [AC-2] 只调研经工作台受理和重启后仍只有调研记录，不可派发", async t => {
+  const workspace = await mkdtemp(join(tmpdir(), "souflow-research-"));
+  t.after(() => rm(workspace, { recursive: true, force: true }));
+  const database = join(workspace, "audit.sqlite");
+  const members = { implementer: "a".repeat(32), reviewer: "b".repeat(32) };
+  const owner = `Basic ${Buffer.from(`implementer:${members.implementer}`).toString("base64")}`;
+  const calls: string[][] = [];
+  const open = () => start(t, [workspace, options => {
+    const fields = options.outputSchema?.required as string[];
+    calls.push(fields);
+    queueMicrotask(() => options.onThread?.(randomUUID()));
+    return { finished: Promise.resolve("completed"), close() {}, answerQuestions: () => false,
+      output: () => JSON.stringify(Object.fromEntries(fields.map(key => [key, "已核对公开资料"]))) };
+  }], { members }, database);
+  let server = await open();
+  const message = { prompt: "只调研，不开发。梳理工作台已有的工单列表入口。", requestId: randomUUID() };
+  const submit = () => server.post("/api/workflows", message, server.url, owner);
+  const response = await submit();
+  assert.equal(response.status, 202);
+  const { flowId } = await response.json();
+  const read = async () => (await server.read(owner)).flows.find(row => row.id === flowId);
+  for (let i = 0; i < 100 && (await read())?.status !== "ready"; i++) await delay(20);
+  const completed = await read();
+  assert.equal(completed?.status, "ready");
+  assert.deepEqual(completed?.outputs.flatMap(row => row.artifacts.map(item => item.kind)), ["research"]);
+  await server.close();
+  server = await open();
+  assert.equal((await (await submit()).json()).flowId, flowId);
+  assert.deepEqual(await read(), completed);
+  for (const kind of ["report", "code"]) {
+    const attempt = await server.post(`/api/workflows/${flowId}/local-dispatch/prepare`, { kind }, server.url, owner);
+    assert.equal(attempt.status, 409);
+  }
+  assert.deepEqual((await server.read(owner)).dispatches, []);
+  assert.equal(calls.length, 1);
+});
 
 test("工作台从 SQLite 恢复固定计划摘要，兼容旧记录并拒绝不可信摘要", async t => {
   const workspace = await mkdtemp(join(tmpdir(), "souflow-plan-digest-"));

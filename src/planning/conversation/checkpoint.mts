@@ -2,8 +2,36 @@ import { gitSha1Pattern } from "../../connections/git/object-id.mts";
 import { uuidPattern, isListOf, isPositiveInteger, isRecord, isText } from "../../audit/checkpoint-validation.mts";
 import type { CheckpointRow } from "../../audit/contracts.mts";
 import { sha256HexPattern } from "../../integrity/sha256.mts";
-import type { Artifact } from "./state.mts";
-import { definitions, phases } from "./phases.mts";
+import type { Artifact, Flow, PlanningRound } from "./state.mts";
+import { definitions, isPlanningRoute, phaseAt, planningPath } from "./phases.mts";
+
+function isPlanningRound(value: unknown): value is PlanningRound {
+  if (!isRecord(value) || !isPlanningRoute(value.route) || !isPositiveInteger(value.researchVersion)
+    || !isText(value.reason) || !value.reason.trim() || !isPositiveInteger(value.completed)
+    || !Array.isArray(value.steps)) return false;
+  if (value.formalDelivery !== undefined && (value.formalDelivery !== true
+    || value.route === "full" || value.route === "research-only")) return false;
+  const expected = planningPath(value.route, value.formalDelivery === true);
+  const steps = value.steps;
+  return steps.length === expected.length && value.completed <= expected.length
+    && expected.every((step, ordinal) => step === steps[ordinal]);
+}
+
+function matchesPlanning(planning: PlanningRound, outputs: Flow["outputs"], ready: boolean, history: unknown) {
+  if (outputs[0]?.artifacts[0]?.version !== planning.researchVersion) return false;
+  if (ready && planning.completed !== planning.steps.length) return false;
+  // 文档改版会把原建议草稿归档，已执行的步骤仍按原轮次记录。
+  const archived = ready && Array.isArray(history) && history.some(item => isRecord(item) && item.kind === "ticket-drafts")
+    && !outputs.some(output => output.artifacts.some(item => item.kind === "ticket-drafts"));
+  const removedStep = archived && planning.steps.at(-1) === "drafts";
+  if (outputs.length !== planning.completed - Number(removedStep)) return false;
+  return outputs.every((output, index) => {
+    const phase = phaseAt(index, planning);
+    const kinds = phase?.artifacts.filter(kind => !archived || kind !== "ticket-drafts");
+    return phase?.title === output.title && kinds?.length === output.artifacts.length
+      && kinds.every((kind, i) => output.artifacts[i]?.kind === kind);
+  });
+}
 
 export function isWorkflowRequestId(value: unknown): value is string {
   return typeof value === "string" && value.length === 36
@@ -99,9 +127,13 @@ export function storedFlowField(payload: unknown, row: CheckpointRow): string | 
   if (!isRecord(source) || source.kind !== "request" || !isVersionRef(source) || !isListOf(source.upstream, isVersionRef)) return "flow.source";
   const outputs = flow.outputs;
   if (!Array.isArray(outputs) || !isListOf(outputs, output => isRecord(output) && isText(output.title) && isListOf(output.artifacts, isStoredArtifact))) return "flow.outputs";
+  const planning = flow.planning;
+  if (planning !== undefined && !isPlanningRound(planning)) return "flow.planning";
+  if (planning && !matchesPlanning(planning, outputs, flow.status === "ready", flow.planHistory)) return "flow.planning";
+  if (flow.planningHistory !== undefined && !isListOf(flow.planningHistory, isPlanningRound)) return "flow.planningHistory";
   const attempt = isRecord(admission) ? admission.attempt : undefined;
   if (attempt !== undefined && (!isRecord(attempt) || !isWorkflowRequestId(attempt.id) || flow.status === "queued"
-    || attempt.phaseOrdinal !== outputs.length || !phases[outputs.length]
+    || attempt.phaseOrdinal !== outputs.length || !phaseAt(outputs.length, planning)
     || attempt.requestVersion !== source.version || !isPositiveInteger(attempt.targetVersion)
     || typeof attempt.started !== "boolean")) return "admission.attempt";
   if (flow.planHistory !== undefined && !isListOf(flow.planHistory, isStoredArtifact)) return "flow.planHistory";

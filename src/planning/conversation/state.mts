@@ -1,4 +1,4 @@
-import type { definitions, phases } from "./phases.mts";
+import type { definitions, phases, PlanningRoute, PlanningStep } from "./phases.mts";
 import type { ProjectEvidence } from "../project-context.mts";
 
 type DraftKind = keyof typeof definitions;
@@ -23,8 +23,18 @@ export type ReplanFeedback = { batchId: string; findings: string; sourcePaths?: 
 export type DiscoveredIssue = Readonly<{ repo: string; number: number }>;
 
 export type Phase = (typeof phases)[number];
+export type PlanningRound = {
+  route: PlanningRoute;
+  steps: readonly PlanningStep[];
+  researchVersion: number;
+  reason: string;
+  completed: number;
+  formalDelivery?: true;
+};
 export type Flow = {
   id: string;
+  planning?: PlanningRound;
+  planningHistory?: readonly PlanningRound[];
   prompt: string;
   title: string;
   requestedBy?: string;

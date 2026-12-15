@@ -255,9 +255,11 @@ export function createCodexInbox(workspace: string, options: {
     canBegin,
     async runPhase(flow: Flow, phase: Phase, targets: readonly PhaseTarget[], planText?: string) {
       const sourceInput = await frozenPlanningInput(workspace, flow.project);
+      const executionPhase = phase.title === "调研"
+        ? { ...phase, fields: [...phase.fields, "规划判断"] } : phase;
       return new Promise<PhaseRunResult>(resolve => {
-        const status = begin(makePhasePrompt(flow, phase, targets, planText), {
-          flow, phase, targets, ...(sourceInput ? { sourceInput } : {}),
+        const status = begin(makePhasePrompt(flow, executionPhase, targets, planText), {
+          flow, phase: executionPhase, targets, ...(sourceInput ? { sourceInput } : {}),
           complete: resolve,
         });
         if (status !== 200) resolve(status === 409 ? "interrupted" : "execution-failed");
