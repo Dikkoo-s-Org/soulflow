@@ -158,7 +158,7 @@ export function selectPlanningRound(flow: Flow, researchVersion: number, text: s
   let reason = "首次调研缺少一致、可核对的规划判断，采用完整流程。";
   // 首行标注的是研究对象。只从后文判断交付意图，保留原始请求用于取证与审计。
   const [first, ...body] = flow.prompt.split(/\r?\n/u);
-  const instruction = !flow.discoveredIssue && !flow.replan && publicResearchHeader.test(first?.trim() ?? "")
+  const instruction = !flow.discoveredIssue && publicResearchHeader.test(first?.trim() ?? "")
     ? body.join("\n") : flow.prompt;
   const explicit = requestedDepth(instruction);
   // 否定调研限定只排除提前结束，仍保留已核实的精简开发路径。

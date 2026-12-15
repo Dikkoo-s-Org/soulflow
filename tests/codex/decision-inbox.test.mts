@@ -63,6 +63,35 @@ test("[AC-5] 公开题目的指令词不改变正文的调研或交付意图", a
   await inbox.close();
 });
 
+test("[AC-5] 重新规划沿用公开题目之外的开发要求且不重复检索", async t => {
+  const { createConversationFlows } = await import("../../src/planning/conversation/flow.mts");
+  const sent: string[] = [];
+  const inbox = createCodexInbox(process.cwd(), { limit: 1, answerMaxLength: 100,
+    startAttempt({ research, outputSchema }) {
+      if (research) sent.push(research.query);
+      const fields = outputSchema?.required;
+      assert.ok(Array.isArray(fields));
+      const decision = JSON.stringify({ intent: "implementation", risk: "low", permission: "unchanged",
+        dependency: "clear", gap: "none", technology: "settled", basis: "request", issue: null, reason: "文案已确认。" });
+      return { ...completed(), output: () => JSON.stringify(Object.fromEntries(
+        fields.map(field => [field, field === "规划判断" ? decision : "有效产物"]))) };
+    } });
+  t.after(() => inbox.close());
+  const manager = createConversationFlows(inbox.runPhase, 1, undefined, async () => ({
+    evidence: { plan: { status: "unconfigured" }, github: { status: "unconfigured" } },
+  }));
+  const flow = manager.begin("公开检索：只调研按钮的命名规范\n请开发此按钮。");
+  assert.ok(flow);
+  await manager.settled();
+  assert.equal(flow.planning?.route, "simple");
+  assert.equal(manager.replan(flow, { batchId: "review", findings: "补充文案验收步骤" }), 200);
+  await manager.settled();
+  assert.equal(flow.status, "ready");
+  assert.equal(flow.planning?.route, "simple");
+  assert.ok(flow.outputs.some(output => output.artifacts.some(artifact => artifact.kind === "development-plan")));
+  assert.deepEqual(sent, ["只调研按钮的命名规范"]);
+});
+
 test("[AC-1] 证据编号和原文状态必须符合实际回执", () => {
   const receipt = "E1 · 仅搜索结果 · 摘要\nE2 · 原文片段匹配 · 资料";
   const original = "E1 尚未核实。E2 原文片段匹配。\n状态：原文片段匹配。";
