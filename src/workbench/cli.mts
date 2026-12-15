@@ -1,4 +1,5 @@
 import { gitObjectIdPattern } from "../connections/git/object-id.mts";
+import { knowledgeConfig } from "../knowledge/config.mts";
 import { sha256HexPattern } from "../integrity/sha256.mts";
 import { X509Certificate } from "node:crypto";
 import { readFile } from "node:fs/promises";
@@ -170,6 +171,8 @@ export async function runWorkbenchCli(start: StartWorkbench, address: string) {
     });
   }
   loadLocalEnv();
+  const configuredDatabase = process.env.SOULFLOW_KNOWLEDGE_DATABASE?.trim();
+  delete process.env.SOULFLOW_KNOWLEDGE_DATABASE;
   const recheck = process.env.SOULFLOW_GITHUB_RECHECK;
   delete process.env.SOULFLOW_GITHUB_RECHECK;
   const port = runtimeInteger("SOULFLOW_DEMO_PORT", 0, 65_535);
@@ -310,7 +313,10 @@ export async function runWorkbenchCli(start: StartWorkbench, address: string) {
   // 成员凭据只用于工作台登录，子进程沿用清理后的环境。
   delete process.env.SOULFLOW_MEMBER_IMPLEMENTER_KEY;
   delete process.env.SOULFLOW_MEMBER_REVIEWER_KEY;
+  const knowledgeDatabase = live && githubRepo && !repositories && implementer === undefined && reviewer === undefined && !extra
+    ? configuredDatabase || await knowledgeConfig(process.env.SOULFLOW_AUDIT_DB, githubRepo) : undefined;
   const server = start(undefined, live ? [process.cwd()] : undefined, auditPath, {
+    ...(knowledgeDatabase ? { knowledgeDatabase } : {}),
     limits, inputLimits, auditThresholds, dispatchConcurrency, githubExecutionMode,
     ...(githubCreateFiles.length ? { githubCreateFiles } : {}),
     ...(issueDelivery ? { issueDelivery } : {}),

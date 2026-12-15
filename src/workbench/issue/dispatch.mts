@@ -23,6 +23,7 @@ import { createPrePrAmendmentAuthorization } from "./amendment/authorization.mts
 import { createIssueDeliveryReviews } from "./reviews.mts";
 import { queueWorkerRecovery, workerScope } from "./recovery/worker.mts";
 import { createIssueAutoMerge, type AutoMergeDispatchOptions } from "./auto-merge.mts";
+import { projectExperienceDraft } from "../../planning/delivery-review.mts";
 
 export class GitHubCandidateReadError extends Error {
   constructor(stage: "list" | "body") {
@@ -219,6 +220,16 @@ export function createIssueDispatch(tracker: IssueTracker, store: Checkpoint<Sto
     amendmentCandidate: amendments.candidate, authorizeAmendment: amendments.authorize,
     repairCards: reviews.repairCards, hasRepair: reviews.hasRepair, answerRepair: reviews.answerRepair,
     acceptRepairs: reviews.acceptRepairs, reviewStatus: reviews.reviewStatus,
+    experienceDrafts() {
+      return [...claims.values()].flatMap(claim => {
+        const pull = claim.pull;
+        if (claim.claimedBy !== "personal" || !pull?.head || pull.state === "CLOSED") return [];
+        // 与交付共用当前范围核对，不能根据历史列表里的最后一条通过记录推断。
+        const receipt = reviews.currentDeliveryReview(claim);
+        const draft = projectExperienceDraft({ repo: tracker.repo, issue: claim.number, pull: pull.number, head: pull.head }, receipt);
+        return draft ? [draft] : [];
+      });
+    },
     async planningCandidates(excluded?: ReadonlySet<number>, allowed?: ReadonlySet<number>) {
       if (!delivery?.conversation) return [];
       const rows = await tracker.candidates(excluded, allowed);
