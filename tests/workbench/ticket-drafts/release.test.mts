@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
 import test from "node:test";
-import { start } from "../../fixtures/workbench/demo.mts";
+import { start } from "../fixtures/demo.mts";
 import { openActivityStore } from "../../../src/audit/store.mts";
 import type { Run } from "../../../src/local-dispatch/state.mts";
 import type { StoredFlow } from "../../../src/planning/conversation/state.mts";

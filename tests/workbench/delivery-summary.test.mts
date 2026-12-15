@@ -2,9 +2,9 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { createContext, runInContext } from "node:vm";
 import test from "node:test";
-import { readConversationViewScript } from "../fixtures/workbench/page.mts";
+import { readConversationViewScript } from "./fixtures/page.mts";
 import { missingReviewEvidence } from "../../src/workbench/issue/validation-evidence.mts";
-import { element } from "../fixtures/workbench/element.mts";
+import { element } from "./fixtures/element.mts";
 
 async function conversationFixture() {
   const [html, source] = await Promise.all([

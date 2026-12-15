@@ -6,7 +6,7 @@ import type { Flow, } from "../../../src/planning/conversation/flow.mts";
 import type { createLocalDispatch } from "../../../src/local-dispatch/batch.mts";
 import { createWorkbenchServer } from "../../../src/workbench/demo-server.mts";
 import type { createDecisionDemo } from "../../../src/workbench/decisions/demo.mts";
-import { passingQualityReview, } from "../planning-quality.mts";
+import { passingQualityReview, } from "../../fixtures/planning-quality.mts";
 
 export type Snapshot = ReturnType<ReturnType<typeof createDecisionDemo>["snapshot"]> & {
   flows: (Flow & { canReplan?: boolean })[];

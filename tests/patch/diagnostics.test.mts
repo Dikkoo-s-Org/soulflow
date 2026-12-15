@@ -11,7 +11,7 @@ import { compactCodeFailure, contentDigest, readCodeReceipt, type CodeWork } fro
 import { applyCheckedCodeChanges, maxCodeProposalBytes, prepareCodeProposal, } from "../../src/execution/local-code-changes.mts";
 import { describePatchDiagnostics, patchFailureDiagnostic, readPatchDiagnostics, type PatchDiagnostic } from "../../src/execution/patch-diagnostics.mts";
 import { createIssueDispatch, type Claim } from "../../src/workbench/issue/dispatch.mts";
-import { path, sources, valid } from "../fixtures/patch-diagnostics.mts";
+import { path, sources, valid } from "./fixtures.mts";
 
 const reply = (edit: object) => JSON.stringify({ report: "fixture", edits: [edit] });
 

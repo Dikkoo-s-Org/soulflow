@@ -7,7 +7,7 @@ import { IssueDeliveryFailed, } from "../../../src/execution/issue/deliver.mts";
 import { type Claim, createIssueDispatch } from "../../../src/workbench/issue/dispatch.mts";
 import { createPlannedIssuePublication, type IssuePublication } from "../../../src/workbench/issue/publication.mts";
 import { approvedRepairFiles, repairFromReceipt } from "../../../src/workbench/issue/repair/proposal.mts";
-import { spec } from "../../fixtures/github/delivery.mts";
+import { spec } from "./fixtures.mts";
 
 test("批准关联修复后安全回读建单结果，只续修同一 PR 并复核最新提交", async () => {
   const head = "a".repeat(40);

@@ -13,7 +13,7 @@ import { currentDevelopmentPlan, type StoredFlow } from "../../../src/planning/c
 import { createWorkbenchServer } from "../../../src/workbench/demo-server.mts";
 import type { Claim } from "../../../src/workbench/issue/dispatch.mts";
 import { readyQualityFlow } from "../../fixtures/planning-quality.mts";
-import { discoveryPollMs, candidateIssue, waitForDiscovery, discoveryWorkbench } from "../../fixtures/github/workbench.mts";
+import { discoveryPollMs, candidateIssue, waitForDiscovery, discoveryWorkbench } from "./fixtures.mts";
 import { scanGate } from "./poll/fixtures.mts";
 
 test("AC-3 扫描与 PR 同步独立，失败保留候选，成功替换列表，关服等待读取", { timeout: 15_000 }, async t => {

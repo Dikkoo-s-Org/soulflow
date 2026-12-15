@@ -9,7 +9,7 @@ import { type DeliveryTracker, issueRevision, type IssueDetail, type IssuePull }
 import { contentDigest } from "../../../src/execution/code-worker/protocol.mts";
 import { type DeliveryFailure, IssueDeliveryFailed, parseDeliveryPlan,} from "../../../src/execution/issue/deliver.mts";
 import { type Claim, createIssueDispatch } from "../../../src/workbench/issue/dispatch.mts";
-import { spec } from "../../fixtures/github/delivery.mts";
+import { spec } from "./fixtures.mts";
 
 test("交付失败留存可用诊断，仅在原授权内重试一次", async t => {
   const hash = "a".repeat(64);

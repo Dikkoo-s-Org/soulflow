@@ -19,7 +19,7 @@ test("TS 与 Biome 只保安全定位，info 不触发续修，warning 与 error
   await writeFile(path, JSON.stringify({ diagnostics: ["info", "warning", "error"].map((severity, index) => ({ severity,
     category: "lint/correctness/noUnsafeOptionalChaining", message: "private source and token must not cross",
     location: { path: "tests/example.test.mts", start: { line: index + 1, column: 39 }, sourceCode: "private source" } })) }));
-  const run = () => spawnSync(process.execPath, ["src/execution/quality-diagnostics.mjs", path], { encoding: "utf8" });
+  const run = () => spawnSync(process.execPath, ["src/execution/issue/quality-diagnostics.mjs", path], { encoding: "utf8" });
   const output = run();
   assert.equal(output.status, 0);
   assert.doesNotMatch(output.stdout, /info|private|token/);
@@ -64,7 +64,7 @@ test("AC-1 · Node reporter 采集普通和嵌套断言，拒绝混合失败及�
   t.after(() => rm(root, { recursive: true, force: true }));
   await mkdir(join(root, "tests"));
   const path = "tests/assertions.test.mjs";
-  const reporter = fileURLToPath(new URL("../../src/execution/quality-diagnostics.mjs", import.meta.url));
+  const reporter = fileURLToPath(new URL("../../src/execution/issue/quality-diagnostics.mjs", import.meta.url));
   const fixture = [
     'import assert from "node:assert/strict";',
     'import test from "node:test";',
@@ -141,7 +141,7 @@ async function acceptanceFixture(t: TestContext, body: string[], containerRoot =
   const path = "tests/selected.test.mjs";
   await writeFile(join(root, path), [...fixturePrelude, ...body].join("\n"));
   const reporter = fileURLToPath(new URL("../../src/execution/issue/acceptance-reporter.mjs", import.meta.url));
-  const diagnostics = fileURLToPath(new URL("../../src/execution/quality-diagnostics.mjs", import.meta.url));
+  const diagnostics = fileURLToPath(new URL("../../src/execution/issue/quality-diagnostics.mjs", import.meta.url));
   const nativeReporter = join(root, "native-summary.mjs");
   const nativeOutput = join(root, "native-summary.json");
   await writeFile(nativeReporter, `
@@ -399,7 +399,7 @@ test("AC-2 · 专项失败入口只安全补充完整报告，保留原失败分
 });
 
 test("AC-2 · 共享收集器拒绝缺失重复矛盾汇总、取消、混合失败及超限定位", async () => {
-  const qualityUrl = new URL("../../src/execution/quality-diagnostics.mjs", import.meta.url).href;
+  const qualityUrl = new URL("../../src/execution/issue/quality-diagnostics.mjs", import.meta.url).href;
   const acceptanceUrl = new URL("../../src/execution/issue/acceptance-reporter.mjs", import.meta.url).href;
   const file = join(process.cwd(), "tests/collector.test.mjs");
   const location = { path: "tests/collector.test.mjs", line: 7, column: 5 };

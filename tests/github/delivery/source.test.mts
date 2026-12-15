@@ -10,7 +10,7 @@ import { qualitySources } from "../../../src/workbench/review-adapters/quality.m
 import { proveRefreshedSources } from "../../../src/execution/issue/source-handoff.mts";
 import { createDispatchMonitor } from "../../../src/execution/dispatch-monitor.mts";
 import { checkoutReviewedIssueBase, createIssueDeveloper, IssueDeliverySourcesChanged, parseDeliveryPlan,} from "../../../src/execution/issue/deliver.mts";
-import { spec } from "../../fixtures/github/delivery.mts";
+import { spec } from "./fixtures.mts";
 
 const manifestPath = "docs/acceptance/research/sample-manifest.md";
 const skillPath = "config/research/sources/skill.json";

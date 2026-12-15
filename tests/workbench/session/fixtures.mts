@@ -1,4 +1,4 @@
-import { readWorkbenchPageScript } from "../../fixtures/workbench/page.mts";
+import { readWorkbenchPageScript } from "../fixtures/page.mts";
 import assert from "node:assert/strict";
 import { runInNewContext } from "node:vm";
 

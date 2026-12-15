@@ -121,7 +121,7 @@ test("监视器重开 SQLite 保留近期完成记录，旧活跃会话只进入
 
 test("远端核验工单按目标设备展示，同一工单保留回执进度并在完成后进入近期概览", async () => {
   const { remoteJobStatus, remoteTopologyJobs } = await import(
-    new URL("../../src/workbench/public/remote-workers.mjs", import.meta.url).href
+    new URL("../../src/workbench/public/monitor/remote-workers.mjs", import.meta.url).href
   );
   const target = { id: "device-a", name: "设备 A" };
   const other = { id: "device-b", name: "设备 B", status: "online" };
