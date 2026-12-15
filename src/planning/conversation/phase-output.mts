@@ -84,10 +84,12 @@ function requestedDepth(prompt: string) {
     // 逗号也可连接多个示例。仅在示例之后另起明确的本轮要求时切回指令语境。
     const example = /(?:示例|例子|例如|比如|验收|用例|输入|引文|引用|样例|文案|名称|标题|标签|按钮名|显示名|文字|文本)[^\n。！？；，,]*[：:]\s*([^\n]*)$/u.exec(context);
     const separateRequest = (directed || /^(?:先|暂时|先暂时)$/u.test(clause)) && /[，,]/u.test(example?.[1] ?? "");
+    // “针对登录场景”给出调研对象。单独出现“场景”不能把后面的请求当作示例。
+    const topic = /(?:针对|对于|关于|围绕|就|面向)[^：:]+$/u.test(clause);
     if (isDescriptiveList(before)
       || (example && !separateRequest)
       || /(?:(?:名(?:称|字)?|文案|标题|标签|文字|文本)\s*(?:为|是|(?:设[置定]?|改|更改|修改|调整|命名)[为成])|名叫|叫[作做]?|命名为)$/u.test(clause)
-      || !directed && /验收|覆盖|示例|例如|比如|用例|引文|引用|场景|当用户|如果用户/u.test(clause)) continue;
+      || !directed && !topic && /验收|覆盖|示例|例如|比如|用例|引文|引用|当用户|如果用户/u.test(clause)) continue;
     if (/(?:不|不要|不需要|无需|取消|不是|禁止|别|不用|不想|没必要|do not|don't)(?:再|进行|做)*$/iu.test(clause)) {
       if (/调研|研究|research/iu.test(match[0])) depth = "full";
       continue;
@@ -109,6 +111,7 @@ function requestedDepth(prompt: string) {
     }
     // 同样是“按钮不显示”，规定展示行为和追问故障原因有不同的范围。
     if (!directed) {
+      if (/(?:选择|选中|点击|勾选|按下|切换到)$/u.test(clause) && /^(?:后|时|选项|按钮|模式|入口)/u.test(after)) continue;
       if (/^(?:时(?:不|应|需|要|可|，)|等检查)/u.test(after)) continue;
       const description = /^的?(?:模式|按钮|选项|功能|场景|入口)(?:应|需|要|将|可|不|在|显示|展示|必须)/u.test(after);
       if (description && !/^[^。！？；，,;!?\n]*(?:原因|问题|故障|为何|为什么)/u.test(after)) continue;
@@ -121,8 +124,12 @@ function requestedDepth(prompt: string) {
 function hasDevelopmentAction(prompt: string) {
   // 肯定与否定共用动作词表。逐项判断，避免“不新增，修复旧功能”被整体排除。
   const actions = /(?:(不需要|不要|无需|不用|禁止|不得|不|别)\s*(?:再|进行|自动)*)?(?:实现|开发|修改|交付|建单|派发|提交|规划|修复|新增|添加)/gu;
+  let negatedEnd: number | undefined;
   for (const action of prompt.matchAll(actions)) {
-    if (!action[1]) return true;
+    // 仅紧邻的并列动作继承否定，逗号或转折后的独立请求重新判断。
+    const joined = negatedEnd !== undefined && /^\s*(?:或(?:者)?|和|与|及|以及|、)\s*$/u.test(prompt.slice(negatedEnd, action.index));
+    if (!action[1] && !joined) return true;
+    negatedEnd = action.index + action[0].length;
   }
   return false;
 }
