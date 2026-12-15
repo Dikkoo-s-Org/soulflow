@@ -82,11 +82,11 @@ function requestedDepth(prompt: string) {
     const context = before.trimEnd().split(/[。！？；;!?]/u).at(-1) ?? "";
     const directed = /(?:请|本次|本轮|这次|现在|帮我|务必)(?:先|暂时|只需|仅需|希望|请|帮忙|帮我|你)*$/u.test(clause);
     // 逗号也可连接多个示例。仅在示例之后另起明确的本轮要求时切回指令语境。
-    const example = /(?:示例|例子|例如|比如|验收|用例|输入|引文|引用|样例|文案|名称|标题|标签|按钮名|显示名|按钮文字)[^\n。！？；，,]*[：:]\s*([^\n]*)$/u.exec(context);
+    const example = /(?:示例|例子|例如|比如|验收|用例|输入|引文|引用|样例|文案|名称|标题|标签|按钮名|显示名|文字|文本)[^\n。！？；，,]*[：:]\s*([^\n]*)$/u.exec(context);
     const separateRequest = (directed || /^(?:先|暂时|先暂时)$/u.test(clause)) && /[，,]/u.test(example?.[1] ?? "");
     if (isDescriptiveList(before)
       || (example && !separateRequest)
-      || /(?:(?:名(?:称|字)?|文案|标题|标签)\s*(?:为|是|(?:设[置定]?|改|更改|修改|调整|命名)[为成])|名叫|叫[作做]?|命名为)$/u.test(clause)
+      || /(?:(?:名(?:称|字)?|文案|标题|标签|文字|文本)\s*(?:为|是|(?:设[置定]?|改|更改|修改|调整|命名)[为成])|名叫|叫[作做]?|命名为)$/u.test(clause)
       || !directed && /验收|覆盖|示例|例如|比如|用例|引文|引用|场景|当用户|如果用户/u.test(clause)) continue;
     if (/(?:不|不要|不需要|无需|取消|不是|禁止|别|不用|不想|没必要|do not|don't)(?:再|进行|做)*$/iu.test(clause)) {
       if (/调研|研究|research/iu.test(match[0])) depth = "full";
@@ -101,17 +101,27 @@ function requestedDepth(prompt: string) {
     if (!research) {
       // 指定只调研后，提到另一种模式不改变授权范围。必须有明确的切换动作。
       const switchMode = /(?:改为|转为|改成|切换到|开始|请进行)$/u.test(subject);
-      if (depth === "research-only" && !directed && !switchMode) continue;
+      const explicitRequest = switchMode || (directed && /请|帮我|务必/u.test(subject));
+      if (depth === "research-only" && !explicitRequest) continue;
       if (/^\s*(?:与|和|跟|及|还是|相比|的|有哪|是什|是否|为何|为什么|能否)/u.test(after)) continue;
       // “请深度规划如何改进”中，“如何改进”是规划内容。
-      if (!directed && !switchMode && /^\s*(?:怎么|如何)/u.test(after)) continue;
+      if (!explicitRequest && /^\s*(?:怎么|如何)/u.test(after)) continue;
     }
     // “只调研按钮应显示”描述按钮，“只调研按钮失效的原因”仍是明确的范围限制。
     if (!directed
-      && /^(?:时(?:不|应|需|要|可|，)|等检查|的?(?:模式|按钮|选项|功能|场景|入口)(?:应|需|要|将|可|不|在|显示|展示|必须))/u.test(after)) continue;
+      && /^(?:时(?:不|应|需|要|可|，)|等检查|的?(?:模式|按钮|选项|功能|场景|入口)(?:应|需|要|将|可|不(?:应|得|可|允许)|在|显示|展示|必须))/u.test(after)) continue;
     depth = research ? "research-only" : "deep";
   }
   return depth;
+}
+
+function hasDevelopmentAction(prompt: string) {
+  // 肯定与否定共用动作词表。逐项判断，避免“不新增，修复旧功能”被整体排除。
+  const actions = /(?:(不需要|不要|无需|不用|禁止|不得|不|别)\s*(?:再|进行|自动)*)?(?:实现|开发|修改|交付|建单|派发|提交|规划|修复|新增|添加)/gu;
+  for (const action of prompt.matchAll(actions)) {
+    if (!action[1]) return true;
+  }
+  return false;
 }
 
 export function selectPlanningRound(flow: Flow, researchVersion: number, text: string | undefined,
@@ -123,9 +133,8 @@ export function selectPlanningRound(flow: Flow, researchVersion: number, text: s
   const explicit = requestedDepth(flow.prompt);
   // 否定调研限定只排除提前结束，仍保留已核实的精简开发路径。
   const intent = explicit === "full" && decision?.intent === "implementation" ? decision.intent : explicit ?? decision?.intent;
-  const action = flow.prompt.replace(/(?:不需要|不要|无需|不用|禁止|不得|不|别)\s*(?:再|进行|自动)?(?:开发|修改|建单|派发|交付|提交|规划|实现)/gu, "");
   if (intent === "research-only" && !flow.discoveredIssue
-    && (explicit === "research-only" || !/实现|开发|修改|交付|建单|派发|提交|规划|修复|新增|添加/u.test(action))) {
+    && (explicit === "research-only" || !hasDevelopmentAction(flow.prompt))) {
     route = "research-only";
     reason = "本轮只调研，不创建或派发工单。";
   } else if (intent === "deep") {
