@@ -72,7 +72,8 @@ function isDescriptiveList(before: string) {
 
 // 切换要求需要完整的指令分句。描述系统或其他用户的操作不能改变本轮范围。
 function requestsPlanningChange(subject: string) {
-  return /^(?:本次|本轮|这次|现在|接下来|我|我们|希望|想要|需要|先|请|你|帮我|给我|务必|直接|立即|重新|继续|\s)*(?:改为|转为|改成|切换到|开始|进行)$/u.test(subject);
+  const request = subject.replace(/(?:把|将)(?:本轮|本次|这次)(?:任务|规划|需求)?(?=改为|转为|改成|切换到)/u, "");
+  return /^(?:本次|本轮|这次|现在|接下来|我|我们|希望|想要|需要|先|请|你|帮我|给我|务必|直接|立即|重新|继续|\s)*(?:改为|转为|改成|切换到|开始|进行)$/u.test(request);
 }
 
 function requestedDepth(prompt: string) {
