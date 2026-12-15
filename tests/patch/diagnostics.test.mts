@@ -216,9 +216,12 @@ test("回执超限保留明确原因，恢复后仍没有补丁失败阶段", as
   try {
     const attempt = restored.snapshot().attempts[0];
     assert.ok(attempt);
-    assert.deepEqual(restored.failedAttempt(work), { id: attempt.id, failureReason: "receipt-too-large" });
-    // 旧主机只识别同一个精简回执中的标识和终态。
-    assert.equal(restored.receipt(device, { id: attempt.id, digest: attempt.digest, at: 2, phase: "failed" }), 200);
+    assert.deepEqual(restored.failedAttempt(work), { id: attempt.id, revision: work.revision, failureFrom: "accepted",
+      failureReason: "receipt-too-large" });
+    // 原协议的摘要不包含超限原因，重放时仍须与首次保存的证据一致。
+    const replay = { id: attempt.id, digest: attempt.digest, at: 2, phase: "failed" } as const;
+    assert.equal(restored.receipt(device, replay), 409);
+    assert.equal(restored.receipt(device, { ...replay, failureReason: "receipt-too-large" }), 200);
     const failure = restoredStore.report(1).recent.find(event =>
       event.kind === "remote.code" && (event.details as { action?: string })?.action === "failed");
     assert.match(JSON.stringify(failure?.details), /receipt-too-large/);
