@@ -17,11 +17,11 @@ jobs:
         with:
           node-version: 22.17.1
           cache: npm
+      - run: npm ci --ignore-scripts
       - name: Review capability directory placement
         if: github.event_name == 'pull_request'
         continue-on-error: true
         run: node scripts/check-module-layout.mjs 'HEAD^1'
-      - run: npm ci --ignore-scripts
       - name: Check for hardcoded configuration and credentials
         run: npm run check:hardcoding
       - run: npm run check

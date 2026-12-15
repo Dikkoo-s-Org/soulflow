@@ -1,5 +1,5 @@
 import { relative } from "node:path";
-import { createAssertionCollector } from "../quality-diagnostics.mjs";
+import { createAssertionCollector } from "./quality-diagnostics.mjs";
 
 // 使用 Node 事件定位实际运行的叶子测试，测试打印的 stdout 不参与回执。
 export default async function* acceptanceReporter(events) {

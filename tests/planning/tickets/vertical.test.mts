@@ -1,14 +1,14 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { startCodexReadOnlyTask } from "../src/execution/codex/attempt.mts";
-import { createCodexQualityReviewer } from "../src/workbench/review-adapters/quality.mts";
-import { readDispatchTickets } from "../src/local-dispatch/batch.mts";
-import { validateCreateFiles } from "../src/delivery/plan.mts";
-import { qualityTickets, readDispatchTickets as readDraft, ticketSchema, type CreateFilesPolicy, type DispatchKind } from "../src/planning/tickets/draft.mts";
-import { prepareVerifiedDraft, qualityBlock, qualityCurrent, qualityReviewLimits, reviewQuality } from "../src/planning/tickets/quality.mts";
-import { deviceTicketPlan } from "./fixtures/device-ticket-plan.mts";
-import { qualityReviewOutput } from "./fixtures/planning-quality.mts";
+import { startCodexReadOnlyTask } from "../../../src/execution/codex/attempt.mts";
+import { createCodexQualityReviewer } from "../../../src/workbench/review-adapters/quality.mts";
+import { readDispatchTickets } from "../../../src/local-dispatch/batch.mts";
+import { validateCreateFiles } from "../../../src/delivery/plan.mts";
+import { qualityTickets, readDispatchTickets as readDraft, ticketSchema, type CreateFilesPolicy, type DispatchKind } from "../../../src/planning/tickets/draft.mts";
+import { prepareVerifiedDraft, qualityBlock, qualityCurrent, qualityReviewLimits, reviewQuality } from "../../../src/planning/tickets/quality.mts";
+import { deviceTicketPlan } from "../../fixtures/device-ticket-plan.mts";
+import { qualityReviewOutput } from "../../fixtures/planning-quality.mts";
 
 test("整单引文纠正仅在 GitHub 启用，第二轮仍校验所有验收与逐单证据", async t => {
   const fixture = await deviceTicketPlan();
@@ -375,7 +375,7 @@ test("逐单复核通过真实适配器协议完整接收超过旧上限的有�
   });
   const output = JSON.stringify({ ...original, breakdown }, undefined, 2);
   assert.ok(output.length > 16_384);
-  const appServer = fileURLToPath(new URL("./fixtures/codex/app-server.mjs", import.meta.url));
+  const appServer = fileURLToPath(new URL("../../fixtures/codex/app-server.mjs", import.meta.url));
   const reviewer = createCodexQualityReviewer(process.cwd(), undefined, 5000, options =>
     startCodexReadOnlyTask({ ...options, command: [process.execPath, appServer, "quality-result", output] }));
   const receipt = await reviewQuality(packet, tickets, reviewer, new AbortController().signal);

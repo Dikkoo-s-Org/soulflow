@@ -14,7 +14,7 @@ import { createIssueDeveloper } from "../../src/execution/issue/deliver.mts";
 import { maxCodeProposalBytes, PatchRejection, prepareCodeProposal, readEditableFiles } from "../../src/execution/local-code-changes.mts";
 import { describePatchDiagnostics, patchFailureDiagnostic, type PatchDiagnostic } from "../../src/execution/patch-diagnostics.mts";
 import { createIssueDispatch, type Claim } from "../../src/workbench/issue/dispatch.mts";
-import { path, sources, valid } from "../fixtures/patch-diagnostics.mts";
+import { path, sources, valid } from "./fixtures.mts";
 
 const fixtureRepo = "owner/repo";
 

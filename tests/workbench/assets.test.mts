@@ -21,12 +21,22 @@ test("按模块提供嵌套浏览器资源，旧地址仍能加载相同文件",
   const address = server.address();
   assert.ok(address && typeof address !== "string");
   const base = `http://127.0.0.1:${address.port}`;
-  const original = await fetch(`${base}/dispatch-monitor.mjs`, { redirect: "manual" });
-  assert.equal(original.status, 302);
-  const current = original.headers.get("location");
-  await original.text();
-  assert.equal(current, "/monitor/view.mjs");
-  for (const path of [current, "/monitor/detail.mjs", "/issue/reviews.mjs", "/archive/view.mjs", "/conversation/composer.mjs", "/session.mjs"]) {
+  for (const [previous, current] of [
+    ["/dispatch-monitor.mjs", "/monitor/view.mjs"],
+    ["/github-issues.mjs", "/issue/view.mjs"],
+    ["/remote-workers.mjs", "/monitor/remote-workers.mjs"],
+  ] as const) {
+    const original = await fetch(base + previous, { redirect: "manual" });
+    assert.equal(original.status, 302, previous);
+    assert.equal(original.headers.get("location"), current);
+    await original.text();
+    const redirected = await fetch(base + previous);
+    assert.equal(redirected.status, 200);
+    assert.equal(redirected.url, base + current);
+    assert.match(redirected.headers.get("content-type") ?? "", /^text\/javascript/);
+    assert.match(await redirected.text(), /export function/);
+  }
+  for (const path of ["/monitor/detail.mjs", "/issue/reviews.mjs", "/archive/view.mjs", "/conversation/composer.mjs", "/session.mjs"]) {
     const response = await fetch(new URL(path, base));
     assert.equal(response.status, 200, path);
     assert.match(response.headers.get("content-type") ?? "", /^text\/javascript/);

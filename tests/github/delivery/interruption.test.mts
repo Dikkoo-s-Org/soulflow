@@ -4,7 +4,7 @@ import { setImmediate } from "node:timers/promises";
 import { issueRevision, type DeliveryTracker, type IssueDetail } from "../../../src/connections/issue-tracker.mts";
 import { deviceWaitBinding } from "../../../src/delivery/device-wait.mts";
 import { createIssueDispatch, type Claim } from "../../../src/workbench/issue/dispatch.mts";
-import { spec } from "../../fixtures/github/delivery.mts";
+import { spec } from "./fixtures.mts";
 
 test("设备确认中断的工单仅能按原授权、提交和派发 ID 恢复一次", async t => {
   const repo = "a/b";

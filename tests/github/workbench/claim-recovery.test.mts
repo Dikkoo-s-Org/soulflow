@@ -3,11 +3,11 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { openActivityStore } from "../../src/audit/store.mts";
-import type { IssueDetail, IssueTracker } from "../../src/connections/issue-tracker.mts";
-import { IssueVerificationUncertain } from "../../src/execution/issue/verify.mts";
-import type { Claim } from "../../src/workbench/issue/dispatch.mts";
-import { createIssueDispatch } from "../../src/workbench/issue/dispatch.mts";
+import { openActivityStore } from "../../../src/audit/store.mts";
+import type { IssueDetail, IssueTracker } from "../../../src/connections/issue-tracker.mts";
+import { IssueVerificationUncertain } from "../../../src/execution/issue/verify.mts";
+import type { Claim } from "../../../src/workbench/issue/dispatch.mts";
+import { createIssueDispatch } from "../../../src/workbench/issue/dispatch.mts";
 
 function fixture() {
   const item: IssueDetail = { number: 4, title: "核验", body: "验收条件", state: "OPEN", url: "https://github.com/a/b/issues/4", pulls: [], assignees: [] };

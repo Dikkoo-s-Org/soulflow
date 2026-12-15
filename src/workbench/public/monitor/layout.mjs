@@ -1,6 +1,6 @@
 import { accountLabel } from "../account-assignment.mjs";
 import { codeActive, codeStages, jobKey, labels, stageFor, stageLabel } from "./stages.mjs";
-import { remoteJobStatus, remoteProgress } from "../remote-workers.mjs";
+import { remoteJobStatus, remoteProgress } from "./remote-workers.mjs";
 
 export function createMonitorLayout(node, { dialog, topology, work, links, openDetail }) {
   function topologyNode(kind, id, title, subtitle, description, state) {

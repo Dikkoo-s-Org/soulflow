@@ -8,7 +8,7 @@ import test from "node:test";
 import { currentDevelopmentPlan, } from "../../src/planning/conversation/flow.mts";
 import { createPlanRevision } from "../../src/workbench/plan-revision.mts";
 import { qualityReviewOutput, validation } from "../fixtures/planning-quality.mts";
-import { type Snapshot, start, withAuditWriteBlocked } from "../fixtures/workbench/demo.mts";
+import { type Snapshot, start, withAuditWriteBlocked } from "./fixtures/demo.mts";
 
 test("复核拦截后只有原发起者能在同一对话重规划，旧批次无法启动", { timeout: 10000 }, async t => {
   const repo = await mkdtemp(join(tmpdir(), "souflow-replan-"));

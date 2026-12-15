@@ -6,7 +6,7 @@ import { createArchiveReferences } from "./archive/references.mjs";
 import { createAuditView } from "./audit.mjs";
 import { createDispatchPanel } from "./dispatch.mjs";
 import { createMonitorView } from "./monitor/view.mjs";
-import { createGithubPanel } from "./github-issues.mjs";
+import { createGithubPanel } from "./issue/view.mjs";
 import { renderDeliveryReviews, renderQualityDetails } from "./quality-details.mjs";
 import { createWorkbenchSession } from "./session.mjs";
 import { createTicketDraftView } from "./ticket-drafts/view.mjs";

@@ -328,7 +328,7 @@ export function createConversationFlows(runPhase: RunPhase, limit: number, recor
       const revised = checkDocumentAcceptance({ ...document, version: document.version + 1, replaces, upstream,
         ...readDocumentEvidence([{ title: definitions[kind].fields[0], text }], document.repositorySource,
           document.conclusions ?? [], flow.project?.planningSources?.files.filter(file => file.status === "read").map(file => file.path) ?? []) },
-      [...flow.outputs.flatMap(output => output.artifacts), ...(flow.planHistory ?? [])]);
+      [...flow.outputs.flatMap(output => output.artifacts), ...(flow.planHistory ?? [])], flow);
       const oldDrafts = flow.outputs.flatMap(output => output.artifacts).filter(artifact => artifact.kind === "ticket-drafts");
       // 旧草稿引用的是原计划，留在历史中，避免显示为改版后的执行依据。
       const planHistory = [...(flow.planHistory ?? []), document, ...oldDrafts];

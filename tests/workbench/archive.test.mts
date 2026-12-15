@@ -5,6 +5,63 @@ import { readFile, } from "node:fs/promises";
 import { runInNewContext } from "node:vm";
 import test, { type TestContext } from "node:test";
 
+test("[AC-2] 公开检索回执约束文档来源、导出和后续规划，残缺标记不能吞掉回执", async t => {
+  const { createCodexInbox } = await import("../../src/workbench/decisions/inbox.mts");
+  const { createConversationFlows } = await import("../../src/planning/conversation/flow.mts");
+  const { documentMarkdown } = await import(new URL("../../src/workbench/public/archive/markdown.mjs", import.meta.url).href);
+  const url = "https://example.org/real";
+  const date = "2026-01-01";
+  const receipt = (status: string) => "公开检索 · " + date + "T00:00:00.000Z · 50 ms · 100 tokens · 完成\nE1 · "
+    + status + " · " + url + (status === "原文片段匹配" ? " · SHA-256 " + "b".repeat(64) : "");
+  for (const mode of ["摘要", "错址", "日期", "错号", "残缺", "匹配", "推断", "禁止联网", "无回执"]) {
+    await t.test(mode, async () => {
+      const prompts: string[] = [];
+      const proof = receipt(mode === "摘要" ? "仅搜索结果" : "原文片段匹配");
+      const id = mode === "错号" ? "E9" : "E1";
+      const source = { kind: "web", url: mode === "错址" ? "https://example.org/other" : url,
+        accessedAt: mode === "日期" ? "2025-12-31" : date };
+      const data = { evidence: [{ id, visibility: "public", source }], conclusions: [
+        { id: "C1", visibility: "public", text: "支持新接口", judgment: ["推断", "禁止联网", "无回执"].includes(mode) ? "inference" : "fact",
+          sectionIndex: 0, evidenceIds: [id] }] };
+      const marker = "\n<!-- souflow-evidence:v1\n" + JSON.stringify(data) + (mode === "残缺" ? "" : "\n-->");
+      const inbox = createCodexInbox(process.cwd(), { limit: 1, answerMaxLength: 100, startAttempt(options) {
+        prompts.push(options.prompt);
+        assert.equal(options.disableWebSearch, true);
+        if (mode === "禁止联网") assert.equal(options.research, undefined);
+        if (mode !== "无回执") options.research?.receipt(proof);
+        const fields = options.outputSchema?.required;
+        assert.ok(Array.isArray(fields));
+        const output = Object.fromEntries(fields.map(field => [field, "有效正文" +
+          (field === "待核实事项" || field === "PRD" ? marker : "")]));
+        return { finished: Promise.resolve("completed"), close() {}, answerQuestions: () => false, output: () => JSON.stringify(output) };
+      } });
+      try {
+        const manager = createConversationFlows(inbox.runPhase, 1);
+        const offline = mode === "禁止联网";
+        const flow = manager.begin("公开调研：接口设计\n请深度规划并实现" + (offline ? "，不要联网" : ""));
+        assert.ok(flow);
+        await manager.settled();
+        assert.equal(flow.status, "ready");
+        const artifacts = flow.outputs.flatMap(output => output.artifacts);
+        const report = artifacts.find(item => item.kind === "research");
+        assert.ok(report);
+        const hasReceipt = !offline && mode !== "无回执";
+        assert.equal(report.sections.some(section => section.text.includes(proof)), hasReceipt);
+        const markdown = documentMarkdown(flow, report);
+        assert.equal(markdown.includes(proof), hasReceipt);
+        assert.ok(!markdown.includes("example.org/other"));
+        assert.equal(prompts.slice(1).some(prompt => prompt.includes(url)), hasReceipt);
+        assert.ok(prompts.every(prompt => !prompt.includes('"judgment":"fact"')));
+        if (mode !== "残缺") {
+          const expected = mode === "推断" ? "inference" : "unverified";
+          assert.equal(report.conclusions?.[0]?.judgment, expected);
+          assert.equal(artifacts.find(item => item.kind === "prd")?.conclusions?.[0]?.judgment, expected);
+        }
+      } finally { await inbox.close(); }
+    });
+  }
+});
+
 test("#195 归档按版本恢复段落位置，回调保留挂载节点与原文", async () => {
   const { createDocumentMarkdown } = await import(new URL("../../src/workbench/public/archive/markdown.mjs", import.meta.url).href);
   const { default: MarkdownIt } = await import("markdown-it/browser");

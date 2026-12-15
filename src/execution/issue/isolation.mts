@@ -43,7 +43,7 @@ async function runIssueContainer(workspace: string, image: string, signal: Abort
   command: readonly string[], mounts: readonly string[] = []) {
   const name = `souflow-${randomUUID()}`;
   const cleanupTimeout = runtimeTimeout("SOULFLOW_DOCKER_CLEANUP_TIMEOUT_MS");
-  const diagnostics = fileURLToPath(new URL("../quality-diagnostics.mjs", import.meta.url));
+  const diagnostics = fileURLToPath(new URL("./quality-diagnostics.mjs", import.meta.url));
   // 安装只针对合并后的锁文件，补丁应用后的检查使用无网络、只读工作区。
   try {
     return await exec("docker", ["run", "--rm", "--name", name, "--pull=never", "--cap-drop=ALL",
@@ -69,7 +69,7 @@ type AssertionCheck = { revision: string; approvedFiles: readonly string[] };
 async function isolatedCheckOutput(workspace: string, image: string, timeoutMs: number, signal: AbortSignal, install: boolean,
   hardcoding: boolean, assertions?: AssertionCheck, approvedFiles = assertions?.approvedFiles) {
   const deadline = AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]);
-  const runner = fileURLToPath(new URL("../isolated-issue-check.sh", import.meta.url));
+  const runner = fileURLToPath(new URL("./isolated-issue-check.sh", import.meta.url));
   const standard = assertions && !install ? await standardIssueTest(workspace, assertions.revision, deadline) : undefined;
   try {
     const { stdout } = await runIssueContainer(workspace, image, deadline, install,

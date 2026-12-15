@@ -6,7 +6,7 @@ import { dirname, join } from "node:path";
 import test from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
-const script = fileURLToPath(new URL("../../scripts/check-module-layout.mjs", import.meta.url));
+const script = fileURLToPath(new URL("../../../scripts/check-module-layout.mjs", import.meta.url));
 
 test("浅检出的 PR 为新增或改名的代码提示已有目录或同前缀文件组", t => {
   const folder = mkdtempSync(join(tmpdir(), "souflow-module-layout-"));
@@ -75,16 +75,31 @@ test("浅检出的 PR 为新增或改名的代码提示已有目录或同前缀�
   git("merge", "-q", "--no-ff", "-m", "PR merge", "feature");
   git("clone", "-q", "--depth", "2", pathToFileURL(repository).href, checkout);
 
-  const output = execFileSync(process.execPath, [script, "HEAD^1"], {
+  const options = {
     cwd: checkout,
-    encoding: "utf8",
+    encoding: "utf8" as const,
     env: { ...process.env, GITHUB_ACTIONS: "true" },
-  });
-  assert.deepEqual(output.trimEnd().split("\n"), [
-    '::notice title=模块目录归属::请核对 "src/planning/conversation-checkpoint.mts" 的职责是否属于同级目录 "src/planning/conversation/"。',
-    '::notice title=模块目录归属::请核对 "src/planning/conversation-replay-log.mts" 的职责是否属于同级目录 "src/planning/conversation-replay/"。',
-    '::notice title=模块目录归属::请核对 "src/planning/conversation-含 空格%25和\\n换行.mts" 的职责是否属于同级目录 "src/planning/conversation/"。',
-    '::notice title=模块目录归属::发现同级文件共用前缀。请核对 "src/planning/work-item-checkpoint.mts"、"src/planning/work-item-events.mts"、"src/planning/work-item-publication.mts" 是否应归入新目录 "src/planning/work-item/"，并省去文件名中重复的前缀。',
-    '::notice title=模块目录归属::发现同级文件共用前缀。请核对 "src/planning/policy-cache.mts"、"src/planning/policy-query.mts"、"src/planning/policy-schema.mts" 是否应归入新目录 "src/planning/policy/"，并省去文件名中重复的前缀。',
+  };
+  const report = JSON.parse(execFileSync(process.execPath, [script, "HEAD^1", "--json"], options));
+  assert.equal(report.mode, "pull-request");
+  assert.deepEqual(report.findings.map((finding: { file: string }) => finding.file), [
+    "src/planning/conversation-checkpoint.mts", "src/planning/conversation-existing.mts",
+    "src/planning/conversation-replay-log.mts", "src/planning/conversation-含 空格%和\n换行.mts",
+    "src/planning/policy-cache.mts", "src/planning/policy-query.mts", "src/planning/policy-schema.mts",
+    "src/planning/stale-a.mts", "src/planning/work-item-checkpoint.mts",
+    "src/planning/work-item-events.mts", "src/planning/work-item-publication.mts",
   ]);
+  assert.equal(report.findings.find((finding: { file: string }) => finding.file.endsWith("conversation-existing.mts")).status, "existing");
+  assert.equal(report.findings.find((finding: { file: string }) => finding.file.endsWith("conversation-checkpoint.mts")).status, "introduced");
+  const output = execFileSync(process.execPath, [script, "HEAD^1"], options);
+  assert.match(output, /::notice title=模块目录归属::/);
+  assert.match(output, /含 空格%25和\\n换行/);
+  assert.equal(output.includes("\n换行"), false);
+  const unchanged = JSON.parse(execFileSync(process.execPath, [script, "HEAD", "--json"], options));
+  assert.equal(unchanged.findings.length, 0);
+  assert.equal(unchanged.blindSpots.length, 0);
+  const all = JSON.parse(execFileSync(process.execPath, [script, "--all", "--json"], options));
+  assert.ok(all.findings.some((finding: { file: string }) => finding.file.endsWith("conversation-main-only.mts")));
+  assert.ok(all.findings.some((finding: { file: string }) => finding.file.endsWith("stale-b.mts")));
+  assert.equal(Object.values(all.coverage).reduce((sum: number, count) => sum + Number(count), 0) > 0, true);
 });

@@ -1,4 +1,4 @@
-import { readWorkbenchPageScript } from "../fixtures/workbench/page.mts";
+import { readWorkbenchPageScript } from "./fixtures/page.mts";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
@@ -15,8 +15,8 @@ import type { Flow } from "../../src/planning/conversation/flow.mts";
 import type { StoredFlow } from "../../src/planning/conversation/state.mts";
 import { createWorkbenchServer } from "../../src/workbench/demo-server.mts";
 import type { DecisionCard } from "../../src/workbench/decisions/demo.mts";
-import { start } from "../fixtures/workbench/demo.mts";
-import { element } from "../fixtures/workbench/element.mts";
+import { start } from "./fixtures/demo.mts";
+import { element } from "./fixtures/element.mts";
 
 test("[Issue #473] [AC-1] [AC-2] 只调研经工作台受理和重启后仍只有调研记录，不可派发", async t => {
   const workspace = await mkdtemp(join(tmpdir(), "souflow-research-"));
