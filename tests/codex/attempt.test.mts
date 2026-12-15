@@ -13,6 +13,9 @@ import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import {
   startCodexCommandAttempt,
+  startCodexQuestionAttempt,
+  startCodexReadOnlyTask,
+  startPublicLookup,
   type CodexAttemptEvent,
   type CodexTokenUsage,
 } from "../../src/execution/codex/attempt.mts";
@@ -58,7 +61,7 @@ function scriptedServer(onMessage: string, ...args: string[]) {
     import { createInterface } from "node:readline";
     const send = message => process.stdout.write(JSON.stringify(message) + "\\n");
     for await (const line of createInterface({ input: process.stdin })) {
-      const { id, method } = JSON.parse(line);
+      const { id, method, params } = JSON.parse(line);
       ${onMessage}
       if (method === "initialize") send({ id, result: {} });
       if (method === "thread/start") {
@@ -139,6 +142,188 @@ function run(
     }
   }
   return { attempt, events, waitFor };
+}
+
+test("[AC-1/4] 只有隔离的公开会话可搜索，只采纳同一轮工具实际提供的地址", async t => {
+  const command = scriptedServer(`
+    if (method === "config/read") send({ id, result: { config: { mcp_servers: { local: {} } } } });
+    if (method === "configRequirements/read") send({ id, result: { requirements: null } });
+    if (method === "thread/start") {
+      globalThis.thread = params;
+      send({ id, result: { thread: { id: "public" }, model: params.model || "fixture" } });
+      continue;
+    }
+    if (method === "turn/start") {
+      send({ id, result: { turn: { id: "turn" } } });
+      const item = (item, threadId = "public", turnId = "turn") =>
+        send({ method: "item/completed", params: { threadId, turnId, item } });
+      const search = path => ({ type: "webSearch", results: [
+        { type: "text_result", url: "https://example.org/" + path }, { type: "text_result", url: "http://example.org/" },
+        { type: "text_result", url: "https://example.org/?query=ignored" },
+      ] });
+      item(search("wrong"), "other");
+      item(search("old"), "public", "old");
+      item(search("accepted#part"));
+      item({ type: "agentMessage", text: JSON.stringify({ thread: globalThis.thread, turn: params }) });
+      send({ method: "turn/completed", params: { threadId: "public", turn: { id: "turn", status: "completed" } } });
+    }
+  `);
+  const lookup = startPublicLookup("公开问题", () => {}, command);
+  t.after(lookup.close);
+  assert.equal(await lookup.finished, "completed");
+  const { thread, turn } = JSON.parse(lookup.output() ?? "");
+  assert.notEqual(thread.cwd, process.cwd());
+  assert.equal(thread.sandbox, "read-only");
+  assert.equal(thread.approvalPolicy, "never");
+  assert.deepEqual(thread.environments, []);
+  assert.equal(thread.config.web_search, "live");
+  assert.equal(thread.config.project_doc_max_bytes, 0);
+  assert.equal(thread.config.mcp_servers.local.enabled, false);
+  for (const tool of ["shell_tool", "apps", "plugins", "hooks", "memories", "multi_agent"]) {
+    assert.equal(thread.config.features[tool], false);
+  }
+  assert.equal(turn.additionalContext, undefined);
+  assert.match(turn.input[0].text, /公开问题/u);
+  assert.deepEqual([...lookup.hits.keys()], ["https://example.org/accepted"]);
+});
+
+test("[AC-4] 禁搜、受管域名或机构策略不可确认时均不启动公开会话", async () => {
+  for (const [config, rules] of [
+    [{ web_search: "disabled" }, null], [{ tools: { web_search: { allowed_domains: ["github.com"] } } }, null],
+    [{}, { network: { allowedDomains: ["github.com"] } }], [{}, { allowedWebSearchModes: ["cached"] }], [{}, undefined],
+  ]) {
+    const command = scriptedServer(`
+      if (method === "config/read") send({ id, result: { config: ${JSON.stringify(config)} } });
+      if (method === "configRequirements/read") send({ id, result: { requirements: ${JSON.stringify(rules)} } });
+      if (method === "turn/start") {
+        send({ id, result: { turn: { id: "unexpected" } } });
+        send({ method: "turn/completed", params: { threadId: "fixture-thread", turn: { id: "unexpected", status: "completed" } } });
+      }
+    `);
+    assert.equal(await startPublicLookup("公开问题", () => {}, command).finished, "failed");
+  }
+});
+
+for (const requestedSearch of [undefined, false] as const) {
+  test(`[AC-4] [Issue #499] question sessions disable inherited live search (${requestedSearch === undefined ? "default" : "explicit false"})`, { timeout: 5_000 }, async t => {
+    const command = scriptedServer(`
+      if (method === "config/read") {
+        send({ id, result: { config: {
+          web_search: "live",
+          features: { standalone_web_search: true, in_app_browser: true },
+          mcp_servers: { inherited_http: { url: "https://example.invalid/mcp" } },
+        } } });
+        continue;
+      }
+      if (method === "thread/start") globalThis.threadRequest = params;
+      if (method === "turn/start") {
+        send({ id, result: { turn: { id: "fixture-turn" } } });
+        send({ method: "item/completed", params: {
+          threadId: "fixture-thread", turnId: "fixture-turn",
+          item: { type: "agentMessage", text: JSON.stringify(globalThis.threadRequest) },
+        } });
+        send({ method: "turn/completed", params: {
+          threadId: "fixture-thread", turn: { id: "fixture-turn", status: "completed" },
+        } });
+      }
+    `);
+    const attempt = startCodexQuestionAttempt({
+      workspace: await workspace(t), prompt: "核对已有项目资料", model: scriptedModel,
+      command, outputSchema: { type: "object" }, onEvent() {},
+      ...(requestedSearch === undefined ? {} : { disableWebSearch: requestedSearch }),
+    });
+    t.after(attempt.close);
+    assert.equal(await attempt.finished, "completed");
+    const request = JSON.parse(attempt.output() ?? "null") as {
+      approvalPolicy: string;
+      sandbox: string;
+      config: {
+        web_search: string;
+        features: Record<string, unknown>;
+        mcp_servers: Record<string, { enabled: boolean }>;
+      };
+    } | null;
+    assert.ok(request);
+    assert.equal(request.approvalPolicy, "never");
+    assert.equal(request.sandbox, "read-only");
+    assert.equal(request.config.web_search, "disabled");
+    assert.equal(request.config.features.standalone_web_search, false);
+    assert.equal(request.config.features.in_app_browser, false);
+    assert.equal(request.config.mcp_servers.inherited_http?.enabled, false);
+  });
+}
+
+test("[AC-4] [Issue #499] read-only tasks keep search and inherited MCP disabled despite an explicit false override", { timeout: 5_000 }, async t => {
+  const command = scriptedServer(`
+    if (method === "config/read") {
+      send({ id, result: { config: {
+        web_search: "live",
+        mcp_servers: {
+          inherited_http: { url: "https://example.invalid/mcp" },
+          inherited_stdio: { command: "must-not-run", args: ["private-argument"] },
+        },
+      } } });
+      continue;
+    }
+    if (method === "thread/start") globalThis.threadRequest = params;
+    if (method === "turn/start") {
+      send({ id, result: { turn: { id: "fixture-turn" } } });
+      send({ method: "item/completed", params: {
+        threadId: "fixture-thread", turnId: "fixture-turn",
+        item: { type: "agentMessage", text: JSON.stringify(globalThis.threadRequest) },
+      } });
+      send({ method: "turn/completed", params: {
+        threadId: "fixture-thread", turn: { id: "fixture-turn", status: "completed" },
+      } });
+    }
+  `);
+  const attempt = startCodexReadOnlyTask({
+    workspace: await workspace(t), prompt: "核对只读任务边界", model: scriptedModel,
+    command, disableWebSearch: false, outputSchema: { type: "object" }, onEvent() {},
+  });
+  t.after(attempt.close);
+  assert.equal(await attempt.finished, "completed");
+  const request = JSON.parse(attempt.output() ?? "null") as {
+    approvalPolicy: string;
+    sandbox: string;
+    config: { web_search: string; mcp_servers: Record<string, unknown> };
+  } | null;
+  assert.ok(request);
+  assert.equal(request.approvalPolicy, "never");
+  assert.equal(request.sandbox, "read-only");
+  assert.equal(request.config.web_search, "disabled");
+  assert.deepEqual(request.config.mcp_servers, {
+    inherited_http: { url: "https://example.invalid/mcp", enabled: false },
+    inherited_stdio: { command: process.execPath, enabled: false },
+  });
+});
+
+for (const { label, start } of [
+  { label: "question", start: startCodexQuestionAttempt },
+  { label: "read-only task", start: startCodexReadOnlyTask },
+]) {
+  test(`[AC-4] [Issue #499] ${label} sessions reject an invalid inherited MCP configuration before starting a thread`, { timeout: 5_000 }, async t => {
+    const readWarnings = captureWarnings(t);
+    const command = scriptedServer(`
+      if (method === "config/read") {
+        send({ id, result: { config: { web_search: "live", mcp_servers: [] } } });
+        continue;
+      }
+      if (method === "thread/start") {
+        process.stdout.write("thread must not start\\n");
+        continue;
+      }
+    `);
+    let connected = false;
+    const attempt = start({
+      workspace: await workspace(t), prompt: "拒绝不可核验的继承配置", model: scriptedModel,
+      command, onEvent() {}, onThread() { connected = true; },
+    });
+    t.after(attempt.close);
+    assert.equal(await attempt.finished, "failed");
+    assert.equal(connected, false);
+    assert.deepEqual(readWarnings(), [disconnectWarning("invalid_response")]);
+  });
 }
 
 test("routes two simultaneous requests with identical protocol IDs in reverse order", { timeout: 5_000 }, async t => {

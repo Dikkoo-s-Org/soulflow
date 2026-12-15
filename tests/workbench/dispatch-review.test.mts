@@ -10,7 +10,7 @@ import { fileURLToPath } from "node:url";
 import test from "node:test";
 import { currentDevelopmentPlan, maxArtifactTextLength } from "../../src/planning/conversation/flow.mts";
 import { passingQualityReview, qualityReviewOutput, validation } from "../fixtures/planning-quality.mts";
-import { type Snapshot, start, withAuditWriteBlocked } from "../fixtures/workbench/demo.mts";
+import { type Snapshot, start, withAuditWriteBlocked } from "./fixtures/demo.mts";
 
 test("revises a plan without reusing the old dispatch confirmation or changing an active code run", { timeout: 10000 }, async t => {
   const repo = await mkdtemp(join(tmpdir(), "souflow-code-workbench-"));

@@ -211,4 +211,4 @@ node --experimental-strip-types src/workbench/demo-server.mts --check-replay --r
 - 两个执行器同时领取同一张单；只产生一次有效尝试。
 - 执行器报告完成但缺少验收证据；工单进入待补证或待审，人工可退回。
 
-拆单中的纯结构规则可在仓库根目录用 Node 22.17+ 运行 `node --experimental-strip-types --test tests/ticket-plan.test.mts`。产品状态持久化、权限校验和外部派单由后续实现分别验收。
+拆单中的纯结构规则可在仓库根目录用 Node 22.17+ 运行 `node --experimental-strip-types --test tests/planning/tickets/plan.test.mts`。产品状态持久化、权限校验和外部派单由后续实现分别验收。

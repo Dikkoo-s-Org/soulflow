@@ -7,7 +7,7 @@ import { createIssueDeliveryPoll } from "../../../../src/workbench/issue/poll.mt
 import { createPlannedIssuePublication, type IssuePublication } from "../../../../src/workbench/issue/publication.mts";
 import { managedRepairRound } from "../../../../src/workbench/issue/repair/lifecycle.mts";
 import { repairFromApproval } from "../../../../src/workbench/issue/repair/proposal.mts";
-import { candidateIssue, waitForDiscovery, discoveryWorkbench } from "../../../fixtures/github/workbench.mts";
+import { candidateIssue, waitForDiscovery, discoveryWorkbench } from "../fixtures.mts";
 import { scanGate, deliveryPollFixture } from "./fixtures.mts";
 
 test("AC-2 活跃 PR 回读期间取消时不保存或派发", async () => {

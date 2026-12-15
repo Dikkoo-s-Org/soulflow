@@ -3,10 +3,10 @@ import { mkdtemp, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { readCodeWorkerConfig } from "../src/config/runtime.mts";
-import { diagnoseIsolationFailure, readIsolationEvidence, validIsolationDiagnostics, type IsolationEvidence } from "../src/execution/isolation-evidence.mts";
-import { createIssueDeveloper, IssueDeliveryFailed, IssueDeliverySourcesChanged } from "../src/execution/issue/deliver.mts";
-import { focusedIssueCheckFailure, issueCheckFailure } from "../src/execution/issue/isolation.mts";
+import { readCodeWorkerConfig } from "../../src/config/runtime.mts";
+import { diagnoseIsolationFailure, readIsolationEvidence, validIsolationDiagnostics, type IsolationEvidence } from "../../src/execution/isolation-evidence.mts";
+import { createIssueDeveloper, IssueDeliveryFailed, IssueDeliverySourcesChanged } from "../../src/execution/issue/deliver.mts";
+import { focusedIssueCheckFailure, issueCheckFailure } from "../../src/execution/issue/isolation.mts";
 
 test("[AC-1] [Issue #453] 混合诊断只披露精确获批的安全位置并保留原退出分类", () => {
   const signal = new AbortController().signal;

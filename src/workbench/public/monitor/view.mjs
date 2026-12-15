@@ -3,7 +3,7 @@ import { createDispatchLinks } from "./links.mjs";
 import { createMonitorDetail } from "./detail.mjs";
 import { createMonitorLayout } from "./layout.mjs";
 import { codeActive, codeStages, jobKey } from "./stages.mjs";
-import { createRemoteWorkers, remoteTopologyJobs } from "../remote-workers.mjs";
+import { createRemoteWorkers, remoteTopologyJobs } from "./remote-workers.mjs";
 
 const pollMs = 1500;
 // 最近通信覆盖两个调度状态轮询周期，避免一次刷新间隔就让连线停下。

@@ -1,6 +1,6 @@
 import { accountLabel, assignmentDetail } from "../account-assignment.mjs";
 import { codeActive, codeStages, jobKey, stageFor, stageLabel } from "./stages.mjs";
-import { remoteJobStatus, remoteProgress } from "../remote-workers.mjs";
+import { remoteJobStatus, remoteProgress } from "./remote-workers.mjs";
 
 const clock = new Intl.DateTimeFormat("zh-CN", { hour: "2-digit", minute: "2-digit", second: "2-digit" });
 const codeSessionClock = new Intl.DateTimeFormat("zh-CN", {

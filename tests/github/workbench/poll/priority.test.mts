@@ -8,7 +8,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import test from "node:test";
 import type { IssuePull } from "../../../../src/connections/issue-tracker.mts";
 import type { Claim } from "../../../../src/workbench/issue/dispatch.mts";
-import { waitForDiscovery } from "../../../fixtures/github/workbench.mts";
+import { waitForDiscovery } from "../fixtures.mts";
 import { scanGate, deliveryPollFixture, activeAndHistoricalPollFixture } from "./fixtures.mts";
 
 test("AC-1 基线 fc9915bb 在活跃工单前各读取三十次历史 PR 和 Issue", {

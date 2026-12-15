@@ -13,7 +13,7 @@ import { createConversationFlows, type StoredFlow } from "../../src/planning/con
 import { snapshotIssueCandidates, type ProjectEvidence } from "../../src/planning/project-context.mts";
 import { createConversationDelivery } from "../../src/workbench/conversation/delivery.mts";
 import { makeIssue } from "../conversation/fixtures/batch.mts";
-import { start } from "../fixtures/workbench/demo.mts";
+import { start } from "./fixtures/demo.mts";
 
 test("[Issue #473] [AC-1] [AC-2] 冻结工单先校验证据，计划保存后才允许唯一一次正式选单", async t => {
   const manual: Record<string, string> = { wrong: "请只推进 #2", foreign: "推进 c/d#1", link: "推进 https://github.com/c/d/issues/1" };

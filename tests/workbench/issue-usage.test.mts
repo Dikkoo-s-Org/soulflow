@@ -13,7 +13,7 @@ import { createLocalCodexRuntime } from "../../src/workbench/local-codex-runtime
 import { createCodexQualityReviewer } from "../../src/workbench/review-adapters/quality.mts";
 import { deviceTicketPlan } from "../fixtures/device-ticket-plan.mts";
 import { qualityReviewOutput } from "../fixtures/planning-quality.mts";
-import { start } from "../fixtures/workbench/demo.mts";
+import { start } from "./fixtures/demo.mts";
 
 const counts = { inputTokens: 60, cachedInputTokens: 20, outputTokens: 10, reasoningOutputTokens: 4, totalTokens: 70 };
 const zero = { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0, reasoningOutputTokens: 0, totalTokens: 0 };

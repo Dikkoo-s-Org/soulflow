@@ -12,7 +12,7 @@ import {
   passingAcceptanceTests } from "../../../src/execution/issue/deliver.mts";
 import { type Claim, createIssueDispatch } from "../../../src/workbench/issue/dispatch.mts";
 import { repairFromReceipt } from "../../../src/workbench/issue/repair/proposal.mts";
-import { spec } from "../../fixtures/github/delivery.mts";
+import { spec } from "./fixtures.mts";
 
 test("同一个 PR 合并后仍能复核合并前的差异", async t => {
   const workspace = await mkdtemp(join(tmpdir(), "souflow-pr-comparison-"));
@@ -121,7 +121,7 @@ test("隔离检查保留 TAP 回执，自选报告格式的子测试不受影响
     });
     test.skip("[AC-2] 此项跳过", () => {});
   `);
-  const script = fileURLToPath(new URL("../../../src/execution/isolated-issue-check.sh", import.meta.url));
+  const script = fileURLToPath(new URL("../../../src/execution/issue/isolated-issue-check.sh", import.meta.url));
   const env = { ...process.env };
   delete env.NODE_TEST_CONTEXT;
   const output = execFileSync("sh", [script], { cwd: workspace, encoding: "utf8", env });

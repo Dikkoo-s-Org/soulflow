@@ -77,7 +77,7 @@ test("AC-3 个人设备页在身份失效时清理配对和下载凭据", async 
         return confirmResponse();
       });
       const flush = () => new Promise<void>(resolve => setImmediate(resolve));
-      const { createRemoteWorkers } = await import(new URL("../../../src/workbench/public/remote-workers.mjs", import.meta.url).href);
+      const { createRemoteWorkers } = await import(new URL("../../../src/workbench/public/monitor/remote-workers.mjs", import.meta.url).href);
       createRemoteWorkers((tag: string, _className?: string, text?: string) => new DeviceElement(tag, text));
       await flush();
 
@@ -232,7 +232,7 @@ test("AC-5 设备管理区在成员切换、登录失效或收回管理权时作
         return new Promise<Response>(finish => { requests.push({ signal: options?.signal, finish }); });
       });
       const flush = () => new Promise<void>(resolve => setImmediate(resolve));
-      const { createRemoteWorkers } = await import(new URL("../../../src/workbench/public/remote-workers.mjs", import.meta.url).href);
+      const { createRemoteWorkers } = await import(new URL("../../../src/workbench/public/monitor/remote-workers.mjs", import.meta.url).href);
       const update = createRemoteWorkers((tag: string, _className?: string, text?: string) => new ManagementElement(tag, text));
       const data = { canManage: true, devices: [{ id: "managed-device", name: "测试 Mac", status: "online" }] };
       const submit = (form = enrol) => form.dispatchEvent(new Event("submit", { cancelable: true }));

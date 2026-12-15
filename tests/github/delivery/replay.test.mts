@@ -16,7 +16,7 @@ import { type Claim, createIssueDispatch } from "../../../src/workbench/issue/di
 import { repairFromApproval, } from "../../../src/workbench/issue/repair/proposal.mts";
 import { readApprovedReviewFix, readApprovedReviewFixes } from "../../../src/workbench/issue/repair/approval.mts";
 import { readApprovedSourceRefresh } from "../../../src/workbench/issue/recovery/source-refresh.mts";
-import { spec } from "../../fixtures/github/delivery.mts";
+import { spec } from "./fixtures.mts";
 
 test("源码复核恢复配置只接受绑定到原工单的一次性派发 ID", () => {
   const input = { issue: 7, requestId: "00000000-0000-4000-8000-000000000001", version: 14,

@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type { TestContext } from "node:test";
 import type { createWorkbenchServer } from "../../../src/workbench/demo-server.mts";
-import { start } from "../../fixtures/workbench/demo.mts";
+import { start } from "../fixtures/demo.mts";
 import { execFileSync } from "node:child_process";
 import { mkdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { qualitySourceFileBytes } from "../../../src/config/runtime.mts";

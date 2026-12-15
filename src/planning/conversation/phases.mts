@@ -99,3 +99,20 @@ export function phaseAt(ordinal: number, planning?: { steps: readonly PlanningSt
 }
 
 export const maxArtifactTextLength = 6000;
+
+export const publicResearchHeader = /^(?:请)?(?:联网公开调研|公开调研|公开检索)[：:][ \t]*(.+)$/u;
+
+// 只有请求首行显式标为公开的问题可以离开工作台，正文、项目快照、工单及澄清不参加取词。
+export function publicResearchQuery(prompt: string) {
+  const first = prompt.split(/\r?\n/u, 1)[0]?.trim();
+  // 题目中的引号仅用于区分示例和指令。取词后仍须通过全部外发检查。
+  const query = publicResearchHeader.exec(first ?? "")?.[1]
+    ?.replace(/「([^「」“”]+)」|“([^「」“”]+)”/gu, "$1$2").trim();
+  // 任一段对网络行为有限制，优先保留本地调研。否定和动作之间可能有其他修饰词。
+  if (/(?:禁|勿|不|拒绝|别|无需|无须|避免|停止)[^。！？\n]*(?:网|外部|外传|外发|发送|对外|公开|检索|搜索|访问|分享|在线|上传|传输)|(?:只|仅)(?:允许|限|用|在)?(?:本地|仓内|内部|本仓|项目内)/u.test(prompt)) return;
+  if (query && /个人|本地|知识库|私人|私密|公司|客户|内网|保密|机密|账号|手机号|邮箱|我的|我们|confidential|intranet|personal/iu.test(query)) return;
+  if (!query || query.length > 180 || /离线|offline|(?:do not|don't|no|never) [^.!?\n]*(?:search|browse|web|network|send|online|internet)/iu.test(prompt)) return;
+  if (!/^[\p{L}\p{N} .，、,。?？()（）+_\-]+$/u.test(query)
+    || /凭据|口令|私钥|密码|密钥|令牌|验证码|私有|内部|本仓|本项目|工单|本机|用户名|token|password|secret|private|internal|credential|authorization|api[ -]?key|localhost|\d+\.\d+\.\d+\.\d+|[a-z\d]{28}|\d{10}/iu.test(query)) return;
+  return query;
+}
