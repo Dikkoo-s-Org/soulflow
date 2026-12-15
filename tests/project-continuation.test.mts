@@ -190,6 +190,82 @@ async function frozenNavigationFixture(t: TestContext, files: Record<string, str
   return { repo, git, commit, evidence, original };
 }
 
+async function orderRepository(t: TestContext) {
+  return frozenNavigationFixture(t, {
+    "tests/orders.test.mts": [
+      'import { check as duplicate } from "../src/noise.mts";',
+      'import { check as verify } from "../src/service.mts";',
+      'test("订单额度", () => verify());',
+    ].join("\n"),
+    "src/noise.mts": "export function check() { return false; }",
+    "src/service.mts": 'import { allowed as apply } from "./public.mts";\nexport function check() { return apply(); }',
+    "src/public.mts": 'export { rule as allowed } from "./limit.mts";',
+    "src/limit.mts": "export function rule() { return true; }",
+  }, ["src/noise.mts"]);
+}
+
+const orderQuery = { question: "orders 订单额度如何判定" };
+
+test("[AC-1] [Issue #500] 无路径时按测试用例、调用方和转导出补查固定版本", async t => {
+  const { repo, evidence, commit } = await orderRepository(t);
+  const { revision } = evidence.repository;
+  await writeFile(join(repo, "src/limit.mts"), "throw Error('new-head');");
+  await commit("Move branch");
+  const selection = await freezePlanningSources(repo, revision, [], 4, orderQuery);
+  assert.ok(selection);
+  assert.deepEqual(selection.files.map(item => item.path),
+    ["tests/orders.test.mts", "src/service.mts", "src/public.mts", "src/limit.mts"]);
+  assert.ok(selection.files.every(item => item.status === "read" && item.reason));
+  assert.equal(selection.omitted, 1);
+  const packet = await frozenPlanningInput(repo, { ...evidence, planningSources: selection });
+  assert.ok(packet);
+  assert.doesNotMatch(packet, /new-head/);
+  const { revision: actual, definitionNavigation } = JSON.parse(packet);
+  assert.equal(actual, revision);
+  assert.deepEqual(definitionNavigation.map((entry: { call: unknown; definition: unknown }) => [entry.call, entry.definition]), [
+    [{ path: "tests/orders.test.mts", line: 3 }, { path: "src/service.mts", line: 2 }],
+    [{ path: "src/service.mts", line: 2 }, { path: "src/limit.mts", line: 1 }],
+  ]);
+});
+
+test("[AC-2] [Issue #500] 上层入口与无关材料共享名额，缺失、越界和取消都不能放宽读取", async t => {
+  const { repo, evidence } = await orderRepository(t);
+  const { revision } = evidence.repository;
+  const selection = await freezePlanningSources(repo, revision, ["src/noise.mts"], 3,
+    { ...orderQuery, priority: ["src/service.mts", "src/missing.mts", "../other.mts"] });
+  assert.ok(selection);
+  assert.deepEqual(selection.files.map(item => [item.path, item.status]), [
+    ["src/service.mts", "read"], ["src/missing.mts", "unavailable"], ["tests/orders.test.mts", "read"],
+  ]);
+  assert.ok(selection.omitted > 0);
+  const current = { ...evidence, planningSources: selection };
+  const packet = await frozenPlanningInput(repo, current);
+  assert.ok(packet);
+  assert.deepEqual(Object.keys(JSON.parse(packet).files), ["src/service.mts", "tests/orders.test.mts"]);
+  await assert.rejects(frozenPlanningInput(repo, current, { maxBytes: 1 }), /字节预算/);
+  await assert.rejects(freezePlanningSources(repo, revision, [], 3, { ...orderQuery, signal: AbortSignal.abort() }),
+    { name: "AbortError" });
+});
+
+test("[AC-3] [Issue #500] 在同一版本下复现旧流程、自动查找、指定及干扰路径的选材差异", async t => {
+  const { repo, evidence } = await orderRepository(t);
+  const first = async (query?: typeof orderQuery & { priority?: string[] }) =>
+    (await freezePlanningSources(repo, evidence.repository.revision, ["src/noise.mts"], 2, query))?.files.map(item => item.path);
+  assert.deepEqual(await first(), ["src/noise.mts"]);
+  assert.deepEqual(await first(orderQuery), ["tests/orders.test.mts", "src/service.mts"]);
+  assert.deepEqual(await first({ ...orderQuery, priority: ["src/limit.mts"] }), ["src/limit.mts", "tests/orders.test.mts"]);
+  assert.deepEqual(await first({ ...orderQuery, priority: ["src/noise.mts"] }), ["src/noise.mts", "tests/orders.test.mts"]);
+});
+
+test("[AC-4] [Issue #500] 无历史资料也能查找，仓外与隐藏路径不进入输入", async t => {
+  const { repo, evidence } = await orderRepository(t);
+  const selection = await freezePlanningSources(repo, evidence.repository.revision, ["../vault/src/note.mts", "src/.private.mts"],
+    5, orderQuery);
+  assert.ok(selection);
+  assert.equal(selection.files[0]?.path, "tests/orders.test.mts");
+  assert.doesNotMatch(JSON.stringify(selection), /vault|private|note\.mts|订单额度/);
+});
+
 test("[AC-1] [Issue #479] 冻结测试按实际绑定定位直接调用、别名及具名转导出", async t => {
   const calls = "tests/calls.test.mts";
   const firstInManifest = "tests/z-first.test.mts";

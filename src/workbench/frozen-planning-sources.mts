@@ -4,40 +4,166 @@ import { execFile } from "node:child_process";
 import { basename, posix } from "node:path";
 import type * as TS from "typescript";
 import { promisify } from "node:util";
-import { localGitTimeoutMs, planningSnapshotTimeoutMs, qualitySourceInputBytes, runtimeInteger } from "../config/runtime.mts";
+import { localGitTimeoutMs, planningSnapshotTimeoutMs, qualitySourceFileBytes, qualitySourceInputBytes,
+  qualitySourceMaxFiles, runtimeInteger } from "../config/runtime.mts";
 import type { ProjectEvidence, PlanningSourceFile } from "../planning/project-context.mts";
 import { qualitySourcePath, qualitySources } from "../connections/git/sources.mts";
 
 const git = promisify(execFile);
 const sourceName = /(?<![\w./\\])(?:[a-z\d_.-]+\/)*(?:AGENTS\.md|[a-z\d_-][a-z\d_.-]*\.(?:mts|mjs|md|html|css|ts|js|json))(?![\w./\\])/gi;
 
+type SourceQuery = { question: string; priority?: readonly string[]; signal?: AbortSignal };
+
+// 用领域词对齐中文问题和英文标识符。词只影响候选排序，不能当作调用或结论的证据。
+const vocabulary: Record<string, string> = {
+  任务: "job task", 工单: "issue ticket", 设备: "device worker", 执行: "execute execution", 排队: "queue",
+  容量: "capacity", 负载: "load capacity pool", 文件: "file", 并发: "concurrency", 测试: "test", 补丁: "patch",
+  执行位: "slot pool", 超限: "limit", 续派: "retry dispatch", 隔离: "isolation",
+  诊断: "diagnostics evidence", 失败: "failure", 自动: "auto", 重试: "retry", 恢复: "recovery", 派发: "dispatch",
+  计划: "plan planning", 规划: "planning", 项目: "project", 选择: "selection", 选单: "selection", 来源: "source",
+  版本: "revision version", 验收: "acceptance", 复核: "review", 审计: "audit", 历史: "history", 归档: "archive",
+  对话: "conversation", 账号: "account", 授权: "authorization", 成员: "member", 知识: "knowledge", 经验: "experience",
+  连接: "connection", 同步: "sync", 依赖: "dependency", 合并: "merge", 质量: "quality", 配置: "config",
+};
+
+function terms(text: string) {
+  return text.replace(/([a-z])([A-Z])/g, "$1 $2").toLowerCase().match(/[a-z][a-z0-9]+/g) ?? [];
+}
+
+function queryScores(question: string) {
+  const plain = question.replace(sourceName, " ");
+  const keys = new Set(terms(plain));
+  for (const [term, words] of Object.entries(vocabulary)) {
+    if (plain.includes(term)) for (const word of words.split(" ")) keys.add(word);
+  }
+  const pairs = new Set([...plain.matchAll(/(?=([\p{Script=Han}]{2}))/gu)].map(match => match[1]));
+  return (text: string) => {
+    const words = new Set(terms(text));
+    let score = 0;
+    for (const word of words) if (keys.has(word)) score++;
+    for (const pair of pairs) if (pair && text.includes(pair)) score++;
+    return score;
+  };
+}
+
+type Score = ReturnType<typeof queryScores>;
+
+function relatedSources(ts: PlanningCompiler, path: string, text: string, score: Score) {
+  const tree = ts.createSourceFile(path, text, ts.ScriptTarget.Latest, true);
+  const names = new Set<string>();
+  // 只把命中测试说明的代码块用于提权。下方的类型检查器另行验证实际调用绑定。
+  function inspect(node: TS.Node) {
+    if (ts.isCallExpression(node) && node.arguments[0] && ts.isStringLiteralLike(node.arguments[0])
+      && /^(?:test|it|describe|t\.test)$/.test(node.expression.getText(tree)) && score(node.arguments[0].text)) {
+      const collect = (part: TS.Node) => {
+        if (ts.isIdentifier(part)) names.add(part.text);
+        ts.forEachChild(part, collect);
+      };
+      collect(node);
+    } else ts.forEachChild(node, inspect);
+  }
+  if (planningTestPath.test(path)) inspect(tree);
+  const links = new Map<string, number>();
+  for (const node of tree.statements) {
+    if (!ts.isImportDeclaration(node) && !ts.isExportDeclaration(node)) continue;
+    const specifier = node.moduleSpecifier;
+    if (!specifier || !ts.isStringLiteral(specifier) || !/^\.\.?\//u.test(specifier.text)) continue;
+    const target = posix.join(posix.dirname(path), specifier.text);
+    const binding = ts.isImportDeclaration(node) ? node.importClause?.namedBindings : node.exportClause;
+    const used = binding && (ts.isNamedImports(binding) || ts.isNamedExports(binding))
+      && binding.elements.some(item => names.has(item.name.text));
+    // 命中用例时先跟进该用例真正提及的导入，其他测试的依赖保留为低优先候选。
+    const relevance = used ? Infinity : names.size ? -1 : score(node.getText(tree));
+    links.set(target, Math.max(links.get(target) ?? -1, relevance));
+  }
+  return links;
+}
+
 export async function freezePlanningSources(workspace: string, revision: string, material: readonly string[],
-  limit = runtimeInteger("SOULFLOW_PLANNING_SOURCE_MAX_FILES", 1, 12)) {
-  const references = [...new Set(material.flatMap(text => [...text.matchAll(sourceName)].map(match => match[0])))];
-  if (!references.length || !gitObjectIdPattern.test(revision)) return;
-  const { stdout } = await git("git", ["-C", workspace, "ls-tree", "-r", "--name-only", revision], {
-    timeout: localGitTimeoutMs(), env: { ...process.env, GIT_NO_REPLACE_OBJECTS: "1" },
+  limit = runtimeInteger("SOULFLOW_PLANNING_SOURCE_MAX_FILES", 1, 12), query?: SourceQuery) {
+  if (!gitObjectIdPattern.test(revision)) return;
+  if (!query && !material.some(text => text.match(sourceName))) return;
+  const deadline = AbortSignal.timeout(planningSnapshotTimeoutMs());
+  const signal = query?.signal ? AbortSignal.any([deadline, query.signal]) : deadline;
+  const { stdout } = await git("git", ["-C", workspace, "ls-tree", "-r", "-l", "-z", revision], {
+    signal, timeout: localGitTimeoutMs(), env: { ...process.env, GIT_NO_REPLACE_OBJECTS: "1", GIT_NO_LAZY_FETCH: "1" },
   });
-  const catalog = new Set(stdout.split("\n").filter(qualitySourcePath));
+  const catalog = new Map<string, number>();
   const simple = new Map<string, string | null>();
-  for (const path of catalog) {
+  for (const row of stdout.split("\0")) {
+    const match = /^100(?:644|755) blob [a-f0-9]+ +(\d+)\t(.+)$/u.exec(row);
+    const path = match?.[2];
+    if (!path || !qualitySourcePath(path)) continue;
+    catalog.set(path, Number(match[1]));
     const name = basename(path);
     simple.set(name, simple.has(name) ? null : path);
   }
-  const paths = [...new Set(references.flatMap(reference => {
-    if (catalog.has(reference)) return [reference];
-    // 对缩写只在文件名唯一时补全。明确路径找不到时仍标出缺证。
-    const path = reference.includes("/") ? (qualitySourcePath(reference) ? reference : undefined) : simple.get(reference);
-    return path ? [path] : [];
-  }))];
-  if (!paths.length) return;
-  const requested = paths.slice(0, limit);
-  const contents = await qualitySources(workspace, revision, requested, AbortSignal.timeout(planningSnapshotTimeoutMs()));
-  return { files: requested.map((path): PlanningSourceFile => {
-    const text = contents[path];
-    return typeof text === "string" ? { path, status: "read", bytes: Buffer.byteLength(text), sha256: sha256Hex(text) }
-      : { path, status: "unavailable" };
-  }), omitted: paths.length - requested.length };
+  const paths = (texts: readonly string[]) => texts.flatMap(text => [...text.matchAll(sourceName)].flatMap(([reference]) => {
+    if (catalog.has(reference) || reference.includes("/") && qualitySourcePath(reference)) return [reference];
+    const unique = !reference.includes("/") && simple.get(reference);
+    return unique ? [unique] : [];
+  }));
+  const question = query?.question ?? "";
+  const score = queryScores(question);
+  const queue = new Map<string, { weight: number; reason: string }>();
+  const files: (PlanningSourceFile & { reason?: string })[] = [];
+  function suggest(path: string, weight: number, reason: string) {
+    if (!files.some(file => file.path === path) && (queue.get(path)?.weight ?? -1) < weight) queue.set(path, { weight, reason });
+  }
+  for (const path of paths([question, ...(query?.priority ?? [])])) suggest(path, Infinity, "问题或复核明确指定");
+  for (const path of paths(material)) suggest(path, 0, "辅助资料提及");
+  const candidates = [...catalog.keys()].filter(path => /^(?:src|tests)\/.*\.[cm]?[jt]s$/u.test(path));
+  const rank = (path: string) => score(path) + score(basename(path).replace(/\.(?:test|spec)\./, "."));
+  if (question) {
+    for (const path of candidates) {
+      const weight = rank(path);
+      if (weight) suggest(path, weight, "问题词匹配目录或文件名");
+    }
+    // 没有命名线索时在预算内抽查测试入口，不能把全仓正文扫描隐藏在候选发现中。
+    if (![...queue.values()].some(item => item.weight > 0)) {
+      for (const path of candidates.filter(path => planningTestPath.test(path)).slice(0, limit)) suggest(path, 1, "抽查测试入口");
+    }
+  }
+  if (!queue.size) return;
+  const compiler = query ? await loadPlanningCompiler().catch(() => undefined) : undefined;
+  const maxFiles = Math.min(limit, qualitySourceMaxFiles(), runtimeInteger("SOULFLOW_PLANNING_SOURCE_MAX_FILES", 1, 12));
+  const maxBytes = qualitySourceInputBytes();
+  const fileLimit = qualitySourceFileBytes();
+  let remaining = maxBytes;
+  let packageBytes = Buffer.byteLength(JSON.stringify({ kind: "frozen-planning-sources", revision, files: {} }));
+  let reads = 0;
+  while (queue.size && files.length < maxFiles) {
+    signal.throwIfAborted();
+    // 优先保留明确指定的入口。其余名额先覆盖匹配的测试和实现，避免沿单条依赖链耗尽预算。
+    const ranked = [...queue].sort((a, b) => b[1].weight - a[1].weight);
+    const has = (test: boolean) => files.some(file => file.status === "read" && planningTestPath.test(file.path) === test);
+    const needTest = !has(true);
+    const next = ranked[0]?.[1].weight === Infinity || !query || !needTest && has(false) ? ranked[0]
+      : ranked.find(([path, item]) => item.weight > 0 && planningTestPath.test(path) === needTest) ?? ranked[0];
+    if (!next) break;
+    const [path, { reason }] = next;
+    queue.delete(path);
+    const size = catalog.get(path);
+    const readable = size !== undefined && size <= Math.min(remaining, fileLimit);
+    const selected = readable ? (await qualitySources(workspace, revision, [path], signal, remaining))[path] : undefined;
+    const bytes = selected === undefined ? 0 : Buffer.byteLength(selected);
+    // 读过但未装入输入包的正文同样计费，跳过的路径也占一个候选名额。
+    if (readable) remaining -= Math.max(size, bytes);
+    const cost = selected === undefined ? 0 : Buffer.byteLength(JSON.stringify({ [path]: selected })) - 2 + (reads ? 1 : 0);
+    if (selected === undefined || packageBytes + cost > maxBytes) {
+      files.push({ path, status: "unavailable", ...(query ? { reason: "不可读取或超出字节预算，未核实" } : {}) });
+      continue;
+    }
+    packageBytes += cost;
+    reads++;
+    files.push({ path, status: "read", bytes, sha256: sha256Hex(selected), ...(query ? { reason } : {}) });
+    if (!compiler || !/\.[cm]?[jt]s$/u.test(path)) continue;
+    for (const [target, relevance] of relatedSources(compiler, path, selected, score)) {
+      if (catalog.has(target)) suggest(target, 1 + rank(target) + relevance, "已读文件的相对导入或转导出，调用关系待核对");
+    }
+  }
+  signal.throwIfAborted();
+  return { files, omitted: queue.size };
 }
 
 type PlanningCompiler = typeof import("typescript");
@@ -60,7 +186,7 @@ const planningTestPath = /\.(?:test|spec)\.mts$/;
 const bindingConflicts = new Set([2300, 2308, 2323, 2393, 2440, 2451, 2484, 2528]);
 
 function appendDefinitionNavigation(compiler: PlanningCompiler, contents: Record<string, string>,
-  append: (entry: DefinitionNavigation) => boolean) {
+  append: (entry: DefinitionNavigation) => boolean, includeCallers: boolean) {
   const files = new Map<string, string>();
   for (const [path, text] of Object.entries(contents)) {
     if (/\.(?:[cm]?[jt]s|[jt]sx)$/.test(path)) files.set(`${frozenRoot}${path}`, text);
@@ -185,7 +311,7 @@ function appendDefinitionNavigation(compiler: PlanningCompiler, contents: Record
     return compiler.forEachChild(node, visit);
   }
   for (const path of files.keys()) {
-    if (!planningTestPath.test(path)) continue;
+    if (!includeCallers && !planningTestPath.test(path)) continue;
     const source = program.getSourceFile(path);
     if (source && reliable(source) && visit(source)) break;
   }
@@ -214,7 +340,8 @@ export async function frozenPlanningInput(workspace: string, evidence: ProjectEv
   const prefix = ',"definitionNavigation":[';
   // 原包末尾的大括号会复用。预算额外计入数组的前缀、右括号、逗号和已转义条目。
   let remaining = limit - originalBytes - Buffer.byteLength(prefix) - 1;
-  if (remaining <= 0 || !Object.keys(contents).some(path => planningTestPath.test(path))) return original;
+  const includeCallers = manifest.some(entry => "reason" in entry);
+  if (remaining <= 0 || !includeCallers && !Object.keys(contents).some(path => planningTestPath.test(path))) return original;
   const entries = new Set<string>();
   try {
     appendDefinitionNavigation(await loadCompiler(), contents, entry => {
@@ -225,7 +352,7 @@ export async function frozenPlanningInput(workspace: string, evidence: ProjectEv
       remaining -= bytes;
       entries.add(json);
       return true;
-    });
+    }, includeCallers);
   } catch {
     return original;
   }
