@@ -63,9 +63,8 @@ function requestedDepth(prompt: string) {
   const modes = /(?:仅|只)(?:需|要|做|进行)?调研|仅做研究|\bresearch[ -]only\b|(?:深度|深入|完整)规划|\bdeep planning\b/giu;
   for (const match of instruction.matchAll(modes)) {
     const before = instruction.slice(0, match.index).trimEnd();
-    const after = instruction.slice(match.index + match[0].length).trimStart();
     if (/(?:不|不要|不需要|无需|取消|不是|禁止|别|不用|不想|没必要|do not|don't)$/iu.test(before)
-      || /^(?:模式|功能|入口|按钮|选项|开关|文案|标签)/u.test(after)) continue;
+      || /(?:实现|增加|添加|新增|开发|修改|修复|支持|设计|提供)(?:一个|这个|名为|名叫)?$/u.test(before)) continue;
     return /调研|研究|research/iu.test(match[0]) ? "research-only" : "deep";
   }
 }
@@ -78,8 +77,9 @@ export function selectPlanningRound(flow: Flow, researchVersion: number, text: s
   // 用户明确指定的入口优先于模型建议，避免判断字段缺失后继续交付。
   const explicit = requestedDepth(flow.prompt);
   const intent = explicit ?? decision?.intent;
+  const action = flow.prompt.replace(/(?:不需要|不要|无需|不用|禁止|不得|不|别)\s*(?:再|进行|自动)?(?:开发|修改|建单|派发|交付|提交|规划|实现)/gu, "");
   if (intent === "research-only" && !flow.discoveredIssue
-    && (explicit === "research-only" || !/实现|开发|修改|交付|建单|派发|工单|提交|规划/u.test(flow.prompt))) {
+    && (explicit === "research-only" || !/实现|开发|修改|交付|建单|派发|提交|规划/u.test(action))) {
     route = "research-only";
     reason = "本轮只调研，不创建或派发工单。";
   } else if (intent === "deep") {
