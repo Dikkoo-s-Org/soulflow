@@ -93,9 +93,10 @@ function requestedDepth(prompt: string) {
     const after = instruction.slice(match.index + match[0].length);
     // “比较 A 与深度规划”中的模式是讨论对象。独立的新指令仍可以改变本轮要求。
     const research = /调研|研究|research/iu.test(match[0]);
-    if (!directed && /(?:比较|对比|区别|介绍|分析|解释|总结|调研|研究|了解|讨论|说明)/u.test(clause)) continue;
+    const subject = clause.split(/[：:]/u).at(-1)?.trim() ?? "";
+    if (!directed && /(?:比较|对比|介绍|分析|解释|总结|了解|讨论|说明)(?:一下)?(?:[^。！？；，,;!?]*(?:与|和|跟|及))?$/u.test(subject)) continue;
     if (!research && !directed && (/^\s*(?:与|和|跟|及|还是|相比|的)/u.test(after)
-      || (depth === "research-only" && clause && !/(?:改为|转为|改成|切换到|现在|开始|请进行)$/u.test(clause)))) continue;
+      || (depth === "research-only" && subject && !/(?:改为|转为|改成|切换到|现在|开始|请进行)$/u.test(subject)))) continue;
     // “只调研按钮应显示”描述按钮，“只调研按钮失效的原因”仍是明确的范围限制。
     if (!directed
       && /^(?:时(?:不|应|需|要|可|，)|等检查|的?(?:模式|按钮|选项|功能|场景|入口)(?:应|需|要|将|可|不|在|显示|展示|必须))/u.test(after)) continue;
