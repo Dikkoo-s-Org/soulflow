@@ -300,7 +300,8 @@ function showSnapshot(snapshot) {
   if (snapshot.flowId) selectedFlow = snapshot.flowId;
   if (selectedFlow && !state.flows.some(flow => flow.id === selectedFlow)) selectedFlow = undefined;
   github.setAvailable(snapshot.githubEnabled === true);
-  modeLabel.textContent = state.live ? "Codex · 规划" : "本地演示";
+  modeLabel.textContent = state.live ? "Codex · 自动规划" : "本地演示";
+  modeLabel.title = state.live ? "按需求选择规划步骤。也可以在需求中写明「只调研，不开发」或「深度规划」。" : "";
   reset.hidden = state.live;
   const pending = new Set(state.requests.filter(request => request.status === "pending").map(request => request.id));
   decisionView.retain(pending);
