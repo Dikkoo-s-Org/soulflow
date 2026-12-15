@@ -3,6 +3,7 @@ import { readFile } from "node:fs/promises";
 import { createContext, runInContext } from "node:vm";
 import test from "node:test";
 import { readConversationViewScript } from "../fixtures/workbench/page.mts";
+import { missingReviewEvidence } from "../../src/workbench/issue/validation-evidence.mts";
 import { element } from "../fixtures/workbench/element.mts";
 
 async function conversationFixture() {
@@ -310,4 +311,35 @@ test("AC-2 按当前提交汇总整批双项复核，轮询保留展开且切换
     assert.equal(proofs.hidden, false);
     assert.equal(proofs.textContent, "附加证明 · #17、#18");
   });
+});
+
+test("[AC-2] [Issue #466] 桌面逐项显示运行、断言和实测缺项，CI 不替代验收，旧回执可读", async () => {
+  const source = await readFile(new URL("../../src/workbench/public/quality-details.mjs", import.meta.url), "utf8");
+  const render = runInContext(source.replace(/^import .*;$/gm, "").replace(/^export /gm, "") + "\nreviewEvidence", createContext({}));
+  const messages: string[] = [];
+  const node = (_tag: string, _class: string, text?: string) => {
+    if (text) messages.push(text);
+    return element();
+  };
+  const criteria = ["设备上线", "浏览器截图", "人工验收"].map((text, index) => ({
+    criterion: `AC-${index + 1}`, text, procedure: text, expected: "已核对", description: text, passedTests: 0,
+  }));
+  const scope = { criteria, files: [], request: "检查桌面" };
+  const entry = { number: 466, pull: 467, planVersion: 1, head: "a".repeat(40) };
+  for (const executed of [true, false]) {
+    const validation = executed ? { commands: [], passed: [], testFiles: [], skipped: [] } : undefined;
+    const missing = missingReviewEvidence(scope, criteria, { validation, unattributed: false }, false);
+    messages.length = 0;
+    render(node, { recheck: executed ? "complete" : "interrupted", evidenceSummary: { criteria, commands: [] }, missing }, entry);
+    const text = messages.join("\n");
+    assert.match(text, executed ? /已完成当前提交隔离补验/ : /补验中断/);
+    assert.match(text, executed ? /缺匹配的通过断言，需补测/ : /缺当前提交运行证据/);
+    assert.match(text, /AC-1 .*设备实测/);
+    assert.match(text, /AC-2 .*浏览器验收/);
+    assert.match(text, /AC-3 .*人工验收/);
+    assert.match(text, /GitHub CI 通过.*仍需核对/);
+  }
+  messages.length = 0;
+  render(node, {}, entry);
+  assert.match(messages.join("\n"), /未记录依据摘要/);
 });
