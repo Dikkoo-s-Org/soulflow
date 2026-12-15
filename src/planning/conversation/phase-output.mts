@@ -71,9 +71,11 @@ function isDescriptiveList(before: string) {
 }
 
 // 切换要求需要完整的指令分句。描述系统或其他用户的操作不能改变本轮范围。
-function requestsPlanningChange(subject: string) {
+function planningDirective(subject: string) {
   const request = subject.replace(/(?:把|将)(?:本轮|本次|这次)(?:任务|规划|需求)?(?=改为|转为|改成|切换到)/u, "");
-  return /^(?:本次|本轮|这次|现在|接下来|我|我们|希望|想要|需要|先|请|你|帮我|给我|务必|直接|立即|重新|继续|\s)*(?:改为|转为|改成|切换到|开始|进行)$/u.test(request);
+  const match = /^(?:本次|本轮|这次|现在|接下来|我|我们|希望|想要|需要|先|请|你|帮我|给我|务必|直接|立即|重新|继续|暂时|只需|仅需|帮忙|\s)*(改为|转为|改成|切换到|开始|进行)?$/u.exec(request);
+  if (!request || !match) return undefined;
+  return match[1] ? "switch" : "direct";
 }
 
 function requestedDepth(prompt: string) {
@@ -90,8 +92,7 @@ function requestedDepth(prompt: string) {
     const directed = /(?:请|本次|本轮|这次|现在|帮我|务必)(?:先|暂时|只需|仅需|希望|请|帮忙|帮我|你)*$/u.test(clause);
     // 逗号也可连接多个示例。仅在示例之后另起明确的本轮要求时切回指令语境。
     const example = /(?:示例|例子|例如|比如|验收|用例|输入|引文|引用|样例|文案|名称|标题|标签|按钮名|显示名|文字|文本)[^\n。！？；，,]*[：:]\s*([^\n]*)$/u.exec(context);
-    const standalone = /^(?:请|本次|本轮|这次|现在|帮我|务必|先|暂时|只需|仅需|希望|帮忙|你)+$/u.test(clause);
-    const separateRequest = standalone && /[，,]/u.test(example?.[1] ?? "");
+    const separateRequest = planningDirective(clause) === "direct" && /[，,]/u.test(example?.[1] ?? "");
     // “针对登录场景”给出调研对象。单独出现“场景”不能把后面的请求当作示例。
     const topic = /^(?:请|本次|本轮|这次|现在|帮我|务必|先)*(?:针对|对于|关于|围绕|就|面向)[^：:]+$/u.test(clause);
     if (isDescriptiveList(before)
@@ -114,7 +115,8 @@ function requestedDepth(prompt: string) {
     if (!directed && /(?:比较|对比|介绍|分析|解释|总结|了解|讨论|说明)(?:一下)?(?:[^。！？；，,;!?]*(?:与|和|跟|及))?$/u.test(subject)) continue;
     if (!research) {
       // 指定只调研后，提到另一种模式不改变授权范围。必须有明确的切换动作。
-      const explicitRequest = requestsPlanningChange(subject) || (standalone && /请|帮我|务必/u.test(subject));
+      const directive = planningDirective(subject);
+      const explicitRequest = directive === "switch" || (directive === "direct" && /请|帮我|务必/u.test(subject));
       if (depth === "research-only" && !explicitRequest) continue;
       if (/^\s*(?:与|和|跟|及|还是|相比|的|有哪|是什|是否|为何|为什么|能否)/u.test(after)) continue;
       // “请深度规划如何改进”中，“如何改进”是规划内容。
