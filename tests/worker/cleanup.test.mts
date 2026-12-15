@@ -2,11 +2,15 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { basename, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import test from "node:test";
 import { setImmediate } from "node:timers/promises";
 import { IssueDeviceUnavailable } from "../../src/delivery/execution-contracts.mts";
-import { createIssueDeveloper, } from "../../src/execution/issue/deliver.mts";
+import { readCandidateSnapshot } from "../../src/execution/candidate/snapshot.mts";
+import { captureIssueCandidate } from "../../src/execution/candidate/issue.mts";
+import { stageCreationTree } from "../../src/execution/issue/creation.mts";
+import { createIssueDeveloper, IssueDeliverySourcesChanged } from "../../src/execution/issue/deliver.mts";
+import { applyCheckedCodeChanges, prepareCodeProposal, readEditableFiles } from "../../src/execution/local-code-changes.mts";
 import { createDispatchMonitor } from "../../src/execution/dispatch-monitor.mts";
 import { IssueVerificationUncertain } from "../../src/execution/issue/verify.mts";
 import { queueRepo, workerTimeout, fileFor, fileText, type QueuePrepare, queueDevice, nextOffer, acceptOffer, queueFixture } from "./fixtures.mts";
@@ -41,7 +45,7 @@ test("AC-3 关闭期间照常报告清理失败，审计写入失败时写入运
   }
 });
 
-async function openQueueWorkspace() {
+async function openQueueWorkspace(files = [fileFor(1)], sourcePaths: string[] = []) {
   const fixture = await queueFixture([1]);
   const root = await mkdtemp(join(tmpdir(), "souflow-queue-prepare-"));
   const session = fixture.open();
@@ -57,8 +61,11 @@ async function openQueueWorkspace() {
   try {
     const seed = join(root, "seed");
     const artifactRoot = join(root, "artifacts");
-    await mkdir(join(seed, "src"), { recursive: true });
-    await writeFile(join(seed, fileFor(1)), fileText);
+    for (const path of new Set([...files, ...sourcePaths])) {
+      const filename = join(seed, path);
+      await mkdir(dirname(filename), { recursive: true });
+      await writeFile(filename, fileText);
+    }
     const git = (...args: string[]) => execFileSync("git", ["-C", seed, "-c", "core.hooksPath=/dev/null",
       "-c", "user.name=Queue Fixture", "-c", "user.email=queue@example.invalid", "-c", "commit.gpgsign=false", ...args],
     { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
@@ -76,7 +83,8 @@ async function openQueueWorkspace() {
     };
     const monitor = createDispatchMonitor("fixture");
     const request: QueuePrepare = {
-      number: 1, spec: { baseRevision: git("rev-parse", "HEAD"), files: [fileFor(1)], dependsOn: [], instructions: "开发 1" },
+      number: 1, spec: { baseRevision: git("rev-parse", "HEAD"), files, dependsOn: [], instructions: "开发 1",
+        ...(sourcePaths.length ? { sourcePaths } : {}) },
       branch: "feat/1-fixture", upstream: [], requireDevice: true, deferIfNoDevice: true,
       workerProof: { repo, issueRevision: approvedIssueRevision, plan }, revalidateWorker: async () => {},
       publisher: {
@@ -141,6 +149,182 @@ test("[AC-2] [Issue #435] 本机提示按每次请求的工单号生成叶子测
       assert.match(prompt, /最末层用例名称.*禁止只标父级.*不要给无关测试加编号/);
     }
     assert.equal(prompts.length, 2);
+  } finally {
+    await close();
+  }
+});
+
+const firstScopeTest = "tests/worker/queue-scope.test.mts";
+const secondScopeTest = "tests/delivery-scope.test.js";
+const nonFocusedTest = "tests/worker/queue-scope.helper.mts";
+const sourceOnlyTest = "tests/worker/reference-only.test.mts";
+const newScopeTest = "tests/worker/new-scope.test.mts";
+const mixedScopeFiles = [fileFor(1), firstScopeTest, nonFocusedTest, secondScopeTest];
+const scopeInstructions = "参考 Issue #987 的 tests/worker/body-only.test.mts。\nAC-1 验证实际交付行为。";
+
+function assertScopeGuidance(text: string, paths: readonly string[]) {
+  const prefix = "本轮允许修改的 Node 专项测试路径：";
+  const lines = text.split("\n").filter(line => line.startsWith(prefix));
+  assert.deepEqual(lines, paths.length ? [
+    `${prefix}${JSON.stringify(paths)}。交付前用正例验证真实行为变化，并用实现退回旧行为时会失败的反例捕捉回退。`,
+  ] : []);
+}
+
+function assertScopeContext(context: string | undefined, files: readonly string[], sources = [sourceOnlyTest]) {
+  assert.ok(context);
+  const { editableFiles, readOnlySources } = JSON.parse(context) as {
+    editableFiles: { path: string; text: string }[];
+    readOnlySources: Record<string, string>;
+  };
+  assert.deepEqual(editableFiles.map(file => file.path), files);
+  assert.deepEqual(readOnlySources, Object.fromEntries(sources.map(path => [path, fileText])));
+}
+
+async function captureLocalPrompt(fixture: Awaited<ReturnType<typeof openQueueWorkspace>>, request: QueuePrepare,
+  createFilesAllowed: readonly string[] = []) {
+  const { root, image, timeoutMs } = fixture.developerOptions;
+  const requests: { prompt: string; context: string | undefined }[] = [];
+  const prepare = createIssueDeveloper(fixture.monitor, { root, image, timeoutMs, createFilesAllowed, startTask: options => {
+    requests.push({ prompt: options.prompt, context: options.untrustedContext });
+    throw new IssueVerificationUncertain("interrupted");
+  } });
+  const { requireDevice: _device, deferIfNoDevice: _defer, ...local } = request;
+  await assert.rejects(prepare(local, () => {}, fixture.stop.signal), IssueVerificationUncertain);
+  assert.equal(requests.length, 1);
+  const captured = requests[0];
+  assert.ok(captured);
+  return captured;
+}
+
+test("[AC-1] [Issue #469] 本机请求与实际设备派单只列可编辑的 Node 专项", async () => {
+  for (const { files, expected } of [
+    { files: mixedScopeFiles, expected: [firstScopeTest, secondScopeTest] },
+    { files: [fileFor(1), nonFocusedTest], expected: [] },
+  ]) {
+    const workspace = await openQueueWorkspace(files, [sourceOnlyTest]);
+    const { session, stop, monitor, developerOptions, modelStarts, close } = workspace;
+    const request = { ...workspace.request, spec: { ...workspace.request.spec, instructions: scopeInstructions } };
+    try {
+      const local = await captureLocalPrompt(workspace, request);
+      assertScopeGuidance(local.prompt, expected);
+      assertScopeContext(local.context, files);
+      assert.ok(local.prompt.endsWith(scopeInstructions));
+      assert.ok(local.prompt.includes(`[AC-编号] [Issue #${request.number}]`));
+      assert.match(local.prompt, /最末层用例名称.*禁止只标父级.*不要给无关测试加编号/);
+
+      const device = queueDevice("a");
+      const poll = session.workers.poll(device, stop.signal);
+      const prepare = createIssueDeveloper(monitor, developerOptions);
+      const prepared = assert.rejects(prepare(request, () => {}, stop.signal), IssueVerificationUncertain);
+      const offer = await Promise.race([nextOffer(poll), prepared.then(() => assert.fail("设备派单前不应结束"))]);
+      assert.equal(await acceptOffer(session.workers, device, offer), 200);
+      stop.abort();
+      await prepared;
+
+      assert.ok(offer.work.instructions.startsWith(`${scopeInstructions}\n`));
+      const guidance = offer.work.instructions.slice(scopeInstructions.length + 1);
+      assertScopeGuidance(guidance, expected);
+      assert.ok(guidance.includes(`[AC-编号] [Issue #${request.number}]`));
+      assert.match(guidance, /最末层用例名称.*禁止只标父级.*不要给无关测试加编号/);
+      assert.doesNotMatch(guidance, /#987/);
+      assertScopeContext(offer.work.context, files);
+      assert.deepEqual(offer.work.files.map(file => file.path), files);
+      assert.equal(workspace.fixture.attempts.get(offer.id)?.state, "interrupted");
+      assert.equal(modelStarts(), 0);
+    } finally {
+      await close();
+    }
+  }
+});
+
+test("[AC-1] [Issue #469] PR 续修提示按收窄后的可编辑文件列出专项", async () => {
+  const workspace = await openQueueWorkspace(mixedScopeFiles, [sourceOnlyTest]);
+  const { request, close } = workspace;
+  try {
+    const head = request.spec.baseRevision;
+    assert.ok(head);
+    // 保留最初获批的两个专项，恢复失败补丁后只允许纠正第二个。
+    await mkdir(workspace.artifactRoot, { recursive: true });
+    const target = await mkdtemp(join(workspace.artifactRoot, `issue-${request.number}-`));
+    const source = join(target, "source");
+    await request.publisher.checkout(source, workspace.stop.signal);
+    for (const path of [firstScopeTest, secondScopeTest]) {
+      await writeFile(join(source, path), "export const ready = true;\n");
+    }
+    const evidence = await readCandidateSnapshot(source, head, request.spec.files, workspace.stop.signal);
+    const reviewTarget = { head, base: "main", branch: request.branch };
+    const captured = await captureLocalPrompt(workspace, {
+      ...request, reviewTarget,
+      publisher: { ...request.publisher, async checkoutPublished() {} },
+      failedReviewDraft: { artifact: evidence.artifact, sha256: evidence.sha256, evidence, testFiles: [secondScopeTest] },
+      spec: { ...request.spec, instructions: scopeInstructions },
+    });
+    assertScopeGuidance(captured.prompt, [secondScopeTest]);
+    assertScopeContext(captured.context, [secondScopeTest]);
+    assert.ok(captured.context);
+    assert.deepEqual(JSON.parse(captured.context).recoveredReadOnlySources, { [firstScopeTest]: "export const ready = true;\n" });
+  } finally {
+    await close();
+  }
+});
+
+test("[AC-1] [Issue #469] 本机提示只列本单获准新建的专项，设备拒绝新建请求", async () => {
+  const workspace = await openQueueWorkspace([fileFor(1), firstScopeTest], [sourceOnlyTest]);
+  const { monitor, developerOptions, stop, modelStarts, close } = workspace;
+  const createFilesAllowed = [newScopeTest, "tests/worker/unrequested.test.mts"];
+  const request = { ...workspace.request, spec: { ...workspace.request.spec, createFiles: [newScopeTest] } };
+  try {
+    const captured = await captureLocalPrompt(workspace, request, createFilesAllowed);
+    assertScopeGuidance(captured.prompt, [firstScopeTest, newScopeTest]);
+    assertScopeContext(captured.context, [fileFor(1), firstScopeTest]);
+    assert.ok(captured.prompt.includes(`必须新建本机批准的以下精确路径：${JSON.stringify([newScopeTest])}。`));
+
+    const prepare = createIssueDeveloper(monitor, { ...developerOptions, createFilesAllowed });
+    await assert.rejects(prepare(request, () => {}, stop.signal), IssueDeliverySourcesChanged);
+    assert.equal(workspace.fixture.attempts.size, 0);
+    assert.equal(modelStarts(), 0);
+  } finally {
+    await close();
+  }
+});
+
+test("[AC-1] [Issue #469] 本机恢复候选时列出已载入的新专项，且只列一次", async () => {
+  const workspace = await openQueueWorkspace([fileFor(1), firstScopeTest], [sourceOnlyTest]);
+  const { artifactRoot, stop, close } = workspace;
+  const request = { ...workspace.request, spec: { ...workspace.request.spec, createFiles: [newScopeTest] } };
+  const { number, spec, workerProof, publisher } = request;
+  try {
+    assert.ok(workerProof && spec.baseRevision);
+    const revision = spec.baseRevision;
+    await mkdir(artifactRoot, { recursive: true });
+    const target = await mkdtemp(join(artifactRoot, `issue-${number}-`));
+    const source = join(target, "source");
+    await publisher.checkout(source, stop.signal);
+    const baseline = await readEditableFiles(source, spec.files);
+    const proposal = await prepareCodeProposal(target, baseline, async () => JSON.stringify({
+      report: "保存首轮新增专项",
+      edits: [{ path: newScopeTest, before: "", after: fileText }],
+    }), undefined, new Set([newScopeTest]));
+    const applied = await applyCheckedCodeChanges(target, source, baseline, proposal);
+    const git = async (args: string[]) => execFileSync("git", ["-C", source, ...args], { encoding: "utf8" }).trim();
+    const tree = await stageCreationTree(source, git, revision, proposal.changes);
+    const candidate = await captureIssueCandidate(artifactRoot, target, source, {
+      issue: number, proof: workerProof, spec, head: revision, round: 1, authorization: undefined, parentDigest: undefined,
+    }, applied, stop.signal);
+    assert.equal(candidate.tree, tree);
+
+    const captured = await captureLocalPrompt(workspace, {
+      ...request,
+      candidateCheckpoint: { round: 2, resume: { ...candidate, round: 1 }, save() {
+        assert.fail("本用例在收到恢复提示后结束，不应保存下一轮候选");
+      } },
+      previousFailure: { stage: "tests", reason: "check-failed", issueCandidateDigest: candidate.digest,
+        isolation: { step: "quality", outcome: "exit", exitCode: 1 } },
+    }, [newScopeTest]);
+    assertScopeGuidance(captured.prompt, [firstScopeTest, newScopeTest]);
+    assertScopeContext(captured.context, [fileFor(1), firstScopeTest, newScopeTest]);
+    assert.doesNotMatch(captured.prompt, /必须新建本机批准/);
+    assert.match(captured.prompt, /editableFiles 已载入上轮受检候选/);
   } finally {
     await close();
   }

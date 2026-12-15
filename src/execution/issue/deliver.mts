@@ -16,7 +16,7 @@ import { type CodexAccountDispatch, withCodexAccount } from "../codex/accounts/d
 import { qualitySources } from "../../connections/git/sources.mts";
 import { checkoutApprovedRefresh, checkoutReviewedIssueBase, IssueDeliverySourcesChanged, proveRefreshedSources, type SourceHandoff } from "./source-handoff.mts";
 import { isolatedDeliveryCheck, isolatedIssueCheck, isolatedRepositoryJestCheck, isolatedTestAssertionDiagnostics } from "./isolation.mts";
-import type { RepositoryJestCheck } from "../../delivery/validation.mts";
+import { deliveryTestPath, type RepositoryJestCheck } from "../../delivery/validation.mts";
 import { verifyCandidatePatch } from "../candidate/patch.mts";
 import { captureIssueCandidate, deviceRunReceipt, issueRunReceipt, resumeIssueFiles, reviewReceipt, verifyPreparedCommit } from "../candidate/issue.mts";
 import { validIsolationDiagnostics } from "../isolation-evidence.mts";
@@ -41,6 +41,15 @@ export { isolatedIssueCheck, isolatedTestAssertionDiagnostics, passingAcceptance
 
 const exec = promisify(execFile);
 const acceptanceTestGuidance = "在获授权的测试文件里验证实际行为。测试名标注其真正验证的 AC 编号，沿用工单里的编号格式。Node 嵌套子测试必须在真正验证对应行为的最末层用例名称中按原格式标注 AC 编号，禁止只标父级。不要给无关测试加编号。";
+
+function acceptanceInstruction(number: number, paths: readonly string[]) {
+  const guidance = `${acceptanceTestGuidance} 本单叶子用例名称必须以 [AC-编号] [Issue #${number}] 开头，`
+    + "将“编号”替换为实际验收项的数字，随后空一格写用例说明。";
+  const tests = [...new Set(paths.filter(path => deliveryTestPath.test(path)))];
+  if (!tests.length) return guidance;
+  return `${guidance}\n本轮允许修改的 Node 专项测试路径：${JSON.stringify(tests)}。`
+    + "交付前用正例验证真实行为变化，并用实现退回旧行为时会失败的反例捕捉回退。";
+}
 
 const retryInstruction = {
   format: "返回结构化 edits，每项只包含 path、before、after。",
@@ -79,8 +88,6 @@ export function createIssueDeveloper(monitor: DispatchMonitor, options: {
         || previousFailure.reason !== "check-failed" || previousFailure.isolation?.step !== "quality"
         || previousFailure.isolation.outcome !== "exit") throw new IssueDeliverySourcesChanged();
     }
-    const acceptanceTestInstruction = `${acceptanceTestGuidance} 本单叶子用例名称必须以 [AC-编号] [Issue #${number}] 开头，`
-      + "将“编号”替换为实际验收项的数字，随后空一格写用例说明。";
     const creation = new Set(validateCreateFiles({ createFiles: spec.createFiles, files: spec.files,
       sourcePaths: spec.sourcePaths ?? [], maxFiles: createFilesAllowed.length, isAllowed: path => createFilesAllowed.includes(path) }));
     const approvedFiles = [...spec.files, ...creation];
@@ -282,6 +289,9 @@ export function createIssueDeveloper(monitor: DispatchMonitor, options: {
       })), readOnlySources, ...(recoveredSources ? { recoveredReadOnlySources: Object.fromEntries(
         [...recoveredSources].map(([path, file]) => [path, scrubAuditText(file.content)])) } : {}),
       ...(handoff ? { sourceHandoff: handoff } : {}) };
+      // 续修可能只放开部分测试，恢复候选则已将新文件载入 editable。
+      const createFiles = resume ? [] : [...creation];
+      const acceptanceTestInstruction = acceptanceInstruction(number, [...editable.keys(), ...createFiles]);
       async function prepareRemoteProposal() {
         if (!workers || !workerProof || !revalidateWorker) throw Error("缺少代码设备或已核对的工单授权。");
         stage = "codex";
@@ -325,7 +335,7 @@ export function createIssueDeveloper(monitor: DispatchMonitor, options: {
         startTask, accountOptions, number, flowId, workspace, model, timeoutMs, signal, session, connected,
         instructions: spec.instructions, acceptanceTestInstruction, retryInstruction, diagnostic, untrustedContext,
         previousCandidate, previousFailure, reviewFix: !!reviewTarget, hasFailedReviewDraft: !!failedReviewDraft,
-        createFiles: resume ? [] : [...creation], resumedCandidate: !!resume,
+        createFiles, resumedCandidate: !!resume,
         ensureCurrent: handoff || creation.size || resume ? async currentSignal => {
           await ensureCurrent(currentSignal);
           await verifyCreation();
