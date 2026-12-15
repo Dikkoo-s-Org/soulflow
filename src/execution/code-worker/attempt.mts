@@ -6,7 +6,22 @@ type WorkerAttemptState = "offered" | CodeReceipt["phase"] | "cancelled";
 export type WorkerFailureScope = Pick<CodeWork, "repo" | "issue" | "issueRevision" | "plan">;
 type FailureEvidence = Pick<Extract<CodeReceipt, { phase: "failed" }>, "failureStage" | "failureReason" | "patchDiagnostics"
   | "isolation" | "candidateDigest" | "candidateFiles" | "candidatePatch" | "candidatePatchDigest">;
-export type FailedWorkerAttempt = FailureEvidence & { id: string };
+// 开工依据由主机在收到失败回执时记录。旧查询提供者可能只返回尝试标识。
+type FailureOrigin = { failureFrom?: "accepted" | "started" };
+export type FailedWorkerAttempt = FailureEvidence & FailureOrigin & { id: string; revision?: string };
+
+// 持久化与回读共用同一组失败证据，避免将线程、用量和其他回执字段一起传给恢复流程。
+export function workerFailureEvidence({ failureStage, failureReason, patchDiagnostics, isolation,
+  candidateDigest, candidateFiles, candidatePatch, candidatePatchDigest }: FailureEvidence): FailureEvidence {
+  return {
+    ...(failureStage ? { failureStage } : {}),
+    ...(failureReason ? { failureReason } : {}),
+    ...(patchDiagnostics ? { patchDiagnostics } : {}),
+    ...(isolation ? { isolation } : {}),
+    ...(candidateDigest ? { candidateDigest, candidateFiles } : {}),
+    ...(candidatePatch ? { candidatePatch, candidatePatchDigest } : {}),
+  };
+}
 
 export function workerDeliveryFailure(receipt: FailureEvidence): DeliveryFailure {
   return {
@@ -23,7 +38,7 @@ export type WorkerAttempt = {
   id: string; device: string; name: string; instance: string; repo: string; issue: number; revision: string;
   flowId: string; digest: string; issueRevision: string; state: WorkerAttemptState; assignedAt: number; updatedAt: number;
   plan: CodeWork["plan"]; weight: number; slots: number; assignedLoad: number; files: CodeWork["files"];
-  receipt?: FailureEvidence & { digest: string; at: number; thread?: string; patch?: string;
+  receipt?: FailureEvidence & FailureOrigin & { digest: string; at: number; thread?: string; patch?: string;
     codexTiming?: CodexTiming;
     codexInterval?: CodexInterval;
     tokenTurns?: WorkerTokenTurn[] };

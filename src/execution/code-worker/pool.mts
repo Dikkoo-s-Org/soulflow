@@ -1,4 +1,4 @@
-import { isUnfinishedWorkerAttempt, type WorkerAttempt, type WorkerFailureScope } from "./attempt.mts";
+import { isUnfinishedWorkerAttempt, workerFailureEvidence, type WorkerAttempt, type WorkerFailureScope } from "./attempt.mts";
 export type { WorkerAttempt, WorkerFailureScope } from "./attempt.mts";
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
@@ -104,15 +104,9 @@ export function createCodeWorkerPool(store: Checkpoint<WorkerAttempt, RemoteCode
     failedAttempt(scope: WorkerFailureScope) {
       // 按持久化派发顺序检查最后一次。同一工单有更新的尝试时，不能凭旧回执再次派发。
       const latest = latestForScope(scope);
-      if (latest?.state === "failed" && latest.receipt) return { id: latest.id,
-        ...(latest.receipt.failureStage ? { failureStage: latest.receipt.failureStage } : {}),
-        ...(latest.receipt.failureReason ? { failureReason: latest.receipt.failureReason } : {}),
-        ...(latest.receipt.patchDiagnostics ? { patchDiagnostics: latest.receipt.patchDiagnostics } : {}),
-        ...(latest.receipt.isolation ? { isolation: latest.receipt.isolation } : {}),
-        ...(latest.receipt.candidateDigest ? { candidateDigest: latest.receipt.candidateDigest } : {}),
-        ...(latest.receipt.candidateFiles ? { candidateFiles: latest.receipt.candidateFiles } : {}),
-        ...(latest.receipt.candidatePatch ? { candidatePatch: latest.receipt.candidatePatch,
-          candidatePatchDigest: latest.receipt.candidatePatchDigest } : {}) };
+      if (latest?.state === "failed" && latest.receipt) return { id: latest.id, revision: latest.revision,
+        ...(latest.receipt.failureFrom ? { failureFrom: latest.receipt.failureFrom } : {}),
+        ...workerFailureEvidence(latest.receipt) };
     },
     confirmedInterruption(scope: WorkerFailureScope) {
       const latest = latestForScope(scope);
@@ -220,6 +214,8 @@ export function createCodeWorkerPool(store: Checkpoint<WorkerAttempt, RemoteCode
         active.startedReceipt = digest;
       };
       if (attempt.receipt?.digest === digest) {
+        // 失败原因不参与原协议摘要，缺失与存在也属于冲突，不能覆盖首次证据。
+        if (receipt.phase === "failed" && receipt.failureReason !== attempt.receipt.failureReason) return 409;
         if (receipt.phase === "tested" && receipt.codexTiming && attempt.receipt.codexTiming
           && !isDeepStrictEqual(receipt.codexTiming, attempt.receipt.codexTiming)) return 409;
         if (tokenTurns && !isDeepStrictEqual(tokenTurns, attempt.receipt.tokenTurns)) return 409;
@@ -254,14 +250,9 @@ export function createCodeWorkerPool(store: Checkpoint<WorkerAttempt, RemoteCode
         ...(tokenTurns ? { tokenTurns } : {}),
         ...(codexTiming ? { codexTiming } : {}),
         ...(codexInterval ? { codexInterval } : {}),
-        ...("patchDiagnostics" in receipt && receipt.patchDiagnostics ? { patchDiagnostics: receipt.patchDiagnostics } : {}),
-        ...(receipt.phase === "failed" && receipt.failureStage ? { failureStage: receipt.failureStage } : {}),
-        ...(receipt.phase === "failed" && receipt.failureReason ? { failureReason: receipt.failureReason } : {}),
-        ...(receipt.phase === "failed" && receipt.isolation ? { isolation: receipt.isolation } : {}),
-        ...(receipt.phase === "failed" && receipt.candidateDigest ? { candidateDigest: receipt.candidateDigest,
-          candidateFiles: receipt.candidateFiles } : {}),
-        ...(receipt.phase === "failed" && receipt.candidatePatch ? { candidatePatch: receipt.candidatePatch,
-          candidatePatchDigest: receipt.candidatePatchDigest } : {}) } }, true)) return 503;
+        ...(receipt.phase === "tested" && receipt.patchDiagnostics ? { patchDiagnostics: receipt.patchDiagnostics } : {}),
+        ...(receipt.phase === "failed" && (attempt.state === "accepted" || attempt.state === "started")
+          ? { failureFrom: attempt.state, ...workerFailureEvidence(receipt) } : {}) } }, true)) return 503;
       const current = online.get(device.id);
       if (current) current.at = now();
       notifyStarted();
