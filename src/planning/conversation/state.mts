@@ -47,6 +47,56 @@ export type Artifact = PhaseTarget & {
   evidenceDiagnostics?: readonly EvidenceDiagnostic[];
   evidenceStatus?: "verified" | "unverified" | "missing";
   acceptanceIds?: readonly string[];
+  researchEvaluation?: ResearchEvaluation;
+};
+
+export type ResearchJudgment = "supported" | "refuted" | "conflicting" | "empty" | "insufficient";
+export type ResearchComparisonDimension = "candidates" | "counterexamples" | "migrationCost" | "constraints" | "validation";
+export type ResearchCheck = { judgment: "covered" | "missing" | "not-applicable"; reason: string; followUp: string };
+export type ResearchSource = {
+  id: string; repository: string | null; path: string; revision: string | null; sha256: string | null;
+  declaredStatus: "read" | "unavailable"; status: "read" | "unavailable"; text?: string;
+};
+export type ResearchReport = { id: string; version: number; sha256: string; sections: readonly Section[];
+  references?: { evidence: readonly PlanningEvidence[]; conclusions: readonly PlanningConclusion[] } };
+export type ResearchEvaluationInput = {
+  flowId: string; rules: "research-content-v1"; question: { id: string; text: string };
+  report: ResearchReport; sources: readonly ResearchSource[];
+};
+export type ResearchConclusion = {
+  id: string; questionId: string;
+  locator: { section: number; start: number; end: number; quote: string };
+  nature: "fact" | "inference" | "recommendation"; judgment: ResearchJudgment;
+  evidence: { sourceId: string; revision: string | null; sha256: string | null;
+    status: "read" | "unavailable"; quote: string | null; relation: "supports" | "refutes" | "context";
+    location?: { start: number; end: number; sha256: string } }[];
+  reason: string; followUp: string;
+  checks: Record<ResearchComparisonDimension, ResearchCheck> | null;
+};
+export type ResearchRun = {
+  kind: "controlled" | "model"; model: string | null; budget: string | null;
+  elapsedMs: number | null; timeoutMs: number | null; usage: unknown; cost: number | null;
+};
+export type ResearchEvaluation = ResearchEvaluationInput & {
+  state: "evaluated" | "missing-sources" | "failed" | "invalid";
+  questionType?: "answer" | "selection"; conclusions: readonly ResearchConclusion[];
+  run?: ResearchRun; failure?: string;
+};
+export type ResearchEvaluator = {
+  readSources(flow: Flow): Promise<unknown>;
+  evaluate(input: ResearchEvaluationInput): Promise<{ receipt: unknown; run: ResearchRun; failed?: boolean }>;
+};
+export type ResearchReplaySample = {
+  id: string; category: "repository" | "public-comparison" | "cross-discipline";
+  split: "development" | "holdout" | "retired-holdout"; usedForTuning: boolean;
+  repositoryRevision: string; input: ResearchEvaluationInput; model: string | null; budget: string | null;
+  rerun: string;
+};
+export type ResearchHumanJudgment = {
+  sampleId: string; report: { id: string; version: number; sha256: string }; conclusionId: string;
+  locator: ResearchConclusion["locator"];
+  judgment: ResearchJudgment; assessor: string; recordedAt: string;
+  provenance: "synthetic" | "independent-human";
 };
 export type ReplanFeedback = { batchId: string; findings: string; sourcePaths?: readonly string[] };
 export type DiscoveredIssue = Readonly<{ repo: string; number: number }>;

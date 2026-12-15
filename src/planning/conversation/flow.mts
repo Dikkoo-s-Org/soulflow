@@ -7,6 +7,8 @@ import { scrubAuditText } from "../../audit/redaction.mts";
 import type { ProjectContext } from "../project-context.mts";
 import { storedFlowField } from "./checkpoint.mts";
 import { buildPhaseOutput, checkDocumentAcceptance, nextTargets, readDocumentEvidence, selectPlanningRound, stripDocumentEvidence } from "./phase-output.mts";
+import { evaluateResearchReport } from "./research-evaluation.mts";
+import type { ResearchEvaluator } from "./state.mts";
 import { definitions, maxArtifactTextLength, phaseAt } from "./phases.mts";
 import { createConversationQueue } from "./queue.mts";
 import { validatePhaseValues } from "./phase-io.mts";
@@ -49,7 +51,7 @@ export function createConversationFlows(runPhase: RunPhase, limit: number, recor
   offerDelivery?: ((flow: Flow, planText?: string, retry?: boolean) => boolean) & {
     handlesTickets?: (flow: Flow, planText?: string) => boolean;
   },
-  readClarifications?: (flowId: string) => NonNullable<Flow["clarifications"]>) {
+  readClarifications?: (flowId: string) => NonNullable<Flow["clarifications"]>, researchEvaluator?: ResearchEvaluator) {
   const flows: Flow[] = [];
   const planTexts = new Map<string, string>();
   const admissions = new Map<string, { flow: Flow; admission: WorkflowAdmission }>();
@@ -172,6 +174,12 @@ export function createConversationFlows(runPhase: RunPhase, limit: number, recor
         const confirmed = readClarifications?.(flow.id) ?? flow.clarifications ?? [];
         if (confirmed.length) flow.clarifications = confirmed;
         const { output, clarificationInputs } = buildPhaseOutput(flow, phase, targets, values, confirmed, !!store);
+        const researchArtifact: Artifact | undefined = output.artifacts.find(artifact => artifact.kind === "research");
+        if (researchArtifact && researchEvaluator) {
+          researchArtifact.researchEvaluation = await evaluateResearchReport(flow, researchArtifact, researchEvaluator);
+          if (!flows.includes(flow)) return;
+        }
+        // 报告与对应版本的评价通过同一次检查点保存，不先发布未绑定的通过状态。
         const next = { ...flow, outputs: [...flow.outputs, output], ...(planning ? { planning } : {}) };
         const admission = entry?.admission;
         if (admission) next.status = "queued";

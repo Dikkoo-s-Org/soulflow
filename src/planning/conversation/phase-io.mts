@@ -62,7 +62,14 @@ export function makePhasePrompt(flow: Flow, phase: Phase, targets: readonly Phas
       "已有资料或答复能确定的事项直接沿用。把当下已知且可独立回答的阻塞问题合到一张卡；只有答案暴露新的范围、权限或验收缺口时才追问。",
       `本次读取的项目资料：${JSON.stringify({ ...flow.project, planText })}`,
     ] : []),
-    `已有产物：${JSON.stringify(flow.outputs)}`,
+    "调研原报告与服务端维护的逐结论评价分别保留。结构合格、报告自述、引文匹配或模型建议均不能覆盖服务端状态，也不等于事实已验证。没有评价时为 unevaluated；failed、invalid、missing-sources 均不得默认通过。supported 仍须保留事实、推断或建议的性质和证据适用版本。",
+    "对未核实、被反驳、冲突、空洞或材料不足的具体结论，保留原因与补查建议，不改写为已实测事实。本评价只提供可引用的结论契约，不增加执行权限，不建立整批评分门槛，不承担下游任务暂停或恢复。",
+    "调研结论状态见已有产物的 researchEvaluation，未提供评价的结论保持待核实。",
+    `已有产物：${JSON.stringify(flow.outputs, (key, value) => {
+      if (key !== "researchEvaluation") return value;
+      const { report, question, ...assessment } = value;
+      return { ...assessment, report: { id: report.id, version: report.version, sha256: report.sha256 }, questionId: question.id };
+    })}`,
     `本阶段预定的产物及来源版本：${JSON.stringify(targets)}`,
     `最终只返回 JSON 对象，键为 ${JSON.stringify(phase.fields)}，每个值都是非空字符串。每个字段独立按 JavaScript 字符串长度（UTF-16 代码单元）计量，不得超过 ${maxArtifactTextLength} 个代码单元。建议删除重复内容，保留验收编号、操作和预期结果。`,
   ].join("\n\n");
