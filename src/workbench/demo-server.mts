@@ -239,10 +239,17 @@ function createSingleWorkbenchServer(receiptDelay?: number, live?: LiveOptions, 
         ? { testedPatch: remoteLink.code.testedPatch, hasAnyWorkerAttempt: remoteLink.code.hasAnyAttempt }
         : offlineWorkerHistory ? { testedPatch: () => undefined, hasAnyWorkerAttempt: (repo, issue) => offlineWorkerHistory.some(attempt =>
           attempt.repo.toLowerCase() === repo.toLowerCase() && attempt.issue === issue) } : {};
+      const recheck = issueDelivery?.recheck;
+      if (recheck !== undefined && (typeof recheck !== "string" || repository || !live || !database || !issueTracker || issueDelivery?.review)) {
+        throw Error("补验需要持久化单仓工作台及 GitHub 交付复核。");
+      }
       const review: ReviewIssueDelivery | undefined = live && issueDelivery && issueTracker
         ? issueDelivery.review ?? createGitHubDeliveryReviewer(live[0], claim => reviewScope?.(claim),
           createCodexDeliveryReviewer(live[0], issueDelivery.timeoutMs, qualityModel ?? issueDelivery.planningModel, readOnly),
-          trustedVerification, deviceEvidence)
+          trustedVerification, deviceEvidence, typeof recheck === "string" ? {
+            raw: recheck, repo: issueTracker.repo, image: issueDelivery.image, timeoutMs: issueDelivery.timeoutMs,
+            store: audit.checkpoint(`github-pr-rechecks:${issueTracker.repo.toLowerCase()}`),
+          } : undefined)
         : undefined;
       const scopedReview = repository && review
         ? Object.assign(repository.limit(review), review.version ? { version: review.version } : {}) : review;

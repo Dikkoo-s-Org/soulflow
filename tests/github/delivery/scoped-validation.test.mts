@@ -17,6 +17,16 @@ import { deliveryValidationEvidence } from "../../../src/workbench/issue/validat
 import { createIssueDevelopment } from "../../../src/workbench/issue/development.mts";
 import { describeIssuePull } from "../../../src/workbench/issue/pull-description.mts";
 
+import type { Checkpoint } from "../../../src/audit/contracts.mts";
+import type { RecheckRecord } from "../../../src/delivery/issue/repair.mts";
+import type { DeliveryValidation } from "../../../src/delivery/validation.mts";
+import type { DeliveryReviewer } from "../../../src/planning/delivery-review.mts";
+import { createGitHubDeliveryReviewer } from "../../../src/workbench/issue/pull-review.mts";
+import { readRecheckPermit } from "../../../src/workbench/issue/repair/approval.mts";
+import { issueDispatchSnapshot } from "../../../src/workbench/issue/view.mts";
+import { createIssueDeliveryReviews } from "../../../src/workbench/issue/reviews.mts";
+import { fixture as reviewFixture, mockReview, scope as reviewScope } from "../../workbench/verification/fixtures.mts";
+
 async function focusedFixture(t: TestContext) {
   const cwd = await mkdtemp(join(tmpdir(), "souflow-scoped-validation-"));
   t.after(() => rm(cwd, { recursive: true, force: true }));
@@ -474,4 +484,261 @@ test("配置仓库 Jest 专项时，在检出之前拒绝新建文件", async ()
       publish: async () => assert.fail("禁止发布"),
     },
   }, () => assert.fail("禁止启动会话"), new AbortController().signal), IssueDeliverySourcesChanged);
+});
+
+async function publishedFixture(t: TestContext) {
+  const f = await reviewFixture(t, 466);
+  const { claim, tracker, head, integration, root } = f;
+  assert.ok(claim.pull && claim.delivery && claim.approval && claim.target);
+  const path = "tests/device.test.mts";
+  const scope = { ...reviewScope, files: [...reviewScope.files, path] };
+  claim.delivery.files = [...scope.files];
+  claim.pull.baseRevision = integration;
+  claim.target.branch = "feat/466-0123456789ab";
+  const permit = { repo: tracker.repo, issue: claim.number, issueRevision: claim.approval.issueRevision, pull: claim.pull.number,
+    head, base: "main", baseRevision: integration };
+  const validation: DeliveryValidation = { commands: [{ step: "install", exitCode: 0 }, { step: "focused", exitCode: 0 },
+    { step: "check", exitCode: 0 }], testFiles: [path], skipped: [], passed: [
+      { path, name: "[AC-1] [Issue #466] 设备上线" }, { path, name: "[AC-2] [Issue #465] 其他工单" },
+    ] };
+  const remote = tracker.delivery;
+  const control = { allowed: true, approved: true, runs: 0, checkouts: 0, during: () => {}, reviewing: () => {} };
+  remote.reviewChanges = async () => ({ mergeBase: head, files: scope.files.map(path => ({ path, diff: "+guarded" })) });
+  remote.checkoutPublished = async (_root, target) => {
+    assert.deepEqual(target, { branch: claim.target?.branch, head });
+    control.checkouts++;
+  };
+  const records: RecheckRecord[] = [];
+  const store: Checkpoint<RecheckRecord> = {
+    save: (id, item) => { assert.equal(item.id, id); records.push(structuredClone(item)); return true; },
+    load: validate => records.slice(-1).map(item => {
+      if (validate?.(item, { area: "rechecks", id: item.id, version: 1 })) throw Error("回执损坏");
+      return structuredClone(item);
+    }),
+  };
+  const packets = new Map<string, string>();
+  const reviewer: DeliveryReviewer = async (axis, packet, signal) => {
+    control.reviewing();
+    packets.set(axis, JSON.stringify(packet.evidence));
+    const output = await mockReview(axis, packet, signal);
+    return packet.evidence.some(item => item.text.includes("隔离补验摘要"))
+      ? output?.replaceAll("夹具观测", "隔离补验摘要") : output;
+  };
+  const claims = new Map([[466, claim]]);
+  const open = (raw: string | null = JSON.stringify(permit), trusted?: Parameters<typeof createGitHubDeliveryReviewer>[3]) => {
+    const review = createGitHubDeliveryReviewer(root, () => control.approved ? scope : undefined, reviewer, trusted, undefined,
+      raw === null ? undefined : { raw, repo: tracker.repo, image: "fixture", timeoutMs: 1000, store, execute: async input => {
+        assert.equal(records.at(-1)?.state, "started");
+        control.runs++;
+        await input.checkout(root, input.signal);
+        control.during();
+        return { tree: "e".repeat(40), validation };
+      } });
+    const service = createIssueDeliveryReviews({ claims, delivery: { review, reviewScopeCurrent: () => control.approved },
+      repo: tracker.repo, signal: new AbortController().signal, maxActive: 1, connectionFor: () => tracker,
+      save: c => { claims.set(c.number, c); }, log: () => true, permits: () => control.allowed, syncDelivery: async () => {} });
+    const queue = () => service.queueReview(claims.get(466) ?? claim, tracker, remote, false);
+    const finish = async () => {
+      queue();
+      await Promise.all(service.pending());
+      return service.reviewStatus("flow", "member")[0]?.reviews.at(-1);
+    };
+    return { service, queue, finish };
+  };
+  return { ...f, open, control, claims, records, packets, permit, validation, remote };
+}
+
+test("[AC-1] [Issue #466] 未执行和明确获准的换头各补验一次，双项复核引用同一结果且保留原授权", async t => {
+  for (const moved of [false, true]) {
+    const { open, claim, records, packets, control, integration, validation, claims } = await publishedFixture(t);
+    if (moved) {
+      claim.checked = { head: integration, passingTests: [], validation };
+      assert.ok(claim.target);
+      claim.target.head = integration;
+    }
+    const before = structuredClone(claim);
+    const first = open();
+    first.queue();
+    assert.equal(first.queue(), false);
+    const review = await first.finish();
+    const result = records.at(-1);
+    assert.ok(result?.state === "complete" && review?.current);
+    assert.deepEqual(records.map(row => row.state), ["started", "complete"]);
+    assert.deepEqual(review.evidenceSummary?.criteria.map(row => row.passedTests), [1, 0]);
+    assert.deepEqual([...packets.keys()].sort(), ["implementation", "requirements"]);
+    for (const packet of packets.values()) assert.ok(packet.includes(result.digest));
+    assert.ok(review.requirements?.criteria[0]?.evidence.some(item => item.ref.startsWith("verification:")));
+    assert.ok(!JSON.stringify(review).includes(result.authorization));
+    const list = JSON.stringify(issueDispatchSnapshot("a/b", claims, [], true));
+    assert.ok(!list.includes(result.digest) && !list.includes(result.authorization));
+    assert.deepEqual(claim, before);
+    assert.deepEqual(claims.get(466)?.checked, before.checked);
+    assert.deepEqual(claims.get(466)?.target, before.target);
+    packets.clear();
+    assert.ok((await open().finish())?.current);
+    assert.equal(packets.size, 0);
+    claims.set(466, before);
+    assert.ok((await open().finish())?.current);
+    assert.equal(packets.size, 2);
+    assert.equal(control.runs, 1);
+    assert.equal(control.checkouts, 1);
+  }
+});
+
+test("[AC-1] [Issue #466] 复用当前漏传和零计数证据，外部受控证明不触发隔离检查", async t => {
+  const { open, claim, validation, control, tracker, now, write, head, claims } = await publishedFixture(t);
+  for (const passed of [validation.passed, []]) {
+    claims.set(466, { ...claim, checked: { head, passingTests: [], validation: { ...validation, passed } } });
+    const row = await open().finish();
+    assert.equal(row?.evidenceSummary?.criteria[0]?.passedTests, passed.length ? 1 : 0);
+  }
+  claims.set(466, claim);
+  const row = await open(undefined, { repo: tracker.repo, configs: await write(), now: () => now }).finish();
+  assert.equal(row?.status, "pass");
+  assert.equal(control.runs, 0);
+});
+
+test("[AC-1] [Issue #466] 缺少精确许可、关联或认领、关闭、越界及计划撤销均不执行", async t => {
+  const { open, permit, control, claim, claims, remote } = await publishedFixture(t);
+  for (const value of [null, [permit], { ...permit, repo: "c/d" }, { ...permit, head: "" }, { ...permit, extra: true }]) {
+    assert.throws(() => readRecheckPermit(JSON.stringify(value), permit.repo));
+  }
+  await open(null).finish();
+  for (const diff of [{ issue: 1 }, { pull: 1 }, { base: "release" }, { issueRevision: "e".repeat(64) },
+    { head: "a".repeat(40) }, { baseRevision: "b".repeat(40) }]) {
+    claims.set(466, claim);
+    await open(JSON.stringify({ ...permit, ...diff })).finish();
+  }
+  assert.ok(claim.pull);
+  for (const diff of [{ assignees: [] }, { state: "CLOSED" }, { observedReviewLink: false },
+    { pull: { ...claim.pull, state: "MERGED" } }, { pull: { ...claim.pull, state: "CLOSED" } }]) {
+    claims.set(466, { ...claim, ...diff });
+    await open().finish();
+  }
+  claims.set(466, claim);
+  control.approved = false;
+  await open().finish();
+  control.approved = true;
+  control.allowed = false;
+  await open().finish();
+  control.allowed = true;
+  remote.reviewChanges = async () => ({ mergeBase: permit.head, files: [{ path: "src/outside.mts", diff: "+other" }] });
+  await open().finish();
+  assert.equal(control.runs, 0);
+});
+
+test("[AC-2] [Issue #466] 中断、命令失败和损坏的完成结果重启后均不重跑", async t => {
+  for (const state of ["started", "failed", "corrupt"]) {
+    const { open, records, control, claim, claims } = await publishedFixture(t);
+    if (state === "failed") control.during = () => { throw Error("检查退出"); };
+    await open().finish();
+    if (state === "started") records.splice(1);
+    const row = records.at(-1);
+    if (state === "corrupt") {
+      assert.ok(row?.state === "complete");
+      row.validation.passed = [];
+    } else assert.equal(row?.state, state);
+    claims.set(466, claim);
+    const restored = await open().finish();
+    assert.deepEqual(restored?.evidenceSummary?.criteria.map(item => item.passedTests), [0, 0]);
+    assert.equal(control.runs, 1);
+  }
+});
+
+test("[AC-2] [Issue #466] 补验与复核期间换头、换目标、撤权或变更认领不采纳旧结论", async t => {
+  for (const step of ["during", "reviewing"] as const) {
+    for (const change of ["head", "baseRevision", "assignee", "permission", "plan"]) {
+      const { open, control, claim, claims } = await publishedFixture(t);
+      control[step] = () => {
+        if (change === "permission") control.allowed = false;
+        else if (change === "plan") control.approved = false;
+        else if (change === "assignee") claims.set(466, { ...claim, assignees: [] });
+        else if (claim.pull) claims.set(466, { ...claim, pull: { ...claim.pull, [change]: "9".repeat(40) } });
+      };
+      assert.equal(await open().finish(), undefined);
+      assert.equal(control.runs, 1);
+    }
+  }
+});
+
+test("[AC-2] [Issue #466] 恢复认领后重新判断资格，外部证明与已存补验一起复核", async t => {
+  const { open, control, claim, claims, records, write, now, tracker } = await publishedFixture(t);
+  claims.set(466, { ...claim, assignees: [] });
+  control.reviewing = () => { claims.set(466, claim); };
+  const first = open();
+  assert.equal(await first.finish(), undefined);
+  control.reviewing = () => {};
+  assert.ok((await first.finish())?.current);
+  const result = records.at(-1);
+  assert.ok(result?.state === "complete");
+  const restored = await open(undefined, { repo: tracker.repo, configs: await write(), now: () => now }).finish();
+  assert.equal(restored?.evidenceSummary?.criteria[0]?.passedTests, 1);
+  assert.equal(restored?.evidenceSummary?.criteria[1]?.outcome, "pass");
+  assert.equal(control.runs, 1);
+});
+
+test("[AC-1] [Issue #466] 多仓启动拒绝补验配置，后续子进程不继承许可", () => {
+  const script = `import { runWorkbenchCli } from "./src/workbench/cli.mts";
+    import { execFileSync } from "node:child_process";
+    import assert from "node:assert/strict";
+    process.argv.push("--codex");
+    await assert.rejects(runWorkbenchCli(() => assert.fail(), "127.0.0.1"), /SOULFLOW_GITHUB_RECHECK/);
+    execFileSync(process.execPath, ["-e", 'if ("SOULFLOW_GITHUB_RECHECK" in process.env) process.exit(1)']);`;
+  execFileSync(process.execPath, ["--experimental-strip-types", "--input-type=module", "-e", script], {
+    env: { PATH: process.env.PATH, SOULFLOW_GITHUB_CLAIMS: "1", SOULFLOW_GITHUB_CONVERSATION_DELIVERY: "1",
+      SOULFLOW_GITHUB_CHECK_IMAGE: "fixture", SOULFLOW_GITHUB_RECHECK: "{}",
+      SOULFLOW_GITHUB_REPOSITORIES: JSON.stringify([{ repo: "a/b", workspace: process.cwd(), members: { member: "member" } }]) },
+    stdio: "pipe",
+  });
+});
+
+test("[AC-2] [Issue #466] 目标推进后正常轮询可复核新目标，不继承旧目标的失败", async t => {
+  const { open, claim, remote } = await publishedFixture(t);
+  assert.ok(claim.pull && remote.reviewChanges);
+  let calls = 0;
+  const changes = remote.reviewChanges;
+  remote.reviewChanges = async (...args) => {
+    if (++calls === 1) throw Error("目标已变化");
+    return changes(...args);
+  };
+  const service = open(null);
+  assert.equal(await service.finish(), undefined);
+  assert.equal(await service.finish(), undefined);
+  assert.equal(calls, 1);
+  claim.pull.baseRevision = "9".repeat(40);
+  assert.ok((await service.finish())?.current);
+  assert.equal(calls, 2);
+});
+
+test("[AC-2] [Issue #466] 仅第一项有受控证明时，第二项仍显示缺运行证据", async t => {
+  const { open, tracker, now, write, bundle, control } = await publishedFixture(t);
+  const configs = await write({ ...bundle, results: bundle.results.slice(0, 1) });
+  const row = await open(undefined, { repo: tracker.repo, configs, now: () => now }).finish();
+  assert.ok(row && "missing" in row);
+  assert.deepEqual(row.missing, [{ criterion: "AC-2", items: ["缺当前提交运行证据"] }]);
+  assert.equal(control.runs, 0);
+});
+
+test("[AC-2] [Issue #466] 已存复核摘要损坏时只重组证据，不重跑检查", async t => {
+  const { open, claims, packets, control } = await publishedFixture(t);
+  assert.ok((await open().finish())?.current);
+  const current = claims.get(466);
+  const receipt = current?.deliveryReviews?.at(-1)?.receipt;
+  assert.ok(current && receipt);
+  Object.assign(receipt, { recheckDigest: "0".repeat(64) });
+  packets.clear();
+  const restart = open();
+  assert.equal(restart.service.currentDeliveryReview(current), undefined);
+  assert.ok((await restart.finish())?.current);
+  assert.equal(packets.size, 2);
+  assert.equal(control.runs, 1);
+});
+
+test("[AC-1] [Issue #466] 复用现有结果时远端撤回认领，即使本地尚未轮询也不能保存", async t => {
+  const { open, control, claim, validation, head, tracker } = await publishedFixture(t);
+  claim.checked = { head, validation, passingTests: [] };
+  const read = tracker.read;
+  control.reviewing = () => { tracker.read = async number => ({ ...await read(number), assignees: [] }); };
+  assert.equal(await open().finish(), undefined);
+  assert.equal(control.runs, 0);
 });

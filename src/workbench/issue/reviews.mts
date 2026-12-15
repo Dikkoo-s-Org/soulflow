@@ -47,21 +47,31 @@ export function createIssueDeliveryReviews({ claims, delivery, repo, signal, max
     const deviceRun = issueReviewDeviceRun(c, deviceRepo, upstream, delivery);
     // 完整续修凭据已在 checked 中，缓存只需要它的校验结论和摘要。
     const cacheRun = localRun?.reviewFix ? { digest: localRun.digest, valid: localRun.valid } : localRun;
-    const observed = JSON.stringify([c.pull?.number, c.pull?.head, c.pull?.baseName, c.approval, c.observedIssueRevision,
+    const previous = JSON.stringify([c.pull?.number, c.pull?.head, c.pull?.baseName, c.approval, c.observedIssueRevision,
       c.observedReviewLink, c.checked?.head === c.pull?.head ? c.checked : undefined,
       ...(verification ? [verification] : []), ...(cacheRun ? [cacheRun] : []), ...(deviceRun ? [deviceRun.digest] : [])]);
-    return { observed, verification, upstream,
+    const binding = JSON.stringify([previous, c.pull?.state, c.pull?.baseRevision]);
+    const recheck = reviewer?.recheckVersion?.(c, upstream);
+    const observed = recheck === undefined ? previous : JSON.stringify([binding, recheck]);
+    // 已保存回执兼容旧观察键，临时失败只阻挡相同的 PR 和目标版本。
+    const failureKey = recheck === undefined ? binding : observed;
+    return { observed, binding, failureKey, verification, upstream, recheck,
       legacyDevice: !!deviceRun && !Object.hasOwn(c.checked ?? {}, "deviceRunReceipt"),
       runRepo: localRun?.repo ?? (deviceRun ? deviceRepo : undefined) };
   };
-  const reviewVersion = (c: Claim) => reviewObservation(c).observed;
   const lastReview = (c: Claim, observed: string) => [...(c.deliveryReviews ?? [])].reverse().find(row => row.observed === observed);
   const activeReviewScope = (c: Claim) => c.observedIssueRevision === c.approval?.issueRevision && c.observedReviewLink === true
     && (delivery?.reviewScopeCurrent?.(c) ?? true);
-  function currentReview(c: Claim, { observed, verification } = reviewObservation(c)) {
-    if (!activeReviewScope(c) || reviewUnavailable.get(c.number) === observed) return;
+  function currentReview(c: Claim, { observed, verification, recheck, failureKey } = reviewObservation(c)) {
+    if (!activeReviewScope(c) || reviewUnavailable.get(c.number) === failureKey) return;
     const row = lastReview(c, observed);
     if (!row || requiresAttributionReview(row)) return;
+    if (c.pull?.state === "OPEN" && ("reviewedBaseRevision" in row.receipt
+      ? row.receipt.reviewedBaseRevision !== c.pull.baseRevision
+      : row.receipt.status === "pass" && !!c.pull.baseRevision)) return;
+    if (recheck !== undefined && !permits(c.claimedBy)) return;
+    const digest = "recheckDigest" in row.receipt ? row.receipt.recheckDigest : undefined;
+    if (digest !== recheck?.digest) return;
     const { key } = row.receipt;
     if (key.repo.toLowerCase() !== repo.toLowerCase() || key.issue !== c.number
       || key.pull !== c.pull?.number || key.head !== c.pull?.head || key.issueRevision !== c.approval?.issueRevision
@@ -116,7 +126,7 @@ export function createIssueDeliveryReviews({ claims, delivery, repo, signal, max
     if (!activeReviewScope(c)) return true;
     const observation = reviewObservation(c);
     if (observation.runRepo !== undefined && observation.runRepo !== connection.repo) return true;
-    const { observed } = observation;
+    const { observed, failureKey } = observation;
     const previous = lastReview(c, observed);
     // 旧设备回执只能展示历史。升级后轮询已关闭工单时，避免重新调用模型。
     if (observation.legacyDevice && !retry && !previous && (c.state !== "OPEN" || c.pull.state !== "OPEN")
@@ -128,21 +138,42 @@ export function createIssueDeliveryReviews({ claims, delivery, repo, signal, max
     }
     const prior = currentReview(c, observation)?.receipt;
     if (prior && (!retry || prior.implementation && prior.requirements)) return true;
-    if (reviewUnavailable.get(c.number) === observed && !retry) return true;
+    if (reviewUnavailable.get(c.number) === failureKey && !retry) return true;
     if (reviewJobs.size >= maxActive || reviewJobs.has(c.number)) return false;
-    const unavailable = () => {
+    const latestInScope = () => {
       const latest = claims.get(c.number);
-      if (!latest || signal.aborted || reviewVersion(latest) !== observed || !activeReviewScope(latest)) return;
-      reviewUnavailable.set(c.number, observed);
+      if (!latest || signal.aborted || !activeReviewScope(latest)) return;
+      const current = reviewObservation(latest);
+      // 同一次执行可以从预留转为完成，但不能把旧认领的结果记到新授权下。
+      if (current.binding === observation.binding && (current.recheck !== undefined) === (observation.recheck !== undefined)
+        && isDeepStrictEqual(current.recheck, reviewer?.recheckVersion?.(c, observation.upstream))) return latest;
+    };
+    const unavailable = () => {
+      const latest = latestInScope();
+      if (!latest) return;
+      reviewUnavailable.set(c.number, reviewObservation(latest).failureKey);
       log({ kind: "github.issue", subject: subject(c.number), flowId: c.approval?.flowId, details: {
         action: "delivery-review-unavailable", pull: c.pull?.number, head: c.pull?.head,
       } });
     };
-    const job = review(c, connection, remote, signal, observation.upstream).then(receipt => {
-      const latest = claims.get(c.number);
-      if (!latest || signal.aborted || reviewVersion(latest) !== observed || !activeReviewScope(latest)) return;
+    const mayRecheck = () => {
+      const latest = latestInScope();
+      if (!latest || !permits(latest.claimedBy) || !delivery.reviewScopeCurrent?.(latest)
+        || latest.reviewFix?.state === "running" || latest.reviewFix?.state === "publishing") return false;
+      const current = reviewObservation(latest);
+      return current.recheck !== undefined && isDeepStrictEqual(current.upstream, observation.upstream)
+        && latest.claimedBy === c.claimedBy && latest.account === c.account && latest.requestId === c.requestId
+        && isDeepStrictEqual(latest.delivery, c.delivery) && isDeepStrictEqual(latest.target, c.target);
+    };
+    const job = Promise.resolve().then(() => review(c, connection, remote, signal, observation.upstream, mayRecheck)).then(receipt => {
+      const latest = latestInScope();
+      if (!latest) return;
       if (!receipt) { unavailable(); return; }
-      save({ ...latest, deliveryReviews: [...(latest.deliveryReviews ?? []), { observed, receipt, evidencePolicy, recordedAt: Date.now() }] },
+      if (observation.recheck !== undefined && !mayRecheck()) return;
+      const reviewedObservation = reviewObservation(latest).observed;
+      save({ ...latest, deliveryReviews: [...(latest.deliveryReviews ?? []), {
+        observed: reviewedObservation, receipt, evidencePolicy, recordedAt: Date.now(),
+      }] },
         `delivery-review-${receipt.status}`);
       reviewUnavailable.delete(c.number);
     }).catch(unavailable).finally(() => { reviewJobs.delete(c.number); });
@@ -193,9 +224,9 @@ export function createIssueDeliveryReviews({ claims, delivery, repo, signal, max
     return [...claims.values()].filter(c => c.approval?.flowId === flowId && (sharedReviewer || c.claimedBy === actor) && c.pull?.head)
       .map(c => {
         const observation = reviewObservation(c);
-        const { observed, verification } = observation;
+        const { failureKey, verification } = observation;
         const current = activeReviewScope(c);
-        const failed = reviewUnavailable.get(c.number) === observed;
+        const failed = reviewUnavailable.get(c.number) === failureKey;
         const proposedRepair = repairProposal(c);
         const repairs = c.reviewRepairs?.filter(item => item.decision === "approved").map(({ head, issue, id, completedHead }) =>
           ({ head, issue, completedHead, state: c.reviewFix?.repairId === id ? c.reviewFix.state : completedHead ? "complete" : issue ? "linked" : "queued",

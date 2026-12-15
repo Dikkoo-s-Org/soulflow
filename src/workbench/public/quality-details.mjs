@@ -173,6 +173,18 @@ function reviewEvidence(node, review, entry) {
   } else if (!summary) {
     line("此回执未记录依据摘要，请核对原始复核记录。不能从引文序号或模型描述推断通过。");
   } else {
+    const recheckLabels = { reused: "已复用当前提交检查结果", complete: "已完成当前提交隔离补验",
+      failed: "隔离补验失败，等待维护者核对", interrupted: "补验中断，结果待核对", unavailable: "补验回执不可用",
+      "not-authorized": "当前版本缺少有效补验许可" };
+    if (Object.hasOwn(recheckLabels, review.recheck)) line(recheckLabels[review.recheck]);
+    for (const [label, digest] of [["受审目标提交", review.reviewedBaseRevision], ["隔离补验摘要", review.recheckDigest]]) {
+      if (!digest) continue;
+      const version = node("p", "archive-text", `${label} ${digest.slice(0, 12)}`);
+      version.title = digest;
+      section.append(version);
+      lines.push(`${label} ${digest}`);
+    }
+    for (const { criterion, items } of review.missing ?? []) line(`${criterion} · ${items.join(" · ")}`);
     line("通用命令仅说明检查过程，验收原文仅说明要求。");
     for (const command of summary.commands) {
       const label = Object.hasOwn(commandLabels, command.step) ? commandLabels[command.step] : "其他检查";
@@ -202,6 +214,7 @@ function reviewEvidence(node, review, entry) {
     }
     section.append(list);
     line("跳过、待办、未运行和范围外用例不能证明通过。归属不明的引文请核对原记录。");
+    line("GitHub CI 通过仅表示分支检查通过，仍需核对各项验收的实际证据。");
   }
   if (entry) {
     if (entry.verificationInactive) line("受控证明已失效或版本不匹配。请核对有效期和材料摘要。");

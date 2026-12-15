@@ -7,7 +7,7 @@ import { type DeliveryEvidence, type DeliveryReviewer, type DeliveryReviewScope,
   reviewDelivery } from "../../planning/delivery-review.mts";
 import type { Claim } from "../../delivery/issue/state.mts";
 import { loadTrustedVerifications, type TrustedVerification, type TrustedVerificationConfigs } from "../trusted-verification.mts";
-import { deliveryValidationEvidence } from "./validation-evidence.mts";
+import { deliveryValidationEvidence, missingReviewEvidence } from "./validation-evidence.mts";
 import { gitSha1Pattern } from "../../connections/git/object-id.mts";
 import { readReviewRun, verifyDeviceRun, verifyIssueRun } from "../../execution/candidate/issue.mts";
 import type { IssueDeliveryOptions } from "./contracts.mts";
@@ -19,6 +19,100 @@ import { workerScope } from "./recovery/worker.mts";
 import { isDeepStrictEqual } from "node:util";
 import { approvedRepairFiles } from "./repair/proposal.mts";
 import type { ReviewRun, ReviewRunReceipt } from "../../delivery/execution-contracts.mts";
+import type { Checkpoint } from "../../audit/contracts.mts";
+import { isIssueBranch } from "../../connections/git/issue-branch.mts";
+import { recheckPublishedWorkspace } from "../../execution/issue/checked-recovery.mts";
+import type { RecheckRecord } from "../../delivery/issue/repair.mts";
+import { readRecheckPermit } from "./repair/approval.mts";
+import { storedRecheckField } from "./checkpoint.mts";
+
+type RecheckOptions = { raw: string; repo: string; image: string; timeoutMs: number; store: Checkpoint<RecheckRecord>;
+  execute?: typeof recheckPublishedWorkspace };
+
+function createPublishedRecheck({ raw, repo, image, timeoutMs, store, execute = recheckPublishedWorkspace }: RecheckOptions,
+  getScope: (claim: Claim) => DeliveryReviewScope | undefined) {
+  const permit = readRecheckPermit(raw, repo);
+  const id = sha256Hex(JSON.stringify(permit));
+  let record: RecheckRecord | undefined;
+  let unavailable = false;
+  try {
+    record = store.load(storedRecheckField).find(item => item.id === id);
+    if (record && !isDeepStrictEqual(record.permit, permit)) unavailable = true;
+  } catch {
+    unavailable = true;
+  }
+
+  function authorization(claim: Claim, upstream: readonly string[] = []) {
+    const { approval, delivery, pull, target } = claim;
+    if (claim.state !== "OPEN" || pull?.state !== "OPEN" || claim.number !== permit.issue || pull.number !== permit.pull
+      || pull.head !== permit.head || pull.baseName !== permit.base || pull.baseRevision !== permit.baseRevision
+      || !approval?.quality || approval.issueRevision !== permit.issueRevision || claim.observedIssueRevision !== permit.issueRevision
+      || claim.observedReviewLink !== true || !delivery?.baseRevision || !target || !isIssueBranch(target.branch, claim.number)
+      || claim.assignees.length !== 1 || claim.assignees[0]?.toLowerCase() !== claim.account.toLowerCase()
+      || claim.phase !== "submitted" || (target.base && target.base !== permit.base)
+      || !gitSha1Pattern.test(delivery.baseRevision) || delivery.dependsOn.length !== upstream.length
+      || upstream.some(revision => !gitSha1Pattern.test(revision))) return;
+    const scope = getScope(claim);
+    if (scope) return sha256Hex(JSON.stringify([candidateAuthorization(claim, upstream), delivery, target, scope, image]));
+  }
+
+  function savedResult(binding: string) {
+    if (record?.state !== "complete" || record.authorization !== binding) return;
+    const { digest, tree, validation, mergeBase } = record;
+    if (typeof tree !== "string" || !gitSha1Pattern.test(tree) || !validation || !Array.isArray(validation.commands)
+      || !Array.isArray(validation.testFiles) || !Array.isArray(validation.passed) || !Array.isArray(validation.skipped)
+      || !validation.commands.some(command => command?.step === "check" && command.exitCode === 0)
+      || !validation.commands.some(command => command?.step === "install" && command.exitCode === 0)
+      || digest !== sha256Hex(JSON.stringify([id, binding, mergeBase, tree, validation]))) return;
+    return record;
+  }
+
+  function status(claim: Claim, upstream?: readonly string[]) {
+    const binding = authorization(claim, upstream);
+    if (!binding) return "not-authorized";
+    if (unavailable || record && record.authorization !== binding) return "unavailable";
+    if (record?.state === "complete") return savedResult(binding) ? "complete" : "unavailable";
+    return record?.state === "started" ? "interrupted" : record?.state === "failed" ? "failed" : "eligible";
+  }
+
+  return {
+    status,
+    version(claim: Claim, upstream?: readonly string[]) {
+      const binding = authorization(claim, upstream);
+      if (!binding) return;
+      const digest = claim.checked?.head === claim.pull?.head ? undefined : savedResult(binding)?.digest;
+      return { id, binding, state: status(claim, upstream), digest };
+    },
+    async run(claim: Claim, input: Omit<Parameters<typeof recheckPublishedWorkspace>[0], "head" | "image" | "timeoutMs">,
+      upstream?: readonly string[]) {
+      const binding = authorization(claim, upstream);
+      if (!binding || unavailable || claim.reviewFix?.state === "running" || claim.reviewFix?.state === "publishing") return;
+      const saved = savedResult(binding);
+      if (record) return saved?.mergeBase === input.mergeBase ? saved : undefined;
+      await input.verifyCurrent();
+      input.signal.throwIfAborted();
+      // 预留须先落盘。重启读到预留时保留状态，等待维护者核对。
+      if (record) return;
+      const attempt = { id, permit, authorization: binding, mergeBase: input.mergeBase };
+      const reserved = { ...attempt, state: "started" as const };
+      if (!store.save(id, reserved)) throw Error("无法保存补验尝试。");
+      record = reserved;
+      try {
+        const { tree, validation } = await execute({ ...input, head: permit.head, image, timeoutMs });
+        await input.verifyCurrent();
+        input.signal.throwIfAborted();
+        const complete = { ...attempt, state: "complete" as const, tree, validation,
+          digest: sha256Hex(JSON.stringify([id, binding, input.mergeBase, tree, validation])) };
+        if (!store.save(id, complete)) throw Error("无法保存补验结果。");
+        record = complete;
+        return savedResult(binding);
+      } catch {
+        const failed = { ...attempt, state: "failed" as const };
+        if (!input.signal.aborted && store.save(id, failed)) record = failed;
+      }
+    },
+  };
+}
 
 export function reviewRepairDigest({ completedHead: _completedHead, ...decision }: NonNullable<Claim["reviewRepairs"]>[number]) {
   return sha256Hex(JSON.stringify(decision));
@@ -190,17 +284,19 @@ export type ReviewEvidenceSummary = Omit<ReturnType<typeof summarizeEvidence>, "
   reviewTests?: { criteria: readonly string[]; test: string; runDigest: string }[];
 };
 
-export type IssueDeliveryReviewerWithClock = ReviewIssueDelivery & { verificationNow?: () => number };
+export type IssueDeliveryReviewerWithClock = ReviewIssueDelivery & { verificationNow?: () => number;
+  recheckVersion?: ReturnType<typeof createPublishedRecheck>["version"] };
 type TrustedReview = { repo: string } & (
   // 预加载证明使用自定义时钟时，调用方可传入同一时钟，用于标记历史回执过期。
   { bundle: TrustedVerification; now?: () => number } | { configs: TrustedVerificationConfigs; now: () => number });
 
 export function createGitHubDeliveryReviewer(workspace: string, getScope: (claim: Claim) => DeliveryReviewScope | undefined,
-  reviewer: DeliveryReviewer, trusted?: TrustedReview, devices?: DeviceEvidence): IssueDeliveryReviewerWithClock {
+  reviewer: DeliveryReviewer, trusted?: TrustedReview, devices?: DeviceEvidence, recheckOptions?: RecheckOptions): IssueDeliveryReviewerWithClock {
+  const recheck = recheckOptions && createPublishedRecheck(recheckOptions, getScope);
   const verificationNow = trusted?.now ?? Date.now;
   const bundle = trusted && ("bundle" in trusted ? trusted.bundle : loadTrustedVerifications(trusted.configs, workspace, verificationNow));
   const observe = (claim: Claim, force = false) => trusted && bundle?.observe(trusted.repo, claim, getScope(claim), force);
-  const review: IssueDeliveryReviewerWithClock = async (claim, connection, remote, signal, upstream) => {
+  const review: IssueDeliveryReviewerWithClock = async (claim, connection, remote, signal, upstream, stillCurrent = () => false) => {
     const { approval, delivery, pull } = claim;
     const scope = getScope(claim);
     if (!scope || !approval?.quality || !delivery?.baseRevision || !pull?.head || !remote.reviewChanges) return;
@@ -213,22 +309,66 @@ export function createGitHubDeliveryReviewer(workspace: string, getScope: (claim
     if (issue.number !== claim.number || issueRevision(issue) !== approval.issueRevision
       || !issue.pulls.some(other => other.number === pull.number)) return;
     const reviewedRun = localRun?.receipt;
-    const expectedBase = pull.state === "MERGED" ? undefined : reviewedRun?.run.baseRevision;
+    const expectedBase = pull.state !== "MERGED" && pull.baseRevision && gitSha1Pattern.test(pull.baseRevision) ? pull.baseRevision : undefined;
     const { mergeBase, files } = expectedBase === undefined ? await remote.reviewChanges(pull, signal)
       : await remote.reviewChanges(pull, signal, expectedBase);
     if (!files.length || files.some(file => !scope.files.includes(file.path))) throw Error("PR 改动超出复核的获授权文件。");
+    const branch = claim.target?.branch;
+    const head = pull.head;
+    const sameHead = claim.checked?.head === head;
+    const rejectedRun = localRun?.valid === false || !!device && !device.receipt;
+    const checkedRun = !!device?.receipt || localRun?.valid === true
+      || (sameHead && !rejectedRun && !!claim.checked);
+    // 同头损坏的凭据不能靠重跑掩盖，旧头上的结果则不决定本轮是否补验。
+    const invalidRun = sameHead && rejectedRun;
+    const trustedRun = checkedRun || !!external?.verification;
+    const available = recheck?.status(claim, upstream);
+    // 外部证明可能只覆盖一项。保留已有补验的其他引文，不为此再执行检查。
+    const authorized = recheck && available !== "not-authorized";
+    const needsRecheck = authorized && !checkedRun && !invalidRun
+      && (!external?.verification || available === "complete");
+    const verifyCurrent = async () => {
+      signal.throwIfAborted();
+      if (!stillCurrent() || !isDeepStrictEqual(getScope(claim), scope) || !branch
+        || connection.repo.toLowerCase() !== recheckOptions?.repo.toLowerCase()) throw Error("补验授权已变化。");
+      const [latest, observed, account] = await Promise.all([
+        connection.read(claim.number), remote.find(branch, head, pull.number), connection.account(),
+      ]);
+      signal.throwIfAborted();
+      if (!stillCurrent() || !isDeepStrictEqual(getScope(claim), scope) || latest.number !== claim.number
+        || latest.state !== "OPEN" || issueRevision(latest) !== approval.issueRevision || latest.assignees.length !== 1
+        || latest.assignees[0]?.toLowerCase() !== claim.account.toLowerCase() || account.toLowerCase() !== claim.account.toLowerCase()
+        || !samePullRevision(pull, observed) || !latest.pulls.some(link => samePullRevision(pull, link))) {
+        throw Error("补验期间工单、认领或 PR 版本已变化。");
+      }
+    };
+    const checkout = remote.checkoutPublished;
+    const rechecked = needsRecheck && recheck && branch && checkout ? await recheck.run(claim, {
+      mergeBase, dependencyRevision: delivery.baseRevision, files: files.map(file => file.path), signal, verifyCurrent,
+      checkout: (workspace, deadline) => checkout(workspace, { branch, head }, deadline),
+    }, upstream) : undefined;
+    if (authorized) await verifyCurrent();
     const rules = await qualitySources(workspace, delivery.baseRevision, ["AGENTS.md", "docs/engineering-quality.md"], signal);
     const evidence: DeliveryEvidence[] = files.map(({ path, diff }) => ({ id: `change:${path}`, kind: "change", text: scrubAuditText(diff) }));
     for (const [path, text] of Object.entries(rules)) evidence.push({ id: `rule:${path}`, kind: "rule", text });
     if (external?.evidence) evidence.push(...external.evidence);
     const changedFiles = new Set(files.map(file => file.path));
-    const checked = localRun?.valid === false || device && !device.receipt ? undefined : claim.checked;
+    const checked = rechecked ? { head, passingTests: [], validation: rechecked.validation }
+      : rejectedRun ? undefined : claim.checked;
     const spec = device?.receipt && amendedSpec(claim);
     const testScope = reviewedRun ? { ...scope, files: scope.files.filter(path => reviewedRun.run.scope.files.includes(path)) }
       : spec ? { ...scope, files: scope.files.filter(path => spec.files.includes(path) || spec.createFiles?.includes(path)) } : scope;
     const tests = deliveryValidationEvidence(checked, pull.head, testScope, changedFiles, claim.number);
+    if (rechecked) {
+      // 让每一条独立引用同时标识当前结果，即使只取开头的引文也能追溯。
+      for (const item of tests.evidence) item.text = `隔离补验摘要 ${rechecked.digest}\n${item.text}`;
+    }
     evidence.push(...tests.evidence);
     const evidenceSummary: ReviewEvidenceSummary = summarizeEvidence(scope, tests, external?.verification ? external.evidence ?? [] : []);
+    const state = recheck?.status(claim, upstream);
+    const recheckState = rechecked ? "complete" : trustedRun ? "reused"
+      : invalidRun || state === "eligible" || state === "complete" ? "unavailable" : state ?? "not-authorized";
+    const missing = missingReviewEvidence(scope, evidenceSummary.criteria, tests, !!device?.receipt);
     if (device?.receipt) {
       const { binding: _binding, ...deviceRun } = device.receipt;
       evidenceSummary.deviceRun = deviceRun;
@@ -252,13 +392,16 @@ export function createGitHubDeliveryReviewer(workspace: string, getScope: (claim
     if (latest.number !== claim.number || issueRevision(latest) !== approval.issueRevision
       || !linked || (reviewedRun && (!samePullRevision(pull, linked) || !samePullRevision(pull, readBack)))
       || readBack?.number !== pull.number || readBack.head !== pull.head || readBack.baseName !== pull.baseName || !getScope(claim)
-      || (localRun?.reviewFix && pull.state !== "MERGED" && readBack.baseRevision !== pull.baseRevision)
+      || (expectedBase !== undefined && (readBack.baseRevision !== expectedBase || (!rejectedRun && linked.baseRevision !== expectedBase)
+        || readBack.state !== pull.state || linked.state !== pull.state))
       || (localRun?.reviewFix && issueReviewRun(claim, () => connection.repo, upstream)?.digest !== localRun.digest)
       || observe(claim, true)?.version !== external?.version || observeDevice()?.digest !== device?.digest) return;
-    // 与原回执共用保存前检查和版本，摘要不参与模型输入及复核判定。
-    const reviewed = { ...receipt, evidenceSummary };
-    return reviewed;
+    if (authorized) await verifyCurrent();
+    if (receipt.status === "pass" && ((needsRecheck && !rechecked) || (expectedBase && linked.baseRevision !== expectedBase))) return;
+    return { ...receipt, evidenceSummary, missing, recheck: recheckState,
+      ...(rechecked ? { recheckDigest: rechecked.digest } : {}), ...(expectedBase === undefined ? {} : { reviewedBaseRevision: expectedBase }) };
   };
+  if (recheck) review.recheckVersion = recheck.version;
   if (trusted) {
     review.version = claim => observe(claim)?.version;
     review.verificationNow = verificationNow;

@@ -140,6 +140,8 @@ async function runReplayCheck(requireCandidateChange: boolean) {
 export async function runWorkbenchCli(start: StartWorkbench, address: string) {
   if (process.argv.includes("--check-replay")) return runReplayCheck(process.argv.includes("--require-candidate-change"));
   loadLocalEnv();
+  const recheck = process.env.SOULFLOW_GITHUB_RECHECK;
+  delete process.env.SOULFLOW_GITHUB_RECHECK;
   const port = runtimeInteger("SOULFLOW_DEMO_PORT", 0, 65_535);
   const live = process.argv.includes("--codex");
   const auditPath = process.env.SOULFLOW_AUDIT_DB || resolve(".souflow", live ? "codex-audit.sqlite" : "demo-audit.sqlite");
@@ -229,8 +231,12 @@ export async function runWorkbenchCli(start: StartWorkbench, address: string) {
   if (conversationDelivery && (!claimEnabled || !image || (!repositories && !Object.keys(githubAccounts).length))) {
     throw Error("工单交付需要启用认领并绑定 GitHub 账号和已安装的检查镜像。");
   }
+  if (recheck !== undefined && (!conversationDelivery || !claimEnabled || !githubRepo || repositories)) {
+    throw Error("SOULFLOW_GITHUB_RECHECK 需要启用单仓 GitHub 对话工单交付。");
+  }
   const issueDelivery = conversationDelivery && image ? {
     specs: new Map(),
+    ...(recheck === undefined ? {} : { recheck }),
     image, ...(routine ? { model: routine } : {}), ...(advanced ? { planningModel: advanced } : {}),
     conversation: conversationDelivery,
     ...(recoverFailedIssue === undefined ? {} : { recoverFailedIssue }),
