@@ -338,11 +338,13 @@ function createSingleWorkbenchServer(receiptDelay?: number, live?: LiveOptions, 
         }
         const revision = context.evidence.repository?.revision;
         if (revision) {
+          const bound = context.evidence.issueCandidates?.find(issue => issue.number === flow.discoveredIssue?.number);
           const sources = await freezePlanningSources(live[0], revision,
-            [flow.prompt, ...(flow.replan?.sourcePaths ?? []), flow.replan?.findings ?? "", context.planText ?? "",
+            [flow.replan?.findings ?? "", context.planText ?? "",
               ...(context.evidence.issueCandidates ?? []).map(issue => issue.body ?? ""),
               ...(context.evidence.relatedIssues ?? []).flatMap(issue => issue.status === "read" ? [issue.source.body ?? ""] : []),
-              ...(context.evidence.relatedPullRequests ?? []).map(pr => pr.source.body ?? "")]);
+              ...(context.evidence.relatedPullRequests ?? []).map(pr => pr.source.body ?? "")], undefined,
+            { question: flow.prompt, priority: [...(flow.replan?.sourcePaths ?? []), bound?.body ?? ""] });
           if (sources) context.evidence.planningSources = sources;
         }
         return context;
