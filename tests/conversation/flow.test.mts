@@ -59,6 +59,273 @@ function planningFixture(t: TestContext, decision: () => string,
   return { calls, runPhase: inbox.runPhase };
 }
 
+test("开发说明中的名称与多项示例不改变开发意图", async t => {
+  const prompts = [
+    "请开发一张新工单。验收覆盖仅调研等检查不重复询问。",
+    "请开发一张新工单。验收覆盖仅做资料核对等检查不重复询问。",
+    "请开发一个按钮，按钮名是只调研。",
+    "请开发一个按钮，按钮名称是只调研。",
+    "请开发一个按钮，按钮名字是只调研。",
+    "请开发一个按钮，文案是只调研。",
+    "开发模式切换，验收示例：\n- 快速规划\n- 只调研\n- 深度规划",
+    "开发模式切换，验收场景：\n1. 快速规划\n2. 只调研\n3. 深度规划",
+  ];
+  const scenarios = [
+    { name: "完整规划", decision: "", steps: ["research", "requirements", "technology", "documents", "drafts"] },
+    { name: "精简规划", decision: planningDecision(), steps: ["research", "integrated-documents"] },
+  ];
+  for (const prompt of prompts) {
+    for (const scenario of scenarios) {
+      await t.test(`[AC-1] [Issue #498] ${scenario.name}：${prompt}`, async child => {
+        const { calls, runPhase } = planningFixture(child, () => scenario.decision);
+        const { store, saved, events } = captureConversation();
+        let offers = 0;
+        const offer = Object.assign((flow: StoredFlow["flow"]) => {
+          offers += 1;
+          assert.ok(saved.get(flow.id)?.flow.outputs.some(output =>
+            output.artifacts.some(artifact => artifact.kind === "development-plan")));
+          return true;
+        }, { handlesTickets: () => true });
+        const manager = createConversationFlows(runPhase, 1, undefined, undefined, store, offer);
+        const flow = manager.begin(prompt, "owner");
+        assert.ok(flow);
+        await manager.settled();
+        assert.equal(flow.status, "ready");
+        assert.deepEqual(flow.planning?.steps, scenario.steps);
+        assert.equal(calls.length, scenario.steps.length);
+        assert.equal(calls.filter(fields => fields.includes("规划判断")).length, 1);
+        assert.equal(offers, 1);
+        const artifacts = flow.outputs.flatMap(output => output.artifacts);
+        const ref = (kind: string) => ({ id: `${flow.id}/${kind}`, version: 1 });
+        const expected = [
+          { kind: "research", upstream: ["request"] },
+          { kind: "requirements", upstream: ["research"] },
+          { kind: "technology", upstream: ["requirements"] },
+          { kind: "prd", upstream: ["requirements"] },
+          { kind: "development-plan", upstream: ["prd", "technology"] },
+          ...(scenario.name === "完整规划" ? [{ kind: "ticket-drafts", upstream: ["development-plan"] }] : []),
+        ];
+        const references = artifacts.map(({ kind, id, version, upstream }) => ({ kind, id, version, upstream }));
+        assert.deepEqual(references, expected.map(({ kind, upstream }) => ({
+          kind, ...ref(kind), upstream: upstream.map(ref),
+        })));
+        assert.deepEqual(saved.get(flow.id)?.flow.outputs, flow.outputs);
+        assert.deepEqual(events.filter(event => event.kind === "phase.started").map(event => event.subject),
+          flow.outputs.map(output => output.title));
+        child.diagnostic(JSON.stringify({ prompt, scenario: scenario.name, planning: flow.planning,
+          phases: flow.outputs.map(output => output.title), references, calls: calls.length, offers }));
+      });
+    }
+  }
+  await t.test("[AC-1] [Issue #498] 示例结束后的独立深度规划指令仍然生效", async child => {
+    const { calls, runPhase } = planningFixture(child, () => planningDecision());
+    const manager = createConversationFlows(runPhase, 1);
+    const flow = manager.begin("本轮只调研，不开发。示例：\n- 快速规划\n- 深度规划\n本次请深度规划这个需求。");
+    assert.ok(flow);
+    await manager.settled();
+    assert.equal(flow.status, "ready");
+    assert.equal(flow.planning?.route, "full");
+    assert.equal(calls.length, 5);
+    assert.ok(flow.outputs.flatMap(output => output.artifacts).some(artifact => artifact.kind === "development-plan"));
+  });
+});
+
+test("纯调研请求在完成、重开与重试后均无交付副作用", async t => {
+  const prompts = [
+    "只调研，不开发",
+    "核对当前功能现状。本轮只要调研，不开发。",
+    "本轮只调研，不开发。示例：\n- 快速规划\n- 深度规划",
+    "本轮只调研，不开发。示例：\n- 快速规划\n- 只调研\n- 深度规划",
+    "本轮只调研，不开发。示例：\n1. 快速规划\n\n2. 深度规划",
+    "本轮只调研，不开发。验收示例：\n- 快速规划。\n- 深度规划。",
+  ];
+  const decisions = [
+    { name: "无判断", text: "" },
+    { name: "冲突的开发判断", text: planningDecision() },
+    { name: "调研判断", text: planningDecision({ intent: "research-only" }) },
+  ];
+  for (const prompt of prompts) {
+    for (const decision of decisions) {
+      await t.test(`[AC-2] [Issue #498] ${decision.name}：${prompt}`, async child => {
+        const { calls, runPhase } = planningFixture(child, () => decision.text);
+        const { store, saved, events } = captureConversation();
+        const counters = { capability: 0, formalSelection: 0, proposal: 0, create: 0, claim: 0, dispatch: 0 };
+        const deliveryRecords = new Map<string, { flowId: string; stage: string }>();
+        // 隔离替身让误入交付入口立即产生可观察记录，避免用无副作用的回调掩盖回归。
+        const offer = Object.assign((flow: StoredFlow["flow"]) => {
+          for (const stage of ["formalSelection", "proposal", "create", "claim", "dispatch"] as const) {
+            counters[stage] += 1;
+            deliveryRecords.set(`${flow.id}/${stage}`, { flowId: flow.id, stage });
+          }
+          return true;
+        }, { handlesTickets: () => { counters.capability += 1; return true; } });
+        const open = () => createConversationFlows(runPhase, 1, undefined, undefined, store, offer);
+        const first = open();
+        const flow = first.begin(prompt, "owner");
+        assert.ok(flow);
+        await first.settled();
+        const snapshots: unknown[] = [];
+        const verify = (manager: ReturnType<typeof open>, moment: string) => {
+          const current = manager.list().find(item => item.id === flow.id);
+          assert.ok(current);
+          assert.equal(current.status, "ready");
+          assert.equal(current.planning?.route, "research-only");
+          assert.deepEqual(current.planning?.steps, ["research"]);
+          assert.equal(current.planning?.completed, 1);
+          assert.deepEqual(current.outputs.map(output => output.title), ["调研"]);
+          const references = current.outputs.flatMap(output => output.artifacts)
+            .map(({ kind, id, version, upstream }) => ({ kind, id, version, upstream }));
+          assert.deepEqual(references, [{ kind: "research", id: `${flow.id}/research`, version: 1,
+            upstream: [{ id: flow.source.id, version: 1 }] }]);
+          assert.equal(calls.length, 1);
+          assert.equal(calls.filter(fields => fields.includes("规划判断")).length, 1);
+          assert.deepEqual(counters, { capability: 0, formalSelection: 0, proposal: 0, create: 0, claim: 0, dispatch: 0 });
+          assert.equal(deliveryRecords.size, 0);
+          assert.equal(saved.size, 1);
+          assert.deepEqual(saved.get(flow.id)?.flow, current);
+          assert.equal(events.filter(event => event.kind === "phase.started").length, 1);
+          assert.equal(events.filter(event => event.kind === "phase.completed").length, 1);
+          snapshots.push({ moment, planning: structuredClone(current.planning), references,
+            counters: { ...counters }, deliveryRecords: [...deliveryRecords.values()], calls: calls.length });
+          return current;
+        };
+        verify(first, "首次完成");
+        const persisted = structuredClone(saved.get(flow.id));
+        const reopened = open();
+        reopened.reopenReady();
+        const restored = verify(reopened, "重开");
+        assert.equal(reopened.retryIssueSelection(restored), false);
+        verify(reopened, "重试选单");
+        assert.deepEqual(saved.get(flow.id), persisted);
+        child.diagnostic(JSON.stringify({ prompt, decision: decision.name, snapshots }));
+      });
+    }
+  }
+});
+
+test("[AC-3] [Issue #498] 调研落库后恢复沿用原判断，重新规划更新版本及上游引用", async t => {
+  let decision = planningDecision();
+  let pause = true;
+  const { calls, runPhase } = planningFixture(t, () => decision);
+  const { store, saved } = captureConversation();
+  let offers = 0;
+  const offer = Object.assign(() => { offers += 1; return true; }, { handlesTickets: () => true });
+  const open = () => createConversationFlows((flow, phase, targets, planText) => {
+    if (pause && phase.title !== "调研") return Promise.resolve("interrupted");
+    return runPhase(flow, phase, targets, planText);
+  }, 1, undefined, async () => ({
+    evidence: { plan: { status: "unconfigured" }, github: { status: "unconfigured" } },
+  }), store, offer);
+  const first = open();
+  const flow = first.begin("修改已有状态提示", "owner");
+  assert.ok(flow);
+  await first.settled();
+  assert.equal(flow.status, "interrupted");
+  assert.deepEqual(flow.outputs.flatMap(output => output.artifacts).map(artifact => artifact.kind), ["research"]);
+  const planning = structuredClone(flow.planning);
+  assert.deepEqual(planning?.steps, ["research", "integrated-documents"]);
+  assert.equal(planning?.completed, 1);
+  assert.equal(offers, 0);
+  assert.deepEqual(saved.get(flow.id)?.flow.outputs, flow.outputs);
+  decision = planningDecision({ risk: "high" });
+  pause = false;
+  const reopened = open();
+  const restored = reopened.list()[0];
+  assert.ok(restored);
+  assert.deepEqual(restored.planning, planning);
+  assert.equal(reopened.resume(restored, "owner"), 200);
+  await reopened.settled();
+  assert.equal(restored.status, "ready");
+  assert.deepEqual(restored.planning, { ...planning, completed: 2 });
+  assert.equal(calls.length, 2);
+  assert.equal(calls.filter(fields => fields.includes("规划判断")).length, 1);
+  assert.equal(offers, 1);
+  const original = structuredClone(restored.outputs.flatMap(output => output.artifacts));
+  assert.equal(reopened.replan(restored, { batchId: "review", findings: "补充文案验收步骤" }, "owner"), 200);
+  await reopened.settled();
+  assert.equal(restored.status, "ready");
+  assert.equal(restored.planning?.route, "full");
+  assert.equal(restored.planning?.researchVersion, 2);
+  assert.deepEqual(restored.planningHistory, [{ ...planning, completed: 2 }]);
+  assert.deepEqual(restored.planHistory, original);
+  const artifacts = restored.outputs.flatMap(output => output.artifacts);
+  const expected = [
+    { kind: "research", parents: ["request"] },
+    { kind: "requirements", parents: ["research"] },
+    { kind: "technology", parents: ["requirements"] },
+    { kind: "prd", parents: ["requirements"] },
+    { kind: "development-plan", parents: ["prd", "technology"] },
+    { kind: "ticket-drafts", parents: ["development-plan"] },
+  ];
+  assert.deepEqual(artifacts.map(artifact => artifact.kind), expected.map(item => item.kind));
+  for (const [index, artifact] of artifacts.entries()) {
+    const previous = original.find(item => item.kind === artifact.kind);
+    assert.equal(artifact.id, `${flow.id}/${artifact.kind}`);
+    assert.equal(artifact.version, previous ? 2 : 1);
+    assert.deepEqual(artifact.replaces, previous ? { id: previous.id, version: 1 } : undefined);
+    assert.deepEqual(artifact.upstream, expected[index]?.parents.map(kind => ({
+      id: `${flow.id}/${kind}`, version: kind === "request" ? 1 : 2,
+    })));
+  }
+  assert.equal(calls.length, 7);
+  assert.equal(calls.filter(fields => fields.includes("规划判断")).length, 2);
+  assert.equal(offers, 2);
+  assert.deepEqual(saved.get(flow.id)?.flow, restored);
+  t.diagnostic(JSON.stringify({ flowId: flow.id, resumedPlanning: { ...planning, completed: 2 },
+    planning: restored.planning, original, artifacts, calls: calls.length, offers }));
+});
+
+test("[AC-3] [Issue #498] 纯调研重开后不允许开发重规划，新请求独立判断", async t => {
+  let decision = planningDecision();
+  const { calls, runPhase } = planningFixture(t, () => decision);
+  const { store, saved } = captureConversation();
+  const delivered: string[] = [];
+  const offer = Object.assign((flow: StoredFlow["flow"]) => {
+    delivered.push(flow.id);
+    return true;
+  }, { handlesTickets: () => true });
+  const open = () => createConversationFlows(runPhase, 1, undefined, async () => ({
+    evidence: { plan: { status: "unconfigured" }, github: { status: "unconfigured" } },
+  }), store, offer);
+  const first = open();
+  const research = first.begin("本轮只调研，不开发。示例：\n- 快速规划\n- 深度规划", "owner");
+  assert.ok(research);
+  await first.settled();
+  assert.equal(research.planning?.route, "research-only");
+  const persisted = structuredClone(saved.get(research.id));
+  decision = planningDecision({ risk: "high" });
+  const reopened = open();
+  const restored = reopened.list()[0];
+  assert.ok(restored);
+  reopened.reopenReady();
+  assert.equal(reopened.retryIssueSelection(restored), false);
+  for (const actor of ["owner", "other"]) {
+    assert.equal(reopened.replan(restored, { batchId: "review", findings: "要求补充开发计划" }, actor), 409);
+  }
+  assert.deepEqual(saved.get(research.id), persisted);
+  assert.equal(calls.length, 1);
+  assert.deepEqual(delivered, []);
+  const next = reopened.begin("修改已有状态提示", "owner");
+  assert.ok(next);
+  await reopened.settled();
+  assert.notEqual(next.id, research.id);
+  assert.equal(next.status, "ready");
+  assert.equal(next.planning?.route, "full");
+  assert.equal(next.planning?.researchVersion, 1);
+  assert.equal(calls.length, 6);
+  assert.equal(calls.filter(fields => fields.includes("规划判断")).length, 2);
+  assert.deepEqual(delivered, [next.id]);
+  const artifacts = next.outputs.flatMap(output => output.artifacts);
+  assert.deepEqual(artifacts.map(artifact => artifact.kind),
+    ["research", "requirements", "technology", "prd", "development-plan", "ticket-drafts"]);
+  assert.ok(artifacts.every(artifact => artifact.id.startsWith(`${next.id}/`) && artifact.version === 1
+    && artifact.upstream.every(parent => parent.id.startsWith(`${next.id}/`) && parent.version === 1)));
+  assert.deepEqual(saved.get(research.id), persisted);
+  assert.deepEqual(saved.get(next.id)?.flow, next);
+  t.diagnostic(JSON.stringify({ restored: saved.get(research.id)?.flow, next: saved.get(next.id)?.flow,
+    calls: calls.length, delivered }));
+});
+
 test("自适应规划使用首次调研结果", async t => {
   const full = ["research", "requirements", "technology", "documents", "drafts"];
   const development = [

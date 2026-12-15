@@ -57,6 +57,19 @@ function planningEvidenceMatches(flow: Flow, basis: unknown, issue: unknown) {
     && project.planningSources.files.length > 0 && project.planningSources.files.every(file => file.status === "read");
 }
 
+function isDescriptiveList(before: string) {
+  const lines = before.split("\n");
+  const listItem = /^[ \t]*(?:[-*+]|\d+[.)、])[ \t]+/u;
+  if (!listItem.test(lines.pop() ?? "")) return false;
+  // 示例标题约束整个连续列表；空行和前面的列表项都不代表示例已结束。
+  while (lines.length) {
+    const line = lines.pop() ?? "";
+    if (/(?:示例|例子|例如|比如|验收|用例|输入|引文|引用|样例|文案|名称)[^\n。！？；，,]*[：:][^\n]*$/u.test(line)) return true;
+    if (line.trim() && !listItem.test(line)) return false;
+  }
+  return false;
+}
+
 function requestedDepth(prompt: string) {
   // 引文和代码是任务材料。留一个占位符，避免删除后将两侧文字拼成新指令。
   const instruction = prompt.replace(/\x60{3}[\s\S]*?\x60{3}|\x60[^\x60\n]*\x60|「[^」]*」|『[^』]*』|“[^”]*”|‘[^’]*’|"[^"\n]*"|'[^'\n]*'/gu, "…");
@@ -68,8 +81,9 @@ function requestedDepth(prompt: string) {
     const clause = before.split(/[。！？；，,;!?\n]/u).at(-1)?.trim() ?? "";
     const context = before.trimEnd().split(/[。！？；;!?]/u).at(-1) ?? "";
     const directed = /(?:请|本次|本轮|这次|帮我|务必)(?:先|暂时|只需|仅需|希望|请|帮忙|帮我|你)*$/u.test(clause);
-    if (/(?:示例|例子|例如|比如|验收|用例|输入|引文|引用|样例|文案|名称)[^\n。！？；，,]*[：:]\s*(?:[-*]|\d+[.)、])?\s*[^\n，,]*$/u.test(context)
-      || /(?:名(?:称)?为|名叫|文案为|叫做)$/u.test(clause)
+    if (isDescriptiveList(before)
+      || /(?:示例|例子|例如|比如|验收|用例|输入|引文|引用|样例|文案|名称)[^\n。！？；，,]*[：:]\s*(?:[-*]|\d+[.)、])?\s*[^\n，,]*$/u.test(context)
+      || /(?:名(?:称|字)?(?:为|是)|名叫|文案(?:为|是)|叫做)$/u.test(clause)
       || !directed && /验收|覆盖|示例|例如|比如|用例|引文|引用|场景|当用户|如果用户/u.test(clause)) continue;
     if (/(?:不|不要|不需要|无需|取消|不是|禁止|别|不用|不想|没必要|do not|don't)(?:再|进行|做)*$/iu.test(clause)) {
       if (/调研|研究|research/iu.test(match[0])) depth = "full";
