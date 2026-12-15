@@ -175,3 +175,73 @@ test("AC-5 回放逐项报告越界路径并拒绝多个、缺失或无效候选
   }
   check({ a, b: changed, candidate: ["strategy", "settings"] }, [invalid, retries]);
 });
+
+const replayOutputManifest = { ...replayManifest, outputDigest: "e".repeat(64) };
+const changedOutputDigest = "f".repeat(64);
+
+test("[AC-1] [Issue #369] 输出摘要按开关校验且始终不能声明为候选", async t => {
+  const { check } = await replayRunner(t);
+  const options = ["--require-output-change"];
+  const a = replayOutputManifest;
+  const b = { ...a, outputDigest: changedOutputDigest };
+  const outside = { code: "out-of-scope", path: "/outputDigest" };
+  const invalidCandidate = { code: "invalid-candidate", path: "/candidate" };
+
+  check({ a, b, candidate: "strategy" }, [], options);
+  check({ a, b, candidate: "strategy" }, [outside]);
+  check({ a, b: a, candidate: "strategy" });
+  check({ a: replayManifest, b: replayManifest, candidate: "strategy" });
+  check({ a, b: replayManifest, candidate: "strategy" }, [outside]);
+  check({ a, b, candidate: "outputDigest" }, [invalidCandidate], options);
+  check({ a, b, candidate: "outputDigest" }, [invalidCandidate, outside]);
+
+  for (const outputDigest of ["F".repeat(64), "f".repeat(63), "f".repeat(65), "g".repeat(64), 123]) {
+    const input = { a, b: { ...b, outputDigest }, candidate: "strategy" };
+    check(input, [{ code: "invalid-value", path: "/b/outputDigest" }], options);
+    check(input, [outside]);
+  }
+});
+
+test("[AC-2] [Issue #369] 输出摘要相同时拒绝比较并分别报告双方缺失或无效", async t => {
+  const { check } = await replayRunner(t);
+  const options = ["--require-output-change"];
+  const valid = replayOutputManifest;
+  const missing = replayManifest;
+  const invalid = { ...valid, outputDigest: null };
+  const missingA = { code: "missing", path: "/a/outputDigest" };
+  const missingB = { code: "missing", path: "/b/outputDigest" };
+  const invalidA = { code: "invalid-value", path: "/a/outputDigest" };
+  const invalidB = { code: "invalid-value", path: "/b/outputDigest" };
+  const checkPair = (a: typeof replayManifest, b: typeof replayManifest, expected: { code: string; path: string }[]) =>
+    check({ a, b, candidate: "strategy" }, expected, options);
+
+  checkPair(valid, valid, [{ code: "unchanged-output", path: "/outputDigest" }]);
+  checkPair(missing, valid, [missingA]);
+  checkPair(valid, missing, [missingB]);
+  checkPair(missing, missing, [missingA, missingB]);
+  checkPair(invalid, valid, [invalidA]);
+  checkPair(valid, invalid, [invalidB]);
+  checkPair(invalid, invalid, [invalidA, invalidB]);
+  checkPair(missing, invalid, [missingA, invalidB]);
+  checkPair(invalid, missing, [invalidA, missingB]);
+});
+
+test("[AC-2] [Issue #369] 双开关要求真实候选变化并累计其他失败原因", async t => {
+  const { check } = await replayRunner(t);
+  const options = ["--require-output-change", "--require-candidate-change"];
+  const a = { ...replayOutputManifest, strategy: { retries: 1, checklist: ["review", "test"] } };
+  const changedOutput = { ...a, outputDigest: changedOutputDigest };
+  const reordered = { checklist: ["review", "test"], retries: 1 };
+  const unchangedCandidate = { code: "unchanged-candidate", path: "/strategy" };
+
+  check({ a, b: changedOutput, candidate: "strategy" }, [unchangedCandidate], options);
+  check({ a, b: { ...changedOutput, strategy: reordered }, candidate: "strategy" }, [unchangedCandidate], options);
+  check({ a, b: { ...changedOutput, strategy: { ...reordered, retries: 2 } }, candidate: "strategy" }, [], options);
+  const b = { ...a, strategy: reordered, budget: a.budget + 1, settings: { ...a.settings, retries: 3 } };
+  check({ a, b, candidate: "strategy" }, [
+    unchangedCandidate,
+    { code: "different", path: "/budget" },
+    { code: "unchanged-output", path: "/outputDigest" },
+    { code: "out-of-scope", path: "/settings/retries" },
+  ], options);
+});
