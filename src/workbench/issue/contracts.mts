@@ -22,7 +22,7 @@ export type ApprovedSourceRefresh = { issue: number; requestId: string; version:
   requireAmendment?: true };
 
 export type ReviewIssueDelivery = ((claim: Claim, connection: IssueTracker, remote: IssuePublisher,
-  signal: AbortSignal, upstream?: readonly string[]) => Promise<DeliveryReviewReceipt | undefined>) & {
+  signal: AbortSignal, upstream?: readonly string[], stillCurrent?: () => boolean) => Promise<DeliveryReviewReceipt | undefined>) & {
   version?: (claim: Claim) => string | undefined;
 };
 
@@ -31,6 +31,7 @@ export type SaveIssueClaim = (claim: Claim, event?: string, patchCheck?: PatchIs
 export type IssueDeliveryOptions = DeviceWaitPolicy & { specs: ReadonlyMap<number, DeliverySpec>; prepare: PrepareIssue; pollMs: number;
   repositoryJest?: import("../../delivery/validation.mts").RepositoryJestCheck;
   inspectRepairCandidate?: InspectRepairCandidate;
+  recheck?: string;
   requireQuality?: boolean; recoverFailedIssue?: number; reviewFix?: ApprovedReviewFix; review?: ReviewIssueDelivery;
   reviewFixes?: readonly ApprovedReviewFix[];
   reviewIntegrationRetry?: ReviewIntegrationRetry;

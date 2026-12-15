@@ -2,6 +2,15 @@ import type { CandidateFile, FailedReviewDraft } from "../candidate-evidence.mts
 import type { DeliveryReviewReceipt } from "../../planning/delivery-review.mts";
 import type { PlannedIssueBatch } from "../execution-contracts.mts";
 
+import type { DeliveryValidation } from "../validation.mts";
+
+// 补验只生成复核证据，按许可独立持久化，不覆盖原交付凭据。
+export type RecheckPermit = { repo: string; issue: number; issueRevision: string; pull: number; head: string;
+  base: string; baseRevision: string };
+export type RecheckRecord = { id: string; permit: RecheckPermit; authorization: string; mergeBase: string } & (
+  { state: "started" | "failed" }
+  | { state: "complete"; tree: string; validation: DeliveryValidation; digest: string });
+
 export type RepairContinuation = {
   repairId: string; head: string; rounds: { failure: string; diagnostics: string[]; candidate: string }[];
   stopped?: string; integrationRevision?: string; integrationPreflightRetried?: true;

@@ -47,10 +47,13 @@ export function createIssueDeliveryReviews({ claims, delivery, repo, signal, max
     const deviceRun = issueReviewDeviceRun(c, deviceRepo, upstream, delivery);
     // 完整续修凭据已在 checked 中，缓存只需要它的校验结论和摘要。
     const cacheRun = localRun?.reviewFix ? { digest: localRun.digest, valid: localRun.valid } : localRun;
-    const observed = JSON.stringify([c.pull?.number, c.pull?.head, c.pull?.baseName, c.approval, c.observedIssueRevision,
+    const previous = JSON.stringify([c.pull?.number, c.pull?.head, c.pull?.baseName, c.approval, c.observedIssueRevision,
       c.observedReviewLink, c.checked?.head === c.pull?.head ? c.checked : undefined,
       ...(verification ? [verification] : []), ...(cacheRun ? [cacheRun] : []), ...(deviceRun ? [deviceRun.digest] : [])]);
-    return { observed, verification, upstream,
+    const binding = JSON.stringify([previous, c.pull?.state, c.pull?.baseRevision]);
+    const recheck = reviewer?.recheckVersion?.(c, upstream);
+    const observed = recheck === undefined ? previous : JSON.stringify([binding, recheck]);
+    return { observed, binding, verification, upstream, recheck,
       legacyDevice: !!deviceRun && !Object.hasOwn(c.checked ?? {}, "deviceRunReceipt"),
       runRepo: localRun?.repo ?? (deviceRun ? deviceRepo : undefined) };
   };
@@ -58,10 +61,14 @@ export function createIssueDeliveryReviews({ claims, delivery, repo, signal, max
   const lastReview = (c: Claim, observed: string) => [...(c.deliveryReviews ?? [])].reverse().find(row => row.observed === observed);
   const activeReviewScope = (c: Claim) => c.observedIssueRevision === c.approval?.issueRevision && c.observedReviewLink === true
     && (delivery?.reviewScopeCurrent?.(c) ?? true);
-  function currentReview(c: Claim, { observed, verification } = reviewObservation(c)) {
+  function currentReview(c: Claim, { observed, verification, recheck } = reviewObservation(c)) {
     if (!activeReviewScope(c) || reviewUnavailable.get(c.number) === observed) return;
     const row = lastReview(c, observed);
     if (!row || requiresAttributionReview(row)) return;
+    if (c.pull?.state === "OPEN" && ("reviewedBaseRevision" in row.receipt
+      ? row.receipt.reviewedBaseRevision !== c.pull.baseRevision
+      : row.receipt.status === "pass" && !!c.pull.baseRevision)) return;
+    if (recheck !== undefined && !permits(c.claimedBy)) return;
     const { key } = row.receipt;
     if (key.repo.toLowerCase() !== repo.toLowerCase() || key.issue !== c.number
       || key.pull !== c.pull?.number || key.head !== c.pull?.head || key.issueRevision !== c.approval?.issueRevision
@@ -130,19 +137,40 @@ export function createIssueDeliveryReviews({ claims, delivery, repo, signal, max
     if (prior && (!retry || prior.implementation && prior.requirements)) return true;
     if (reviewUnavailable.get(c.number) === observed && !retry) return true;
     if (reviewJobs.size >= maxActive || reviewJobs.has(c.number)) return false;
-    const unavailable = () => {
+    const latestInScope = () => {
       const latest = claims.get(c.number);
-      if (!latest || signal.aborted || reviewVersion(latest) !== observed || !activeReviewScope(latest)) return;
-      reviewUnavailable.set(c.number, observed);
+      if (!latest || signal.aborted || !activeReviewScope(latest)) return;
+      const current = reviewObservation(latest);
+      // 同一次执行可以从预留转为完成，但不能把旧认领的结果记到新授权下。
+      if (current.binding === observation.binding && (current.recheck !== undefined) === (observation.recheck !== undefined)
+        && current.recheck === reviewer?.recheckVersion?.(c, observation.upstream)) return latest;
+    };
+    const unavailable = () => {
+      const latest = latestInScope();
+      if (!latest) return;
+      reviewUnavailable.set(c.number, reviewVersion(latest));
       log({ kind: "github.issue", subject: subject(c.number), flowId: c.approval?.flowId, details: {
         action: "delivery-review-unavailable", pull: c.pull?.number, head: c.pull?.head,
       } });
     };
-    const job = review(c, connection, remote, signal, observation.upstream).then(receipt => {
-      const latest = claims.get(c.number);
-      if (!latest || signal.aborted || reviewVersion(latest) !== observed || !activeReviewScope(latest)) return;
+    const mayRecheck = () => {
+      const latest = latestInScope();
+      if (!latest || !permits(latest.claimedBy) || !delivery.reviewScopeCurrent?.(latest)
+        || latest.reviewFix?.state === "running" || latest.reviewFix?.state === "publishing") return false;
+      const current = reviewObservation(latest);
+      return current.recheck !== undefined && isDeepStrictEqual(current.upstream, observation.upstream)
+        && latest.claimedBy === c.claimedBy && latest.account === c.account && latest.requestId === c.requestId
+        && isDeepStrictEqual(latest.delivery, c.delivery) && isDeepStrictEqual(latest.target, c.target);
+    };
+    const job = Promise.resolve().then(() => review(c, connection, remote, signal, observation.upstream, mayRecheck)).then(receipt => {
+      const latest = latestInScope();
+      if (!latest) return;
       if (!receipt) { unavailable(); return; }
-      save({ ...latest, deliveryReviews: [...(latest.deliveryReviews ?? []), { observed, receipt, evidencePolicy, recordedAt: Date.now() }] },
+      if (observation.recheck !== undefined && !mayRecheck()) return;
+      const reviewedObservation = reviewVersion(latest);
+      save({ ...latest, deliveryReviews: [...(latest.deliveryReviews ?? []), {
+        observed: reviewedObservation, receipt, evidencePolicy, recordedAt: Date.now(),
+      }] },
         `delivery-review-${receipt.status}`);
       reviewUnavailable.delete(c.number);
     }).catch(unavailable).finally(() => { reviewJobs.delete(c.number); });

@@ -3,6 +3,20 @@ import type { CheckpointRow } from "../../audit/contracts.mts";
 import { issuePhases } from "../../delivery/issue/state.mts";
 import { workerCommit, workerDigest } from "../../execution/code-worker/protocol.mts";
 
+export function storedRecheckField(value: unknown, { id }: CheckpointRow): string | undefined {
+  if (!isRecord(value) || value.id !== id || !workerDigest.test(id) || !isRecord(value.permit)
+    || !isText(value.authorization) || !workerDigest.test(value.authorization)
+    || !isText(value.mergeBase) || !workerCommit.test(value.mergeBase)) return "recheck";
+  if (value.state === "started" || value.state === "failed") return;
+  if (value.state !== "complete" || !isText(value.tree) || !workerCommit.test(value.tree)
+    || !isText(value.digest) || !workerDigest.test(value.digest) || !isRecord(value.validation)) return "recheck.result";
+  const { commands, passed, testFiles, skipped } = value.validation;
+  if (!isListOf(commands, command => isRecord(command) && isText(command.step) && command.exitCode === 0)
+    || !isListOf(testFiles, isText)
+    || !isListOf(passed, row => isRecord(row) && isText(row.path) && isText(row.name))
+    || !isListOf(skipped, row => isRecord(row) && isText(row.name) && isText(row.reason))) return "recheck.validation";
+}
+
 function isStoredPull(value: unknown) {
   return isRecord(value) && isPositiveInteger(value.number) && isText(value.state) && isText(value.url);
 }

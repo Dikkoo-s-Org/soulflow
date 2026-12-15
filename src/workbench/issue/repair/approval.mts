@@ -4,6 +4,26 @@ import { deliveryPath } from "../../../delivery/plan.mts";
 import { isCandidateArtifactId, type FailedReviewDraft } from "../../../delivery/candidate-evidence.mts";
 import { workerDigest } from "../../../execution/code-worker/protocol.mts";
 
+import type { RecheckPermit } from "../../../delivery/issue/repair.mts";
+
+export function readRecheckPermit(raw: string, repo: string): RecheckPermit {
+  try {
+    const value = JSON.parse(raw) as RecheckPermit;
+    if (value && exactKeys(value, ["repo", "issue", "pull", "issueRevision", "head", "base", "baseRevision"])
+      && typeof value.repo === "string" && value.repo.toLowerCase() === repo.toLowerCase()
+      && [value.issue, value.pull].every(n => Number.isSafeInteger(n) && n > 0)
+      && typeof value.issueRevision === "string" && workerDigest.test(value.issueRevision)
+      && [value.head, value.baseRevision].every(sha => typeof sha === "string" && gitSha1Pattern.test(sha) && !/^0+$/.test(sha))
+      && typeof value.base === "string" && /^[a-zA-Z0-9][a-zA-Z0-9_./-]{0,199}$/.test(value.base)
+      && !value.base.includes("..") && !value.base.endsWith(".")
+      && value.base.split("/").every(part => part && !part.startsWith(".") && !part.endsWith(".lock"))) {
+      return { repo: value.repo.toLowerCase(), issue: value.issue, issueRevision: value.issueRevision,
+        pull: value.pull, head: value.head, base: value.base, baseRevision: value.baseRevision };
+    }
+  } catch { /* 无效配置不回显原文。 */ }
+  throw Error("SOULFLOW_GITHUB_RECHECK 必须精确指定本仓仓库、工单及正文修订、PR、头提交、目标分支和目标提交。");
+}
+
 export const approvedReviewFixInstructionLimit = 4000;
 export type ApprovedReviewFix = { issue: number; pull: number; head: string; base: string; files: string[]; instructions: string;
   testFiles?: string[]; testFailureNote?: string; failedDraft?: FailedReviewDraft; repairId?: string };
