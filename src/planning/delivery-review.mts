@@ -189,6 +189,15 @@ function hasNonblankText(value: unknown) {
   return typeof value === "string" && value.trim().length > 0;
 }
 
+function proofTime(value: unknown) {
+  if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/.test(value)) return NaN;
+  // Date.parse 会把不存在的日期顺延到下月，按证明自身的日历日期单独核对。
+  const day = value.slice(0, 10);
+  const midnight = Date.parse(day);
+  if (!Number.isFinite(midnight) || !new Date(midnight).toISOString().startsWith(day)) return NaN;
+  return Date.parse(value);
+}
+
 /** 调用方负责核验真实来源、当前复核范围及引用有效期。草稿中的摘要是未经信任的纯文本。 */
 export function projectExperienceDraft(target: Pick<DeliveryReviewKey, "repo" | "issue" | "pull" | "head">,
   receipt: DeliveryReviewReceipt | undefined, now = Date.now()) {
@@ -199,9 +208,8 @@ export function projectExperienceDraft(target: Pick<DeliveryReviewKey, "repo" | 
 
   const { verification } = key;
   if (verification !== undefined) {
-    if (!verification || !hasNonblankText(verification.observedAt) || !hasNonblankText(verification.expiresAt)) return;
-    const observedAt = Date.parse(verification.observedAt);
-    const expiresAt = Date.parse(verification.expiresAt);
+    const observedAt = proofTime(verification?.observedAt);
+    const expiresAt = proofTime(verification?.expiresAt);
     if (!(observedAt <= now && now < expiresAt)) return;
   }
 
