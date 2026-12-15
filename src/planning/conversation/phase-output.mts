@@ -85,11 +85,11 @@ function requestedDepth(prompt: string) {
     const example = /(?:示例|例子|例如|比如|验收|用例|输入|引文|引用|样例|文案|名称|标题|标签|按钮名|显示名|文字|文本)[^\n。！？；，,]*[：:]\s*([^\n]*)$/u.exec(context);
     const separateRequest = (directed || /^(?:先|暂时|先暂时)$/u.test(clause)) && /[，,]/u.test(example?.[1] ?? "");
     // “针对登录场景”给出调研对象。单独出现“场景”不能把后面的请求当作示例。
-    const topic = /(?:针对|对于|关于|围绕|就|面向)[^：:]+$/u.test(clause);
+    const topic = /^(?:请|本次|本轮|这次|现在|帮我|务必|先)*(?:针对|对于|关于|围绕|就|面向)[^：:]+$/u.test(clause);
     if (isDescriptiveList(before)
       || (example && !separateRequest)
       || /(?:(?:名(?:称|字)?|文案|标题|标签|文字|文本)\s*(?:为|是|(?:设[置定]?|改|更改|修改|调整|命名)[为成])|名叫|叫[作做]?|命名为)$/u.test(clause)
-      || !directed && !topic && /验收|覆盖|示例|例如|比如|用例|引文|引用|当用户|如果用户/u.test(clause)) continue;
+      || !directed && !topic && /验收|覆盖|示例|例如|比如|用例|引文|引用|场景|当用户|如果用户/u.test(clause)) continue;
     if (/(?:不|不要|不需要|无需|取消|不是|禁止|别|不用|不想|没必要|do not|don't)(?:再|进行|做)*$/iu.test(clause)) {
       if (/调研|研究|research/iu.test(match[0])) depth = "full";
       continue;
