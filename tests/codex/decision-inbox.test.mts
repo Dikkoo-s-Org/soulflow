@@ -32,18 +32,32 @@ test("[AC-4] 仅显式公开的首行可用于检索，项目约束、否定和�
   }
 });
 
-test("[AC-5] 题目含深度规划且后文限定只调研时不启动交付", async () => {
+test("[AC-5] 公开题目的指令词不改变正文的调研或交付意图", async () => {
   const { createConversationFlows } = await import("../../src/planning/conversation/flow.mts");
+  const sent: string[] = [];
   const inbox = createCodexInbox(process.cwd(), { limit: 1, answerMaxLength: 100,
-    startAttempt: () => assert.fail("意图冲突时不应外发") });
+    startAttempt(options) {
+      if (options.research) sent.push(options.research.query);
+      return { ...completed(), output: () => JSON.stringify(Object.fromEntries(
+        (options.outputSchema?.required as string[]).map(field => [field, "示例正文"]))) };
+    } });
   let offered = 0;
   const manager = createConversationFlows(inbox.runPhase, 1, undefined, undefined, undefined, () => { offered++; return true; });
-  const flow = manager.begin("公开调研：深度规划与快速规划的区别\n本轮只调研，不开发。");
+  const prompt = "公开调研：深度规划与快速规划的区别\n本轮只调研，不开发。";
+  const flow = manager.begin(prompt);
   await manager.settled();
   assert.ok(flow);
-  assert.equal(flow.status, "interrupted");
+  assert.equal(flow.prompt, prompt);
+  assert.equal(flow.status, "ready");
+  assert.equal(flow.planning?.route, "research-only");
+  assert.deepEqual(flow.outputs.map(item => item.title), ["调研"]);
+  assert.deepEqual(sent, ["深度规划与快速规划的区别"]);
   assert.equal(offered, 0);
-  assert.match(inbox.snapshot().lastMessage, /只调研指令冲突/u);
+  const development = manager.begin("公开检索：只调研按钮的命名规范\r\n请深度规划并实现此按钮。");
+  await manager.settled();
+  assert.equal(development?.planning?.route, "full");
+  assert.equal(development?.status, "ready");
+  assert.equal(offered, 1);
   await inbox.close();
 });
 

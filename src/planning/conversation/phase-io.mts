@@ -1,15 +1,5 @@
 import type { Flow, Phase, PhaseTarget } from "./state.mts";
-import { maxArtifactTextLength, publicResearchHeader } from "./phases.mts";
-import { selectPlanningRound } from "./phase-output.mts";
-
-// 对比带题目和不带题目的意图。题目本身不能将用户限定的只调研升级为开发交付。
-export function conflictsWithResearchScope(flow: Flow) {
-  if (flow.discoveredIssue || flow.replan) return false;
-  const [first, ...instructions] = flow.prompt.split(/\r?\n/u);
-  if (!publicResearchHeader.test(first?.trim() ?? "")) return false;
-  const researchOnly = (request: Flow) => selectPlanningRound(request, 1, undefined, () => false).route === "research-only";
-  return researchOnly({ ...flow, prompt: instructions.join("\n") }) && !researchOnly(flow);
-}
+import { maxArtifactTextLength } from "./phases.mts";
 
 export function makePhasePrompt(flow: Flow, phase: Phase, targets: readonly PhaseTarget[], planText?: string) {
   const previousRequirements = flow.replan && [...(flow.planHistory ?? [])].reverse().find(artifact => artifact.kind === "requirements");

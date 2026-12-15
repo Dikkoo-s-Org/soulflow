@@ -3,7 +3,7 @@ import { issueRevision } from "../../connections/issue-tracker.mts";
 import { gitSha1Pattern } from "../../connections/git/object-id.mts";
 import { scrubAuditText } from "../../audit/redaction.mts";
 import { isRepositorySource } from "./checkpoint.mts";
-import { definitions, planningPath, type PlanningRoute } from "./phases.mts";
+import { definitions, planningPath, publicResearchHeader, type PlanningRoute } from "./phases.mts";
 import type { ArtifactKind, ArtifactVersion, ClarificationOrigin, Flow, Phase, PhaseTarget, PlanningRound } from "./state.mts";
 import { isRecord, isPositiveInteger } from "../../audit/checkpoint-validation.mts";
 
@@ -74,10 +74,13 @@ export function selectPlanningRound(flow: Flow, researchVersion: number, text: s
   const decision = readPlanningDecision(text);
   let route: PlanningRoute = "full";
   let reason = "首次调研缺少一致、可核对的规划判断，采用完整流程。";
-  // 用户明确指定的入口优先于模型建议，避免判断字段缺失后继续交付。
-  const explicit = requestedDepth(flow.prompt);
+  // 首行标注的是研究对象。只从后文判断交付意图，保留原始请求用于取证与审计。
+  const [first, ...body] = flow.prompt.split(/\r?\n/u);
+  const instruction = !flow.discoveredIssue && !flow.replan && publicResearchHeader.test(first?.trim() ?? "")
+    ? body.join("\n") : flow.prompt;
+  const explicit = requestedDepth(instruction);
   const intent = explicit ?? decision?.intent;
-  const action = flow.prompt.replace(/(?:不需要|不要|无需|不用|禁止|不得|不|别)\s*(?:再|进行|自动)?(?:开发|修改|建单|派发|交付|提交|规划|实现)/gu, "");
+  const action = instruction.replace(/(?:不需要|不要|无需|不用|禁止|不得|不|别)\s*(?:再|进行|自动)?(?:开发|修改|建单|派发|交付|提交|规划|实现)/gu, "");
   if (intent === "research-only" && !flow.discoveredIssue
     && (explicit === "research-only" || !/实现|开发|修改|交付|建单|派发|提交|规划/u.test(action))) {
     route = "research-only";

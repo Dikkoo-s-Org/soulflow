@@ -8,7 +8,7 @@ import { startCodexQuestionAttempt, type CodexAttemptEvent } from "../../executi
 import type { DispatchMonitor } from "../../execution/dispatch-monitor.mts";
 import { frozenPlanningInput } from "../frozen-planning-sources.mts";
 import { maxArtifactTextLength, clarificationOrigin, type Flow, makePhasePrompt, type Phase, type PhaseRunResult, type PhaseTarget } from "../../planning/conversation/flow.mts";
-import { checkResearchReferences, conflictsWithResearchScope, parsePhaseOutput } from "../../planning/conversation/phase-io.mts";
+import { checkResearchReferences, parsePhaseOutput } from "../../planning/conversation/phase-io.mts";
 import type { DecisionCard } from "./demo.mts";
 
 type Attempt = ReturnType<typeof startCodexQuestionAttempt> & {
@@ -270,10 +270,6 @@ export function createCodexInbox(workspace: string, options: {
     begin,
     canBegin,
     async runPhase(flow: Flow, phase: Phase, targets: readonly PhaseTarget[], planText?: string) {
-      if (phase.title === "调研" && conflictsWithResearchScope(flow)) {
-        lastMessage = "公开题目与只调研指令冲突，已停止。请将题目中的规划指令放入中文引号后重试。";
-        return "interrupted";
-      }
       const sourceInput = await frozenPlanningInput(workspace, flow.project);
       const executionPhase = phase.title === "调研"
         ? { ...phase, fields: [...phase.fields, "规划判断"] } : phase;
