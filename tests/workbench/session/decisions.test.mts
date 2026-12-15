@@ -48,6 +48,8 @@ test("原 GitHub 审批卡的修复复选框", async t => {
       const checkbox = checkboxes[0];
       if (checkbox) {
         assert.equal(checkbox.checked, false);
+        const explanation = checkbox.parent?.querySelector(".option-description").textContent;
+        assert.match(explanation ?? "", /每张独立设备工单可额外派发一次.*最多调用 Codex 两次/);
         checkbox.checked = scenario === "checked";
       }
       const details = page.decision();

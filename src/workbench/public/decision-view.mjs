@@ -51,7 +51,7 @@ export function createDecisionView(node, actionButton, post, { detail, feedback,
       repair.checked = draft.get(repair.name) === true;
       repair.addEventListener("change", () => { draft.set(repair.name, repair.checked); });
       label.append(repair, node("strong", "", "允许一次同范围修复"),
-        node("span", "option-description", "批准后，每张独立的设备工单遇到符合条件的检查失败时，可在原范围内多调用一次 Codex。"));
+        node("span", "option-description", "检查失败且能定位到本次改动时，每张独立设备工单可额外派发一次。含补丁纠正，这次修复最多调用 Codex 两次。"));
       questions.append(label);
     }
     const send = actionButton(current.kind === "code-review" ? "提交验收" : current.kind === "github-authorization" ? "确认交付决定" : "发送回答", "button-primary");
