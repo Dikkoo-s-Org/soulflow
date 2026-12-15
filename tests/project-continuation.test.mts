@@ -4,7 +4,7 @@ import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import { promisify } from "node:util";
 import type { PlanningReference } from "../src/connections/issue-tracker.mts";
 import { freezePlanningSources, frozenPlanningInput } from "../src/workbench/frozen-planning-sources.mts";
@@ -165,6 +165,184 @@ test("规划只接收固定提交的只读正文，编辑工作区与旧版本�
   await assert.rejects(frozenPlanningInput(repo, invalid), /固定规划源码资料已不可读/);
   const { planningSources: _unused, ...legacy } = evidence;
   assert.equal(await frozenPlanningInput(repo, legacy), undefined);
+});
+
+async function frozenNavigationFixture(t: TestContext, files: Record<string, string>, paths = Object.keys(files)) {
+  const repo = await mkdtemp(join(tmpdir(), "souflow-planning-navigation-"));
+  t.after(() => rm(repo, { recursive: true, force: true }));
+  const git = async (...args: string[]) => (await exec("git", ["-C", repo, ...args])).stdout.trim();
+  await git("init", "-q");
+  await mkdir(join(repo, "src"));
+  await mkdir(join(repo, "tests"));
+  for (const [path, text] of Object.entries(files)) await writeFile(join(repo, path), text);
+  const commit = async (message: string) => {
+    await git("add", "src", "tests");
+    await git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "--no-gpg-sign", "-qm", message);
+  };
+  await commit("Freeze navigation fixture");
+  const revision = await git("rev-parse", "HEAD");
+  const planningSources = await freezePlanningSources(repo, revision, paths, paths.length);
+  assert.ok(planningSources);
+  const evidence = { repository: { revision, commits: [] }, plan: { status: "read" as const },
+    github: { status: "read" as const }, planningSources };
+  const original = { kind: "frozen-planning-sources", revision,
+    files: Object.fromEntries(paths.map(path => [path, files[path]])) };
+  return { repo, git, commit, evidence, original };
+}
+
+test("[AC-1] [Issue #479] 冻结测试按实际绑定定位直接调用、别名及具名转导出", async t => {
+  const calls = "tests/calls.test.mts";
+  const firstInManifest = "tests/z-first.test.mts";
+  const one = "src/one.mts";
+  const two = "src/two.mts";
+  const { repo, evidence, original } = await frozenNavigationFixture(t, {
+    [firstInManifest]: 'import { choose } from "../src/one.mts";\nchoose();\n',
+    [calls]: [
+      'import { choose, separate as alias } from "../src/one.mjs";',
+      'import { choose as other } from "../src/two.mts";',
+      'import { forwarded as delegated } from "../src/forward.mts";',
+      'import { loop } from "../src/loop-a.mts";',
+      'import { ambiguous } from "../src/ambiguous.mts";',
+      'import { absent } from "../src/one.mjs";',
+      'import { phantom } from "../src/missing.mts";',
+      "choose(); choose();",
+      "alias();",
+      "other();",
+      "delegated();",
+      "{ const choose = () => 0; choose(); }",
+      "loop(); ambiguous(); absent(); phantom();",
+    ].join("\n") + "\n",
+    [one]: "export function choose() { return 1; }\nexport const separate = () => 2;\n",
+    [two]: "// 同名实现\nexport function choose() { return 3; }\n",
+    "src/forward.mts": 'export { choose as forwarded } from "./two.mts";\n',
+    "src/loop-a.mts": 'export { loop } from "./loop-b.mts";\n',
+    "src/loop-b.mts": 'export { loop } from "./loop-a.mts";\n',
+    "src/ambiguous.mts": 'export { choose as ambiguous } from "./one.mts";\nexport { choose as ambiguous } from "./two.mts";\n',
+  });
+  const { default: compiler } = await import("typescript");
+  assert.match(compiler.version, /^\d+\.\d+\.\d+/);
+  const input = await frozenPlanningInput(repo, evidence);
+  assert.ok(input);
+  const { definitionNavigation, ...base } = JSON.parse(input) as typeof original & {
+    definitionNavigation: { symbol: string; call: { path: string; line: number };
+      definition: { path: string; line: number }; reason: string }[];
+  };
+  assert.deepEqual(base, original);
+  assert.ok(Array.isArray(definitionNavigation));
+  assert.deepEqual(definitionNavigation.map(({ symbol, call, definition }) => [symbol, call, definition]), [
+    ["choose", { path: firstInManifest, line: 2 }, { path: one, line: 1 }],
+    ["choose", { path: calls, line: 8 }, { path: one, line: 1 }],
+    ["alias", { path: calls, line: 9 }, { path: one, line: 2 }],
+    ["other", { path: calls, line: 10 }, { path: two, line: 2 }],
+    ["delegated", { path: calls, line: 11 }, { path: two, line: 2 }],
+  ]);
+  for (const entry of definitionNavigation) {
+    assert.ok(base.files[entry.call.path]?.split("\n")[entry.call.line - 1]?.includes(`${entry.symbol}(`));
+    assert.match(base.files[entry.definition.path]?.split("\n")[entry.definition.line - 1] ?? "", /^export /);
+    assert.match(entry.reason, /相对导入.*唯一函数实现/);
+  }
+  assert.match(definitionNavigation[2]?.reason ?? "", /one\.mjs 的 separate/);
+  assert.match(definitionNavigation[4]?.reason ?? "", /forward\.mts 的 forwarded.*具名导出/);
+  t.diagnostic(`TypeScript ${compiler.version}，整包 ${Buffer.byteLength(input)} 字节`);
+});
+
+test("[AC-1] [Issue #479] 跳过重复转导出、诊断被抑制和同名扩展名冲突，保留无歧义调用", async t => {
+  const calls = "tests/calls.test.mts";
+  const duplicate = 'export { choose } from "./one.mts";\nexport { choose } from "./two.mts";\n';
+  const { repo, evidence, original } = await frozenNavigationFixture(t, {
+    [calls]: [
+      'import { choose as duplicate } from "../src/barrel.mjs";',
+      'import { choose as suppressed } from "../src/suppressed.mts";',
+      'import { choose as conflict } from "../src/dual.mjs";',
+      'import { choose as direct } from "../src/one.mts";',
+      "duplicate(); suppressed(); conflict(); direct();",
+    ].join("\n"),
+    "src/barrel.mjs": duplicate,
+    "src/suppressed.mts": `// @ts-nocheck\n${duplicate}`,
+    "src/one.mts": "export function choose() { return 1; }\n",
+    "src/two.mts": "export function choose() { return 2; }\n",
+    "src/dual.mjs": "export const unrelated = 3;\n",
+    "src/dual.mts": "export function choose() { return 4; }\n",
+  });
+  const input = await frozenPlanningInput(repo, evidence);
+  assert.ok(input);
+  const { definitionNavigation, ...base } = JSON.parse(input);
+  assert.deepEqual(base, original);
+  assert.deepEqual(definitionNavigation.map((entry: { symbol: string }) => entry.symbol), ["direct"]);
+});
+
+test("[AC-1] [Issue #479] 编译器缺失时返回完整冻结原包", async t => {
+  const { repo, evidence, original } = await frozenNavigationFixture(t, {
+    "tests/calls.test.mts": 'import { choose } from "../src/one.mts";\nchoose();\n',
+    "src/one.mts": "export function choose() { return 1; }\n",
+  });
+  let attempted = false;
+  const input = await frozenPlanningInput(repo, evidence, { async loadCompiler() {
+    attempted = true;
+    throw Object.assign(Error("TypeScript unavailable"), { code: "ERR_MODULE_NOT_FOUND" });
+  } });
+  assert.equal(attempted, true);
+  assert.equal(input, JSON.stringify(original));
+});
+
+test("[AC-2] [Issue #479] 切换分支和工作树修改不影响冻结定位，清单外定义无法进入导航", async t => {
+  const calls = "tests/calls.test.mts";
+  const target = "src/target.mts";
+  const barrel = "src/barrel.mts";
+  const outside = "src/outside.mts";
+  const { repo, git, commit, evidence, original } = await frozenNavigationFixture(t, {
+    [calls]: [
+      'import { exported as run } from "../src/barrel.mts";',
+      'import { choose as outside } from "../src/outside.mts";',
+      "run(); outside();",
+    ].join("\n") + "\n",
+    [target]: "export function choose() { return '固定实现'; }\n",
+    [barrel]: 'export { choose as exported } from "./target.mts";\n',
+    [outside]: "export function choose() { return '清单外实现'; }\n",
+  }, [calls, target, barrel]);
+  const before = await frozenPlanningInput(repo, evidence);
+  assert.ok(before);
+  const { definitionNavigation, ...base } = JSON.parse(before);
+  assert.deepEqual(base, original);
+  assert.deepEqual(definitionNavigation, [{ symbol: "run", call: { path: calls, line: 3 },
+    definition: { path: target, line: 1 }, reason: "相对导入 ../src/barrel.mts 的 exported，沿具名导出，定位到唯一函数实现。" }]);
+  await git("switch", "-c", "updated-planning-fixture");
+  await writeFile(join(repo, target), "// 新提交移动实现\nexport function choose() { return 2; }\n");
+  await commit("Move implementation in new revision");
+  await writeFile(join(repo, barrel), 'export { choose as exported } from "./outside.mts";\n');
+  await writeFile(join(repo, calls), "// 未提交改动移除调用\n");
+  assert.equal(await frozenPlanningInput(repo, evidence), before);
+
+  const invalid = structuredClone(evidence);
+  const source = invalid.planningSources.files.find(file => file.path === target);
+  assert.ok(source?.status === "read");
+  source.sha256 = "0".repeat(64);
+  await assert.rejects(frozenPlanningInput(repo, invalid, { async loadCompiler() {
+    assert.fail("摘要失败时不应加载编译器");
+  } }), /固定规划源码资料已不可读/);
+  const { planningSources: _unused, ...legacy } = evidence;
+  assert.equal(await frozenPlanningInput(repo, legacy), undefined);
+  t.diagnostic(`读取 ${Object.keys(base.files).join("、")}，整包 ${Buffer.byteLength(before)} 字节，错误摘要已拒绝`);
+});
+
+test("[AC-2] [Issue #479] 按中文和转义内容序列化后的整包字节数保留原资料", async t => {
+  const { repo, evidence, original } = await frozenNavigationFixture(t, {
+    "tests/calls.test.mts": 'import { choose } from "../src/one.mts";\nchoose();\n',
+    "src/one.mts": 'export function choose() { return "中文\\\\路径\\"引号"; }\n',
+  });
+  const input = await frozenPlanningInput(repo, evidence);
+  assert.ok(input);
+  assert.equal(JSON.parse(input).definitionNavigation?.length, 1);
+  const base = JSON.stringify(original);
+  const baseBytes = Buffer.byteLength(base);
+  const fullBytes = Buffer.byteLength(input);
+  assert.ok(baseBytes > base.length);
+  assert.ok(fullBytes > baseBytes + 1);
+  assert.equal(await frozenPlanningInput(repo, evidence, { maxBytes: fullBytes }), input);
+  assert.equal(await frozenPlanningInput(repo, evidence, { maxBytes: fullBytes - 1 }), base);
+  assert.equal(await frozenPlanningInput(repo, evidence, { maxBytes: baseBytes }), base);
+  await assert.rejects(frozenPlanningInput(repo, evidence, { maxBytes: baseBytes - 1 }), /固定规划源码资料超过输入字节预算/);
+  t.diagnostic(`原包 ${baseBytes} 字节，含定位 ${fullBytes} 字节，原包超限一字节时已拒绝`);
 });
 
 test("continuing a project binds every stage to the same committed plan, with unavailable sources explicit", async t => {
