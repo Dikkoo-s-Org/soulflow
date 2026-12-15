@@ -1,0 +1,16 @@
+{
+  "name": "souflow-knowledge-trial",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=22.17.1" },
+  "scripts": {
+    "trial": "node --experimental-strip-types trial.mts",
+    "test": "node --experimental-strip-types --test trial.test.mts",
+    "typecheck": "tsc --noEmit -p tsconfig.json"
+  },
+  "dependencies": {
+    "@huggingface/tokenizers": "0.2.0",
+    "onnxruntime-node": "1.31.1",
+    "postgres": "4.3.0"
+  }
+}

@@ -1,0 +1,5 @@
+{
+  "extends": "../../tsconfig.json",
+  "compilerOptions": { "module": "Preserve", "moduleResolution": "Bundler" },
+  "include": ["*.mts"]
+}
