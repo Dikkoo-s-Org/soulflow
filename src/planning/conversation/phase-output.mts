@@ -35,15 +35,18 @@ function planningEvidenceMatches(flow: Flow, basis: unknown, issue: unknown) {
   const cited = referencedIssues(flow.prompt);
   if (basis === "issue") {
     if (!isPositiveInteger(issue) || project?.github.status !== "read" || !project.github.repo || !frozen) return false;
+    const repo = project.github.repo.toLowerCase();
+    const qualified = flow.prompt.matchAll(/(?:github\.com\/)?([\w.-]+\/[\w.-]+)(?=(?:[#＃]|\/issues\/)\d+)/giu);
+    for (const match of qualified) if (match[1]?.toLowerCase() !== repo) return false;
     if (cited.some(number => number !== issue) || (!discoveredIssue && !cited.length)) return false;
     if (discoveredIssue && (discoveredIssue.number !== issue
-      || discoveredIssue.repo.toLowerCase() !== project.github.repo.toLowerCase())) return false;
+      || discoveredIssue.repo.toLowerCase() !== repo)) return false;
     const candidate = project.issueCandidates?.find(item => item.number === issue);
     if (!candidate?.body?.trim() || candidate.truncated
       || candidate.revision !== issueRevision({ title: candidate.title, body: candidate.body })) return false;
     // 引用其他工单时需要核对交付与依赖，单凭候选正文不能证明前置已满足。
     const text = [candidate.title, candidate.body].join("\n");
-    const references = issueReferences(text, new Set([project.github.repo.toLowerCase()]));
+    const references = issueReferences(text, new Set([repo]));
     return !conflictsWithShortcut(text) && !references.some(item => item.dependency || item.number !== issue)
       && !referencedIssues(text).some(number => number !== issue)
       && !/依赖于|需要先|必须先|合并后|合入后|前置条件[：:]\s*(?!无)/u.test(text);
@@ -55,11 +58,16 @@ function planningEvidenceMatches(flow: Flow, basis: unknown, issue: unknown) {
 }
 
 function requestedDepth(prompt: string) {
+  // 按短语判断否定范围。“只调研不要开发”与“不只调研”含义相反，功能名也不代表本次意图。
   const instruction = prompt.replace(/「[^」]*」|“[^”]*”|\x60[^\x60]*\x60/gu, "");
-  const clauses = instruction.split(/[，,。！？!?\n；;]/u);
-  const asksFor = (pattern: RegExp) => clauses.some(part => pattern.test(part) && !/不要|不需要|无需|取消|不是|禁止/u.test(part));
-  if (asksFor(/(?:仅|只)(?:需|要|做|进行)?调研|仅做研究|\bresearch[ -]only\b/iu)) return "research-only";
-  if (asksFor(/(?:深度|深入|完整)规划|\bdeep planning\b/iu)) return "deep";
+  const modes = /(?:仅|只)(?:需|要|做|进行)?调研|仅做研究|\bresearch[ -]only\b|(?:深度|深入|完整)规划|\bdeep planning\b/giu;
+  for (const match of instruction.matchAll(modes)) {
+    const before = instruction.slice(0, match.index).trimEnd();
+    const after = instruction.slice(match.index + match[0].length).trimStart();
+    if (/(?:不|不要|不需要|无需|取消|不是|禁止|别|不用|不想|没必要|do not|don't)$/iu.test(before)
+      || /^(?:模式|功能|入口|按钮|选项|开关|文案|标签)/u.test(after)) continue;
+    return /调研|研究|research/iu.test(match[0]) ? "research-only" : "deep";
+  }
 }
 
 export function selectPlanningRound(flow: Flow, researchVersion: number, text: string | undefined,
