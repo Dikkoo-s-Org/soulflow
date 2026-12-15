@@ -116,6 +116,24 @@ export function createArchive(node, reportView, post, onSection) {
     const heading = node("h3", "", title);
     heading.id = "archive-document-title";
     reader.replaceChildren(heading, node("p", "archive-version", `v${artifact.version}${historical ? " · 历史版本" : ""}`));
+    if (["research", "requirements", "technology", "prd", "development-plan"].includes(artifact.kind)) {
+      const download = node("button", "button", `下载此版本 Markdown · v${artifact.version}`);
+      download.type = "button";
+      download.addEventListener("click", () => {
+        // 闭包固定当前阅读的产物；轮询、修订和历史选择不能改变下载依据。
+        const text = markdown.download(flow, artifact, readingText);
+        if (text === undefined) return;
+        const url = URL.createObjectURL(new Blob([text], { type: "text/markdown;charset=utf-8" }));
+        const link = node("a");
+        link.href = url;
+        link.download = `${artifact.kind}-v${artifact.version}.md`;
+        document.body.append(link);
+        link.click();
+        link.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+      });
+      reader.append(download, preview(markdown.introduction(artifact)));
+    }
     if (outdated) reader.append(node("p", "error", `此计划引用旧版 PRD。请核对 PRD v${basisVersion}，保存新版计划后再拆单。`));
     if (canEdit && isMarkdown && !historical && flow.status === "ready") {
       const editor = { flow, artifact, isPlan, title, basisVersion, outdated };

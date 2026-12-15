@@ -335,3 +335,120 @@ test("项目文档 Markdown 支持常用格式，内嵌 HTML 与图片无法加�
   assert.match(safe, /&lt;script&gt;示例&lt;\/script&gt;/);
   assert.doesNotMatch(safe, /<(?:script|img)\b|href="(?:javascript|file):/i);
 });
+
+test("[AC-3] [Issue #501] PRD 并发修订和重启后，阅读、导出与 AI 沿用同版公开依据，旧版本不回填", async t => {
+  const { createConversationFlows, makePhasePrompt, phases } = await import("../../src/planning/conversation/flow.mts");
+  const { storedFlowField } = await import("../../src/planning/conversation/checkpoint.mts");
+  const { projectArtifact } = await import("../../src/planning/conversation/phase-output.mts");
+  const { createWorkbenchSnapshot } = await import("../../src/workbench/snapshot/page.mts");
+  const { documentMarkdown, documentIntroduction } = await import(new URL("../../src/workbench/public/archive/markdown.mjs", import.meta.url).href);
+  type Stored = import("../../src/planning/conversation/state.mts").StoredFlow;
+  const saved = new Map<string, Stored>();
+  const base = "a".repeat(40);
+  const marker = "<!-- souflow-evidence:v1\n" + JSON.stringify({ evidence: [
+    { id: "E1", visibility: "public", source: { kind: "web", url: "https://example.com/v1", accessedAt: "2026-12-15" } },
+    { id: "private", visibility: "restricted", source: { kind: "web", url: "https://private.invalid/PRIVATE_SOURCE", accessedAt: "2026-12-15" } },
+  ], conclusions: [
+    { id: "C1", visibility: "public", sectionIndex: 0, text: "保留这项结论", judgment: "fact", evidenceIds: ["E1"] },
+    { id: "privateConclusion", visibility: "restricted", sectionIndex: 0, text: "PRIVATE_CONCLUSION", judgment: "fact", evidenceIds: ["private"] },
+  ] }) + "\n-->";
+  const store: import("../../src/audit/contracts.mts").Checkpoint<Stored, import("../../src/planning/conversation/events.mts").ConversationEvent> = {
+    load(validate) {
+      assert.ok(validate);
+      return [...saved.entries()].map(([id, value]) => {
+        const row = { id } as Parameters<typeof storedFlowField>[1];
+        assert.equal(validate(value, row), undefined);
+        return structuredClone(value);
+      });
+    },
+    save(id, value) { saved.set(id, structuredClone(value)); return true; },
+  };
+  const create = () => createConversationFlows(async (_flow, phase) => phase.fields.map(field =>
+    `AC-1：${field}\n保留这项结论${field === "PRD" ? `\n${marker}` : ""}`), 1, undefined,
+  async () => ({ evidence: { plan: { status: "unconfigured" }, github: { status: "read", repo: "owner/repo" }, repository: { revision: base, commits: [] } } }), store);
+  const manager = create();
+  const flow = manager.begin("生成 PRD", "owner");
+  assert.ok(flow);
+  await manager.settled();
+  const original = flow.outputs.flatMap(output => output.artifacts).find(item => item.kind === "prd");
+  assert.ok(original);
+  assert.equal(original.conclusions?.[0]?.judgment, "fact");
+  assert.equal(original.evidence?.[0]?.source.kind, "web");
+  assert.doesNotMatch(JSON.stringify(saved.get(flow.id)), /PRIVATE_|private\.invalid/);
+  assert.equal(manager.reviseDocument(flow, "prd", { version: 1, text: marker, prdVersion: undefined }), 422);
+  assert.equal(original.version, 1);
+  const plan = currentDevelopmentPlan(flow);
+  assert.ok(plan);
+  const beforeNoop = structuredClone(flow);
+  const savedBeforeNoop = structuredClone(saved.get(flow.id));
+  assert.equal(manager.reviseDocument(flow, "development-plan", { version: plan.version,
+    text: `${plan.sections[0]?.text}\n<!-- souflow-evidence:v1 {} -->`, prdVersion: undefined }), 422);
+  assert.deepEqual(flow, beforeNoop);
+  assert.deepEqual(saved.get(flow.id), savedBeforeNoop);
+  const revise = (text: string) => Promise.resolve().then(() => manager.reviseDocument(flow, "prd", { version: 1, text, prdVersion: undefined }));
+  const results = await Promise.all([revise("AC-1：修订\n保留这项结论"), revise("AC-1：并发覆盖\n保留这项结论")]);
+  assert.deepEqual(results.sort(), [200, 409]);
+  assert.equal(currentDevelopmentPlan(flow), undefined);
+  const restarted = create();
+  const restored = restarted.list()[0];
+  assert.ok(restored);
+  const prd = restored.outputs.flatMap(output => output.artifacts).find(item => item.kind === "prd");
+  assert.ok(prd);
+  assert.equal(prd.version, 2);
+  assert.equal(prd.conclusions?.[0]?.judgment, "unverified");
+  assert.deepEqual(prd.evidence, []);
+  assert.deepEqual(prd.replaces, { id: original.id, version: 1 });
+  const history = restored.planHistory?.find(item => item.id === original.id && item.version === 1);
+  assert.ok(history);
+  assert.deepEqual(history.evidence, original.evidence);
+  assert.equal(history.conclusions?.[0]?.judgment, "fact");
+  const { createCodexInbox } = await import("../../src/workbench/decisions/inbox.mts");
+  const inbox = createCodexInbox(process.cwd(), {
+    limit: 1, answerMaxLength: 100,
+    startAttempt: () => assert.fail("读取快照不得启动规划执行"),
+  });
+  t.after(() => inbox.close());
+  const snapshot = createWorkbenchSnapshot({ flows: restarted, inbox,
+    replanFeedback: () => undefined,
+    inputLimits: {} as Parameters<typeof createWorkbenchSnapshot>[0]["inputLimits"], acceptanceNoteMaxLength: 100 });
+  for (const login of ["owner", "second", "owner"]) {
+    const page = snapshot({ id: "implementer", label: login, login });
+    const selected = page.flows[0]?.outputs.flatMap(output => output.artifacts).find(item => item.kind === "prd");
+    assert.ok(selected);
+    assert.deepEqual(selected.evidence, projectArtifact(prd).evidence);
+    assert.deepEqual(selected.conclusions, projectArtifact(prd).conclusions);
+    const exported: string | undefined = documentMarkdown(restored, selected);
+    assert.ok(typeof exported === "string");
+    const end = exported.indexOf("\n---\n", 4);
+    const header: Record<string, unknown> = Object.fromEntries(exported.slice(4, end).split("\n").map((line: string) => {
+      const split = line.indexOf(":"); return [line.slice(0, split), JSON.parse(line.slice(split + 1))];
+    }));
+    assert.deepEqual(header.evidence, selected.evidence);
+    assert.deepEqual(header.conclusions, selected.conclusions);
+    assert.match(documentIntroduction(selected), /待核实/);
+    const phase = phases.find(item => item.title === "开发文档");
+    assert.ok(phase);
+    const prompt = makePhasePrompt(restored, phase, []);
+    assert.match(prompt, /<!-- souflow-evidence:v1/);
+    assert.match(prompt, /visibility 是数据分级，不授予权限/);
+    assert.match(prompt, /缺失和失效来源保持待核实，不用当前资料回填历史/);
+    const currentOutputs = prompt.split("已有产物：")[1]?.split("\n\n")[0];
+    assert.ok(currentOutputs);
+    const aiPrd = JSON.parse(currentOutputs).flatMap((output: { artifacts: unknown[] }) => output.artifacts)
+      .find((item: { id: string; version: number }) => item.id === prd.id && item.version === 2);
+    assert.deepEqual(aiPrd.evidence, selected.evidence);
+    assert.deepEqual(aiPrd.conclusions, selected.conclusions);
+    assert.doesNotMatch(exported + prompt + JSON.stringify(page), /PRIVATE_|private\.invalid/);
+  }
+  assert.deepEqual(restored.planHistory?.find(item => item.id === original.id && item.version === 1)?.evidence, original.evidence);
+  const legacy = structuredClone(history);
+  delete legacy.evidence;
+  delete legacy.conclusions;
+  delete legacy.evidenceStatus;
+  delete legacy.evidenceDiagnostics;
+  legacy.sections = [{ title: "PRD", text: `旧正文\n${marker}` }];
+  const projected = projectArtifact(legacy);
+  assert.deepEqual(projected.evidence, []);
+  assert.equal(projected.evidenceStatus, "missing");
+  assert.doesNotMatch(JSON.stringify(projected), /PRIVATE_|example\.com\/v1/);
+});

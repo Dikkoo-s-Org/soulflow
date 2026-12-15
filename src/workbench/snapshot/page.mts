@@ -1,4 +1,5 @@
 import { codeReviewOptions } from "../../local-dispatch/state.mts";
+import { projectArtifact } from "../../planning/conversation/phase-output.mts";
 import { maxArtifactTextLength, phases } from "../../planning/conversation/phases.mts";
 import type { DecisionCard } from "../decisions/demo.mts";
 import type { WorkbenchHttpOptions, WorkbenchSnapshot } from "../http/options.mts";
@@ -51,7 +52,12 @@ export function createWorkbenchSnapshot({ flows, dispatch, inbox, acceptance, gi
       ...state, requests: [...state.requests, ...reviewCards, ...issueCards, ...repairCards, ...(issueAmendments?.cards(actor) ?? [])],
       ...(issuePlanning ? { issuePlans: issuePlanning.statuses(conversations, actor) } : {}),
       ...(deliveryReviews.length ? { deliveryReviews } : {}),
-      flows: conversations.map(flow => ({ ...flow, ...(replanFeedback(flow, actor, member) ? { canReplan: true } : {}) })),
+      flows: conversations.map(flow => {
+        return { ...flow,
+          outputs: flow.outputs.map(output => ({ title: output.title, artifacts: output.artifacts.map(projectArtifact) })),
+          ...(flow.planHistory ? { planHistory: flow.planHistory.map(projectArtifact) } : {}),
+          ...(replanFeedback(flow, actor, member) ? { canReplan: true } : {}) };
+      }),
       phases: phases.map(phase => phase.title), inputLimits,
       ...(member ? { member: {
         id: member.id, label: member.label, ...(member.login !== undefined ? { login: member.login } : {}),

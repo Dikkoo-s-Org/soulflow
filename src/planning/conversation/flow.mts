@@ -6,7 +6,7 @@ import type { ConversationEvent, PhaseFailureReason } from "./events.mts";
 import { scrubAuditText } from "../../audit/redaction.mts";
 import type { ProjectContext } from "../project-context.mts";
 import { storedFlowField } from "./checkpoint.mts";
-import { buildPhaseOutput, nextTargets, selectPlanningRound } from "./phase-output.mts";
+import { buildPhaseOutput, checkDocumentAcceptance, nextTargets, readDocumentEvidence, selectPlanningRound, stripDocumentEvidence } from "./phase-output.mts";
 import { definitions, maxArtifactTextLength, phaseAt } from "./phases.mts";
 import { createConversationQueue } from "./queue.mts";
 import { validatePhaseValues } from "./phase-io.mts";
@@ -318,13 +318,17 @@ export function createConversationFlows(runPhase: RunPhase, limit: number, recor
       if (kind === "development-plan" && ((revision.prdVersion !== undefined && prd?.version !== revision.prdVersion)
         || (newerPrd && revision.prdVersion !== newerPrd.version))) return 409;
       const text = store ? scrubAuditText(revision.text) : revision.text;
-      if (!newerPrd && document.sections[0]?.text.trim() === text) return 422;
+      const effectiveText = stripDocumentEvidence(text);
+      if (!effectiveText) return 422;
+      if (!newerPrd && stripDocumentEvidence(document.sections[0]?.text ?? "") === effectiveText) return 422;
 
       const replaces = { id: document.id, version: document.version };
       const upstream = newerPrd ? document.upstream.map(parent => parent.id === newerPrd.id
         ? { id: newerPrd.id, version: newerPrd.version } : parent) : document.upstream;
-      const revised = { ...document, version: document.version + 1, replaces, upstream,
-        sections: [{ title: definitions[kind].fields[0], text }] };
+      const revised = checkDocumentAcceptance({ ...document, version: document.version + 1, replaces, upstream,
+        ...readDocumentEvidence([{ title: definitions[kind].fields[0], text }], document.repositorySource,
+          document.conclusions ?? [], flow.project?.planningSources?.files.filter(file => file.status === "read").map(file => file.path) ?? []) },
+      [...flow.outputs.flatMap(output => output.artifacts), ...(flow.planHistory ?? [])]);
       const oldDrafts = flow.outputs.flatMap(output => output.artifacts).filter(artifact => artifact.kind === "ticket-drafts");
       // 旧草稿引用的是原计划，留在历史中，避免显示为改版后的执行依据。
       const planHistory = [...(flow.planHistory ?? []), document, ...oldDrafts];

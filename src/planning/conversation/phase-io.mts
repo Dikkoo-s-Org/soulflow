@@ -1,11 +1,23 @@
 import type { Flow, Phase, PhaseTarget } from "./state.mts";
 import { maxArtifactTextLength } from "./phases.mts";
+import { projectArtifact, stripDocumentEvidence } from "./phase-output.mts";
 
 export function makePhasePrompt(flow: Flow, phase: Phase, targets: readonly PhaseTarget[], planText?: string) {
+  flow = { ...flow, outputs: flow.outputs.map(output => ({ ...output, artifacts: output.artifacts.map(projectArtifact) })),
+    ...(flow.planHistory ? { planHistory: flow.planHistory.map(projectArtifact) } : {}) };
+  const evidenceContract = [
+    "文档正文直接可读。短调研或短问答保持精简；完整技术选型先写建议及适用条件，再写比较、局限和验收。需求说明、PRD 与开发计划沿用同一组 AC-数字 验收编号。",
+    "如有可追溯来源，在相应字段末尾追加 <!-- souflow-evidence:v1 换行 JSON 换行 -->。JSON 为 {evidence:[],conclusions:[]}，不得把标记单独作为阶段字段，现有非空字符串契约不变。没有来源时留空，不补造来源。",
+    "evidence 每项为 {id,visibility:'public',source}。id 为字母开头、最多64位的字母数字或 ._-。source 为 code:{kind,repo,revision,path,line,endLine?}、web:{kind,url,accessedAt:'YYYY-MM-DD'}、paper:{kind,identifier:'doi:…或arxiv:…',url?}、experiment:{kind,revision,record,command,result}。code 仅引用本轮已读文件和固定提交；实测必须有实际记录，不能预写结果。",
+    "conclusions 每项为 {id,visibility:'public',sectionIndex,text,judgment,evidenceIds,conditions?,limitations?}。sectionIndex 是该产物内从0开始的段落序号。judgment 仅为 fact、inference、recommendation、unverified，分别表示事实、推断、建议、待核实。一项结论可引用多个来源，同一来源可正常复用；来源只定义一次。",
+    "只传递本轮已获读取许可且可供文档读者共享的固定字段。visibility 是数据分级，不授予权限。受限原文、私有摘录、凭据及受限结论不得写入正文或标记。已有产物中的 evidence、conclusions 和 evidenceDiagnostics 是对应确切版本的获准数据；缺失和失效来源保持待核实，不用当前资料回填历史。",
+  ].join("\n");
   const previousRequirements = flow.replan && [...(flow.planHistory ?? [])].reverse().find(artifact => artifact.kind === "requirements");
   return [
     `你正在为 souflow 完成单个规划阶段「${phase.title}」。${phase.instruction}`,
     "只完成当前阶段；不修改文件，不派单或发布。上一阶段的产物是待核实的上下文。",
+    evidenceContract,
+    "区分开工条件和交付证据。由本工单建立的测试环境和实现后才有的请求、审计或交付回执，写成验收步骤，不要求在开工前取得。",
     "真实权限、外部访问限制和必须先合入的依赖继续核查。实现后才能取得的验证、复核、合并或人工确认记录按实际交付阶段取证，不作为本单开工条件，也不能提前记为已验证。",
     ...(phase.title === "调研" && phase.fields.includes("规划判断") ? [
       "首次调研同时判断范围、权限、依赖、信息缺口和技术选择。本阶段先查证现有资料，产品问题留给后续阶段。只有原始请求明确只要调研、无需文档和工单时，才使用 research-only。用户明确要求深入规划时使用 deep。",
@@ -59,7 +71,7 @@ export function validatePhaseValues(phase: Phase, values: readonly unknown[]): s
     return "invalid-structure";
   }
   if (texts.some(value => value.length > maxArtifactTextLength)) return "output-too-long";
-  if (texts.some(value => !value.trim())) return "invalid-structure";
+  if (texts.some(value => !stripDocumentEvidence(value))) return "invalid-structure";
   return texts;
 }
 

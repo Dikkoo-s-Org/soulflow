@@ -45,6 +45,12 @@ export function createArchiveReferences(node, actionButton, archive, snapshot) {
     const [kind, id, versionOrQuestion] = target;
     if (kind === "version" && target.length === 1) return { location: sourceLocation };
     if (target.length !== 3 || typeof id !== "string" || !id) return;
+    if (kind === "evidence") {
+      if (versionOrQuestion !== artifact.version) return;
+      const evidence = only((artifact.evidence ?? []).filter(item => item.visibility === "public" && item.id === id));
+      if (!evidence) return;
+      return { label: `来源 ${id} · v${artifact.version}`, evidence };
+    }
     if (kind === "document") {
       if (!Number.isSafeInteger(versionOrQuestion) || versionOrQuestion < 1) return { problem: "此引用缺少确切版本。" };
       const edges = artifact.upstream.filter(ref => matchesVersion(ref, id, versionOrQuestion));
@@ -87,7 +93,8 @@ export function createArchiveReferences(node, actionButton, archive, snapshot) {
       const route = JSON.parse(decodeURIComponent(location.hash.slice(referencePrefix.length)));
       if (!Array.isArray(route) || route.length !== 2) return;
       const source = referenceSource(route[0]);
-      if (source) return { source, target: referenceTarget(source, route[1]), isVersionLink: route[1]?.[0] === "version" };
+      if (source) return { source, target: referenceTarget(source, route[1]), isVersionLink: route[1]?.[0] === "version",
+        isEvidenceLink: route[1]?.[0] === "evidence" };
     } catch {
       return;
     }
@@ -132,14 +139,18 @@ export function createArchiveReferences(node, actionButton, archive, snapshot) {
     const { artifact, sectionIndex, container } = entry;
     const source = referenceSource([snapshot().selectedFlow, artifact.id, artifact.version, sectionIndex, 0]);
     if (!source) return;
-    const descriptors = sectionIndex === 0 ? [
-      ...artifact.upstream.filter(ref => ref.id !== source.flow.source.id)
+    const descriptors = [
+      ...(sectionIndex === 0 ? [...artifact.upstream.filter(ref => ref.id !== source.flow.source.id)
         .map(ref => ({ target: ["document", ref.id, ref.version], label: "上游文档" })),
-      ...(artifact.clarificationInputs ?? []).map(ref => ({ target: ["clarification", ref.cardId, ref.questionId], label: "澄清" })),
+      ...(artifact.clarificationInputs ?? []).map(ref => ({ target: ["clarification", ref.cardId, ref.questionId], label: "澄清" }))] : []),
+      ...[...new Set([
+        ...(sectionIndex === 0 ? (artifact.evidence ?? []).filter(item => item.visibility === "public").map(item => item.id) : []),
+        ...(artifact.conclusions ?? []).filter(item => item.visibility === "public" && item.sectionIndex === sectionIndex).flatMap(item => item.evidenceIds),
+      ])].map(id => ({ target: ["evidence", id, artifact.version], label: `来源 ${id} · ${artifact.id} v${artifact.version} · 第 ${sectionIndex + 1} 段` })),
     ].map(({ target, label }) => {
       const resolved = referenceTarget(source, target);
       return { target, label: resolved?.label ?? label, problem: resolved?.problem ?? (resolved ? undefined : unavailableReference) };
-    }) : [];
+    });
     const key = JSON.stringify([source.place, descriptors, artifact.repositorySource]);
     if (entry.key === key) return;
     entry.key = key;
@@ -155,7 +166,6 @@ export function createArchiveReferences(node, actionButton, archive, snapshot) {
       }
     });
     container.replaceChildren(copy);
-    if (sectionIndex !== 0) return;
     const entries = node("ul");
     for (const { target, label, problem } of descriptors) {
       const item = node("li");
@@ -168,6 +178,7 @@ export function createArchiveReferences(node, actionButton, archive, snapshot) {
       entries.append(item);
     }
     if (descriptors.length) container.append(entries);
+    if (sectionIndex !== 0) return;
     const { repo, revision } = artifact.repositorySource ?? {};
     if (typeof repo === "string" && /^[a-z\d][a-z\d-]{0,38}\/[a-z\d_.-]{1,100}$/i.test(repo)
       && !repo.endsWith("/.") && !repo.endsWith("/..") && typeof revision === "string" && /^[a-f\d]{40}$/.test(revision)) {
@@ -227,10 +238,22 @@ export function createArchiveReferences(node, actionButton, archive, snapshot) {
     }
     referenceTitle.textContent = target?.label ?? "文档引用";
     referenceReturn.textContent = source ? "返回原段落" : "关闭";
-    if (target && !target.problem) {
+    if (target?.evidence) {
+      const { id, source: evidence } = target.evidence;
+      referenceBody.append(node("p", "", `${source.artifact.id} v${source.artifact.version} · 第 ${source.location.sectionIndex + 1} 段`),
+        referenceNumber("证据编号", id));
+      const fields = evidence.kind === "code" ? [
+        ["仓库", evidence.repo], ["源码版本", evidence.revision], ["位置", `${evidence.path}:${evidence.line}${evidence.endLine === undefined ? "" : `-${evidence.endLine}`}`],
+      ] : evidence.kind === "web" ? [["网页原址", evidence.url], ["读取日期", evidence.accessedAt]]
+        : evidence.kind === "paper" ? [["论文标识", evidence.identifier], ...(evidence.url ? [["原址", evidence.url]] : [])]
+          : [["源码版本", evidence.revision], ["实测记录", evidence.record], ["命令", evidence.command], ["结果", evidence.result]];
+      for (const [label, value] of fields) referenceBody.append(referenceNumber(label, value));
+    } else if (target && !target.problem) {
       referenceBody.append(node("p", "", `需求说明 v${target.version}`), node("p", "archive-text", target.question),
         node("p", "archive-text", target.answer), referenceNumber("澄清编号", target.cardId), referenceNumber("问题编号", target.questionId));
-    } else referenceBody.append(node("p", "", unavailableReference));
+    } else referenceBody.append(node("p", "", source && reference?.isEvidenceLink
+      ? `${unavailableReference} · ${source.artifact.id} v${source.artifact.version} · 第 ${source.location.sectionIndex + 1} 段`
+      : unavailableReference));
     referenceDialog.showModal();
   }
 
