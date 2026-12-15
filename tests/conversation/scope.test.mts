@@ -197,7 +197,7 @@ function assertDiscussionRules(prompt: string) {
   assert.ok(rules);
   assert.match(rules, /对照原始需求和有效答复/);
   assert.match(rules, /区分负责人明确决定、代码现状、历史提案和助手推荐/);
-  assert.match(rules, /在写定方案前主动使用 request_user_input 征求负责人意见/);
+  assert.match(rules, /会实质影响范围、验收、交付或长期架构的选择尚未确定时，在写定方案前主动使用 request_user_input 征求负责人意见/);
   assert.match(rules, /候选方案、推荐依据、各方案的代价，以及对权限、迁移和维护的相关影响/);
   assert.match(rules, /已有实现、历史提案、助手推荐、沉默和超时均不能作为确认依据/);
   assert.match(rules, /未获明确答复时将该选择保留为待决事项/);
@@ -239,6 +239,13 @@ test("[AC-1] [Issue #487] 六个阶段各附加一次讨论规则并传递需求
   }, targets);
   checkContext(previousPrompt);
   assert.throws(() => assertDiscussionRules(previousPrompt), assert.AssertionError);
+  // 只保留交付影响或删掉未决前提时，提问动作虽在，触发条件已变。
+  for (const change of ["会实质影响交付的选择尚未确定时", "会实质影响范围、验收、交付或长期架构时"]) {
+    const instruction = phase.instruction.replace("会实质影响范围、验收、交付或长期架构的选择尚未确定时", change);
+    const changed = makePhasePrompt(inputs, { ...phase, instruction }, targets);
+    checkContext(changed);
+    assert.throws(() => assertDiscussionRules(changed), assert.AssertionError);
+  }
 });
 
 const architectureAnswer = {
