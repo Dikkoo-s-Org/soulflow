@@ -11,7 +11,7 @@ import { currentDevelopmentPlan, type StoredFlow } from "../../../src/planning/c
 import { createWorkbenchServer } from "../../../src/workbench/demo-server.mts";
 import type { Claim } from "../../../src/workbench/issue/dispatch.mts";
 import { readyQualityFlow } from "../../fixtures/planning-quality.mts";
-import { candidateIssue } from "../../fixtures/github/workbench.mts";
+import { candidateIssue } from "./fixtures.mts";
 
 test("工单快照仅向认领成员展示同批上游的指定 PR，并保留依赖标识", async t => {
   const workspace = await mkdtemp(join(tmpdir(), "souflow-github-dependency-view-"));

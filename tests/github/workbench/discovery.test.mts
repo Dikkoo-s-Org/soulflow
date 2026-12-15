@@ -13,7 +13,7 @@ import type { IssueSummary } from "../../../src/connections/issue-tracker.mts";
 import { createConversationFlows, type StoredFlow } from "../../../src/planning/conversation/flow.mts";
 import { planDiscoveredIssues, readCandidatesByRepository } from "../../../src/workbench/issue/discovery.mts";
 import type { Claim } from "../../../src/workbench/issue/dispatch.mts";
-import { candidateIssue, waitForDiscovery, discoveryWorkbench } from "../../fixtures/github/workbench.mts";
+import { candidateIssue, waitForDiscovery, discoveryWorkbench } from "./fixtures.mts";
 
 test("AC-5 单仓后台发现默认关闭，启用后排除已认领工单并只读显示新候选", { timeout: 15_000 }, async t => {
   const disabled = await discoveryWorkbench(t);

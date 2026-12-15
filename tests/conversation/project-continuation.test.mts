@@ -6,12 +6,12 @@ import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { promisify } from "node:util";
-import type { PlanningReference } from "../src/connections/issue-tracker.mts";
-import { freezePlanningSources, frozenPlanningInput } from "../src/workbench/frozen-planning-sources.mts";
-import { createConversationFlows, makePhasePrompt, phases } from "../src/planning/conversation/flow.mts";
-import { readRelatedIssues, snapshotIssueCandidates } from "../src/planning/project-context.mts";
-import { createWorkbenchProjectContext } from "../src/workbench/project-sources.mts";
-import { createCodexInbox } from "../src/workbench/decisions/inbox.mts";
+import type { PlanningReference } from "../../src/connections/issue-tracker.mts";
+import { freezePlanningSources, frozenPlanningInput } from "../../src/workbench/frozen-planning-sources.mts";
+import { createConversationFlows, makePhasePrompt, phases } from "../../src/planning/conversation/flow.mts";
+import { readRelatedIssues, snapshotIssueCandidates } from "../../src/planning/project-context.mts";
+import { createWorkbenchProjectContext } from "../../src/workbench/project-sources.mts";
+import { createCodexInbox } from "../../src/workbench/decisions/inbox.mts";
 
 test("先读明确前置和已关闭的关联工单，保持候选边界与来源版本", async () => {
   const issue = (number: number, body: string, state = "OPEN", assignees: string[] = []) => ({
@@ -355,7 +355,7 @@ test("continuing a project binds every stage to the same committed plan, with un
   const originalPlan = "\uFEFF已跟踪的首版计划\n";
   // 隔离检查不一定带有仓库历史。把本轮实际计划原样写入夹具，交给工作台的 Git 读取入口判定。
   const selfPlan = "docs/requirements-workflow.md";
-  const planBytes = await readFile(new URL(`../${selfPlan}`, import.meta.url));
+  const planBytes = await readFile(new URL(`../../${selfPlan}`, import.meta.url));
   await writeFile(join(repo, selfPlan), planBytes);
   const plans = [
     ["docs/plan.md", originalPlan],

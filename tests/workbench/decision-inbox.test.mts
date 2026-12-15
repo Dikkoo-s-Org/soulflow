@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { setTimeout as delay } from "node:timers/promises";
 import test from "node:test";
-import { start } from "../fixtures/workbench/demo.mts";
+import { start } from "./fixtures/demo.mts";
 
 test("the decision inbox routes answers to the selected session and records one receipt", async t => {
   const { url, post, read } = await start(t);

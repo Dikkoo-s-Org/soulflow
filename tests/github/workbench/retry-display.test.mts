@@ -4,7 +4,7 @@ import { readFile } from "node:fs/promises";
 import { setImmediate } from "node:timers/promises";
 import { runInNewContext } from "node:vm";
 import test from "node:test";
-import { discoveryWorkbench } from "../fixtures/github/workbench.mts";
+import { discoveryWorkbench } from "./fixtures.mts";
 
 test("AC-2 单仓入口用同仓参数读回工单，并拒绝其他仓库", async t => {
   const workbench = await discoveryWorkbench(t);
@@ -54,7 +54,7 @@ async function createPanel(respond: (request: GithubRequest) => GithubResponse |
   const storage = new Map<string, string>();
   let timer: (() => void) | undefined;
   const node = (_tag: string, _className?: string, text?: string) => new Element(text);
-  const source = await readFile(new URL("../../src/workbench/public/github-issues.mjs", import.meta.url), "utf8");
+  const source = await readFile(new URL("../../../src/workbench/public/issue/view.mjs", import.meta.url), "utf8");
   const panel = runInNewContext(`${source.replace(/^import .*;\n/gm, "").replace("export function", "function")}\ncreateGithubPanel(node, () => {});`, {
     node, URL, AbortSignal, document: { querySelector: get, createTextNode: (text: string) => new Element(text) },
     crypto: { randomUUID },

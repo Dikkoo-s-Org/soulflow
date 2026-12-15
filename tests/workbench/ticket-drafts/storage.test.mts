@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
-import { start } from "../../fixtures/workbench/demo.mts";
+import { start } from "../fixtures/demo.mts";
 import { request } from "node:http";
 import { draftRoute, draftTicket, draftWorkbench, queryDraft } from "./fixtures.mts";
 

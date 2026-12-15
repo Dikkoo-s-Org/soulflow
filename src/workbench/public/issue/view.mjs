@@ -1,5 +1,5 @@
-import { accountLabel, assignmentDetail } from "./account-assignment.mjs";
-import { renderIssueUsage } from "./issue/usage.mjs";
+import { accountLabel, assignmentDetail } from "../account-assignment.mjs";
+import { renderIssueUsage } from "./usage.mjs";
 
 const issueStates = { OPEN: "开放", CLOSED: "已关闭" };
 const pullStates = { OPEN: "待合并", CLOSED: "已关闭", MERGED: "已合并" };
