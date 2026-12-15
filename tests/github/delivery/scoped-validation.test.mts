@@ -691,3 +691,54 @@ test("[AC-1] [Issue #466] 多仓启动拒绝补验配置，后续子进程不继
     stdio: "pipe",
   });
 });
+
+test("[AC-2] [Issue #466] 目标推进后正常轮询可复核新目标，不继承旧目标的失败", async t => {
+  const { open, claim, remote } = await publishedFixture(t);
+  assert.ok(claim.pull && remote.reviewChanges);
+  let calls = 0;
+  const changes = remote.reviewChanges;
+  remote.reviewChanges = async (...args) => {
+    if (++calls === 1) throw Error("目标已变化");
+    return changes(...args);
+  };
+  const service = open(null);
+  assert.equal(await service.finish(), undefined);
+  assert.equal(await service.finish(), undefined);
+  assert.equal(calls, 1);
+  claim.pull.baseRevision = "9".repeat(40);
+  assert.ok((await service.finish())?.current);
+  assert.equal(calls, 2);
+});
+
+test("[AC-2] [Issue #466] 仅第一项有受控证明时，第二项仍显示缺运行证据", async t => {
+  const { open, tracker, now, write, bundle, control } = await publishedFixture(t);
+  const configs = await write({ ...bundle, results: bundle.results.slice(0, 1) });
+  const row = await open(undefined, { repo: tracker.repo, configs, now: () => now }).finish();
+  assert.ok(row && "missing" in row);
+  assert.deepEqual(row.missing, [{ criterion: "AC-2", items: ["缺当前提交运行证据"] }]);
+  assert.equal(control.runs, 0);
+});
+
+test("[AC-2] [Issue #466] 已存复核摘要损坏时只重组证据，不重跑检查", async t => {
+  const { open, claims, packets, control } = await publishedFixture(t);
+  assert.ok((await open().finish())?.current);
+  const current = claims.get(466);
+  const receipt = current?.deliveryReviews?.at(-1)?.receipt;
+  assert.ok(current && receipt);
+  Object.assign(receipt, { recheckDigest: "0".repeat(64) });
+  packets.clear();
+  const restart = open();
+  assert.equal(restart.service.currentDeliveryReview(current), undefined);
+  assert.ok((await restart.finish())?.current);
+  assert.equal(packets.size, 2);
+  assert.equal(control.runs, 1);
+});
+
+test("[AC-1] [Issue #466] 复用现有结果时远端撤回认领，即使本地尚未轮询也不能保存", async t => {
+  const { open, control, claim, validation, head, tracker } = await publishedFixture(t);
+  claim.checked = { head, validation, passingTests: [] };
+  const read = tracker.read;
+  control.reviewing = () => { tracker.read = async number => ({ ...await read(number), assignees: [] }); };
+  assert.equal(await open().finish(), undefined);
+  assert.equal(control.runs, 0);
+});

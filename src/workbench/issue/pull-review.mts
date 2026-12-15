@@ -79,7 +79,9 @@ function createPublishedRecheck({ raw, repo, image, timeoutMs, store, execute = 
     status,
     version(claim: Claim, upstream?: readonly string[]) {
       const binding = authorization(claim, upstream);
-      if (binding) return JSON.stringify([id, binding, status(claim, upstream), savedResult(binding)?.digest]);
+      if (!binding) return;
+      const digest = claim.checked?.head === claim.pull?.head ? undefined : savedResult(binding)?.digest;
+      return { id, binding, state: status(claim, upstream), digest };
     },
     async run(claim: Claim, input: Omit<Parameters<typeof recheckPublishedWorkspace>[0], "head" | "image" | "timeoutMs">,
       upstream?: readonly string[]) {
@@ -283,7 +285,7 @@ export type ReviewEvidenceSummary = Omit<ReturnType<typeof summarizeEvidence>, "
 };
 
 export type IssueDeliveryReviewerWithClock = ReviewIssueDelivery & { verificationNow?: () => number;
-  recheckVersion?: (claim: Claim, upstream?: readonly string[]) => string | undefined };
+  recheckVersion?: ReturnType<typeof createPublishedRecheck>["version"] };
 type TrustedReview = { repo: string } & (
   // 预加载证明使用自定义时钟时，调用方可传入同一时钟，用于标记历史回执过期。
   { bundle: TrustedVerification; now?: () => number } | { configs: TrustedVerificationConfigs; now: () => number });
@@ -322,7 +324,8 @@ export function createGitHubDeliveryReviewer(workspace: string, getScope: (claim
     const trustedRun = checkedRun || !!external?.verification;
     const available = recheck?.status(claim, upstream);
     // 外部证明可能只覆盖一项。保留已有补验的其他引文，不为此再执行检查。
-    const needsRecheck = recheck && available !== "not-authorized" && !checkedRun && !invalidRun
+    const authorized = recheck && available !== "not-authorized";
+    const needsRecheck = authorized && !checkedRun && !invalidRun
       && (!external?.verification || available === "complete");
     const verifyCurrent = async () => {
       signal.throwIfAborted();
@@ -344,7 +347,7 @@ export function createGitHubDeliveryReviewer(workspace: string, getScope: (claim
       mergeBase, dependencyRevision: delivery.baseRevision, files: files.map(file => file.path), signal, verifyCurrent,
       checkout: (workspace, deadline) => checkout(workspace, { branch, head }, deadline),
     }, upstream) : undefined;
-    if (needsRecheck) await verifyCurrent();
+    if (authorized) await verifyCurrent();
     const rules = await qualitySources(workspace, delivery.baseRevision, ["AGENTS.md", "docs/engineering-quality.md"], signal);
     const evidence: DeliveryEvidence[] = files.map(({ path, diff }) => ({ id: `change:${path}`, kind: "change", text: scrubAuditText(diff) }));
     for (const [path, text] of Object.entries(rules)) evidence.push({ id: `rule:${path}`, kind: "rule", text });
@@ -365,7 +368,7 @@ export function createGitHubDeliveryReviewer(workspace: string, getScope: (claim
     const state = recheck?.status(claim, upstream);
     const recheckState = rechecked ? "complete" : trustedRun ? "reused"
       : invalidRun || state === "eligible" || state === "complete" ? "unavailable" : state ?? "not-authorized";
-    const missing = missingReviewEvidence(scope, evidenceSummary.criteria, tests, !!device?.receipt || !!external?.verification);
+    const missing = missingReviewEvidence(scope, evidenceSummary.criteria, tests, !!device?.receipt);
     if (device?.receipt) {
       const { binding: _binding, ...deviceRun } = device.receipt;
       evidenceSummary.deviceRun = deviceRun;
@@ -393,7 +396,7 @@ export function createGitHubDeliveryReviewer(workspace: string, getScope: (claim
         || readBack.state !== pull.state || linked.state !== pull.state))
       || (localRun?.reviewFix && issueReviewRun(claim, () => connection.repo, upstream)?.digest !== localRun.digest)
       || observe(claim, true)?.version !== external?.version || observeDevice()?.digest !== device?.digest) return;
-    if (needsRecheck) await verifyCurrent();
+    if (authorized) await verifyCurrent();
     if (receipt.status === "pass" && ((needsRecheck && !rechecked) || (expectedBase && linked.baseRevision !== expectedBase))) return;
     return { ...receipt, evidenceSummary, missing, recheck: recheckState,
       ...(rechecked ? { recheckDigest: rechecked.digest } : {}), ...(expectedBase === undefined ? {} : { reviewedBaseRevision: expectedBase }) };

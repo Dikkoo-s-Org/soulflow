@@ -74,13 +74,13 @@ function commandEvidence(validation: DeliveryValidation, changedFiles: ReadonlyS
 // 这些提示只帮助维护者定位材料，不能替代复核或自行增加验收条件。
 export function missingReviewEvidence(scope: DeliveryReviewScope,
   criteria: readonly { criterion: string; passedTests: number; outcome?: string }[],
-  tests: Pick<ReturnType<typeof deliveryValidationEvidence>, "validation" | "unattributed">, hasRun: boolean) {
+  tests: Pick<ReturnType<typeof deliveryValidationEvidence>, "validation" | "unattributed">, hasDeviceRun: boolean) {
   return scope.criteria.flatMap(({ text, procedure, expected }, index) => {
     const summary = criteria[index];
     if (!summary || summary.outcome === "pass") return [];
     const requirement = `${text} ${procedure} ${expected}`;
     const items = [
-      ...(!tests.validation && !hasRun ? ["缺当前提交运行证据"] : []),
+      ...(!tests.validation && !hasDeviceRun && !summary.outcome ? ["缺当前提交运行证据"] : []),
       ...(tests.validation && !summary.passedTests
         ? [tests.unattributed ? "缺匹配的通过断言，请核对工单和验收编号，必要时补测" : "缺匹配的通过断言，需补测"] : []),
       ...(/设备|真机|远端执行|device|hardware/iu.test(requirement) ? ["如需设备实测，请补充运行结果"] : []),
