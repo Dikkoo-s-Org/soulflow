@@ -87,12 +87,12 @@ function requestedDepth(prompt: string) {
     const before = instruction.slice(0, match.index);
     // 冒号后的换行、列表项仍可属于上文的示例或验收描述。不能把整段功能说明当成本轮指令。
     const clause = before.split(/[。！？；，,;!?\n]/u).at(-1)?.trim() ?? "";
-    // 分号分隔的编号项仍在同一个示例中，独立分句从新的上下文开始。
-    const context = before.trimEnd().split(/[。！？!?]|[；;](?!\s*\d+[.)、])/u).at(-1) ?? "";
+    // 分号和逗号都能分隔示例项。是否另起要求取决于后一个分句的指令。
+    const context = before.trimEnd().split(/[。！？!?]/u).at(-1) ?? "";
     const directed = /(?:请|本次|本轮|这次|现在|帮我|务必)(?:先|暂时|只需|仅需|希望|请|帮忙|帮我|你)*$/u.test(clause);
     // 逗号也可连接多个示例。仅在示例之后另起明确的本轮要求时切回指令语境。
     const example = /(?:示例|例子|例如|比如|验收|用例|输入|引文|引用|样例|文案|名称|标题|标签|按钮名|显示名|文字|文本)[^\n。！？；，,]*[：:]\s*([^\n]*)$/u.exec(context);
-    const separateRequest = planningDirective(clause) === "direct" && /[，,]/u.test(example?.[1] ?? "");
+    const separateRequest = planningDirective(clause) !== undefined && /[，,；;]/u.test(example?.[1] ?? "");
     // “针对登录场景”给出调研对象。单独出现“场景”不能把后面的请求当作示例。
     const topic = /^(?:请|本次|本轮|这次|现在|帮我|务必|先)*(?:针对|对于|关于|围绕|就|面向)[^：:]+$/u.test(clause);
     if (isDescriptiveList(before)
@@ -137,7 +137,7 @@ function requestedDepth(prompt: string) {
 
 function hasDevelopmentAction(prompt: string) {
   // 肯定与否定共用动作词表。逐项判断，避免“不新增，修复旧功能”被整体排除。
-  const actions = /(?:(不需要|不要|无需|不用|禁止|不得|不|别)\s*(?:再|进行|自动)*)?(?:实现|开发|修改|交付|建单|派发|提交|规划|修复|新增|添加)/gu;
+  const actions = /(?:(不需要|不要|无需|不用|禁止|不得|不|别)\s*)?(?:再|进行|自动)*(?:实现|开发|修改|交付|建单|派发|提交|规划|修复|新增|添加)/gu;
   let negatedEnd: number | undefined;
   for (const action of prompt.matchAll(actions)) {
     // “不修复旧功能或新增功能”中的宾语不终止否定，分句和转折则重新判断。
