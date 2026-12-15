@@ -4,6 +4,7 @@ import type { CheckpointRow } from "../../audit/contracts.mts";
 import { sha256HexPattern } from "../../integrity/sha256.mts";
 import type { Artifact, Flow, PlanningRound } from "./state.mts";
 import { definitions, isPlanningRoute, phaseAt, planningPath } from "./phases.mts";
+import { isStoredResearchEvaluation } from "./research-evaluation.mts";
 
 function isPlanningRound(value: unknown): value is PlanningRound {
   if (!isRecord(value) || !isPlanningRoute(value.route) || !isPositiveInteger(value.researchVersion)
@@ -51,7 +52,7 @@ function isClarificationLink(value: unknown) {
   return isRecord(value) && isText(value.cardId) && isText(value.questionId);
 }
 
-function isStoredArtifact(value: unknown) {
+function isStoredArtifact(value: unknown, flow: Flow, historical = false) {
   return isRecord(value) && isVersionRef(value) && isText(value.kind) && Object.hasOwn(definitions, value.kind)
     && isListOf(value.upstream, isVersionRef) && (value.replaces === undefined || isVersionRef(value.replaces))
     && isListOf(value.sections, section => isRecord(section) && isText(section.title) && isText(section.text))
@@ -72,7 +73,9 @@ function isStoredArtifact(value: unknown) {
       && isText(item.id) && /^[a-z][a-z\d._-]{0,63}$/i.test(item.id)
       && Number.isSafeInteger(item.sectionIndex) && typeof item.sectionIndex === "number" && item.sectionIndex >= 0
       && (item.code === "missing" || item.code === "duplicate" || item.code === "invalid" || item.code === "stale" || item.code === "acceptance-mismatch"
-        || item.code === "acceptance-missing" || item.code === "acceptance-duplicate" || item.code === "acceptance-order")));
+        || item.code === "acceptance-missing" || item.code === "acceptance-duplicate" || item.code === "acceptance-order")))
+    && (value.researchEvaluation === undefined || value.kind === "research"
+      && isStoredResearchEvaluation(value.researchEvaluation, value as unknown as Artifact, flow, historical));
 }
 
 export function isRepositorySource(value: unknown): value is NonNullable<Artifact["repositorySource"]> {
@@ -141,8 +144,13 @@ export function storedFlowField(payload: unknown, row: CheckpointRow): string | 
     || !sha256HexPattern.test(admission.promptSha256))) return "admission";
   const source = flow.source;
   if (!isRecord(source) || source.kind !== "request" || !isVersionRef(source) || !isListOf(source.upstream, isVersionRef)) return "flow.source";
+  if (flow.project !== undefined) {
+    const field = storedProjectField(flow.project);
+    if (field) return field;
+  }
   const outputs = flow.outputs;
-  if (!Array.isArray(outputs) || !isListOf(outputs, output => isRecord(output) && isText(output.title) && isListOf(output.artifacts, isStoredArtifact))) return "flow.outputs";
+  if (!Array.isArray(outputs) || !isListOf(outputs, output => isRecord(output) && isText(output.title)
+    && isListOf(output.artifacts, artifact => isStoredArtifact(artifact, flow as unknown as Flow)))) return "flow.outputs";
   const planning = flow.planning;
   if (planning !== undefined && !isPlanningRound(planning)) return "flow.planning";
   if (planning && !matchesPlanning(planning, outputs, flow.status === "ready", flow.planHistory)) return "flow.planning";
@@ -152,12 +160,8 @@ export function storedFlowField(payload: unknown, row: CheckpointRow): string | 
     || attempt.phaseOrdinal !== outputs.length || !phaseAt(outputs.length, planning)
     || attempt.requestVersion !== source.version || !isPositiveInteger(attempt.targetVersion)
     || typeof attempt.started !== "boolean")) return "admission.attempt";
-  if (flow.planHistory !== undefined && !isListOf(flow.planHistory, isStoredArtifact)) return "flow.planHistory";
+  if (flow.planHistory !== undefined && !isListOf(flow.planHistory, artifact => isStoredArtifact(artifact, flow as unknown as Flow, true))) return "flow.planHistory";
   if (flow.clarifications !== undefined && !isListOf(flow.clarifications, isStoredClarification)) return "flow.clarifications";
-  if (flow.project !== undefined) {
-    const field = storedProjectField(flow.project);
-    if (field) return field;
-  }
   const replan = flow.replan;
   if (replan !== undefined && (!isRecord(replan) || !isText(replan.batchId) || !isText(replan.findings)
     || !optionalText(replan.previousRevision) || (replan.sourcePaths !== undefined && !isListOf(replan.sourcePaths, isText)))) return "flow.replan";

@@ -2,6 +2,7 @@ import { issueReferences } from "../issue-references.mts";
 import { issueRevision } from "../../connections/issue-tracker.mts";
 import { gitSha1Pattern } from "../../connections/git/object-id.mts";
 import { scrubAuditText } from "../../audit/redaction.mts";
+import { isStoredResearchEvaluation } from "./research-evaluation.mts";
 import { isRepositorySource } from "./checkpoint.mts";
 import { definitions, planningPath, publicResearchHeader, publicResearchQuery, type PlanningRoute } from "./phases.mts";
 import type { ArtifactKind, ArtifactVersion, ClarificationOrigin, Flow, Phase, PhaseTarget, PlanningRound } from "./state.mts";
@@ -197,8 +198,23 @@ export function projectArtifact(artifact: DocumentArtifact): DocumentArtifact {
   // 旧记录中的标记不代表曾获准读取，不从标记或当前项目快照补造历史来源。
   const sections = artifact.sections.map(({ title, text }) => ({ title, text: stripDocumentEvidence(text) }));
   const data = documentData(sections, repositorySource, artifact.evidence ?? [], artifact.conclusions ?? [], artifact.evidenceDiagnostics ?? []);
+  const evaluation = artifact.kind === "research" ? artifact.researchEvaluation : undefined;
+  const checked = evaluation && isStoredResearchEvaluation(evaluation, { ...artifact, sections },
+    { id: evaluation.flowId, prompt: evaluation.question?.text, source: { id: evaluation.question?.id } }, true)
+    ? evaluation : undefined;
+  if (artifact.kind === "research") {
+    // 本轮只能核验固定仓库资料。链接或论文的引用格式正确，不代表读过原文。
+    // 模型对仓库事实给出的独立评价另存，不能替报告中的其他来源背书。
+    data.conclusions = data.conclusions?.map(item => item.judgment === "fact"
+      || checked && (checked.state !== "evaluated" || !checked.conclusions.some(result =>
+        result.locator.section === item.sectionIndex && result.locator.quote === item.text
+        && result.judgment === "supported" && result.nature === item.judgment))
+      ? { ...item, judgment: "unverified" } : item) ?? [];
+    if (data.evidenceStatus === "verified") data.evidenceStatus = "unverified";
+  }
   return { kind: artifact.kind, id: artifact.id, version: artifact.version,
     upstream: artifact.upstream.map(({ id, version }) => ({ id, version })), ...data,
+    ...(checked ? { researchEvaluation: checked } : {}),
     ...(artifact.replaces ? { replaces: { id: artifact.replaces.id, version: artifact.replaces.version } } : {}),
     ...(artifact.clarificationInputs ? { clarificationInputs: artifact.clarificationInputs.map(({ cardId, questionId }) => ({ cardId, questionId })) } : {}),
     ...(repositorySource ? { repositorySource } : {}) };

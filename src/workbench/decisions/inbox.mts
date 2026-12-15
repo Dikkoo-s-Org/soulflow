@@ -4,7 +4,11 @@ import { publicResearchQuery } from "../../planning/conversation/phases.mts";
 import type { Checkpoint, RecordEvents } from "../../audit/contracts.mts";
 import type { CodexInboxEvent } from "../events.mts";
 import { readDecisionAnswers } from "../../decisions/questions.mts";
-import { startCodexQuestionAttempt, type CodexAttemptEvent } from "../../execution/codex/attempt.mts";
+import { startCodexQuestionAttempt, startCodexReadOnlyTask, type CodexAttemptEvent } from "../../execution/codex/attempt.mts";
+import { finishCodexTask } from "../../execution/codex/admission.mts";
+import { runtimeTimeout } from "../../config/runtime.mts";
+import { researchEvaluationPrompt } from "../../planning/conversation/research-evaluation.mts";
+import type { ResearchEvaluator, ResearchRun } from "../../planning/conversation/state.mts";
 import type { DispatchMonitor } from "../../execution/dispatch-monitor.mts";
 import { frozenPlanningInput } from "../frozen-planning-sources.mts";
 import { maxArtifactTextLength, clarificationOrigin, type Flow, makePhasePrompt, type Phase, type PhaseRunResult, type PhaseTarget } from "../../planning/conversation/flow.mts";
@@ -27,6 +31,9 @@ export function createCodexInbox(workspace: string, options: {
   limit: number;
   answerMaxLength: number;
   startAttempt?: Start | undefined;
+  startResearchEvaluation?: typeof startCodexReadOnlyTask;
+  researchModel?: string | undefined;
+  researchTimeoutMs?: number;
   record?: RecordEvents<CodexInboxEvent>;
   monitor?: DispatchMonitor;
   store?: Checkpoint<DecisionCard, CodexInboxEvent>;
@@ -37,6 +44,7 @@ export function createCodexInbox(workspace: string, options: {
   const routes = new Map<string, (answers: Answers) => boolean>();
   const unsavedTerminals = new Map<DecisionCard, { card: DecisionCard; event: CodexInboxEvent }>();
   const active = new Set<Attempt>();
+  const evaluations = new Set<ReturnType<typeof startCodexReadOnlyTask>>();
   const parkedAttempts = new Set<Attempt>();
   let sequence = 0;
   let lastMessage = "";
@@ -261,6 +269,45 @@ export function createCodexInbox(workspace: string, options: {
   }
 
   return {
+    researchEvaluator: {
+      async readSources(flow) {
+        const frozen = await frozenPlanningInput(workspace, flow.project);
+        if (!frozen) return undefined;
+        const packet: unknown = JSON.parse(frozen);
+        return packet && typeof packet === "object" && "files" in packet ? packet.files : undefined;
+      },
+      async evaluate(input) {
+        const startedAt = Date.now();
+        const timeoutMs = options.researchTimeoutMs ?? runtimeTimeout("SOULFLOW_QUALITY_REVIEW_TIMEOUT_MS");
+        let model: string | null = null;
+        let usage: ResearchRun["usage"] = null;
+        const run = (): ResearchRun => ({ kind: "model", model, budget: `timeoutMs=${timeoutMs}`,
+          elapsedMs: Date.now() - startedAt, timeoutMs, usage, cost: null });
+        try {
+          if (closed) return { receipt: undefined, run: run(), failed: true };
+          const start = options.startResearchEvaluation ?? startCodexReadOnlyTask;
+          const attempt = start({ workspace, prompt: researchEvaluationPrompt(input),
+            admissionGroup: input.flowId, issueUsage: { stage: "planning", flowId: input.flowId },
+            ...(options.researchModel ? { model: options.researchModel } : {}),
+            localLoginOnly: true, disableWebSearch: true, untrustedContext: JSON.stringify(input), onEvent() {},
+            onModel: value => { model = value; }, onTokenUsage: value => { usage = value; },
+            outputSchema: { type: "object", additionalProperties: false, required: ["receipt"],
+              properties: { receipt: { type: "string" } } },
+          });
+          evaluations.add(attempt);
+          const output = await finishCodexTask(attempt, new AbortController().signal, timeoutMs, outcome => {
+            if (outcome !== "completed") throw Error("独立调研评价未完成。");
+            return attempt.output();
+          }).finally(() => evaluations.delete(attempt));
+          const envelope: unknown = JSON.parse(output ?? "");
+          const receipt = envelope && typeof envelope === "object" && "receipt" in envelope
+            && typeof envelope.receipt === "string" ? JSON.parse(envelope.receipt) : undefined;
+          return { receipt, run: run() };
+        } catch {
+          return { receipt: undefined, run: run(), failed: true };
+        }
+      },
+    } satisfies ResearchEvaluator,
     snapshot() {
       retryTerminals();
       return { requests: requests.map(card => unsavedTerminals.has(card)
@@ -300,7 +347,7 @@ export function createCodexInbox(workspace: string, options: {
     },
     close() {
       closed = true;
-      const attempts = [...active];
+      const attempts = [...active, ...evaluations];
       for (const attempt of attempts) attempt.close();
       return Promise.allSettled(attempts.map(attempt => attempt.finished)).then(retryTerminals);
     },

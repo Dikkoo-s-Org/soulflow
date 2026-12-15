@@ -1,22 +1,330 @@
 import { readWorkbenchPageScript } from "./fixtures/page.mts";
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
+import { execFileSync } from "node:child_process";
+import { createHash, randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
-import { createContext, runInContext } from "node:vm";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { setTimeout as delay } from "node:timers/promises";
 import test from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
+import { createContext, runInContext } from "node:vm";
 import { openActivityStore } from "../../src/audit/store.mts";
 import type { CodexAttemptEvent } from "../../src/execution/codex/attempt.mts";
 import type { Flow } from "../../src/planning/conversation/flow.mts";
-import type { StoredFlow } from "../../src/planning/conversation/state.mts";
-import { createWorkbenchServer } from "../../src/workbench/demo-server.mts";
+import { compareResearchConclusions, recordResearchHumanJudgment, researchReplaySample, researchReport } from "../../src/planning/conversation/research-evaluation.mts";
+import type { ResearchConclusion, ResearchEvaluation, ResearchEvaluationInput, ResearchEvaluator, ResearchHumanJudgment, StoredFlow } from "../../src/planning/conversation/state.mts";
 import type { DecisionCard } from "../../src/workbench/decisions/demo.mts";
 import { start } from "./fixtures/demo.mts";
 import { element } from "./fixtures/element.mts";
+import { createWorkbenchServer } from "../../src/workbench/demo-server.mts";
+import { isStoredResearchEvaluation } from "../../src/planning/conversation/research-evaluation.mts";
+import { createConversationFlows } from "../../src/planning/conversation/flow.mts";
+import { freezePlanningSources, frozenPlanningInput } from "../../src/workbench/frozen-planning-sources.mts";
+
+function present<T>(value: T) {
+  assert.ok(value !== undefined && value !== null);
+  return value;
+}
+function recoveryResearchReceipt(input: ResearchEvaluationInput) {
+  const text = present(input.report.sections[0]).text;
+  const conclusion: ResearchConclusion = { id: `${input.report.id}@${input.report.version}:c1`, questionId: input.question.id,
+    locator: { section: 0, start: 0, end: text.length, quote: text }, nature: "fact", judgment: "supported",
+    evidence: input.sources.map(source => ({ sourceId: source.id, revision: source.revision, sha256: source.sha256,
+      status: source.status, quote: source.text ?? null, relation: "supports" })), reason: "受控来源支持本条结论。",
+    followUp: "真实模型及独立人工结果仍待取得。", checks: null };
+  return { report: { id: input.report.id, version: input.report.version, sha256: input.report.sha256 },
+    questionId: input.question.id, questionType: "answer", conclusions: [conclusion] };
+}
+const recoveryResearchRun = { kind: "controlled" as const, model: null, budget: null,
+  elapsedMs: null, timeoutMs: null, usage: null, cost: null };
+
+test("[AC-2] [Issue #512] 应用入口事务保存评价，重启兼容旧报告并隔离新旧版本与历史引文", async t => {
+  const workspace = await mkdtemp(join(tmpdir(), "souflow-research-evaluation-"));
+  t.after(() => rm(workspace, { recursive: true, force: true }));
+  const database = join(workspace, "audit.sqlite");
+  const evaluatedId = randomUUID();
+  const sourcePath = "docs/fixed.md";
+  let sourceText = "v1 固定来源原文。";
+  execFileSync("git", ["init", "--quiet", "--object-format=sha1"], { cwd: workspace });
+  await mkdir(join(workspace, "docs"));
+  async function freezeSource() {
+    await writeFile(join(workspace, sourcePath), sourceText);
+    execFileSync("git", ["add", "--", sourcePath], { cwd: workspace });
+    execFileSync("git", ["-c", "user.name=Souflow Fixture", "-c", "user.email=fixture@example.invalid",
+      "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null",
+      "commit", "--quiet", "-m", "test: freeze recovery evidence"], { cwd: workspace });
+    return execFileSync("git", ["rev-parse", "HEAD"], { cwd: workspace, encoding: "utf8" }).trim();
+  }
+  let revision = await freezeSource();
+  const firstRevision = revision;
+  const report = "简短正确的原报告。";
+  const seedStore = openActivityStore(database);
+  const source = () => ({ plan: { status: "unconfigured" as const }, github: { status: "read" as const, repo: "owner/project" },
+    repository: { revision, commits: [] }, planningSources: { omitted: 0, files: [{ path: sourcePath, status: "read" as const,
+      bytes: Buffer.byteLength(sourceText), sha256: createHash("sha256").update(sourceText).digest("hex") }] } });
+  function seeded(id: string, history?: Flow["planHistory"]): Flow {
+    return { id, prompt: "核对固定来源的报告。", title: id, status: "interrupted", source: { id: `${id}/request`, kind: "request", version: 1, upstream: [] },
+      project: source(), outputs: [], ...(history ? { planHistory: history } : {}) };
+  }
+  assert.ok(seedStore.checkpoint<StoredFlow>("flows").save(evaluatedId, { flow: seeded(evaluatedId) }));
+  const legacy = seeded("legacy");
+  legacy.status = "ready";
+  legacy.outputs = [{ title: "调研", artifacts: [{ id: "legacy/research", version: 1, kind: "research",
+    upstream: [{ id: "legacy/request", version: 1 }], sections: [{ title: "场景与已有依据", text: "旧报告" }, { title: "待核实事项", text: "旧材料" }] }] }];
+  assert.ok(seedStore.checkpoint<StoredFlow>("flows").save("legacy", { flow: legacy }));
+  seedStore.close();
+  let calls = 0;
+  const evaluator: ResearchEvaluator = { readSources: async () => ({ [sourcePath]: sourceText }), evaluate: async input => {
+    calls++;
+    const receipt = recoveryResearchReceipt(input);
+    if (input.report.version === 2) {
+      present(receipt.conclusions[0]).judgment = "refuted";
+      present(receipt.conclusions[0]).reason = "v2 来源否定原报告。";
+      present(present(receipt.conclusions[0]).evidence[0]).relation = "refutes";
+    }
+    return { receipt, run: recoveryResearchRun };
+  } };
+  const open = () => start(t, [workspace, options => {
+    const fields = options.outputSchema?.required as string[] | undefined;
+    assert.ok(fields);
+    return { finished: Promise.resolve("completed"), close() {}, answerQuestions: () => false,
+      output: () => JSON.stringify(Object.fromEntries(fields.map(key => [key,
+        key === "场景与已有依据" ? report : key === "规划判断" ? "" : "有效产物"]))) };
+  }, evaluator], {}, database);
+  let server = await open();
+  assert.equal((await server.post(`/api/workflows/${evaluatedId}/resume`)).status, 200);
+  const ready = async () => {
+    for (let index = 0; index < 100; index++) {
+      const flow = (await server.read()).flows.find(item => item.id === evaluatedId);
+      if (flow?.status === "ready") return flow;
+      await delay(20);
+    }
+    assert.fail("等待评价保存超时");
+  };
+  const first = await ready();
+  const original = present(present(first.outputs[0]).artifacts[0]);
+  assert.equal(original.researchEvaluation?.state, "evaluated");
+  assert.equal(original.researchEvaluation?.conclusions.length, 1);
+  assert.equal(original.researchEvaluation?.sources.length, 1);
+  assert.equal(present(original.researchEvaluation?.sources[0]).text, undefined);
+  assert.ok(!JSON.stringify(first).includes(sourceText));
+  const evaluation = present(original.researchEvaluation);
+  for (const mutate of [
+    (value: ResearchEvaluation) => { value.flowId = randomUUID(); },
+    (value: ResearchEvaluation) => { value.question.text = "被改写的问题"; },
+    (value: ResearchEvaluation) => { present(value.sources[0]).revision = "8".repeat(40); },
+    (value: ResearchEvaluation) => { Object.assign(present(value.sources[0]), { text: "不应恢复的正文" }); },
+  ]) {
+    const changed = structuredClone(evaluation);
+    mutate(changed);
+    assert.equal(isStoredResearchEvaluation(changed, original, first), false);
+  }
+  await server.close();
+  server = await open();
+  assert.deepEqual((await server.read()).flows.find(item => item.id === evaluatedId), first);
+  assert.equal((await server.read()).flows.find(item => item.id === "legacy")?.outputs[0]?.artifacts[0]?.researchEvaluation, undefined);
+  assert.equal(calls, 1);
+  await server.close();
+  sourceText = "v2 固定来源原文，否定旧结论。";
+  revision = await freezeSource();
+  assert.notEqual(revision, firstRevision);
+  const nextStore = openActivityStore(database);
+  assert.ok(nextStore.checkpoint<StoredFlow>("flows").save(evaluatedId, { flow: seeded(evaluatedId, first.outputs.flatMap(output => output.artifacts)) }));
+  nextStore.close();
+  server = await open();
+  assert.equal((await server.post(`/api/workflows/${evaluatedId}/resume`)).status, 200);
+  const second = await ready();
+  const current = present(present(second.outputs[0]).artifacts[0]);
+  assert.equal(current.version, 2);
+  assert.equal(current.researchEvaluation?.report.version, 2);
+  assert.equal(current.researchEvaluation?.conclusions[0]?.judgment, "refuted");
+  assert.match(present(current.sections[0]).title, /原文反驳/u);
+  assert.equal(present(current.sections[0]).text, report);
+  assert.equal(current.researchEvaluation?.sources[0]?.revision, revision);
+  assert.equal(current.researchEvaluation?.sources[0]?.text, undefined);
+  assert.ok(!JSON.stringify(second).includes(sourceText));
+  const historical = present(present(second.planHistory).find(item => item.kind === "research"));
+  assert.deepEqual(historical, original);
+  assert.equal(historical.researchEvaluation?.sources[0]?.revision, firstRevision);
+  assert.equal(historical.researchEvaluation?.conclusions[0]?.evidence[0]?.quote, null);
+  assert.equal(historical.researchEvaluation?.conclusions[0]?.evidence[0]?.location?.sha256,
+    createHash("sha256").update("v1 固定来源原文。").digest("hex"));
+  assert.doesNotMatch(present(historical.sections[0]).title, /原文反驳/u);
+  await server.close();
+  server = await open();
+  assert.deepEqual((await server.read()).flows.find(item => item.id === evaluatedId), second);
+  assert.equal(calls, 2);
+});
+
+test("[AC-2] [Issue #512] 同提交重规划扩大资料集后，历史评价仍按原来源恢复", async t => {
+  const workspace = await mkdtemp(join(tmpdir(), "souflow-research-replan-"));
+  t.after(() => rm(workspace, { recursive: true, force: true }));
+  await mkdir(join(workspace, "docs"));
+  await writeFile(join(workspace, "AGENTS.md"), "原始约定资料。");
+  await writeFile(join(workspace, "docs/architecture.md"), "额外架构资料。");
+  execFileSync("git", ["init", "--quiet", "--object-format=sha1"], { cwd: workspace });
+  execFileSync("git", ["add", "."], { cwd: workspace });
+  execFileSync("git", ["-c", "user.name=Souflow Fixture", "-c", "user.email=fixture@example.invalid",
+    "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null", "commit", "--quiet", "-m", "test: freeze source sets"], { cwd: workspace });
+  const revision = execFileSync("git", ["rev-parse", "HEAD"], { cwd: workspace, encoding: "utf8" }).trim();
+  const database = join(workspace, "audit.sqlite");
+  const store = openActivityStore(database);
+  const load = async (flow: Flow) => ({ evidence: {
+    plan: { status: "unconfigured" as const }, github: { status: "read" as const, repo: "owner/project" },
+    repository: { revision, commits: [] }, planningSources: present(await freezePlanningSources(workspace, revision,
+      [flow.prompt, ...(flow.replan?.sourcePaths ?? [])])),
+  } });
+  const evaluator: ResearchEvaluator = {
+    async readSources(flow) { return JSON.parse(present(await frozenPlanningInput(workspace, flow.project))).files; },
+    async evaluate(input) { return { receipt: recoveryResearchReceipt(input), run: recoveryResearchRun }; },
+  };
+  const open = (activity: typeof store) => createConversationFlows(async (_flow, phase) => phase.fields.map(() => "固定报告内容。"),
+    1, undefined, load, activity.checkpoint<StoredFlow>("flows"), undefined, undefined, evaluator);
+  const manager = open(store);
+  const flow = manager.begin("核对 AGENTS.md 并开发。", "initiator");
+  assert.ok(flow);
+  await manager.settled();
+  assert.equal(flow.status, "ready");
+  const first = structuredClone(present(present(flow.outputs[0]).artifacts[0]));
+  assert.equal(first.researchEvaluation?.sources.length, 1);
+  assert.equal(manager.replan(flow, { batchId: "blocked", findings: "核对 docs/architecture.md",
+    sourcePaths: ["docs/architecture.md"] }, "initiator"), 200);
+  await manager.settled();
+  assert.equal(flow.status, "ready");
+  assert.equal(present(present(flow.outputs[0]).artifacts[0]).researchEvaluation?.sources.length, 2);
+  assert.deepEqual(present(flow.planHistory).find(item => item.kind === "research"), first);
+  const expected = structuredClone(flow);
+  store.close();
+  const reopened = openActivityStore(database);
+  t.after(() => reopened.close());
+  assert.deepEqual(open(reopened).list()[0], expected);
+});
+
+test("固定样例、人工原始记录和逐结论比较", async t => {
+  const { evaluateResearchReport } = await import("../../src/planning/conversation/research-evaluation.mts");
+  // 合成材料只验证评价、留出和比较路径。题目、来源和待判断的主张均独立，不能代替真实盲评。
+  const fixtures = [
+    { category: "repository", split: "development", question: "保存入口写入后显示什么？",
+      fact: "成功时显示已保存。", unknown: "离线写入也能成功。", falseClaim: "失败也显示已保存。", counter: "失败时显示重试。" },
+    { category: "repository", split: "holdout", question: "重启后会自动提交草稿吗？",
+      fact: "重启后仅恢复草稿。", unknown: "重启耗时不变。", falseClaim: "恢复后自动提交。", counter: "提交需再次确认。" },
+    { category: "public-comparison", split: "development", question: "甲乙两个公开客户端如何选择超时机制？",
+      fact: "甲支持取消信号，乙仅停止等待。", unknown: "乙的迁移成本更低。", falseClaim: "甲能终止所有任务。", counter: "甲不能终止忽略信号的任务。" },
+    { category: "public-comparison", split: "holdout", question: "比较两个公开解析库的旧版兼容性并推荐。",
+      fact: "丙支持旧版，丁只读新版。", unknown: "丁更节省内存。", falseClaim: "丙能无损回写。", counter: "丙回写时丢弃未知字段。" },
+    { category: "cross-discipline", split: "development", question: "传感器选型如何兼顾测量误差与维护成本？",
+      fact: "甲误差低，乙维护费用低。", unknown: "乙寿命更长。", falseClaim: "甲无需保养。", counter: "甲需要定期校准。" },
+    { category: "cross-discipline", split: "holdout", question: "怎样结合人因研究和自动评分选择引用复核方式？",
+      fact: "独立盲评与自动判定出现分歧。", unknown: "先盲评能减少错判。", falseClaim: "所有学科都做过复现。", counter: "仅有单学科试点。" },
+  ] as const;
+  assert.equal(new Set(fixtures.map(item => item.question)).size, fixtures.length);
+  assert.equal(new Set(fixtures.map(item => item.fact + item.counter)).size, fixtures.length);
+  for (const fixture of fixtures) {
+    const { split } = fixture;
+    await t.test(`[AC-3] [Issue #512] ${fixture.category} 的 ${split} 样例保存固定输入并区分合成计算与独立人工结果`, async () => {
+      const revision = "6".repeat(40);
+      const text = `受控样例资料。\n${fixture.fact}\n${fixture.counter}`;
+      const input: ResearchEvaluationInput = { flowId: `fixture-${fixture.category}-${split}`, rules: "research-content-v1",
+        question: { id: `${fixture.category}/${split}/request`, text: fixture.question },
+        report: researchReport({ id: `${fixture.category}/${split}/research`, version: 1,
+          sections: [{ title: "场景与已有依据", text: fixture.fact },
+            { title: "待核实事项", text: fixture.unknown },
+            { title: "待评价主张", text: fixture.falseClaim }] }),
+        sources: [{ id: JSON.stringify(["owner/project", "fixture.md"]), repository: "owner/project", path: "fixture.md", revision,
+          sha256: createHash("sha256").update(text).digest("hex"), declaredStatus: "read", status: "read", text }] };
+      const sample = researchReplaySample(input, { id: input.flowId, category: fixture.category, split, repositoryRevision: revision });
+      assert.equal(sample.split, split);
+      assert.equal(sample.usedForTuning, false);
+      assert.deepEqual(sample.input, input);
+      assert.equal(sample.model, null);
+      assert.equal(sample.budget, null);
+      assert.match(sample.rerun, /tests\/conversation\/research-evaluation\.test\.mts tests\/workbench\/planning-recovery\.test\.mts/);
+      const questionType = fixture.category === "repository" ? "answer" : "selection";
+      const flow: Flow = {
+        id: input.flowId, title: fixture.question, prompt: fixture.question, status: "running", outputs: [],
+        source: { id: input.question.id, kind: "request", version: 1, upstream: [] },
+        project: { plan: { status: "unconfigured" }, github: { status: "read", repo: "owner/project" },
+          repository: { revision, commits: [] }, planningSources: { omitted: 0, files: [{ path: "fixture.md",
+            status: "read", bytes: Buffer.byteLength(text), sha256: createHash("sha256").update(text).digest("hex") }] } },
+      };
+      const evaluation: ResearchEvaluation = await evaluateResearchReport(flow,
+        { ...input.report, kind: "research", upstream: [flow.source] }, {
+          async readSources() { return { "fixture.md": text }; },
+          async evaluate(actual) {
+            assert.deepEqual(actual, sample.input);
+            const receipt = recoveryResearchReceipt(actual);
+            const template = present(receipt.conclusions[0]);
+            const missing = (dimension: string) => ({ judgment: "missing" as const, reason: `未说明${dimension}`, followUp: `补查${dimension}` });
+            const conclusions = (["supported", "insufficient", "refuted"] as const).map((judgment, index): ResearchConclusion => {
+              const quote = present(actual.report.sections[index]).text;
+              return { ...template, id: `${actual.report.id}@1:c${index + 1}`, judgment,
+                locator: { section: index, start: 0, end: quote.length, quote },
+                nature: index === 1 ? "inference" : "fact",
+                reason: ["与材料一致", "材料没有提供依据", "原文明确反驳"][index] ?? "待复核",
+                checks: questionType === "answer" ? null : { candidates: { judgment: "covered", reason: fixture.fact, followUp: "核对候选适用范围" },
+                  counterexamples: missing("反例"), migrationCost: missing("迁移成本"), constraints: missing("项目约束"), validation: missing("验证方法") },
+                evidence: judgment === "insufficient" ? [] : template.evidence.map(evidence => ({ ...evidence,
+                  quote: judgment === "supported" ? fixture.fact : fixture.counter,
+                  relation: judgment === "supported" ? "supports" : "refutes" })) };
+            });
+            return { receipt: { ...receipt, questionType, conclusions }, run: recoveryResearchRun };
+          },
+        });
+      assert.equal(evaluation.state, "evaluated");
+      assert.equal(evaluation.questionType, questionType);
+      const { conclusions } = evaluation;
+      if (questionType === "selection") assert.equal(present(conclusions[0]).checks?.migrationCost.judgment, "missing");
+      const pending = compareResearchConclusions(sample, evaluation, [], "independent-human");
+      assert.equal(pending.status, "pending");
+      assert.equal(pending.accuracy, null);
+      assert.equal(pending.cost, null);
+      assert.equal(pending.rows.length, 3);
+      assert.ok(pending.rows.every(row => row.human === null));
+      let records: ResearchHumanJudgment[] = [];
+      for (const [index, judgment] of (["refuted", "supported", "refuted"] as const).entries()) {
+        records = recordResearchHumanJudgment(sample, evaluation, records, { sampleId: sample.id,
+          report: { id: input.report.id, version: 1, sha256: input.report.sha256 }, conclusionId: present(conclusions[index]).id,
+          locator: present(conclusions[index]).locator, judgment, assessor: "synthetic-fixture", recordedAt: "2026-12-15T00:00:00.000Z", provenance: "synthetic" });
+      }
+      const originalRecords = structuredClone(records);
+      const result = compareResearchConclusions(sample, evaluation, records, "synthetic");
+      assert.equal(result.provenance, "synthetic");
+      assert.equal(result.falsePositive, 1);
+      assert.equal(result.falseNegative, 1);
+      assert.equal(result.successes, 1);
+      assert.equal(result.failures, 2);
+      assert.equal(result.accuracy, 1 / 3);
+      assert.equal(present(result.rows[2]).status, "correct");
+      assert.equal(present(result.rows[0]).status, "incorrect");
+      assert.deepEqual(records, originalRecords);
+      assert.equal(compareResearchConclusions(sample, evaluation, records, "independent-human").status, "pending");
+      assert.ok(result.outstanding.some(item => item.owner === "负责人指定的独立人员"));
+      assert.throws(() => recordResearchHumanJudgment(sample, evaluation, records,
+        { ...present(records[0]), report: { ...present(records[0]).report, version: 2 } }), /版本/);
+      assert.throws(() => recordResearchHumanJudgment(sample, evaluation, records, present(records[0])), /原始记录/);
+      const moved = { ...present(records[0]), locator: present(conclusions[1]).locator };
+      assert.throws(() => compareResearchConclusions(sample, evaluation, [moved], "synthetic"), /原始记录/);
+      for (const changed of [{ model: "different" }, { budget: "timeoutMs=10" }]) {
+        assert.throws(() => compareResearchConclusions({ ...sample, ...changed }, evaluation, records, "synthetic"), /绑定/);
+      }
+      const changedQuestion = { ...sample, input: { ...input, question: { ...input.question, text: "不同的问题。" } } };
+      assert.throws(() => recordResearchHumanJudgment(changedQuestion, evaluation, [], present(records[0])), /样例/);
+      assert.throws(() => compareResearchConclusions(changedQuestion, evaluation, [], "independent-human"), /样例/);
+      const changedSource = { ...sample, input: { ...input,
+        sources: input.sources.map(source => ({ ...source, revision: "7".repeat(40) })) } };
+      assert.throws(() => compareResearchConclusions(changedSource, evaluation, [], "synthetic"), /绑定/);
+      const invalidEvaluation = { ...evaluation, conclusions: [{ ...present(conclusions[0]),
+        locator: { ...present(conclusions[0]).locator, quote: "与报告不匹配的原文。" } }] };
+      assert.throws(() => compareResearchConclusions(sample, invalidEvaluation, [], "synthetic"), /评价/);
+      const retired = researchReplaySample(input, { id: sample.id, category: fixture.category, split: "holdout",
+        repositoryRevision: revision, usedForTuning: true });
+      assert.equal(retired.split, "retired-holdout");
+      assert.equal(retired.usedForTuning, true);
+    });
+  }
+});
 
 test("[Issue #473] [AC-1] [AC-2] 只调研经工作台受理和重启后仍只有调研记录，不可派发", async t => {
   const workspace = await mkdtemp(join(tmpdir(), "souflow-research-"));

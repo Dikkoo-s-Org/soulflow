@@ -18,7 +18,9 @@ import type { MemberKeys } from "./members.mts";
 import type { RemoteLanConfig } from "./device/ingress.mts";
 import type { TrustedVerificationConfigs } from "./trusted-verification.mts";
 
-export type LiveOptions = [workspace: string, startAttempt?: Parameters<typeof createCodexInbox>[1]["startAttempt"]];
+// 自定义执行夹具须显式注入评价接口，避免受控测试意外启动真实模型。
+export type LiveOptions = [workspace: string, startAttempt?: Parameters<typeof createCodexInbox>[1]["startAttempt"],
+  researchEvaluator?: import("../planning/conversation/state.mts").ResearchEvaluator];
 export type RepositorySettings = Readonly<Record<string, {
   workspace: string;
   planPath?: string;
