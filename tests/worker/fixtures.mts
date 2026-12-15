@@ -57,8 +57,12 @@ export function startOffer(workers: CodeWorkerPool, device: QueueDevice, offer: 
 
 export function submitTestedOffer(workers: CodeWorkerPool, device: QueueDevice, offer: CodeOffer) {
   const receipt = { id: offer.id, digest: offer.digest };
-  const output = JSON.stringify({ report: "测试候选补丁", edits: [{ path: fileFor(offer.work.issue), before: "false", after: "true" }] });
+  const [file] = offer.work.files;
+  assert.ok(file);
+  const result = { report: "测试候选补丁", edits: [{ path: file.path, before: "false", after: "true" }] };
+  const output = JSON.stringify(result);
   assert.equal(workers.receipt(device, { ...receipt, at: 3, phase: "tested", patch: contentDigest(output), output }), 200);
+  return result;
 }
 
 export function finishOffer(workers: CodeWorkerPool, device: QueueDevice, offer: CodeOffer) {
@@ -66,7 +70,9 @@ export function finishOffer(workers: CodeWorkerPool, device: QueueDevice, offer:
   submitTestedOffer(workers, device, offer);
 }
 
-export async function queueFixture(numbers: number[], baseRevision = base) {
+export async function queueFixture(numbers: number[], baseRevision = base,
+  files: ReadonlyMap<number, { path: string; text: string }> = new Map()) {
+  const sourceFor = (number: number) => files.get(number) ?? { path: fileFor(number), text: fileText };
   const issueNumbers = [...new Set([1, 2, 3, ...numbers])];
   const flow = await readyQualityFlow();
   flow.project = { repository: { revision: baseRevision, commits: [] }, plan: { status: "read" }, github: { status: "read" } };
@@ -74,7 +80,7 @@ export async function queueFixture(numbers: number[], baseRevision = base) {
   assert.ok(plan);
   const planVersion = plan.version;
   const drafts: QualityTicket[] = issueNumbers.map(number => ({ id: `T${number}`, title: `工单 ${number}`, instructions: `开发 ${number}`,
-    paths: [fileFor(number)], criteria: ["AC-1"], dependsOn: [], validation }));
+    paths: [sourceFor(number).path], criteria: ["AC-1"], dependsOn: [], validation }));
   const quality = await reviewQuality(qualityPacket(flow, baseRevision, id(1), drafts),
     { id: id(1), base: baseRevision, items: drafts }, passingQualityReview, new AbortController().signal);
   const binding = { policy: quality.policy, flowDigest: quality.flowDigest, batchDigest: quality.batchDigest };
@@ -89,7 +95,7 @@ export async function queueFixture(numbers: number[], baseRevision = base) {
   };
   const claim = (number: number): Claim => ({ ...read(number), requestId: id(1), claimedBy: queueOwner, account: queueOwner, syncedAt: 0,
     phase: "waiting", approval: { flowId: flow.id, planId: plan.id, version: plan.version, quality: binding, issueRevision: issueRevision(read(number)) },
-    delivery: { baseRevision, files: [fileFor(number)], dependsOn: [], instructions: `开发 ${number}` } });
+    delivery: { baseRevision, files: [sourceFor(number).path], dependsOn: [], instructions: `开发 ${number}` } });
   const claims = new Map(numbers.map(number => [String(number), claim(number)]));
   const attempts = new Map<string, WorkerAttempt>();
   const accepted: string[] = [];
@@ -110,10 +116,11 @@ export async function queueFixture(numbers: number[], baseRevision = base) {
         return pull;
       } } };
   function work(number: number, executionRevision = baseRevision, upstream: string[] = []): CodeWork {
+    const { path, text } = sourceFor(number);
     return { repo: queueRepo, issue: number, issueRevision: issueRevision(read(number)), revision: executionRevision, upstream,
       plan: { flowId: flow.id, version: planVersion, flowDigest: binding.flowDigest, batchDigest: binding.batchDigest },
-      files: [{ path: fileFor(number), sha256: contentDigest(fileText), bytes: Buffer.byteLength(fileText) }],
-      instructions: `开发 ${number}`, context: JSON.stringify({ editableFiles: [{ path: fileFor(number), text: fileText }], readOnlySources: {} }) };
+      files: [{ path, sha256: contentDigest(text), bytes: Buffer.byteLength(text) }],
+      instructions: `开发 ${number}`, context: JSON.stringify({ editableFiles: [{ path, text }], readOnlySources: {} }) };
   }
   function open(options: { query?: boolean; delivery?: Partial<IssueDeliveryOptions>; beforeExecute?: (issue: number) => Promise<void>;
     beforeOffer?: (issue: number) => Promise<void>; retainedArtifactOnDeferral?: string; rejectCleanupAudit?: boolean;

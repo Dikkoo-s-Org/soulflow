@@ -37,8 +37,13 @@ function stringMapSetting(name: string): Record<string, string> {
 
 type ReplayProblem = {
   code: "invalid-json" | "invalid-input" | "invalid-manifest" | "invalid-candidate" | "unchanged-candidate"
-    | "missing" | "invalid-value" | "different" | "out-of-scope";
+    | "unchanged-output" | "missing" | "invalid-value" | "different" | "out-of-scope";
   path: string;
+};
+
+type ReplayCheckOptions = {
+  requireCandidateChange: boolean;
+  requireOutputChange: boolean;
 };
 
 function replayObject(value: unknown): value is Record<string, unknown> {
@@ -49,11 +54,16 @@ function replayText(value: unknown) {
   return typeof value === "string" && value.trim().length > 0;
 }
 
+function replayDigest(value: unknown) {
+  return typeof value === "string" && sha256HexPattern.test(value);
+}
+
+const outputDigestField = "outputDigest";
 const replayFixedFields = new Map<string, (value: unknown) => boolean>([
   ["repository", replayText],
   ["repoCommit", value => typeof value === "string" && gitObjectIdPattern.test(value) && !/^0+$/.test(value)],
   ["acceptanceVersion", value => replayText(value) || (typeof value === "number" && Number.isSafeInteger(value) && value > 0)],
-  ["inputDigest", value => typeof value === "string" && sha256HexPattern.test(value)],
+  ["inputDigest", replayDigest],
   ["model", replayText],
   ["budget", value => (typeof value === "number" && Number.isFinite(value) && value > 0)
     || (replayObject(value) && Object.keys(value).length > 0)],
@@ -84,7 +94,21 @@ function replayDifferences(left: unknown, right: unknown, path: string,
   reasons.push({ code, path });
 }
 
-function checkReplay(input: unknown, requireCandidateChange: boolean): ReplayProblem[] {
+function validateReplayField(manifest: Record<string, unknown>, side: "a" | "b", field: string,
+  valid: (value: unknown) => boolean, reasons: ReplayProblem[]): boolean {
+  const path = replayPath(`/${side}`, field);
+  if (!Object.hasOwn(manifest, field)) {
+    reasons.push({ code: "missing", path });
+    return false;
+  }
+  if (!valid(manifest[field])) {
+    reasons.push({ code: "invalid-value", path });
+    return false;
+  }
+  return true;
+}
+
+function checkReplay(input: unknown, { requireCandidateChange, requireOutputChange }: ReplayCheckOptions): ReplayProblem[] {
   if (!replayObject(input)) return [{ code: "invalid-input", path: "" }];
   const { a, b, candidate } = input;
   const reasons: ReplayProblem[] = [];
@@ -94,7 +118,7 @@ function checkReplay(input: unknown, requireCandidateChange: boolean): ReplayPro
 
   // 固定条件独立检查，即使被错误声明为候选也要保留实际差异。
   const validCandidate = typeof candidate === "string" && candidate.length > 0
-    && !/[\s,;，；]/u.test(candidate) && !replayFixedFields.has(candidate)
+    && !/[\s,;，；]/u.test(candidate) && !replayFixedFields.has(candidate) && candidate !== outputDigestField
     && Object.hasOwn(a, candidate) && Object.hasOwn(b, candidate);
   if (!validCandidate) reasons.push({ code: "invalid-candidate", path: "/candidate" });
   else if (requireCandidateChange) {
@@ -105,31 +129,32 @@ function checkReplay(input: unknown, requireCandidateChange: boolean): ReplayPro
   }
 
   for (const [field, valid] of replayFixedFields) {
-    for (const [side, manifest] of [["a", a], ["b", b]] as const) {
-      const path = replayPath(`/${side}`, field);
-      const value = manifest[field];
-      if (!Object.hasOwn(manifest, field)) {
-        reasons.push({ code: "missing", path });
-      } else if (!valid(value)) {
-        reasons.push({ code: "invalid-value", path });
-      }
-    }
+    validateReplayField(a, "a", field, valid, reasons);
+    validateReplayField(b, "b", field, valid, reasons);
     if (Object.hasOwn(a, field) && Object.hasOwn(b, field)) {
       replayDifferences(a[field], b[field], replayPath("", field), "different", reasons);
     }
   }
+  if (requireOutputChange) {
+    const validA = validateReplayField(a, "a", outputDigestField, replayDigest, reasons);
+    const validB = validateReplayField(b, "b", outputDigestField, replayDigest, reasons);
+    if (validA && validB && a[outputDigestField] === b[outputDigestField]) {
+      reasons.push({ code: "unchanged-output", path: replayPath("", outputDigestField) });
+    }
+  }
   for (const key of new Set([...Object.keys(a), ...Object.keys(b)])) {
-    if (replayFixedFields.has(key) || (validCandidate && key === candidate)) continue;
+    if (replayFixedFields.has(key) || (validCandidate && key === candidate)
+      || (requireOutputChange && key === outputDigestField)) continue;
     replayDifferences(Object.hasOwn(a, key) ? a[key] : undefined,
       Object.hasOwn(b, key) ? b[key] : undefined, replayPath("", key), "out-of-scope", reasons);
   }
   return reasons;
 }
 
-async function runReplayCheck(requireCandidateChange: boolean) {
+async function runReplayCheck(options: ReplayCheckOptions) {
   let reasons: ReplayProblem[];
   try {
-    reasons = checkReplay(await readJson(process.stdin), requireCandidateChange);
+    reasons = checkReplay(await readJson(process.stdin), options);
   } catch (error) {
     // 解析异常可能包含输入原文，离线回执只返回稳定的错误类别。
     reasons = [{ code: error instanceof SyntaxError ? "invalid-json" : "invalid-input", path: "" }];
@@ -138,7 +163,12 @@ async function runReplayCheck(requireCandidateChange: boolean) {
 }
 
 export async function runWorkbenchCli(start: StartWorkbench, address: string) {
-  if (process.argv.includes("--check-replay")) return runReplayCheck(process.argv.includes("--require-candidate-change"));
+  if (process.argv.includes("--check-replay")) {
+    return runReplayCheck({
+      requireCandidateChange: process.argv.includes("--require-candidate-change"),
+      requireOutputChange: process.argv.includes("--require-output-change"),
+    });
+  }
   loadLocalEnv();
   const recheck = process.env.SOULFLOW_GITHUB_RECHECK;
   delete process.env.SOULFLOW_GITHUB_RECHECK;
