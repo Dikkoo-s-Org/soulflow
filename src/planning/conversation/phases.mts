@@ -15,7 +15,7 @@ const steps = [
     "未编号需求按需澄清，按实际需求确定验收项数量，完整覆盖已确认的范围和异常场景。逐项编号并在目标与范围中说明与原始需求及有效答复的对应关系，确保来源可追溯。",
     "「验收条件」只输出逐项编号的验收内容，每项一行，禁止附加标题、清单、小结或交付说明。将原文要求的整体交付安排完整写入「目标与范围」，包括适用的真实夹具运行、桌面和手机预览、复核、合并及人工确认安排，注明所需证据、准备人和取得时点。",
   ].join(" ") },
-  { title: "技术选型", artifacts: ["technology"], instruction: "比较满足需求的技术方案与约束。影响交付的重大选择使用 request_user_input 确认；保留必要的假设。" },
+  { title: "技术选型", artifacts: ["technology"], instruction: "比较满足需求的技术方案与约束。保留必要的假设。" },
   { title: "开发文档", artifacts: ["prd", "development-plan"], instruction: [
     "分别生成可审阅的 PRD 和开发计划。开发计划基于本阶段生成的 PRD 和已记录的技术选型，引用需求验收条件并说明实现顺序和验证方法。",
     "PRD 和开发计划都要完整承接「目标与范围」中的整体交付安排、证据要求、准备人和取得时点。按原编号逐项对应操作、异常场景、预期结果和验证证据，不遗漏、不交换归属，不把整体交付安排另编为验收项。缺少的证据标为待验收。",
@@ -30,8 +30,20 @@ type PhaseDefinition = {
   instruction: string;
 };
 
+const decisionDiscussion = [
+  "重大选择讨论规则。对照原始需求和有效答复，区分负责人明确决定、代码现状、历史提案和助手推荐。",
+  "只有负责人给出的明确决定才构成确认。已有实现、历史提案、助手推荐、沉默和超时均不能作为确认依据。沿用同一问题上较新的明确决定，无需重复提问。",
+  "会实质影响范围、验收、交付或长期架构的选择尚未确定时，在写定方案前主动使用 request_user_input 征求负责人意见。提问时说明候选方案、推荐依据、各方案的代价，以及对权限、迁移和维护的相关影响。",
+  "未获明确答复时将该选择保留为待决事项。常规实现直接处理，单纯收集资料无需负责人拍板。",
+].join(" ");
+
 function withFields(step: PhaseDefinition) {
-  return { ...step, fields: step.artifacts.flatMap<string>(kind => definitions[kind].fields) };
+  const needsDiscussion = step.artifacts.includes("requirements") || step.artifacts.includes("technology");
+  return {
+    ...step,
+    instruction: needsDiscussion ? `${step.instruction} ${decisionDiscussion}` : step.instruction,
+    fields: step.artifacts.flatMap<string>(kind => definitions[kind].fields),
+  };
 }
 
 export const phases = steps.map(withFields);
