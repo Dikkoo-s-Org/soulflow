@@ -97,23 +97,29 @@ async function originalFailure(scenario: string) {
   assert.ok(source);
   const assertion = scenario === "assertion";
   const path = assertion ? "tests/queue.test.mts" : source.path;
-  work.files = [{ ...source, path }];
-  work.context = work.context.replace(source.path, path);
+  const oldError = scenario === "old-error";
+  const before = oldError ? `${fileText}export const previous: number = true;\n` : fileText;
+  work.files = [{ ...source, path, sha256: contentDigest(before), bytes: Buffer.byteLength(before) }];
+  work.context = JSON.stringify({ editableFiles: [{ path, text: before }], readOnlySources: {} });
   const signal = AbortSignal.timeout(workerTimeout);
   try {
     const poll = pool.poll(device, signal);
     const job = pool.execute(work, signal, workerTimeout, () => {}, async () => {}, receipt =>
-      verifyCandidatePatch(new Map([[path, { content: fileText, mode: 0o100644 }]]),
+      verifyCandidatePatch(new Map([[path, { content: before, mode: 0o100644 }]]),
         receipt.candidateFiles ?? [], receipt.candidatePatch ?? ""));
     const offer = await nextOffer(poll);
     assert.equal(await acceptOffer(pool, device, offer), 200);
     const sessionId = scenario === "not-started" ? "old-thread" : startOffer(pool, device, offer);
-    const candidateFiles = [{ path, before: source.sha256, after: contentDigest(fileText.replace("false", "true")), mode: 0o100644 }];
+    const replacement = scenario === "syntax" ? "" : scenario === "typo" ? "({workable:true}).workabl" : "true";
+    const after = before.replace("false", replacement);
+    const candidateFiles = [{ path, before: contentDigest(before), after: contentDigest(after), mode: 0o100644 }];
     const candidatePatch = [`diff --git a/before/${path} b/after/${path}`, `--- a/before/${path}`, `+++ b/after/${path}`,
-      "@@ -1 +1 @@", "-export const ready = false;", "+export const ready = true;", ""].join("\n");
-    const code = assertion ? "TEST:ERR_ASSERTION" : scenario === "environment" ? "TS2307" : "TS2322";
+      oldError ? "@@ -1,2 +1,2 @@" : "@@ -1 +1 @@", "-export const ready = false;", `+export const ready = ${replacement};`,
+      ...(oldError ? [" export const previous: number = true;"] : []), ""].join("\n");
+    const code = assertion ? "TEST:ERR_ASSERTION" : scenario === "environment" ? "TS2307"
+      : scenario === "syntax" ? "TS1109" : scenario === "typo" ? "TS2551" : "TS2322";
     const failure = readCodeReceipt({ id: offer.id, digest: offer.digest, phase: "failed", at: 3, failureStage: "tests",
-      isolation: { step: "quality", outcome: "exit", exitCode: 1, diagnostics: [`${path}:1:14 ${code}`],
+      isolation: { step: "quality", outcome: "exit", exitCode: 1, diagnostics: [`${path}:${oldError ? 2 : 1}:14 ${code}`],
         ...(scenario === "incomplete" ? { diagnosticsIncomplete: true } : {}) },
       candidateFiles, candidateDigest: contentDigest(JSON.stringify(candidateFiles)),
       ...(scenario === "missing-patch" ? {} : { candidatePatch, candidatePatchDigest: contentDigest(candidatePatch) }) });
@@ -137,7 +143,7 @@ async function originalFailure(scenario: string) {
 }
 
 test("原卡授权的设备工单自动续派", async t => {
-  for (const scenario of ["typescript", "assertion", "not-authorized", "not-started", "missing-patch", "incomplete",
+  for (const scenario of ["typescript", "syntax", "typo", "old-error", "assertion", "not-authorized", "not-started", "missing-patch", "incomplete",
     "bad-digest", "conflicting-failure", "environment", "conflicting-offer", "explicit-override", "wrong-owner", "upstream", "write-error",
     "second-failure", "revoked"] as const) {
     await t.test(`[AC-2] [Issue #471] 原提交上的一次设备续派 ${scenario}`, async () => {
@@ -165,7 +171,7 @@ test("原卡授权的设备工单自动续派", async t => {
         pool = session.workers;
         return session;
       };
-      const expectedOffer = scenario === "typescript" || scenario === "second-failure";
+      const expectedOffer = ["typescript", "syntax", "typo", "second-failure"].includes(scenario);
       const prior = fixture.attempts.size;
       let interrupted: ReturnType<typeof fixture.claims.get>;
       const persist = fixture.claims.set.bind(fixture.claims);

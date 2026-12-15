@@ -29,6 +29,35 @@ export function workerRecoveryAttemptId(delivery: WorkerReceiptLookup, scope: Wo
     : delivery.failedWorkerAttempt?.(scope)?.id;
 }
 
+// 设备池已用 git apply 验过补丁。这里只对照新文件的行号，旧的上下文行不能消费修复授权。
+function coversDiagnostics(patch: string, lines: readonly string[]) {
+  const required = new Set<string>();
+  for (const line of lines) {
+    const match = /^(.+):([1-9]\d*):\d+ (\S+)$/.exec(line);
+    if (!match) return false;
+    const code = match[3];
+    // 仅处理能局部修复的语法、类型和专项断言问题。模块缺失、环境及未知错误保留给成员核对。
+    if (code === "TEST:ERR_ASSERTION" ? !blockingTestDiagnostic(line)
+      : !/^TS(?:1005|1109|1128|1136|2322|2339|2345|2352|2551|2554|2741|2769|7006|18048)$/.test(code ?? "")) return false;
+    required.add(`${match[1]}:${match[2]}`);
+  }
+  let path: string | undefined;
+  let next = 0;
+  for (const line of patch.split("\n")) {
+    if (line.startsWith("diff --git ")) {
+      path = undefined;
+      next = 0;
+    } else if (!next && line.startsWith("+++ b/after/")) path = line.slice("+++ b/after/".length);
+    else if (line.startsWith("@@ ")) {
+      const hunk = /^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(line);
+      if (!path || !hunk) return false;
+      next = Number(hunk[1]);
+    } else if (next && line.startsWith("+")) required.delete(`${path}:${next++}`);
+    else if (next && line.startsWith(" ")) next++;
+  }
+  return required.size === 0;
+}
+
 // 只采纳设备池已验证并持久化的原补丁。重读协议会复算文件清单和补丁摘要。
 function attributedCheckFailure(row: WorkerAttempt, c: Claim, files: readonly string[]) {
   const stored = row.receipt;
@@ -43,9 +72,7 @@ function attributedCheckFailure(row: WorkerAttempt, c: Claim, files: readonly st
   const check = receipt.isolation;
   return check?.step === "quality" && check.outcome === "exit" && (check.exitCode === 1 || check.exitCode === 2)
     && !check.diagnosticsIncomplete && !check.reviewCheckout && !!check.diagnostics?.length
-    && validIsolationDiagnostics(check, changed) && check.diagnostics.every(line =>
-      / TS(?:2322|2339|2345|2352|2554|2741|2769)$/.test(line)
-      || line.endsWith(" TEST:ERR_ASSERTION") && !!blockingTestDiagnostic(line));
+    && validIsolationDiagnostics(check, changed) && coversDiagnostics(receipt.candidatePatch, check.diagnostics);
 }
 
 function automaticRecovery(repo: string, c: Claim, delivery: IssueDeliveryOptions | undefined): IssueDeliveryOptions | undefined {
