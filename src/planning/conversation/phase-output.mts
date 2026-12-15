@@ -107,9 +107,12 @@ function requestedDepth(prompt: string) {
       // “请深度规划如何改进”中，“如何改进”是规划内容。
       if (!explicitRequest && /^\s*(?:怎么|如何)/u.test(after)) continue;
     }
-    // “只调研按钮应显示”描述按钮，“只调研按钮失效的原因”仍是明确的范围限制。
-    if (!directed
-      && /^(?:时(?:不|应|需|要|可|，)|等检查|的?(?:模式|按钮|选项|功能|场景|入口)(?:应|需|要|将|可|不(?:应|得|可|允许)|在|显示|展示|必须))/u.test(after)) continue;
+    // 同样是“按钮不显示”，规定展示行为和追问故障原因有不同的范围。
+    if (!directed) {
+      if (/^(?:时(?:不|应|需|要|可|，)|等检查)/u.test(after)) continue;
+      const description = /^的?(?:模式|按钮|选项|功能|场景|入口)(?:应|需|要|将|可|不|在|显示|展示|必须)/u.test(after);
+      if (description && !/^[^。！？；，,;!?\n]*(?:原因|问题|故障|为何|为什么)/u.test(after)) continue;
+    }
     depth = research ? "research-only" : "deep";
   }
   return depth;
