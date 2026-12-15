@@ -27,6 +27,7 @@ export type RepositorySettings = Readonly<Record<string, {
   repositoryJest?: Omit<RepositoryJestCheck, "repo">;
 }>>;
 export type WorkbenchOptions = {
+  knowledgeDatabase?: string;
   limits?: ReturnType<typeof workbenchLimits>;
   inputLimits?: ReturnType<typeof readInputLimits>;
   auditThresholds?: typeof defaultAuditThresholds;

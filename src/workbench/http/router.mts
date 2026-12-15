@@ -10,6 +10,8 @@ import { routeRemoteGet, routeRemotePost } from "./remote.mts";
 import { jsonMetadataBudget } from "./request.mts";
 import { routeTicketDraftGet, routeWorkflowPost } from "./workflow.mts";
 import { routeTicketIntake } from "./ticket-intake.mts";
+import { routeKnowledge } from "./knowledge.mts";
+import { matchesGitHubOrigin } from "../../connections/github/tracker.mts";
 
 const files = [
   ["/", "index.html", "text/html"],
@@ -18,6 +20,8 @@ const files = [
   ["/issue/usage.mjs", "issue/usage.mjs", "text/javascript"],
   ["/github-issues.mjs", "github-issues.mjs", "text/javascript"],
   ["/app.mjs", "app.mjs", "text/javascript"],
+  ["/knowledge/view.mjs", "knowledge/view.mjs", "text/javascript"],
+  ["/knowledge/style.css", "knowledge/style.css", "text/css"],
   ["/session.mjs", "session.mjs", "text/javascript"],
   ["/ticket-drafts/view.mjs", "ticket-drafts/view.mjs", "text/javascript"],
   ["/ticket-drafts/release.mjs", "ticket-drafts/release.mjs", "text/javascript"],
@@ -63,7 +67,9 @@ export function createWorkbenchRequestHandler(options: WorkbenchHttpOptions, git
   const workflowRoutes = { ...options, promptBodyBytes, promptMaxLength };
   const decisionRoutes = { ...options, answerBodyBytes, answerMaxLength };
   const { projectCandidates } = options;
-  const page = assets.get("/");
+  const home = assets.get("/");
+  const page = options.knowledge && home ? { ...home, content: Buffer.from(home.content.toString("utf8")
+    .replace("<head>", '<head>\n    <link rel="stylesheet" href="/knowledge/style.css">\n    <script type="module" src="/knowledge/view.mjs"></script>')) } : home;
   const candidatePage = projectCandidates && page ? { ...page, content: Buffer.from(page.content.toString("utf8")
     .replace("<head>", `<head>\n    <meta name="souflow-project-candidates-timeout" content="${projectCandidates.timeoutMs}">`)) } : undefined;
   return async (request: IncomingMessage, response: ServerResponse) => {
@@ -114,7 +120,18 @@ export function createWorkbenchRequestHandler(options: WorkbenchHttpOptions, git
       return false;
     }
     const context = { request, path, member, githubActor, state, allowed, send };
+    // 工作区可在服务启动后换仓。读、写和入口都核对当前 origin，核对失败时不回显原项目。
+    if (options.knowledge && (path === "/" || path === "/api/knowledge" || path.startsWith("/api/knowledge/"))) {
+      const match = options.workspace && await matchesGitHubOrigin(options.workspace, options.knowledge.repo).catch(() => false);
+      if (!match) {
+        if (path !== "/" || !home || request.method !== "GET") return send(404, { error: "项目经验未启用。" });
+        response.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+        response.end(home.content);
+        return;
+      }
+    }
     if (request.method === "GET") {
+      if (await routeKnowledge(context, options.knowledge)) return;
       if (await routeTicketIntake(context, options)) return;
       if (routeTicketDraftGet(context, options.ticketDrafts)) return;
       if (routeRemoteGet(context, options.remoteLink)) return;
@@ -138,7 +155,7 @@ export function createWorkbenchRequestHandler(options: WorkbenchHttpOptions, git
         if (status) return send(200, status);
       }
       if (routeAuditReport(context, audit)) return;
-      const asset = path === "/" && candidatePage ? candidatePage : assets.get(path);
+      const asset = path === "/" ? candidatePage ?? page : assets.get(path);
       if (asset) {
         response.writeHead(200, { "Content-Type": `${asset.mime}; charset=utf-8` });
         response.end(asset.content);
@@ -157,6 +174,7 @@ export function createWorkbenchRequestHandler(options: WorkbenchHttpOptions, git
       if (request.headers.origin !== `http://${address}:${local.port}`) {
         return send(403, { error: "请求来源与工作台地址不一致。" });
       }
+      if (await routeKnowledge(context, options.knowledge)) return;
       if (await routeRemotePost(context, options)) return;
       if (await routeGitHubPost(context, github, canClaim, githubRepo, requireClaimRepo)) return;
       if (await routeActivityPost(context, audit)) return;

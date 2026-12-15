@@ -21,6 +21,7 @@
       </div>
       <div class="topbar-actions">
         <span id="member-label" class="member-label" hidden></span>
+        <button type="button" id="open-knowledge" class="audit-nav" aria-haspopup="dialog" aria-controls="knowledge" hidden>项目经验</button>
         <button type="button" id="open-personal" class="audit-nav" aria-controls="personal-home" hidden>个人主页</button>
         <button type="button" id="open-github" class="audit-nav" data-track="open-github" aria-haspopup="dialog" aria-controls="github-dialog" hidden>GitHub 工单</button>
         <button type="button" id="open-monitor" class="audit-nav" data-track="open-monitor" aria-controls="monitor-dialog" hidden>调度面板</button>
@@ -29,6 +30,25 @@
       </div>
     </header>
 
+    <dialog id="knowledge" aria-labelledby="knowledge-title">
+      <header>
+        <div><h2 id="knowledge-title">项目经验</h2><small id="knowledge-project"></small></div>
+        <button type="button" class="button" id="knowledge-new">整理经验</button>
+        <button type="button" class="button" id="knowledge-close" aria-label="关闭项目经验">关闭</button>
+      </header>
+      <div class="knowledge-layout">
+        <section aria-label="经验列表">
+          <div class="knowledge-modes">
+            <button type="button" id="knowledge-review" aria-pressed="true">审核与管理</button>
+            <button type="button" id="knowledge-search" aria-pressed="false">已生效</button>
+          </div>
+          <input type="search" id="knowledge-filter" placeholder="搜索标题、分类或正文" aria-label="筛选项目经验">
+          <div id="knowledge-items"></div>
+        </section>
+        <section id="knowledge-detail" aria-label="经验详情"></section>
+      </div>
+      <footer><span id="knowledge-message" role="status"></span><button type="button" class="button" id="knowledge-refresh">刷新</button></footer>
+    </dialog>
     <div class="workbench-layout">
       <aside id="conversation-sidebar" class="conversation-sidebar" aria-labelledby="recent-title" hidden>
         <h2 id="recent-title">最近对话</h2>

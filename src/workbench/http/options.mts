@@ -46,6 +46,7 @@ export type WorkbenchSnapshot = {
 };
 
 export type WorkbenchHttpOptions = {
+  knowledge?: import("../../knowledge/store.mts").Knowledge;
   address: string;
   getAddress: () => ReturnType<Server["address"]>;
   memberFor: ReturnType<typeof createMembers> | undefined;

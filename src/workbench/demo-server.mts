@@ -1,4 +1,5 @@
 import type { LiveOptions, WorkbenchOptions } from "./server-options.mts";
+import { openKnowledge, validateKnowledge } from "../knowledge/store.mts";
 import { createGitHubSelector } from "../planning/github-selection.mts";
 import { createConversationDelivery, type IssueProposal } from "./conversation/delivery.mts";
 import { createPlannedIssuePublication, type IssuePublication } from "./issue/publication.mts";
@@ -70,7 +71,7 @@ function createSingleWorkbenchServer(receiptDelay?: number, live?: LiveOptions, 
   dispatchConcurrency = readDispatchConcurrency({}), githubExecutionMode = readGitHubExecutionMode({}),
   dispatchAdapters, project, members, issueTracker, verifyIssue, issueDelivery, candidateDiscovery, autoPlanIssues,
   memberTrackers, hostName = hostname(), codexAccounts, remoteLan, codeDevices, qualityReviewer, ticketSourceReviewer, qualityModel,
-  createWorkers = createCodeWorkerPool, stageBackfill, autoMerge, candidateProjects, githubCreateFiles,
+  createWorkers = createCodeWorkerPool, stageBackfill, autoMerge, candidateProjects, githubCreateFiles, knowledgeDatabase,
 }: WorkbenchOptions = {}, repository?: RepositoryWorkbenchContext) {
   const createFilesAllowed = (!repository && githubExecutionMode === "local" && issueDelivery?.conversation)
     ? githubCreateFiles : undefined;
@@ -79,6 +80,9 @@ function createSingleWorkbenchServer(receiptDelay?: number, live?: LiveOptions, 
   }
   const memberFor = members && createMembers(members);
   if (memberFor && !live) throw Error("两位成员模式需要 Codex 工作台。");
+  const repo = project?.githubRepo;
+  const personal = live && !memberFor && !repository && repo && (!issueTracker || issueTracker.repo.toLowerCase() === repo.toLowerCase());
+  if (knowledgeDatabase && personal && repo) validateKnowledge(knowledgeDatabase, repo);
   const loadProject = live && project ? createWorkbenchProjectContext(live[0], project) : undefined;
   const discoveryActor = memberFor ? "implementer" : "personal";
   if (autoPlanIssues && (!candidateDiscovery || !issueDelivery?.conversation || !issueTracker
@@ -396,7 +400,11 @@ function createSingleWorkbenchServer(receiptDelay?: number, live?: LiveOptions, 
     const snapshot = createWorkbenchSnapshot({ flows, dispatch, inbox, acceptance, github, issuePlanning, issueAmendments,
       replanFeedback: planRevision.replanFeedback, inputLimits, acceptanceNoteMaxLength: maxAcceptanceNote });
     const dispatchStatus = createDispatchStatus({ flows, dispatch, monitor, localCodex, remoteLink });
+    // 只使用服务端的单仓绑定。未配置或启用成员、多仓时不创建知识连接。
+    const knowledge = knowledgeDatabase && personal && repo
+      ? openKnowledge(knowledgeDatabase, repo, () => github?.experienceDrafts() ?? []) : undefined;
     const server: Server = createServer(createWorkbenchRequestHandler({
+      ...(knowledge ? { knowledge } : {}),
       address, getAddress: repository?.getAddress ?? (() => server.address()), memberFor, workspace: live?.[0], audit, codexLimit: limits.codex,
       inputLimits, demo, codex, inbox, flows, dispatch, acceptance, github, projectCandidates,
       issuePlanning, issueAmendments, remoteLink, snapshot, dispatchStatus, replanFeedback: planRevision.replanFeedback, planRevision, ticketDrafts,
@@ -409,7 +417,7 @@ function createSingleWorkbenchServer(receiptDelay?: number, live?: LiveOptions, 
       const attempts = inbox.close();
       localCodex.close();
       // 结束尝试时仍会产生最终状态，先让编排写完这些事件再关闭存储。
-      void Promise.allSettled([attempts, flows.settled(), dispatch?.close(), issuePlanning?.close(), github?.close()]).then(() => {
+      void Promise.allSettled([attempts, flows.settled(), dispatch?.close(), issuePlanning?.close(), github?.close(), knowledge?.close()]).then(() => {
         try {
           issueUsage?.close();
         } finally {
