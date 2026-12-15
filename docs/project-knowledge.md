@@ -25,6 +25,8 @@
 
 ### 验证
 
+要核对一条批准经验能否改善下一次判断，可按[审核与调研对照](acceptance/approved-experience.md)在隔离工作台复验。该试验使用公开样本，不会读取本人工作台的知识条目。
+
 工单 #490 使用 Chromium 1440 × 960、Node 22.17.1 和隔离的 PostgreSQL 18 + pgvector，数据来自虚构仓库 example/payments。截图对应本次提交的桌面模块，`view.mjs` 的 SHA-256 为 `97e1943f12cd6610191fc8993c1f6cb6429d94df5a1fe3b1556435a0b40769cc`。
 
 - [AC-1 待审核](acceptance/project-knowledge/k2-pending.png) 显示来源、作者、时间和确切版本。测试创建后未自动生效。
