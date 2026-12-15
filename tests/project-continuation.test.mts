@@ -217,6 +217,7 @@ test("[AC-1] [Issue #500] 无路径时按测试用例、调用方和转导出补
     ["tests/orders.test.mts", "src/service.mts", "src/public.mts", "src/limit.mts"]);
   assert.ok(selection.files.every(item => item.status === "read" && item.reason));
   assert.equal(selection.omitted, 1);
+  assert.ok("gaps" in selection && selection.gaps?.some(gap => gap.paths?.includes("src/noise.mts")));
   const packet = await frozenPlanningInput(repo, { ...evidence, planningSources: selection });
   assert.ok(packet);
   assert.doesNotMatch(packet, /new-head/);
@@ -245,6 +246,9 @@ test("[AC-2] [Issue #500] 上层入口与无关材料共享名额，缺失、越
   await assert.rejects(frozenPlanningInput(repo, current, { maxBytes: 1 }), /字节预算/);
   await assert.rejects(freezePlanningSources(repo, revision, [], 3, { ...orderQuery, signal: AbortSignal.abort() }),
     { name: "AbortError" });
+  await assert.rejects(freezePlanningSources(repo, revision, [], 1, {
+    question: "src/missing.mts", signal: AbortSignal.timeout(0),
+  }), { name: "TimeoutError" });
 });
 
 test("[AC-3] [Issue #500] 在同一版本下复现旧流程、自动查找、指定及干扰路径的选材差异", async t => {

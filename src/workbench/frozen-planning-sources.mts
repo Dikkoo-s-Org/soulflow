@@ -2,6 +2,7 @@ import { gitObjectIdPattern } from "../connections/git/object-id.mts";
 import { sha256Hex } from "../integrity/sha256.mts";
 import { execFile } from "node:child_process";
 import { basename, posix } from "node:path";
+import { setImmediate as yieldTurn } from "node:timers/promises";
 import type * as TS from "typescript";
 import { promisify } from "node:util";
 import { localGitTimeoutMs, planningSnapshotTimeoutMs, qualitySourceFileBytes, qualitySourceInputBytes,
@@ -13,6 +14,19 @@ const git = promisify(execFile);
 const sourceName = /(?<![\w./\\])(?:[a-z\d_.-]+\/)*(?:AGENTS\.md|[a-z\d_-][a-z\d_.-]*\.(?:mts|mjs|md|html|css|ts|js|json))(?![\w./\\])/gi;
 
 type SourceQuery = { question: string; priority?: readonly string[]; signal?: AbortSignal };
+
+function sourceBudget(cancel?: AbortSignal) {
+  const timeout = planningSnapshotTimeoutMs();
+  const end = performance.now() + timeout;
+  const deadline = AbortSignal.timeout(timeout);
+  const signal = cancel ? AbortSignal.any([deadline, cancel]) : deadline;
+  const check = () => {
+    signal.throwIfAborted();
+    // 同步解析期间定时器可能还没有机会触发，不能仅凭 signal 判断。
+    if (performance.now() >= end) throw new DOMException("固定源码处理超时", "TimeoutError");
+  };
+  return { signal, check };
+}
 
 // 用领域词对齐中文问题和英文标识符。词只影响候选排序，不能当作调用或结论的证据。
 const vocabulary: Record<string, string> = {
@@ -41,8 +55,11 @@ function queryScores(question: string) {
     const words = new Set(terms(text));
     let score = 0;
     for (const word of words) if (keys.has(word)) score++;
-    for (const pair of pairs) if (pair && text.includes(pair)) score++;
-    return score;
+    const matched = new Set<string>();
+    for (const [, pair] of text.matchAll(/(?=([\p{Script=Han}]{2}))/gu)) {
+      if (pair && pairs.has(pair)) matched.add(pair);
+    }
+    return score + matched.size;
   };
 }
 
@@ -83,10 +100,13 @@ export async function freezePlanningSources(workspace: string, revision: string,
   limit = runtimeInteger("SOULFLOW_PLANNING_SOURCE_MAX_FILES", 1, 12), query?: SourceQuery) {
   if (!gitObjectIdPattern.test(revision)) return;
   if (!query && !material.some(text => text.match(sourceName))) return;
-  const deadline = AbortSignal.timeout(planningSnapshotTimeoutMs());
-  const signal = query?.signal ? AbortSignal.any([deadline, query.signal]) : deadline;
+  const { signal, check } = sourceBudget(query?.signal);
+  check();
   const { stdout } = await git("git", ["-C", workspace, "ls-tree", "-r", "-l", "-z", revision], {
     signal, timeout: localGitTimeoutMs(), env: { ...process.env, GIT_NO_REPLACE_OBJECTS: "1", GIT_NO_LAZY_FETCH: "1" },
+  }).catch(error => {
+    check();
+    throw error;
   });
   const catalog = new Map<string, number>();
   const simple = new Map<string, string | null>();
@@ -110,20 +130,34 @@ export async function freezePlanningSources(workspace: string, revision: string,
   function suggest(path: string, weight: number, reason: string) {
     if (!files.some(file => file.path === path) && (queue.get(path)?.weight ?? -1) < weight) queue.set(path, { weight, reason });
   }
-  for (const path of paths([question, ...(query?.priority ?? [])])) suggest(path, Infinity, "问题或复核明确指定");
+  for (const path of paths([...(query?.priority ?? []), question])) suggest(path, Infinity, "问题或复核明确指定");
   for (const path of paths(material)) suggest(path, 0, "辅助资料提及");
   const candidates = [...catalog.keys()].filter(path => /^(?:src|tests)\/.*\.[cm]?[jt]s$/u.test(path));
-  const rank = (path: string) => score(path) + score(basename(path).replace(/\.(?:test|spec)\./, "."));
+  const rank = (path: string) => {
+    const stem = basename(path).replace(/(?:\.(?:test|spec))?\.[^.]+$/, "");
+    // 同分时优先选择名称更贴合问题的入口，减少仅因父目录命中而反复读取同类文件。
+    const direct = score(stem);
+    const matches = score(path) + direct;
+    if (!matches) return 0;
+    return matches + direct / Math.max(1, terms(stem).length) + 1 / path.split("/").length;
+  };
   if (question) {
+    let folder = "";
     for (const path of candidates) {
+      if (folder !== posix.dirname(path)) {
+        folder = posix.dirname(path);
+        await yieldTurn();
+        check();
+      }
       const weight = rank(path);
       if (weight) suggest(path, weight, "问题词匹配目录或文件名");
     }
     // 没有命名线索时在预算内抽查测试入口，不能把全仓正文扫描隐藏在候选发现中。
-    if (![...queue.values()].some(item => item.weight > 0)) {
+    if (!queue.size) {
       for (const path of candidates.filter(path => planningTestPath.test(path)).slice(0, limit)) suggest(path, 1, "抽查测试入口");
     }
   }
+  check();
   if (!queue.size) return;
   const compiler = query ? await loadPlanningCompiler().catch(() => undefined) : undefined;
   const maxFiles = Math.min(limit, qualitySourceMaxFiles(), runtimeInteger("SOULFLOW_PLANNING_SOURCE_MAX_FILES", 1, 12));
@@ -133,12 +167,15 @@ export async function freezePlanningSources(workspace: string, revision: string,
   let packageBytes = Buffer.byteLength(JSON.stringify({ kind: "frozen-planning-sources", revision, files: {} }));
   let reads = 0;
   while (queue.size && files.length < maxFiles) {
-    signal.throwIfAborted();
+    check();
     // 优先保留明确指定的入口。其余名额先覆盖匹配的测试和实现，避免沿单条依赖链耗尽预算。
-    const ranked = [...queue].sort((a, b) => b[1].weight - a[1].weight);
+    const seenFolders = new Set(files.filter(file => file.status === "read").map(file => posix.dirname(file.path)));
+    const priority = ([path, item]: [string, { weight: number }]) =>
+      seenFolders.has(posix.dirname(path)) ? item.weight / 2 : item.weight;
+    const ranked = [...queue].sort((a, b) => priority(b) - priority(a));
     const has = (test: boolean) => files.some(file => file.status === "read" && planningTestPath.test(file.path) === test);
     const needTest = !has(true);
-    const next = ranked[0]?.[1].weight === Infinity || !query || !needTest && has(false) ? ranked[0]
+    const next = ranked[0]?.[1].weight === Infinity || !query || (!needTest && has(false)) ? ranked[0]
       : ranked.find(([path, item]) => item.weight > 0 && planningTestPath.test(path) === needTest) ?? ranked[0];
     if (!next) break;
     const [path, { reason }] = next;
@@ -162,8 +199,18 @@ export async function freezePlanningSources(workspace: string, revision: string,
       if (catalog.has(target)) suggest(target, 1 + rank(target) + relevance, "已读文件的相对导入或转导出，调用关系待核对");
     }
   }
-  signal.throwIfAborted();
-  return { files, omitted: queue.size };
+  await yieldTurn();
+  check();
+  if (!query) return { files, omitted: queue.size };
+  const gaps = [];
+  if (queue.size) {
+    const pending = [...queue].sort((a, b) => b[1].weight - a[1].weight).slice(0, maxFiles);
+    gaps.push({ reason: "文件额度已用完，以下候选未读，不可据此断言调用关系或规则已核实", paths: pending.map(([path]) => path) });
+  }
+  if (!compiler) gaps.push({ reason: "编译器不可用，未沿导入补查" });
+  if (!files.some(file => file.status === "read" && planningTestPath.test(file.path))) gaps.push({ reason: "未取得测试依据" });
+  if (!files.some(file => file.status === "read" && file.path.startsWith("src/"))) gaps.push({ reason: "未取得实现依据" });
+  return { files, omitted: queue.size, ...(gaps.length ? { gaps } : {}) };
 }
 
 type PlanningCompiler = typeof import("typescript");
@@ -327,8 +374,8 @@ export async function frozenPlanningInput(workspace: string, evidence: ProjectEv
   const manifest = evidence?.planningSources?.files.filter(entry => entry.status === "read");
   if (!revision || !manifest?.length) return;
   const sourceLimit = qualitySourceInputBytes();
-  const contents = await qualitySources(workspace, revision, manifest.map(entry => entry.path),
-    AbortSignal.timeout(planningSnapshotTimeoutMs()), sourceLimit);
+  const { signal, check } = sourceBudget();
+  const contents = await qualitySources(workspace, revision, manifest.map(entry => entry.path), signal, sourceLimit);
   if (!manifest.every(entry => typeof contents[entry.path] === "string" && sha256Hex(contents[entry.path] ?? "") === entry.sha256)) {
     throw Error("固定规划源码资料已不可读，请重新绑定项目资料。");
   }
@@ -341,10 +388,14 @@ export async function frozenPlanningInput(workspace: string, evidence: ProjectEv
   // 原包末尾的大括号会复用。预算额外计入数组的前缀、右括号、逗号和已转义条目。
   let remaining = limit - originalBytes - Buffer.byteLength(prefix) - 1;
   const includeCallers = manifest.some(entry => "reason" in entry);
+  check();
   if (remaining <= 0 || !includeCallers && !Object.keys(contents).some(path => planningTestPath.test(path))) return original;
   const entries = new Set<string>();
   try {
-    appendDefinitionNavigation(await loadCompiler(), contents, entry => {
+    const compiler = await loadCompiler();
+    check();
+    appendDefinitionNavigation(compiler, contents, entry => {
+      check();
       const json = JSON.stringify(entry);
       if (entries.has(json)) return true;
       const bytes = Buffer.byteLength(json) + (entries.size ? 1 : 0);
@@ -354,7 +405,9 @@ export async function frozenPlanningInput(workspace: string, evidence: ProjectEv
       return true;
     }, includeCallers);
   } catch {
+    check();
     return original;
   }
+  check();
   return entries.size ? `${original.slice(0, -1)}${prefix}${[...entries].join(",")}]}` : original;
 }
