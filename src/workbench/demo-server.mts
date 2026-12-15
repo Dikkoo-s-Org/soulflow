@@ -34,7 +34,7 @@ import { createIssueUsage } from "./issue/usage.mts";
 import { finishCodexTask } from "../execution/codex/admission.mts";
 import { startCodexQuestionAttempt } from "../execution/codex/attempt.mts";
 import { createRemoteWorkerIngress, } from "./device/ingress.mts";
-import { createConversationFlows, type Flow, type StoredFlow } from "../planning/conversation/flow.mts";
+import { createConversationFlows, type Artifact, type Flow, type StoredFlow } from "../planning/conversation/flow.mts";
 import { readRelatedIssues, snapshotIssueCandidates } from "../planning/project-context.mts";
 import { createWorkbenchProjectContext } from "./project-sources.mts";
 import { createCodexInbox } from "./decisions/inbox.mts";
@@ -59,6 +59,25 @@ import { openWorkbenchStores, readStageBackfillIssue, stageBackfillArea } from "
 const address = "127.0.0.1";
 const defaultLimits = workbenchLimits({});
 const defaultInputLimits = readInputLimits({});
+
+// 仅阅读快照显示提示，保留原始报告、检查点和正文偏移。历史版本使用各自的评价。
+function archiveResearchNotice(artifact: Artifact): Artifact {
+  const evaluation = artifact.researchEvaluation;
+  if (artifact.kind !== "research" || !evaluation) return artifact;
+  const labels = { refuted: "原文反驳", conflicting: "依据冲突", empty: "未回答问题", insufficient: "证据不足" };
+  const sections = artifact.sections.map((section, index) => {
+    const warnings = new Set<string>();
+    for (const conclusion of evaluation.conclusions) {
+      if (conclusion.locator.section === index && conclusion.judgment !== "supported") {
+        warnings.add(labels[conclusion.judgment]);
+      }
+    }
+    if (!warnings.size && evaluation.state !== "evaluated") warnings.add("尚未核实");
+    if (!warnings.size) return section;
+    return { ...section, title: `${section.title} · ${[...warnings].join("、")}` };
+  });
+  return { ...artifact, sections };
+}
 
 export function createWorkbenchServer(receiptDelay?: number, live?: LiveOptions, auditPath?: string, options: WorkbenchOptions = {}) {
   return options.repositories
@@ -180,6 +199,8 @@ function createSingleWorkbenchServer(receiptDelay?: number, live?: LiveOptions, 
         audit.checkpoint("public-research"), issueUsage);
       const codex = live ? createCodexInbox(live[0], {
         limit: limits.codex, answerMaxLength,
+        startResearchEvaluation: readOnly, researchModel: qualityModel ?? issueDelivery?.planningModel,
+        researchTimeoutMs: issueDelivery?.timeoutMs ?? runtimeTimeout("SOULFLOW_QUALITY_REVIEW_TIMEOUT_MS"),
         record(event) {
           if (event.kind === "attempt.started" && event.flowId && queueFlows?.managesAdmission(event.flowId)) {
             audit.record({ ...event, details: { ...event.details, status: "slot-assigned" } });
@@ -356,7 +377,8 @@ function createSingleWorkbenchServer(receiptDelay?: number, live?: LiveOptions, 
             const answer = card.answers?.[question.id];
             return answer === undefined ? [] : [{ cardId: card.id, questionId: question.id, question: scrubAuditText(question.prompt), answer,
               ...(card.clarificationOrigin ? { origin: card.clarificationOrigin } : {}) }];
-          }) : []) : undefined);
+          }) : []) : undefined,
+        live?.[2] ?? (live?.[1] ? undefined : codex?.researchEvaluator));
       reviewScope = claim => {
         const scope = issuePlanning?.reviewScope(claim, flows.list().find(flow => flow.id === claim.approval?.flowId));
         return scope && { ...scope, files: [...scope.files, ...(claim.reviewTestFiles ?? [])] };
@@ -400,8 +422,15 @@ function createSingleWorkbenchServer(receiptDelay?: number, live?: LiveOptions, 
   return initialize(() => {
     const planRevision = createPlanRevision({ flows, dispatch, acceptance, issuePlanning,
       replanEnabled: !!(loadProject && codex), record: audit.record });
-    const snapshot = createWorkbenchSnapshot({ flows, dispatch, inbox, acceptance, github, issuePlanning, issueAmendments,
+    const readPage = createWorkbenchSnapshot({ flows, dispatch, inbox, acceptance, github, issuePlanning, issueAmendments,
       replanFeedback: planRevision.replanFeedback, inputLimits, acceptanceNoteMaxLength: maxAcceptanceNote });
+    const snapshot: typeof readPage = member => {
+      const page = readPage(member);
+      return { ...page, flows: page.flows.map(flow => ({ ...flow,
+        outputs: flow.outputs.map(output => ({ ...output, artifacts: output.artifacts.map(archiveResearchNotice) })),
+        ...(flow.planHistory ? { planHistory: flow.planHistory.map(archiveResearchNotice) } : {}),
+      })) };
+    };
     const dispatchStatus = createDispatchStatus({ flows, dispatch, monitor, localCodex, remoteLink });
     // 只使用服务端的单仓绑定。未配置或启用成员、多仓时不创建知识连接。
     const knowledge = knowledgeDatabase && personal && repo
