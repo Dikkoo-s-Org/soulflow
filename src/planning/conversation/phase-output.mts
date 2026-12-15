@@ -83,7 +83,7 @@ function requestedDepth(prompt: string) {
     const directed = /(?:请|本次|本轮|这次|帮我|务必)(?:先|暂时|只需|仅需|希望|请|帮忙|帮我|你)*$/u.test(clause);
     if (isDescriptiveList(before)
       || /(?:示例|例子|例如|比如|验收|用例|输入|引文|引用|样例|文案|名称)[^\n。！？；，,]*[：:]\s*(?:[-*]|\d+[.)、])?\s*[^\n，,]*$/u.test(context)
-      || /(?:名(?:称|字)?(?:为|是)|名叫|文案(?:为|是)|叫做)$/u.test(clause)
+      || /(?:(?:名(?:称|字)?|文案|标题|标签)\s*(?:为|是|(?:设[置定]?|改|更改|修改|调整|命名)[为成])|名叫|叫做)$/u.test(clause)
       || !directed && /验收|覆盖|示例|例如|比如|用例|引文|引用|场景|当用户|如果用户/u.test(clause)) continue;
     if (/(?:不|不要|不需要|无需|取消|不是|禁止|别|不用|不想|没必要|do not|don't)(?:再|进行|做)*$/iu.test(clause)) {
       if (/调研|研究|research/iu.test(match[0])) depth = "full";
@@ -91,6 +91,9 @@ function requestedDepth(prompt: string) {
     }
     if (/(?:实现|增加|添加|新增|开发|修改|修复|支持|设计|提供|创建|叫做)(?:一个|这个|一个叫|一个叫做)?$/u.test(clause)) continue;
     const after = instruction.slice(match.index + match[0].length);
+    // “比较 A 与深度规划”中的模式是讨论对象。独立的新指令仍可以改变本轮要求。
+    if (!directed && (/(?:比较|对比|区别|介绍|分析|解释|调研|研究|了解|讨论|说明)[^。！？；，,;!?]*$/u.test(clause)
+      || /^\s*(?:(?:与|和|跟|及|还是|相比)|的(?:区别|优缺点|差异|使用场景|含义|原理))/u.test(after))) continue;
     // “只调研按钮应显示”描述按钮，“只调研按钮失效的原因”仍是明确的范围限制。
     if (!directed
       && /^(?:时(?:不|应|需|要|可|，)|等检查|的?(?:模式|按钮|选项|功能|场景|入口)(?:应|需|要|将|可|不|在|显示|展示|必须))/u.test(after)) continue;

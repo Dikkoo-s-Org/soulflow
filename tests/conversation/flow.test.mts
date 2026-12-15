@@ -65,6 +65,8 @@ test("开发说明中的名称与多项示例不改变开发意图", async t => 
     "请开发一张新工单。验收覆盖仅做资料核对等检查不重复询问。",
     "请开发一个按钮，按钮名是只调研。",
     "请开发一个按钮，按钮名称是只调研。",
+    "请开发一个按钮，按钮名称设为只调研。",
+    "请新增切换入口，将按钮文案改成只调研。",
     "请开发一个按钮，按钮名字是只调研。",
     "请开发一个按钮，文案是只调研。",
     "开发模式切换，验收示例：\n- 快速规划\n- 只调研\n- 深度规划",
@@ -138,6 +140,9 @@ test("纯调研请求在完成、重开与重试后均无交付副作用", async
     "本轮只调研，不开发。示例：\n- 快速规划\n- 只调研\n- 深度规划",
     "本轮只调研，不开发。示例：\n1. 快速规划\n\n2. 深度规划",
     "本轮只调研，不开发。验收示例：\n- 快速规划。\n- 深度规划。",
+    "本轮只调研，不开发。请比较快速规划与深度规划的区别。",
+    "请只调研深度规划的使用场景，不要开发。",
+    "本轮只调研，不开发。深度规划和快速规划有什么不同？",
   ];
   const decisions = [
     { name: "无判断", text: "" },
@@ -305,7 +310,7 @@ test("[AC-3] [Issue #498] 纯调研重开后不允许开发重规划，新请求
   assert.deepEqual(saved.get(research.id), persisted);
   assert.equal(calls.length, 1);
   assert.deepEqual(delivered, []);
-  const next = reopened.begin("修改已有状态提示", "owner");
+  const next = reopened.begin("请开发一张新工单。验收覆盖仅调研等检查不重复询问。", "owner");
   assert.ok(next);
   await reopened.settled();
   assert.notEqual(next.id, research.id);
