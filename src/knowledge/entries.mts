@@ -1,4 +1,6 @@
 import { exactKeys } from "../integrity/fields.mts";
+import { sha256HexPattern } from "../integrity/sha256.mts";
+import { uuidPattern } from "../audit/checkpoint-validation.mts";
 
 export type Draft = {
   repo: string; issue: number; pull: number; head: string; packetId: string;
@@ -13,10 +15,9 @@ export type Command = { id: string; version: number } & (
   | { action: "create" | "revise"; content: Content; reason: string }
   | { action: "approve" | "reject" | "withdraw" });
 
-const manualId = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
-const receiptId = /^[a-f0-9]{64}$/;
+const manualId = (value: string) => uuidPattern.test(value) && value[14] === "4" && /[89ab]/.test(value.charAt(19));
 export const isEntryId = (value: unknown): value is string =>
-  typeof value === "string" && (manualId.test(value) || receiptId.test(value));
+  typeof value === "string" && (manualId(value) || sha256HexPattern.test(value));
 const text = (value: unknown, limit: number): value is string =>
   typeof value === "string" && !!value.trim() && value.length <= limit && !/[\uD800-\uDFFF]/u.test(value) && !value.includes("\0");
 
@@ -25,7 +26,7 @@ export function parseCommand(value: unknown): Command | undefined {
     || !("version" in value) || typeof value.version !== "number" || !Number.isSafeInteger(value.version)) return;
   const { action, id, version } = value;
   const fields = ["action", "id", "version"];
-  if (action === "create" ? version !== 0 || !manualId.test(id) : version < 1) return;
+  if (action === "create" ? version !== 0 || !manualId(id) : version < 1) return;
   if (action === "approve" || action === "withdraw" || action === "reject") {
     return exactKeys(value, fields) ? { action, id, version } : undefined;
   }
@@ -67,4 +68,4 @@ export function nextEntry(command: Command, current?: Entry): Snapshot | undefin
   return { ...current, ...decision[action], author: "owner" };
 }
 
-export const isCurrent = (id: string, sources: ReadonlySet<string>) => manualId.test(id) || sources.has(id);
+export const isCurrent = (id: string, sources: ReadonlySet<string>) => manualId(id) || sources.has(id);
