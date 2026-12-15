@@ -70,6 +70,11 @@ function isDescriptiveList(before: string) {
   return false;
 }
 
+// 切换要求需要完整的指令分句。描述系统或其他用户的操作不能改变本轮范围。
+function requestsPlanningChange(subject: string) {
+  return /^(?:本次|本轮|这次|现在|接下来|我|我们|希望|想要|需要|先|请|你|帮我|给我|务必|直接|立即|重新|继续|\s)*(?:改为|转为|改成|切换到|开始|进行)$/u.test(subject);
+}
+
 function requestedDepth(prompt: string) {
   // 引文和代码是任务材料。留一个占位符，避免删除后将两侧文字拼成新指令。
   const instruction = prompt.replace(/\x60{3}[\s\S]*?\x60{3}|\x60[^\x60\n]*\x60|「[^」]*」|『[^』]*』|“[^”]*”|‘[^’]*’|"[^"\n]*"|'[^'\n]*'/gu, "…");
@@ -107,8 +112,7 @@ function requestedDepth(prompt: string) {
     if (!directed && /(?:比较|对比|介绍|分析|解释|总结|了解|讨论|说明)(?:一下)?(?:[^。！？；，,;!?]*(?:与|和|跟|及))?$/u.test(subject)) continue;
     if (!research) {
       // 指定只调研后，提到另一种模式不改变授权范围。必须有明确的切换动作。
-      const switchMode = /(?:改为|转为|改成|切换到|开始|请进行)$/u.test(subject);
-      const explicitRequest = switchMode || (directed && /请|帮我|务必/u.test(subject));
+      const explicitRequest = requestsPlanningChange(subject) || (directed && /请|帮我|务必/u.test(subject));
       if (depth === "research-only" && !explicitRequest) continue;
       if (/^\s*(?:与|和|跟|及|还是|相比|的|有哪|是什|是否|为何|为什么|能否)/u.test(after)) continue;
       // “请深度规划如何改进”中，“如何改进”是规划内容。
@@ -116,7 +120,8 @@ function requestedDepth(prompt: string) {
     }
     // 同样是“按钮不显示”，规定展示行为和追问故障原因有不同的范围。
     if (!directed) {
-      if (/(?:选择|选中|点击|勾选|按下|切换到)$/u.test(clause) && /^(?:后|时|选项|按钮|模式|入口)/u.test(after)) continue;
+      const interaction = /(?:选择|选中|点击|勾选|按下|切换到)$/u.test(clause);
+      if (interaction && (/用户|使用者|成员|系统|验收|示例/u.test(context) || /^(?:后|时|选项|按钮|模式|入口)/u.test(after))) continue;
       if (/^(?:时(?:不|应|需|要|可|，)|等检查)/u.test(after)) continue;
       const description = /^的?(?:模式|按钮|选项|功能|场景|入口)(?:应|需|要|将|可|不|在|显示|展示|必须)/u.test(after);
       if (description && !/^[^。！？；，,;!?\n]*(?:原因|问题|故障|为何|为什么)/u.test(after)) continue;
