@@ -24,8 +24,66 @@ const steps = [
   { title: "拆单", artifacts: ["ticket-drafts"], instruction: "根据开发计划起草独立可验证的工单，列出对应验收条件、依赖和验证方式。保持为待审阅的草稿。" },
 ] as const;
 
-export const phases = steps.map(step => ({
-  ...step, fields: step.artifacts.flatMap<string>(kind => definitions[kind].fields),
-}));
+type PhaseDefinition = {
+  title: (typeof steps)[number]["title"];
+  artifacts: readonly (keyof typeof definitions)[];
+  instruction: string;
+};
+
+function withFields(step: PhaseDefinition) {
+  return { ...step, fields: step.artifacts.flatMap<string>(kind => definitions[kind].fields) };
+}
+
+export const phases = steps.map(withFields);
+
+function combinedPhase(title: PhaseDefinition["title"], ...ordinals: (1 | 2 | 3 | 4)[]) {
+  const inputs = ordinals.map(ordinal => steps[ordinal]);
+  return withFields({
+    title,
+    artifacts: inputs.flatMap<keyof typeof definitions>(step => step.artifacts),
+    instruction: [
+      "按下列顺序在同一次会话生成产物。后生成的产物应引用本次先生成的产物。",
+      ...inputs.map(step => step.instruction),
+    ].join(" "),
+  });
+}
+
+const groupedPhases = {
+  "requirements-technology": combinedPhase("技术选型", 1, 2),
+  "technology-documents": combinedPhase("开发文档", 2, 3),
+  "integrated-drafts": combinedPhase("开发文档", 1, 2, 3, 4),
+  "integrated-documents": combinedPhase("开发文档", 1, 2, 3),
+};
+const phaseOrdinals = { research: 0, requirements: 1, technology: 2, documents: 3, drafts: 4 } as const;
+export type PlanningStep = keyof typeof phaseOrdinals | keyof typeof groupedPhases;
+
+const planningPaths = {
+  full: ["research", "requirements", "technology", "documents", "drafts"],
+  simple: ["research", "integrated-documents"],
+  standard: ["research", "integrated-documents"],
+  "standard-clarify": ["research", "requirements", "technology-documents"],
+  "standard-compare": ["research", "requirements-technology", "documents"],
+  "standard-clarify-compare": ["research", "requirements", "technology", "documents"],
+  "research-only": ["research"],
+} as const satisfies Record<string, readonly PlanningStep[]>;
+export type PlanningRoute = keyof typeof planningPaths;
+
+export function isPlanningRoute(value: unknown): value is PlanningRoute {
+  return typeof value === "string" && Object.hasOwn(planningPaths, value);
+}
+
+export function planningPath(route: PlanningRoute, formalDelivery: boolean): readonly PlanningStep[] {
+  if (!formalDelivery && route === "simple") return ["research", "integrated-drafts"];
+  const path = planningPaths[route];
+  return route === "full" || route === "research-only" || formalDelivery ? path : [...path, "drafts"];
+}
+
+export function phaseAt(ordinal: number, planning?: { steps: readonly PlanningStep[] }) {
+  if (!planning) return phases[ordinal];
+  const id = planning.steps[ordinal];
+  if (id === undefined) return;
+  return id in phaseOrdinals ? phases[phaseOrdinals[id as keyof typeof phaseOrdinals]]
+    : groupedPhases[id as keyof typeof groupedPhases];
+}
 
 export const maxArtifactTextLength = 6000;

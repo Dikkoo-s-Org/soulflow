@@ -6,8 +6,8 @@ import type { ConversationEvent, PhaseFailureReason } from "./events.mts";
 import { scrubAuditText } from "../../audit/redaction.mts";
 import type { ProjectContext } from "../project-context.mts";
 import { storedFlowField } from "./checkpoint.mts";
-import { buildPhaseOutput, nextTargets } from "./phase-output.mts";
-import { definitions, maxArtifactTextLength, phases } from "./phases.mts";
+import { buildPhaseOutput, nextTargets, selectPlanningRound } from "./phase-output.mts";
+import { definitions, maxArtifactTextLength, phaseAt } from "./phases.mts";
 import { createConversationQueue } from "./queue.mts";
 import { validatePhaseValues } from "./phase-io.mts";
 
@@ -46,11 +46,15 @@ export function readPlanRevision(input: unknown) {
 
 export function createConversationFlows(runPhase: RunPhase, limit: number, record?: RecordEvents<ConversationEvent>,
   loadProject?: (flow: Flow) => Promise<ProjectContext>, store?: Checkpoint<StoredFlow, ConversationEvent>,
-  onReady?: (flow: Flow, planText?: string, retry?: boolean) => boolean,
+  offerDelivery?: ((flow: Flow, planText?: string, retry?: boolean) => boolean) & {
+    handlesTickets?: (flow: Flow, planText?: string) => boolean;
+  },
   readClarifications?: (flowId: string) => NonNullable<Flow["clarifications"]>) {
   const flows: Flow[] = [];
   const planTexts = new Map<string, string>();
   const admissions = new Map<string, { flow: Flow; admission: WorkflowAdmission }>();
+  const onReady = offerDelivery && ((flow: Flow, planText?: string, retry?: boolean) =>
+    flow.planning?.route !== "research-only" && offerDelivery(flow, planText, retry));
 
   function save(flow: Flow, event: ConversationEvent, admission = admissions.get(flow.id)?.admission) {
     if (store) {
@@ -93,7 +97,7 @@ export function createConversationFlows(runPhase: RunPhase, limit: number, recor
     if (entry?.flow.status !== "queued" || entry.admission.attempt) return;
     const { flow, admission } = entry;
     const phaseOrdinal = flow.outputs.length;
-    const phase = phases[phaseOrdinal];
+    const phase = phaseAt(phaseOrdinal, flow.planning);
     const target = phase && nextTargets(flow, phase)[0];
     if (!phase || !target) return;
     const attempt = { id: randomUUID(), phaseOrdinal, requestVersion: flow.source.version,
@@ -113,7 +117,7 @@ export function createConversationFlows(runPhase: RunPhase, limit: number, recor
     const attempt = entry?.admission.attempt;
     if (entry?.flow.status !== "running" || !attempt || attempt.id !== attemptId || attempt.started) return false;
     const { phaseOrdinal, requestVersion, targetVersion } = attempt;
-    const phase = phases[phaseOrdinal];
+    const phase = phaseAt(phaseOrdinal, entry.flow.planning);
     if (!phase || phaseOrdinal !== entry.flow.outputs.length || requestVersion !== entry.flow.source.version) return false;
     const updated = { ...entry.admission, attempt: { ...attempt, started: true } };
     if (!save(entry.flow, { kind: "phase.started", flowId, attemptId, subject: phase.title,
@@ -132,7 +136,9 @@ export function createConversationFlows(runPhase: RunPhase, limit: number, recor
         flow.project = context.evidence;
         if (context.planText) planTexts.set(flow.id, context.planText);
       }
-      for (const phase of phases.slice(flow.outputs.length)) {
+      for (let ordinal = flow.outputs.length; ; ordinal += 1) {
+        const phase = phaseAt(ordinal, flow.planning);
+        if (!phase) break;
         phaseTitle = phase.title;
         const answers = readClarifications?.(flow.id);
         if (answers?.length) flow.clarifications = answers;
@@ -147,19 +153,26 @@ export function createConversationFlows(runPhase: RunPhase, limit: number, recor
           flow.status = "interrupted";
           return;
         }
+        const adaptiveResearch = ordinal === 0 && typeof result !== "string" && result !== undefined
+          && result.length === phase.fields.length + 1;
         const values = typeof result === "string" || result === undefined
           ? result ?? "missing-output"
-          : validatePhaseValues(phase, result);
+          : validatePhaseValues(phase, adaptiveResearch ? result.slice(0, -1) : result);
         if (typeof values === "string") {
           flow.status = "failed";
           failureReason = values;
           return;
         }
+        // 路径和调研产物一起保存，恢复时沿用原判断及其产物版本。
+        const research = adaptiveResearch && targets.find(target => target.kind === "research");
+        const planning = research ? selectPlanningRound(flow, research.version, result.at(-1), () =>
+          offerDelivery?.handlesTickets?.(flow, planTexts.get(flow.id)) === true)
+          : flow.planning && { ...flow.planning, completed: ordinal + 1 };
         // 产物记录发给这一阶段的旧答案，以及本阶段在原会话内确认的新答复。
         const confirmed = readClarifications?.(flow.id) ?? flow.clarifications ?? [];
         if (confirmed.length) flow.clarifications = confirmed;
         const { output, clarificationInputs } = buildPhaseOutput(flow, phase, targets, values, confirmed, !!store);
-        const next = { ...flow, outputs: [...flow.outputs, output] };
+        const next = { ...flow, outputs: [...flow.outputs, output], ...(planning ? { planning } : {}) };
         const admission = entry?.admission;
         if (admission) next.status = "queued";
         const savedAdmission = admission && {
@@ -167,7 +180,8 @@ export function createConversationFlows(runPhase: RunPhase, limit: number, recor
         };
         if (!save(next, {
           kind: "phase.completed", flowId: flow.id, attemptId: attempt?.id, subject: phase.title,
-          details: { artifacts: targets, ...(clarificationInputs.length ? { clarificationInputs } : {}) },
+          details: { artifacts: targets, ...(clarificationInputs.length ? { clarificationInputs } : {}),
+            ...(research && planning ? { planning } : {}) },
         }, savedAdmission)) throw Error();
         if (entry && savedAdmission) entry.admission = savedAdmission;
         Object.assign(flow, next);
@@ -273,10 +287,11 @@ export function createConversationFlows(runPhase: RunPhase, limit: number, recor
     replan(flow: Flow, feedback: ReplanFeedback, actor?: string): 200 | 409 | 503 {
       if (!flows.includes(flow) || flow.status !== "ready" || !loadProject || atLimit() || !currentDevelopmentPlan(flow)
         || (flow.requestedBy && flow.requestedBy !== actor) || !feedback.findings.trim()) return 409;
-      const { project, ...current } = flow;
+      const { project, planning, ...current } = flow;
       const previousRevision = project?.repository?.revision;
       const updated: Flow = { ...current, status: "running", outputs: [],
         planHistory: [...(flow.planHistory ?? []), ...flow.outputs.flatMap(output => output.artifacts)],
+        ...(planning ? { planningHistory: [...(flow.planningHistory ?? []), planning] } : {}),
         replan: { batchId: feedback.batchId, findings: scrubAuditText(feedback.findings),
           ...(feedback.sourcePaths?.length ? { sourcePaths: feedback.sourcePaths } : {}),
           ...(previousRevision ? { previousRevision } : {}) },
@@ -290,6 +305,7 @@ export function createConversationFlows(runPhase: RunPhase, limit: number, recor
       }
       Object.assign(flow, updated);
       delete flow.project;
+      delete flow.planning;
       launch(flow);
       return 200;
     },

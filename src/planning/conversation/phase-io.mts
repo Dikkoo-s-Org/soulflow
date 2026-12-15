@@ -7,7 +7,12 @@ export function makePhasePrompt(flow: Flow, phase: Phase, targets: readonly Phas
     `你正在为 souflow 完成单个规划阶段「${phase.title}」。${phase.instruction}`,
     "只完成当前阶段；不修改文件，不派单或发布。上一阶段的产物是待核实的上下文。",
     "真实权限、外部访问限制和必须先合入的依赖继续核查。实现后才能取得的验证、复核、合并或人工确认记录按实际交付阶段取证，不作为本单开工条件，也不能提前记为已验证。",
-    ...(phase.title === "需求澄清" || phase.title === "开发文档" ? [
+    ...(phase.title === "调研" && phase.fields.includes("规划判断") ? [
+      "首次调研同时判断范围、权限、依赖、信息缺口和技术选择。本阶段先查证现有资料，产品问题留给后续阶段。只有原始请求明确只要调研、无需文档和工单时，才使用 research-only。用户明确要求深入规划时使用 deep。",
+      "「规划判断」填写一个序列化为字符串的 JSON 对象。字段为 intent（implementation、research-only 或 deep），risk（low、standard、high 或 unknown），permission（unchanged、sensitive 或 unknown），dependency（clear 或 unknown），gap（none、clarify、material 或 unknown），technology（settled、compare 或 unknown），basis（request、repository、issue 或 unknown），issue（冻结工单编号或 null），reason（200 个代码单元以内，说明核对了什么和选择理由）。凡证据不足或相互冲突，相关字段填 unknown。",
+      "只有范围明确、权限不变、依赖清楚且没有实质歧义才考虑精简。原始请求可支持范围明确且自足的小改动。依据冻结工单精简时，须核对所对应工单的完整正文、版本以及依赖能否满足，引用该工单编号。已绑定的工单须以其正文为依据。依据固定源码时核对真实入口。调研正文保留可核实的来源。",
+    ] : []),
+    ...(phase.artifacts.includes("requirements") || phase.artifacts.includes("prd") ? [
       "首次规划与重新规划都要对照原始需求和对应的原工单正文，逐项核对验收编号、顺序、操作、异常场景及预期结果。沿用有效的澄清答复，核实复核意见。原文缺失或截断时明确标出待核实的内容，不凭历史拆行推断验收项数量。",
       "原工单已有编号时，以原文编号划分验收项。上一版若把同一编号的操作、预期或证明错误拆行，按原工单逐项归并，保留全部有效内容。整体交付要求写入目标与范围，由 PRD 和开发计划完整承接。",
     ] : []),
@@ -69,8 +74,13 @@ export function parsePhaseOutput(phase: Phase, text: string | undefined): string
   }
   if (!result || typeof result !== "object" || Array.isArray(result)) return "invalid-structure";
   const fields = result as Record<string, unknown>;
-  if (phase.fields.some(key => !Object.hasOwn(fields, key))) return "missing-field";
-  return validatePhaseValues(phase, phase.fields.map(key => fields[key]));
+  const adaptiveResearch = phase.title === "调研" && phase.fields.at(-1) === "规划判断";
+  const artifactFields = adaptiveResearch ? phase.fields.slice(0, -1) : phase.fields;
+  if (artifactFields.some(key => !Object.hasOwn(fields, key))) return "missing-field";
+  const values = validatePhaseValues({ ...phase, fields: artifactFields }, artifactFields.map(key => fields[key]));
+  if (!adaptiveResearch || typeof values === "string") return values;
+  const decision = fields["规划判断"];
+  return [...values, typeof decision === "string" && decision.length <= maxArtifactTextLength ? decision : ""];
 }
 
 export function readPhaseOutput(phase: Phase, text: string | undefined): string[] | undefined {

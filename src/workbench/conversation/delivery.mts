@@ -118,6 +118,16 @@ export function createConversationDelivery(github: Pick<ReturnType<typeof create
       proposals.set(p.id, { ...p, failureReason: "missing-batch-sources" });
     } else proposals.set(p.id, p);
   }
+  // 仅核对正式拆单能力，不能用候选工单或一次试选替代真实可用的交付连接。
+  function handlesTickets(flow: Flow, planText?: string) {
+    const actor = flow.requestedBy;
+    const project = flow.project;
+    if (abort.signal.aborted || !actor || !planText?.trim() || !project?.repository?.revision
+      || project.github.status !== "read" || !project.github.repo || !github.permits(actor) || !planned?.draft) return false;
+    const connection = planned.connection(actor);
+    return !!connection?.creation && connection.repo.toLowerCase() === project.github.repo.toLowerCase();
+  }
+
   function begin(flow: Flow, planText?: string, retry = false) {
     const plan = currentDevelopmentPlan(flow);
     const base = flow.project?.repository?.revision;
@@ -165,7 +175,7 @@ export function createConversationDelivery(github: Pick<ReturnType<typeof create
     `${item.criterion} · ${item.owner === "batch" ? "整批验收" : `关联 Issue #${item.issue}`} · ${item.procedure} → ${item.expected}`;
 
   return {
-    begin,
+    begin: Object.assign(begin, { handlesTickets }),
     cards(flows: Flow[], actor: string): DecisionCard[] {
       return [...proposals.values()].filter(p => p.actor === actor && p.status === "pending"
         && validated(p, flows.find(flow => flow.id === p.flowId))).map(p => ({

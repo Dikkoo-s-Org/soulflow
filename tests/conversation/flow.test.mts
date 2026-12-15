@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { setImmediate } from "node:timers/promises";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import type { Checkpoint } from "../../src/audit/contracts.mts";
 import { createAppServerDecisions } from "../../src/execution/codex/app-server/decisions.mts";
 import type { ConversationEvent, PhaseFailureReason } from "../../src/planning/conversation/events.mts";
@@ -31,6 +31,178 @@ function phaseJson(fields: readonly string[], text = "有效产物") {
 function settledAttempt(output: string | undefined, outcome: "completed" | "failed" = "completed") {
   return { finished: Promise.resolve(outcome), close() {}, answerQuestions: () => false, output: () => output };
 }
+
+function planningDecision(overrides: Record<string, unknown> = {}) {
+  return JSON.stringify({ intent: "implementation", risk: "low", permission: "unchanged", dependency: "clear",
+    gap: "none", technology: "settled", basis: "request", issue: null, reason: "改动范围和验收已确认。", ...overrides });
+}
+
+function planningFixture(t: TestContext, decision: () => string,
+  failCombined = () => false) {
+  const calls: string[][] = [];
+  const inbox = createCodexInbox(process.cwd(), {
+    limit: 1, answerMaxLength: 100,
+    startAttempt({ outputSchema, outputMaxBytes }) {
+      const fields = (outputSchema as { required: string[] }).required;
+      if (fields.length > 2) {
+        const valid = phaseJson(fields, "字".repeat(maxArtifactTextLength));
+        assert.ok(outputMaxBytes && outputMaxBytes >= Buffer.byteLength(valid));
+      }
+      calls.push([...fields]);
+      const output = Object.fromEntries(fields.map(field => [field, field === "规划判断" ? decision()
+        : field === "验收条件" ? "AC-1 · 显示确认后的结果。" : `有效产物 ${field}`]));
+      if (failCombined() && fields.includes("PRD")) delete output["开发计划"];
+      return settledAttempt(JSON.stringify(output));
+    },
+  });
+  t.after(() => inbox.close());
+  return { calls, runPhase: inbox.runPhase };
+}
+
+test("自适应规划使用首次调研结果", async t => {
+  const full = ["research", "requirements", "technology", "documents", "drafts"];
+  const cases = [
+    { name: "简单需求有正式承接时两次调用生成五份文档", ac: 1, decision: planningDecision(), formal: true,
+      steps: ["research", "integrated-documents"] },
+    { name: "没有正式承接时保留建议草稿", ac: 1, decision: planningDecision(), formal: false,
+      steps: ["research", "integrated-drafts"] },
+    { name: "常规需求先澄清再合并生成选型和开发文档", ac: 1,
+      decision: planningDecision({ risk: "standard", gap: "clarify" }), formal: true,
+      steps: ["research", "requirements", "technology-documents"] },
+    { name: "常规需求把需求说明与技术比较合为一步", ac: 1,
+      decision: planningDecision({ risk: "standard", technology: "compare" }), formal: true,
+      steps: ["research", "requirements-technology", "documents"] },
+    { name: "明确只调研时完成后和重开时都不触发交付", ac: 1,
+      decision: planningDecision({ intent: "research-only" }), formal: true, steps: ["research"] },
+    { name: "相同输入的高风险判断保留五段", ac: 2, decision: planningDecision({ risk: "high" }), formal: true, steps: full },
+    { name: "权限变化保留五段", ac: 1, decision: planningDecision({ permission: "sensitive" }), formal: true, steps: full },
+    { name: "重大歧义保留五段", ac: 1, decision: planningDecision({ gap: "material" }), formal: true, steps: full },
+    { name: "明确要求深度规划保留五段", ac: 1, decision: planningDecision({ intent: "deep" }), formal: true, steps: full },
+    { name: "模型没有给出有效判断时回退五段", ac: 2, decision: "", formal: true, steps: full },
+    { name: "句尾提出只调研优先于低风险判断", ac: 1, prompt: "核对现状。只调研，不开发。",
+      decision: planningDecision(), formal: true, steps: ["research"] },
+    { name: "否定开发不影响调研", ac: 1, prompt: "请只调研不要开发。",
+      decision: planningDecision({ intent: "research-only" }), formal: true, steps: ["research"] },
+    { name: "不建单不影响调研", ac: 1, prompt: "只调研 无需建单。", decision: "", formal: true, steps: ["research"] },
+    { name: "按钮是调研对象", ac: 1, prompt: "请只调研按钮点击没有反馈的原因，不开发。",
+      decision: planningDecision({ intent: "research-only" }), formal: true, steps: ["research"] },
+    { name: "功能是调研对象", ac: 1, prompt: "这次只调研功能现状，不要建单。",
+      decision: planningDecision({ intent: "research-only" }), formal: true, steps: ["research"] },
+    { name: "功能名不决定本次规划", ac: 1, prompt: "请实现只调研模式，增加只调研按钮。",
+      decision: planningDecision(), formal: true, steps: ["research", "integrated-documents"] },
+    { name: "否定只调研时生成后续文档", ac: 1, prompt: "这次不只调研，还需要形成开发计划。",
+      decision: planningDecision(), formal: true, steps: ["research", "integrated-documents"] },
+    { name: "缺少判断时仍按明确的只调研要求处理", ac: 1, prompt: "本次请只调研，不开发。", decision: "", formal: true,
+      steps: ["research"] },
+    { name: "主动要求深度不受标点影响", ac: 2, prompt: "请深度规划这个按钮文案改动。", decision: planningDecision(),
+      formal: true, steps: full },
+    { name: "错误的只调研判断不能覆盖明确的开发要求", ac: 2, prompt: "请实现按钮文案修改并生成开发计划。",
+      decision: planningDecision({ intent: "research-only" }), formal: true, steps: full },
+    { name: "冻结工单证据缺失时回退五段", ac: 2, decision: planningDecision({ basis: "issue", issue: 473 }), formal: true, steps: full },
+    { name: "低风险判断与需比较的技术决定冲突时回退五段", ac: 2,
+      decision: planningDecision({ technology: "compare" }), formal: true, steps: full },
+  ];
+  for (const sample of cases) {
+    await t.test(`[AC-${sample.ac}] [Issue #473] ${sample.name}`, async child => {
+      const { calls, runPhase } = planningFixture(child, () => sample.decision);
+      const { store, saved, events } = captureConversation();
+      let offers = 0;
+      let probes = 0;
+      const offer = (flow: StoredFlow["flow"]) => {
+        offers += 1;
+        assert.ok(saved.get(flow.id)?.flow.outputs.some(output => output.artifacts.some(artifact => artifact.kind === "development-plan")));
+        return true;
+      };
+      const manager = createConversationFlows(runPhase, 1, undefined, undefined, store,
+        Object.assign(offer, { handlesTickets: () => { probes += 1; return sample.formal; } }));
+      const flow = manager.begin(sample.prompt ?? "核对当前需求和验收范围", "owner");
+      assert.ok(flow);
+      await manager.settled();
+      assert.equal(flow.status, "ready");
+      assert.equal(calls.length, sample.steps.length);
+      assert.equal(calls.filter(fields => fields.includes("规划判断")).length, 1);
+      assert.deepEqual(flow.planning?.steps, sample.steps);
+      assert.equal(flow.planning?.completed, sample.steps.length);
+      assert.equal(flow.planning?.researchVersion, 1);
+      assert.ok(flow.planning?.reason);
+      assert.deepEqual(saved.get(flow.id)?.flow.planning, flow.planning);
+      const firstResult = events.find(event => event.kind === "phase.completed");
+      assert.ok(firstResult && "planning" in firstResult.details);
+      const artifacts = flow.outputs.flatMap(output => output.artifacts);
+      if (sample.steps.length === 1) {
+        assert.deepEqual(artifacts.map(artifact => artifact.kind), ["research"]);
+        assert.equal(probes, 0);
+        createConversationFlows(runPhase, 1, undefined, undefined, store, offer).reopenReady();
+        assert.equal(offers, 0);
+        return;
+      }
+      assert.equal(offers, 1);
+      const req = artifacts.find(artifact => artifact.kind === "requirements");
+      const tech = artifacts.find(artifact => artifact.kind === "technology");
+      const prd = artifacts.find(artifact => artifact.kind === "prd");
+      const plan = artifacts.find(artifact => artifact.kind === "development-plan");
+      assert.ok(req && tech && prd && plan);
+      assert.equal(req.sections[1]?.text, "AC-1 · 显示确认后的结果。");
+      assert.deepEqual(tech.upstream, [{ id: req.id, version: req.version }]);
+      assert.deepEqual(prd.upstream, [{ id: req.id, version: req.version }]);
+      assert.deepEqual(plan.upstream, [{ id: prd.id, version: prd.version }, { id: tech.id, version: tech.version }]);
+      assert.equal(artifacts.some(artifact => artifact.kind === "ticket-drafts"), sample.steps.some(step => step.endsWith("drafts")));
+    });
+  }
+});
+
+test("[AC-2] [Issue #473] 合并阶段缺少字段时只保留调研及已选路径", async t => {
+  const { runPhase, calls } = planningFixture(t, () => planningDecision(), () => true);
+  const { store, saved, events } = captureConversation();
+  const manager = createConversationFlows(runPhase, 1, undefined, undefined, store);
+  const flow = manager.begin("修改已有状态提示");
+  assert.ok(flow);
+  await manager.settled();
+  assert.equal(flow.status, "failed");
+  assert.equal(calls.length, 2);
+  assert.equal(saved.get(flow.id)?.flow.planning?.completed, 1);
+  assert.deepEqual(flow.outputs.flatMap(output => output.artifacts.map(artifact => artifact.kind)), ["research"]);
+  assert.equal(events.filter(event => event.kind === "phase.completed").length, 1);
+});
+
+test("[AC-2] [Issue #473] 首次调研落库后按原路径恢复，重新规划才更新判断", async t => {
+  let decision = planningDecision();
+  let interrupt = true;
+  const { runPhase, calls } = planningFixture(t, () => decision);
+  const { store } = captureConversation();
+  const createManager = () => createConversationFlows((flow, phase, targets) => {
+    if (interrupt && phase.title === "开发文档") return Promise.resolve("interrupted");
+    return runPhase(flow, phase, targets);
+  }, 1, undefined, async () => ({ evidence: { plan: { status: "unconfigured" }, github: { status: "unconfigured" } } }),
+  store, Object.assign(() => true, { handlesTickets: () => true }));
+  const first = createManager();
+  const flow = first.begin("修改已有状态提示", "owner");
+  assert.ok(flow);
+  await first.settled();
+  assert.equal(flow.status, "interrupted");
+  const prior = structuredClone(flow.planning);
+  assert.deepEqual(prior?.steps, ["research", "integrated-documents"]);
+  assert.equal(prior?.completed, 1);
+
+  decision = planningDecision({ risk: "high" });
+  interrupt = false;
+  const reopened = createManager();
+  const restored = reopened.list()[0];
+  assert.ok(restored);
+  assert.equal(reopened.resume(restored, "owner"), 200);
+  await reopened.settled();
+  assert.equal(calls.length, 2);
+  assert.equal(restored.status, "ready");
+  assert.deepEqual(restored.planning, { ...prior, completed: 2 });
+  assert.equal(reopened.replan(restored, { batchId: "blocked", findings: "重新核对权限影响" }, "owner"), 200);
+  await reopened.settled();
+  assert.equal(calls.length, 7);
+  assert.equal(restored.status, "ready");
+  assert.equal(restored.planning?.route, "full");
+  assert.equal(restored.planning?.researchVersion, 2);
+  assert.deepEqual(restored.planningHistory, [{ ...prior, completed: 2 }]);
+  assert.ok(restored.planHistory?.some(artifact => artifact.kind === "development-plan" && artifact.version === 1));
+});
 
 test("AC-1 区分执行故障和产物校验失败，仅在阶段成功后保存产物并继续规划", async t => {
   const targetOrdinal = 1;

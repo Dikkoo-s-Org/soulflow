@@ -175,7 +175,8 @@ export function createDispatchPanel(node, post, openDecisions) {
   return {
     get visible() { return dialog.open; },
     update(flow, runs, live, pendingReview, currentMember, noteLimit) {
-      const next = live && flow?.status === "ready" ? flow : undefined;
+      const next = live && flow?.status === "ready" && flow.outputs.some(output =>
+        output.artifacts.some(artifact => artifact.kind === "development-plan")) ? flow : undefined;
       if (currentFlow?.id !== next?.id) kindTouched = false;
       currentFlow = next;
       currentRuns = runs;

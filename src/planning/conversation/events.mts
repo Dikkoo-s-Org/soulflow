@@ -12,7 +12,7 @@ type AdmissionPhase = { phaseOrdinal: number; requestVersion: number; targetVers
 export type ConversationDetails = {
   "request.submitted": { text: string; status?: Flow["status"] };
   "phase.started": AdmissionPhase | undefined;
-  "phase.completed": { artifacts: readonly PhaseTarget[]; clarificationInputs?: { cardId: string; questionId: string }[] };
+  "phase.completed": { planning?: NonNullable<Flow["planning"]>; artifacts: readonly PhaseTarget[]; clarificationInputs?: { cardId: string; questionId: string }[] };
   "flow.finished": {
     status: Flow["status"] | "reset";
     phase?: string | undefined;

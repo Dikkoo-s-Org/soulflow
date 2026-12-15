@@ -68,11 +68,55 @@ export function createConversationView(node, actionButton, post, github, promptB
         ? (proposal.error ? "" : "本批次的派发结果待核对，可沿用原授权继续派发。")
         : "GitHub 工单状态待核对，请重新准备并校验工单。",
     };
-    const note = flow.status === "ready" ? [deliveryStatus[proposal?.status] ?? "项目文档已就绪。", proposal?.error, proposal?.sourceError].filter(Boolean).join(" ")
+    const readyNote = flow.planning?.route === "research-only" ? "调研已完成。" : "项目文档已就绪。";
+    const note = flow.status === "ready" ? [deliveryStatus[proposal?.status] ?? readyNote, proposal?.error, proposal?.sourceError].filter(Boolean).join(" ")
       : flow.status === "interrupted" ? "规划已中断，已完成的项目文档已保留。"
         : flow.status === "failed" ? "这项需求暂未完成。"
           : waiting ? "有一个问题需要你决定。" : "正在推进你的需求…";
     if (conversationStatus.textContent !== note) conversationStatus.textContent = note;
+
+    const existingProgress = conversation.querySelector("#planning-progress");
+    const progress = existingProgress ?? node("details", "project-context");
+    if (!existingProgress) {
+      progress.id = "planning-progress";
+      progress.open = true;
+      conversationStatus.after(progress);
+    }
+    const path = flow.planning;
+    const history = flow.planningHistory ?? [];
+    const initialResearch = !path && !flow.outputs.length && flow.status !== "ready";
+    progress.hidden = !path && !history.length && !initialResearch;
+    const progressKey = JSON.stringify([flow.id, path?.researchVersion, path?.completed, flow.status, waiting, history.length]);
+    if (progress.dataset.key !== progressKey) {
+      progress.dataset.key = progressKey;
+      const names = {
+        research: "调研", requirements: "需求澄清", technology: "技术选型", documents: "PRD 与开发计划",
+        drafts: "建议工单草稿", "requirements-technology": "需求澄清与技术选型",
+        "technology-documents": "技术选型、PRD 与开发计划",
+        "integrated-drafts": "需求说明、技术选型、PRD、开发计划与建议工单",
+        "integrated-documents": "需求说明、技术选型、PRD 与开发计划",
+      };
+      const renderRound = (round, active) => {
+        const list = node("ol");
+        for (const [index, step] of round.steps.entries()) {
+          const state = index < round.completed ? "已完成" : !active || index > round.completed ? "未开始"
+            : waiting ? "待决策" : flow.status === "running" ? "进行中"
+              : flow.status === "interrupted" ? "已中断" : flow.status === "failed" ? "失败" : "排队中";
+          list.append(node("li", "", `${names[step]} · ${state}`));
+        }
+        return [node("p", "", `调研 v${round.researchVersion} · ${round.reason}`), list,
+          ...(round.formalDelivery && active ? [node("p", "muted", "开发计划保存后进入正式工单准备。实际结果见下方交付状态。")] : [])];
+      };
+      const summary = path ? `规划进度 · ${path.completed}/${path.steps.length}` : "规划进度";
+      progress.replaceChildren(node("summary", "", summary),
+        ...(path ? renderRound(path, true) : initialResearch ? [node("p", "", `调研 · ${flow.status === "queued" ? "排队中"
+          : flow.status === "interrupted" ? "已中断" : flow.status === "failed" ? "失败" : waiting ? "待决策" : "进行中"}`)] : []));
+      for (const previous of history) {
+        const archived = node("details");
+        archived.append(node("summary", "", `历史规划 · 调研 v${previous.researchVersion}`), ...renderRound(previous, false));
+        progress.append(archived);
+      }
+    }
     renderProjectSources(flow);
     openArchive.hidden = !flow.outputs.some(output => output.artifacts.length) && !flow.planHistory?.length;
     openArchive.dataset.subject = flow.id;
