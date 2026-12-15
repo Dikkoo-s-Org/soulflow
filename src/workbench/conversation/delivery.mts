@@ -34,7 +34,8 @@ const validated = (p: IssueProposal, flow: Flow | undefined) => valid(p, flow) &
     finding.ticket === ticket.id && finding.status === "pass" && finding.revision === p.base
     && JSON.stringify(finding.paths) === JSON.stringify(ticketPaths(ticket)))));
 
-export function createConversationDelivery(github: Pick<ReturnType<typeof createIssueDispatch>, "permits" | "suggest" | "claimApproved">, store: Checkpoint<IssueProposal, ConversationDeliveryEvent>,
+export function createConversationDelivery(github: Pick<ReturnType<typeof createIssueDispatch>, "permits" | "suggest" | "claimApproved">
+  & { deviceRepair?: boolean }, store: Checkpoint<IssueProposal, ConversationDeliveryEvent>,
   select: SelectGitHubIssues, review: QualityReviewer,
   readSources: (revision: string, paths: string[], signal: AbortSignal) => Promise<Record<string, string>>,
   planned?: PlannedPublication & ConversationDeliveryPlanner) {
@@ -45,6 +46,7 @@ export function createConversationDelivery(github: Pick<ReturnType<typeof create
     if (!store.save(p.id, p, { kind: "github.selection", flowId: p.flowId, subject: p.id, details: {
       actor, status: p.status, approvedAt: p.approvedAt, planId: p.planId, version: p.version, base: p.base,
       quality: p.quality, reason: p.error,
+      ...(p.repairAuthorization ? { repairAuthorization: p.repairAuthorization } : {}),
       issues: p.items.map(({ number, files, dependsOn, sourcePaths }) => ({ number, files, dependsOn, sourcePaths })),
       ...(p.drafts ? { drafts: p.drafts.map(({ id, dependsOn, paths, delivery }) => ({ id, dependsOn, paths, delivery })), published: p.published } : {}),
       ...(p.creationProof ? { creationProof: p.creationProof } : {}),
@@ -177,7 +179,8 @@ export function createConversationDelivery(github: Pick<ReturnType<typeof create
           `执行要求：${item.instructions}`,
           ...item.validation.map(({ criterion, procedure, expected }) => `${criterion}：${procedure} → ${expected}`),
         ].join("\n")).join("\n\n"),
-        questions: [publicationQuestion(p, flows.find(flow => flow.id === p.flowId)?.project?.github.repo, planned?.createFilesAllowed)],
+        questions: [publicationQuestion(p, flows.find(flow => flow.id === p.flowId)?.project?.github.repo,
+          planned?.createFilesAllowed, github.deviceRepair)],
         timeline: [{ label: "待确认交付范围", at: new Date(p.createdAt).toISOString() }],
       }));
     },
@@ -263,7 +266,7 @@ export function createConversationDelivery(github: Pick<ReturnType<typeof create
     },
     locks(flowId: string) { return [...proposals.values()].some(p => p.flowId === flowId
       && p.approvedAt !== undefined); },
-    ...createConversationPublication({ proposals, github, planned, valid, validated, save, holdPublication, signal: abort.signal, active }),
+    ...createConversationPublication({ proposals, github, boundProposal, planned, valid, validated, save, holdPublication, signal: abort.signal, active }),
     async close() { abort.abort(); await Promise.allSettled(active); },
   };
 }

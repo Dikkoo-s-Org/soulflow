@@ -1,5 +1,8 @@
+import { isDeepStrictEqual } from "node:util";
 import { issueRevision } from "../../connections/issue-tracker.mts";
+import type { Claim } from "../../delivery/issue/state.mts";
 import { validateCreateFiles, type DeliverySpec } from "../../delivery/plan.mts";
+import { sha256Hex } from "../../integrity/sha256.mts";
 import { creationProofCurrent } from "../../planning/conversation/delivery-loop.mts";
 import type { Flow } from "../../planning/conversation/flow.mts";
 import type { QualityTicket } from "../../planning/tickets/quality.mts";
@@ -14,6 +17,14 @@ export const decline = "暂不执行";
 
 const approvedAndUncertain = (p: IssueProposal) => p.approvedAt !== undefined && p.status === "uncertain";
 const requiresFileCreation = (p: IssueProposal) => p.drafts?.some(draft => !!draft.createFiles?.length) ?? false;
+const hasIndependentIssue = (p: IssueProposal) => !requiresFileCreation(p)
+  && (p.drafts ?? p.items).some(ticket => !ticket.dependsOn.length);
+
+function repairAuthorization(p: IssueProposal) {
+  return sha256Hex(JSON.stringify([p.actor, p.id, p.flowId, p.planId, p.version, p.base, p.approvedAt,
+    p.quality?.policy, p.quality?.flowDigest, p.quality?.batchDigest]));
+}
+
 export function creationPermitted(p: IssueProposal, allowed?: readonly string[]) {
   if (!requiresFileCreation(p)) return true;
   if (!allowed?.length || !creationProofCurrent(p)) return false;
@@ -26,7 +37,7 @@ export function creationPermitted(p: IssueProposal, allowed?: readonly string[])
   } catch { return false; }
 }
 
-export function publicationQuestion(p: IssueProposal, repo?: string, allowed?: readonly string[]) {
+export function publicationQuestion(p: IssueProposal, repo?: string, allowed?: readonly string[], deviceRepair = false) {
   const preview = !creationPermitted(p, allowed);
   const options = [{ label: decline, description: "结束本次选单。" }];
   if (!preview) options.unshift({ label: p.drafts ? approveCreation : approve,
@@ -34,8 +45,9 @@ export function publicationQuestion(p: IssueProposal, repo?: string, allowed?: r
       : "允许认领和推送任务分支。评审和合并由成员负责。" });
   const prompt = preview ? "已确认拟新建路径在冻结提交中缺失。当前仅供预览，执行支持尚未接入。"
     : p.drafts ? `确认在 ${repo ?? "关联仓库"} 创建上述 Issue，并将它们交给 Codex 开发、测试和开草稿 PR？`
-      : "确认本机 Codex 按上述范围开发、测试并开关联草稿 PR？";
-  return { id: "authorization", title: "工单交付授权", prompt, allowCustom: false, options };
+      : "确认 Codex 按上述范围开发、测试并开关联草稿 PR？";
+  return { id: "authorization", title: "工单交付授权", prompt, allowCustom: false, options,
+    ...(deviceRepair && !preview && hasIndependentIssue(p) ? { allowSameScopeRepair: true } : {}) };
 }
 
 export const publicationCheckMessage = (p: IssueProposal) => p.drafts
@@ -76,7 +88,8 @@ export type PlannedPublication = {
 
 type PublicationOptions = {
   proposals: ReadonlyMap<string, IssueProposal>;
-  github: Pick<ReturnType<typeof createIssueDispatch>, "permits" | "claimApproved">;
+  github: Pick<ReturnType<typeof createIssueDispatch>, "permits" | "claimApproved"> & { deviceRepair?: boolean };
+  boundProposal: (claim: Claim, flow: Flow | undefined) => IssueProposal | undefined;
   planned: PlannedPublication | undefined;
   valid: (p: IssueProposal, flow: Flow | undefined) => boolean;
   validated: (p: IssueProposal, flow: Flow | undefined) => boolean | undefined;
@@ -86,7 +99,7 @@ type PublicationOptions = {
   active: Set<Promise<unknown>>;
 };
 
-export function createConversationPublication({ proposals, github, planned, valid, validated, save, holdPublication, signal, active }: PublicationOptions) {
+export function createConversationPublication({ proposals, github, boundProposal, planned, valid, validated, save, holdPublication, signal, active }: PublicationOptions) {
   const canPublish = (p: IssueProposal) => creationPermitted(p, planned?.createFilesAllowed);
   async function deliver(p: IssueProposal, flow: Flow | undefined, actor: string, resumeClaims: boolean) {
     const quality = p.quality;
@@ -161,19 +174,43 @@ export function createConversationPublication({ proposals, github, planned, vali
       if (!save(resumed, actor)) return 503;
       return finishPublication(resumed, flow, actor, true);
     },
+    automaticRepairAuthorized(claim: Claim, flow: Flow | undefined): boolean {
+      const p = boundProposal(claim, flow);
+      const spec = claim.delivery;
+      if (!p || !flow || !spec || p.status !== "submitted" || p.repairAuthorization !== repairAuthorization(p)
+        || !hasIndependentIssue(p) || flow.requestedBy !== p.actor || !github.permits(p.actor)
+        || spec.baseRevision !== p.base || flow.project?.repository?.revision !== p.base
+        || spec.basePlanPath !== (flow.project.plan.status === "read" ? flow.project.plan.path : undefined)
+        || spec.dependsOn.length || spec.sourceFrom?.length || spec.createFiles?.length) return false;
+      const selected = p.items.find(item => item.number === claim.number && item.revision === claim.approval?.issueRevision);
+      const draft = p.drafts?.[p.published?.indexOf(claim.number) ?? -1];
+      const ticket = p.drafts ? draft : selected;
+      if (!ticket || ticket.dependsOn.length) return false;
+      const files = draft?.paths ?? selected?.files;
+      const sources = draft?.sources ?? selected?.sourcePaths ?? [];
+      const instructions = draft ? draftInstructions(draft) : ticket.instructions;
+      return isDeepStrictEqual(spec.files, files) && isDeepStrictEqual(spec.sourcePaths ?? [], sources)
+        && spec.instructions === [instructions, ...verificationText(ticket.validation)].join("\n");
+    },
     async answer(id: string, actor: string, input: unknown, flows: Flow[]) {
       const p = proposals.get(id);
       if (!p || p.actor !== actor) return 404;
       const flow = flows.find(flow => flow.id === p.flowId);
-      if (!p.quality || p.status !== "pending" || !validated(p, flow)) return 409;
-      const value = (input as { authorization?: unknown } | null)?.authorization;
-      if (!input || typeof input !== "object" || Object.keys(input).length !== 1
-        || (value !== (p.drafts ? approveCreation : approve) && value !== decline)) return 422;
+      if (p.repairAuthorization !== undefined || !p.quality || p.status !== "pending" || !validated(p, flow)) return 409;
+      if (!input || typeof input !== "object" || !Object.hasOwn(input, "authorization")
+        || Object.keys(input).some(key => key !== "authorization" && key !== "allowSameScopeRepair")) return 422;
+      const { authorization: value, allowSameScopeRepair } = input as { authorization: unknown; allowSameScopeRepair?: unknown };
+      if ((value !== (p.drafts ? approveCreation : approve) && value !== decline)
+        || (Object.hasOwn(input, "allowSameScopeRepair") && typeof allowSameScopeRepair !== "boolean")) return 422;
       if (value === decline) return save({ ...p, status: "declined" }, actor) ? 200 : 503;
       if (!canPublish(p) || !github.permits(actor)) return 409;
+      const optIn = Object.hasOwn(input, "allowSameScopeRepair") && allowSameScopeRepair === true;
+      if (optIn && (github.deviceRepair !== true || !hasIndependentIssue(p)
+        || flow?.requestedBy !== actor || flow.project?.repository?.revision !== p.base)) return 409;
       const authorized = { ...p, status: "authorizing" as const, approvedAt: Date.now() };
-      if (!save(authorized, actor)) return 503;
-      return finishPublication(authorized, flow, actor, !!p.drafts);
+      const approval = optIn ? { ...authorized, repairAuthorization: repairAuthorization(authorized) } : authorized;
+      if (!save(approval, actor)) return 503;
+      return finishPublication(approval, flow, actor, !!p.drafts);
     },
   };
 }

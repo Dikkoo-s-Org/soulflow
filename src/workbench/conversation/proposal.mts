@@ -1,3 +1,4 @@
+import { sha256HexPattern } from "../../integrity/sha256.mts";
 import { isListOf, isPositiveInteger, isRecord, isText } from "../../audit/checkpoint-validation.mts";
 import type { CheckpointRow } from "../../audit/contracts.mts";
 import type { IssueProposal } from "../../planning/conversation/delivery-loop.mts";
@@ -43,6 +44,9 @@ export function storedProposalField(value: unknown, { id }: CheckpointRow): stri
   if (!isText(value.status) || !proposalStatuses.has(value.status as IssueProposal["status"])) return "status";
   if (typeof value.createdAt !== "number" || !Number.isFinite(value.createdAt)) return "createdAt";
   if (value.approvedAt !== undefined && (typeof value.approvedAt !== "number" || !Number.isFinite(value.approvedAt))) return "approvedAt";
+  if (value.repairAuthorization !== undefined && (!isText(value.repairAuthorization)
+    || !sha256HexPattern.test(value.repairAuthorization) || value.approvedAt === undefined || !value.quality
+    || !["authorizing", "submitted", "uncertain"].includes(value.status))) return "repairAuthorization";
   if (value.error !== undefined && !isText(value.error)) return "error";
   if (value.failureReason !== undefined && value.failureReason !== "missing-batch-sources" && value.failureReason !== "other") {
     return "failureReason";

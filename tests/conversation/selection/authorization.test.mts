@@ -5,6 +5,8 @@ import { setImmediate } from "node:timers/promises";
 import { issueRevision, type DeliveryTracker } from "../../../src/connections/issue-tracker.mts";
 import { snapshotIssueCandidates } from "../../../src/planning/project-context.mts";
 import { createConversationDelivery, type IssueProposal } from "../../../src/workbench/conversation/delivery.mts";
+import { publicationQuestion } from "../../../src/workbench/conversation/publication.mts";
+import { storedProposalField } from "../../../src/workbench/conversation/proposal.mts";
 import { type Claim, createIssueDispatch } from "../../../src/workbench/issue/dispatch.mts";
 import { passingQualityReview, qualityReviewOutput, readyQualityFlow, validation } from "../../fixtures/planning-quality.mts";
 import { makeIssue, up, down } from "../fixtures/batch.mts";
@@ -31,6 +33,91 @@ test("Issue 正文在规划后变化时不进入选单或授权", async () => {
     assert.match(service.statuses([flow], "member")[0]?.error ?? "", /候选 Issue 已变化/);
     assert.deepEqual(service.cards([flow], "member"), []);
   } finally { await service.close(); }
+});
+
+test("原 GitHub 卡的同范围修复授权", async t => {
+  for (const scenario of ["opt-in", "legacy", "unchecked", "decline", "ineligible", "stale-base"] as const) {
+    await t.test(`[AC-1] [Issue #471] 原卡批准与重启回查 ${scenario}`, async child => {
+      const { flow, issues, rows } = await existingIssueBatch(child, 1);
+      const issue = issues[0];
+      assert.ok(issue && rows[0]);
+      const saved = new Map<string, IssueProposal>();
+      const audit: unknown[] = [];
+      let claim: Claim | undefined;
+      const github = {
+        deviceRepair: scenario !== "ineligible",
+        permits: () => true,
+        suggest: async () => issues,
+        async claimApproved(...[requestId, actor, specs, approval]: Parameters<ReturnType<typeof createIssueDispatch>["claimApproved"]>) {
+          const spec = specs.get(issue.number);
+          assert.ok(spec);
+          claim = { ...issue, syncedAt: 0, account: "login", claimedBy: actor, phase: "waiting", requestId,
+            approval: { ...approval, issueRevision: spec.issueRevision }, delivery: spec };
+        },
+      };
+      const open = () => createConversationDelivery(github, { load: () => [...saved.values()],
+        save(id, proposal, event) { saved.set(id, structuredClone(proposal)); audit.push(structuredClone(event)); return true; },
+      }, async () => rows.map(row => ({ ...row, title: issue.title, reason: "覆盖本轮验收条件",
+        revision: issueRevision(issue), issueText: issue.body })), passingQualityReview,
+      async (_revision, paths) => Object.fromEntries(paths.map(path => [path, `固定源码 ${path}`])));
+      const service = open();
+      child.after(service.close);
+      assert.equal(service.begin(flow, "推进既有工单交付"), true);
+      await setImmediate();
+      const card = service.cards([flow], "member")[0];
+      assert.ok(card);
+      const question = card.questions[0];
+      assert.ok(question);
+      assert.equal(Object.hasOwn(question, "allowSameScopeRepair"), scenario !== "ineligible");
+      const authorization = question.options[0]?.label;
+      const optIn = { authorization, allowSameScopeRepair: true };
+      const initial = saved.get(card.id);
+      assert.ok(initial);
+      const preview = publicationQuestion({ ...initial, drafts: [{ id: "T1", title: "预览", instructions: "仅核对",
+        paths: ["src/new.mts"], createFiles: ["src/new.mts"], dependsOn: [], criteria: ["AC-1"], validation }] },
+      undefined, undefined, true);
+      assert.equal(preview.allowSameScopeRepair, undefined);
+      assert.deepEqual(preview.options.map(option => option.label), ["暂不执行"]);
+      assert.equal(await service.answer(card.id, "another", optIn, [flow]), 404);
+      assert.equal(await service.answer(`${card.id}-other`, "member", optIn, [flow]), 404);
+      assert.equal(await service.answer(card.id, "member", { authorization, allowSameScopeRepair: "true" }, [flow]), 422);
+      assert.equal(await service.answer(card.id, "member", { ...optIn, other: true }, [flow]), 422);
+      assert.equal(saved.get(card.id)?.repairAuthorization, undefined);
+      if (scenario === "stale-base") {
+        assert.ok(flow.project?.repository);
+        flow.project.repository = { ...flow.project.repository, revision: "b".repeat(40) };
+      }
+      const input = scenario === "legacy" ? { authorization }
+        : scenario === "unchecked" ? { authorization, allowSameScopeRepair: false }
+        : scenario === "decline" ? { ...optIn, authorization: "暂不执行" } : optIn;
+      const blocked = scenario === "stale-base" || scenario === "ineligible";
+      assert.equal(await service.answer(card.id, "member", input, [flow]), blocked ? 409 : 200);
+      const proposal = saved.get(card.id);
+      const granted = scenario === "opt-in";
+      assert.equal(!!proposal?.repairAuthorization, granted);
+      if (granted) {
+        assert.ok(proposal);
+        const row = { area: "github-proposals", id: card.id, version: 1 };
+        assert.equal(storedProposalField(proposal, row), undefined);
+        assert.equal(storedProposalField({ ...proposal, repairAuthorization: true }, row), "repairAuthorization");
+        assert.equal(storedProposalField({ ...proposal, status: "pending" }, row), "repairAuthorization");
+      }
+      if (granted) assert.ok(audit.some(event => (event as { details?: { repairAuthorization?: string } }).details?.repairAuthorization
+        === proposal?.repairAuthorization));
+      await service.close();
+      const restored = open();
+      child.after(restored.close);
+      assert.equal(claim !== undefined, !blocked && scenario !== "decline");
+      if (claim) {
+        assert.equal(restored.automaticRepairAuthorized(claim, flow), granted);
+        assert.ok(claim.delivery && claim.approval);
+        assert.equal(restored.automaticRepairAuthorized({ ...claim, delivery: { ...claim.delivery, files: ["src/other.mts"] } }, flow), false);
+        assert.equal(restored.automaticRepairAuthorized({ ...claim, approval: { ...claim.approval, version: 8 } }, flow), false);
+        assert.equal(restored.automaticRepairAuthorized({ ...claim, claimedBy: "another" }, flow), false);
+        assert.equal(restored.automaticRepairAuthorized({ ...claim, requestId: `${card.id}-other` }, flow), false);
+      }
+    });
+  }
 });
 
 type CandidateFault = "list" | "body" | "denied" | "changed" | "selection";

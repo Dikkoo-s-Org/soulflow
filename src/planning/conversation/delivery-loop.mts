@@ -14,6 +14,7 @@ export type IssueProposal = {
   id: string; flowId: string; actor: string; planId: string; version: number; base: string;
   items: Selection[]; status: "selecting" | "reviewing" | "blocked" | "pending" | "authorizing" | "submitted" | "declined" | "empty" | "uncertain";
   createdAt: number; approvedAt?: number;
+  repairAuthorization?: string;
   drafts?: QualityTicket[];
   creationProof?: CreationProof;
   batchAcceptance?: BatchAcceptance[];

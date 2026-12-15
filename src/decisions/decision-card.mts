@@ -11,7 +11,7 @@ export type DecisionCard = {
   attemptId?: string;
   clarificationOrigin?: ClarificationOrigin;
   prompt: string;
-  questions: readonly DecisionQuestion[];
+  questions: readonly (DecisionQuestion & { allowSameScopeRepair?: boolean })[];
   status: Status;
   terminalSavePending?: true;
   answers?: Record<string, string>;

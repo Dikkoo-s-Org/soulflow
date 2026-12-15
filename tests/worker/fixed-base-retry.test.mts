@@ -2,9 +2,11 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { setImmediate } from "node:timers/promises";
 import { deviceWaitBinding } from "../../src/delivery/device-wait.mts";
-import { readCodeReceipt } from "../../src/execution/code-worker/protocol.mts";
+import { verifyCandidatePatch } from "../../src/execution/candidate/patch.mts";
+import { workerDeliveryFailure } from "../../src/execution/code-worker/attempt.mts";
+import { contentDigest, readCodeReceipt } from "../../src/execution/code-worker/protocol.mts";
 import { createCodeWorkerPool } from "../../src/execution/code-worker/pool.mts";
-import { memory, startOffer, acceptOffer, base, finishOffer, id, nextOffer, queueDevice, queueFixture, type QueuePrepare,
+import { fileText, memory, startOffer, acceptOffer, base, finishOffer, id, nextOffer, queueDevice, queueFixture, type QueuePrepare,
   queueRepo, revision, workerTimeout } from "./fixtures.mts";
 
 test("独立工单只凭当前失败回执在原批准提交恢复一次", async t => {
@@ -79,6 +81,150 @@ test("独立工单只凭当前失败回执在原批准提交恢复一次", async
         await restored.dispatch.refresh();
         assert.deepEqual(restored.prepares, []);
         assert.equal(fixture.attempts.size, scenario === "approved" ? 1 : 0);
+      } finally { await restored.close(); }
+    });
+  }
+});
+
+async function originalFailure(scenario: string) {
+  const fixture = await queueFixture([1]);
+  const original = fixture.claims.get("1");
+  assert.ok(original?.approval && original.delivery);
+  const device = queueDevice("a");
+  const pool = createCodeWorkerPool(memory(fixture.attempts), new Set([device.id]));
+  const work = fixture.work(1);
+  const source = work.files[0];
+  assert.ok(source);
+  const assertion = scenario === "assertion";
+  const path = assertion ? "tests/queue.test.mts" : source.path;
+  work.files = [{ ...source, path }];
+  work.context = work.context.replace(source.path, path);
+  const signal = AbortSignal.timeout(workerTimeout);
+  try {
+    const poll = pool.poll(device, signal);
+    const job = pool.execute(work, signal, workerTimeout, () => {}, async () => {}, receipt =>
+      verifyCandidatePatch(new Map([[path, { content: fileText, mode: 0o100644 }]]),
+        receipt.candidateFiles ?? [], receipt.candidatePatch ?? ""));
+    const offer = await nextOffer(poll);
+    assert.equal(await acceptOffer(pool, device, offer), 200);
+    const sessionId = scenario === "not-started" ? "old-thread" : startOffer(pool, device, offer);
+    const candidateFiles = [{ path, before: source.sha256, after: contentDigest(fileText.replace("false", "true")), mode: 0o100644 }];
+    const candidatePatch = [`diff --git a/before/${path} b/after/${path}`, `--- a/before/${path}`, `+++ b/after/${path}`,
+      "@@ -1 +1 @@", "-export const ready = false;", "+export const ready = true;", ""].join("\n");
+    const code = assertion ? "TEST:ERR_ASSERTION" : scenario === "environment" ? "TS2307" : "TS2322";
+    const failure = readCodeReceipt({ id: offer.id, digest: offer.digest, phase: "failed", at: 3, failureStage: "tests",
+      isolation: { step: "quality", outcome: "exit", exitCode: 1, diagnostics: [`${path}:1:14 ${code}`],
+        ...(scenario === "incomplete" ? { diagnosticsIncomplete: true } : {}) },
+      candidateFiles, candidateDigest: contentDigest(JSON.stringify(candidateFiles)),
+      ...(scenario === "missing-patch" ? {} : { candidatePatch, candidatePatchDigest: contentDigest(candidatePatch) }) });
+    assert.ok(failure?.phase === "failed");
+    assert.equal(pool.receipt(device, failure), 200);
+    assert.deepEqual(await job, failure);
+    assert.equal(pool.receipt(device, failure), 200);
+    const row = fixture.attempts.get(offer.id);
+    assert.ok(row?.receipt);
+    if (scenario === "bad-digest") row.receipt.digest = "b".repeat(64);
+    if (scenario === "conflicting-offer") fixture.attempts.set(id(4), { ...row, id: id(4), state: "cancelled" });
+    const delivery = { ...original.delivery, files: [path], dependsOn: scenario === "upstream" ? [2] : [] };
+    const failed = { ...original, delivery, phase: "deliveryFailed" as const, sessionId, failure: workerDeliveryFailure(failure) };
+    if (scenario === "conflicting-failure") failed.failure.candidatePatchDigest = "a".repeat(64);
+    fixture.claims.set("1", { ...failed, deviceWait: { version: 1, binding: deviceWaitBinding(queueRepo, failed), offered: offer.id } });
+    const issue = fixture.issues.get(1);
+    assert.ok(issue);
+    if (scenario === "wrong-owner") fixture.issues.set(1, { ...issue, assignees: ["another"] });
+    return { fixture, oldOffer: offer.id, device, work, failed };
+  } finally { pool.close(); }
+}
+
+test("原卡授权的设备工单自动续派", async t => {
+  for (const scenario of ["typescript", "assertion", "not-authorized", "not-started", "missing-patch", "incomplete",
+    "bad-digest", "conflicting-failure", "environment", "conflicting-offer", "explicit-override", "wrong-owner", "upstream", "write-error",
+    "second-failure", "revoked"] as const) {
+    await t.test(`[AC-2] [Issue #471] 原提交上的一次设备续派 ${scenario}`, async () => {
+      const { fixture, oldOffer, device, work, failed } = await originalFailure(scenario);
+      assert.ok(failed.approval);
+      const explicit = { issue: 1, requestId: failed.requestId, version: failed.approval.version,
+        issueRevision: failed.approval.issueRevision, revision: base, attemptId: id(3) };
+      let authorized = scenario !== "not-authorized";
+      let pool: ReturnType<typeof createCodeWorkerPool>;
+      const options = { delivery: {
+        reviewScopeCurrent: () => true,
+        failedWorkerAttempt: () => pool.failedAttempt(work),
+        automaticWorkerRepair: { authorized: () => authorized, attemptsForIssue: () => pool.attemptsForIssue(queueRepo, 1) },
+        ...(scenario === "explicit-override" ? { sourceRefresh: explicit, recoverDeviceTestAttempts: new Set([explicit.attemptId]) } : {}),
+      }, async checkout(request: QueuePrepare) {
+        assert.deepEqual(request.spec, failed.delivery);
+        assert.deepEqual(request.previousFailure, failed.failure);
+        assert.equal(request.requireDevice, true);
+        assert.equal(request.sourceHandoff, undefined);
+        if (scenario === "revoked") authorized = false;
+        return base;
+      } };
+      const open = () => {
+        const session = fixture.open(options);
+        pool = session.workers;
+        return session;
+      };
+      const expectedOffer = scenario === "typescript" || scenario === "second-failure";
+      const prior = fixture.attempts.size;
+      let interrupted: ReturnType<typeof fixture.claims.get>;
+      const persist = fixture.claims.set.bind(fixture.claims);
+      fixture.claims.set = (key, claim) => {
+        if (claim.recoveryDispatchAttempt && scenario === "write-error") {
+          interrupted = fixture.claims.get(key);
+          throw Error("模拟派发已保存、认领交接写入失败");
+        }
+        return persist(key, claim);
+      };
+      const session = open();
+      const polling = new AbortController();
+      try {
+        // 断言场景使用真实测试文件路径，只核对入队，不让固定使用 src 文件的测试设备执行。
+        const poll = scenario === "assertion" ? undefined
+          : session.workers.poll(device, AbortSignal.any([polling.signal, AbortSignal.timeout(workerTimeout)]));
+        await Promise.all([session.dispatch.refresh(), session.dispatch.refresh()]);
+        await setImmediate();
+        if (expectedOffer && poll) {
+          const offer = await nextOffer(poll);
+          assert.deepEqual(offer.work, work);
+          const resumed = fixture.claims.get("1");
+          assert.equal(resumed?.recoveryDispatchAttempt, offer.id);
+          assert.deepEqual(resumed?.recoveredWorkerAttempts, [oldOffer]);
+          assert.equal(resumed?.pendingWorkerAttempt, undefined);
+          assert.equal(resumed?.retryCount, 1);
+          assert.equal(await acceptOffer(session.workers, device, offer), 200);
+          if (scenario === "second-failure") {
+            startOffer(session.workers, device, offer);
+            assert.equal(session.workers.receipt(device, { id: offer.id, digest: offer.digest,
+              at: 3, phase: "failed", failureStage: "tests" }), 200);
+            await setImmediate();
+          } else {
+            finishOffer(session.workers, device, offer);
+            await session.waitForDelivery(1, AbortSignal.timeout(workerTimeout));
+            assert.deepEqual(fixture.writes, [1]);
+          }
+        } else if (!poll) {
+          assert.equal(fixture.claims.get("1")?.pendingWorkerAttempt, oldOffer);
+          assert.equal(fixture.claims.get("1")?.retryCount, undefined);
+          return;
+        } else {
+          polling.abort();
+          assert.deepEqual(await poll, { status: 200, offer: null });
+          assert.deepEqual(session.prepares, scenario === "write-error" || scenario === "revoked" ? [1] : []);
+          assert.equal(fixture.claims.get("1")?.retryCount, undefined);
+        }
+      } finally { polling.abort(); await session.close(); }
+      if (scenario === "write-error") {
+        assert.ok(interrupted);
+        persist("1", interrupted);
+        assert.equal([...fixture.attempts.values()].at(-1)?.state, "cancelled");
+      }
+      const restored = open();
+      try {
+        await restored.dispatch.refresh();
+        await setImmediate();
+        assert.deepEqual(restored.prepares, []);
+        assert.equal(fixture.attempts.size, prior + Number(expectedOffer || scenario === "write-error"));
       } finally { await restored.close(); }
     });
   }

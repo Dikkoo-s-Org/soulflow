@@ -8,7 +8,7 @@ type GitHubSelectionDetails =
   | { action: "pre-pr-amendment-requested"; amendment: PrePrAmendment }
   | { action: "pre-pr-amendment-approved" | "pre-pr-amendment-declined"; amendment: PrePrAmendment; actor: string }
   | (Pick<IssueProposal, "actor" | "status" | "planId" | "version" | "base"> & {
-      approvedAt?: number | undefined; quality?: QualityReceipt | undefined; reason?: string | undefined;
+      repairAuthorization?: string; approvedAt?: number | undefined; quality?: QualityReceipt | undefined; reason?: string | undefined;
       issues: (Pick<Selection, "number" | "files" | "dependsOn"> & { sourcePaths?: Selection["sourcePaths"] })[];
       drafts?: (Pick<QualityTicket, "id" | "dependsOn" | "paths"> & { delivery?: QualityTicket["delivery"] })[];
       published?: number[] | undefined; batchAcceptance?: BatchAcceptance[]; corrected?: true;

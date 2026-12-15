@@ -41,6 +41,19 @@ export function createDecisionView(node, actionButton, post, { detail, feedback,
     const draft = drafts.get(current.id) ?? new Map();
     drafts.set(current.id, draft);
     const readers = current.questions.map(question => addQuestion(questions, question, draft, answerMaxLength));
+    const authorization = current.questions.find(question => question.id === "authorization");
+    let repair;
+    if (current.kind === "github-authorization" && authorization?.allowSameScopeRepair === true) {
+      const label = node("label", "option");
+      repair = node("input");
+      repair.type = "checkbox";
+      repair.name = "allowSameScopeRepair";
+      repair.checked = draft.get(repair.name) === true;
+      repair.addEventListener("change", () => { draft.set(repair.name, repair.checked); });
+      label.append(repair, node("strong", "", "允许一次同范围修复"),
+        node("span", "option-description", "批准后，每张独立的设备工单遇到符合条件的检查失败时，可在原范围内多调用一次 Codex。"));
+      questions.append(label);
+    }
     const send = actionButton(current.kind === "code-review" ? "提交验收" : current.kind === "github-authorization" ? "确认交付决定" : "发送回答", "button-primary");
     send.dataset.track = "send-answer";
     send.dataset.subject = current.id;
@@ -49,6 +62,7 @@ export function createDecisionView(node, actionButton, post, { detail, feedback,
       event.preventDefault();
       if (submission || !dialog.open || !detail.contains(form)) return;
       const answers = Object.fromEntries(current.questions.map((question, index) => [question.id, readers[index]()]));
+      if (repair?.checked && answers.authorization === authorization.options[0].label) answers.allowSameScopeRepair = true;
       const operation = { button: send, label: send.textContent };
       submission = operation;
       // 成功快照可能自动前进，操作归属只在主动离开或成员重置时失效。
