@@ -206,6 +206,98 @@ async function orderRepository(t: TestContext) {
 
 const orderQuery = { question: "orders 订单额度如何判定" };
 
+test("[Issue #500] 命中用例实际调用的别名优先于只在名称中匹配的预览入口", async t => {
+  const { repo, git, commit } = await orderRepository(t);
+  await writeFile(join(repo, "src/orders-preview.mts"), "export const preview = true;");
+  await commit("Add unrelated preview");
+  const revision = await git("rev-parse", "HEAD");
+  const selection = await freezePlanningSources(repo, revision, [], 2, orderQuery);
+  assert.ok(selection);
+  assert.deepEqual(selection.files.map(file => file.path), ["tests/orders.test.mts", "src/service.mts"]);
+});
+
+test("[Issue #500] 默认运行时绑定与具名类型混合导入仍能跟进实现", async t => {
+  const { repo, evidence } = await frozenNavigationFixture(t, {
+    "tests/orders.test.mts": [
+      'import run, { type Opt } from "../src/rules.mts";',
+      'test("订单额度", () => run());',
+    ].join("\n"),
+    "src/rules.mts": "export type Opt = { count: number }; export default function run() { return true; }",
+    "src/orders-preview.mts": "export const preview = true;",
+  }, ["src/rules.mts"]);
+  const selection = await freezePlanningSources(repo, evidence.repository.revision, [], 2, orderQuery);
+  assert.ok(selection);
+  assert.deepEqual(selection.files.map(file => file.path), ["tests/orders.test.mts", "src/rules.mts"]);
+  assert.ok(selection.files.every(file => file.status === "read"));
+});
+
+test("[Issue #500] 目录中常见的通用词不压过具体业务词", async t => {
+  const { repo, evidence } = await frozenNavigationFixture(t, {
+    "tests/project.test.mts": 'test("project invoice", () => {});',
+    "src/a-project.mts": "export const first = true;",
+    "src/b-project.mts": "export const second = true;",
+    "src/c-project.mts": "export const third = true;",
+    "src/z-invoice.mts": "export const allowed = true;",
+  }, ["src/a-project.mts"]);
+  const selection = await freezePlanningSources(repo, evidence.repository.revision, [], 2,
+    { question: "project invoice" });
+  assert.ok(selection);
+  assert.deepEqual(selection.files.map(file => file.path), ["tests/project.test.mts", "src/z-invoice.mts"]);
+});
+
+test("[Issue #500] 命中测试中的公共 helpers 不挤掉业务入口和同目录条件依赖", async t => {
+  const { repo, evidence } = await frozenNavigationFixture(t, {
+    "tests/orders.test.mts": [
+      'import { setup, cleanup, fixture } from "../src/helpers.mts";',
+      'import { orderAllowed } from "../src/order-flow.mts";',
+      'test("订单额度", () => { setup(); orderAllowed(fixture()); cleanup(); });',
+    ].join("\n"),
+    "src/helpers.mts": "export function setup() {} export function cleanup() {} export function fixture() { return 1; }",
+    "src/order-flow.mts": [
+      'import type { Metadata } from "./metadata.mts";',
+      'import { orderPolicy } from "./order-policy.mts";',
+      'export function orderAllowed(count: number, metadata?: Metadata) { if (!orderPolicy(count)) return false; return true; }',
+    ].join("\n"),
+    "src/order-policy.mts": "export function orderPolicy(count: number) { return count < 5; }",
+    "src/order-preview.mts": "export function orderPreview() { return true; }",
+    "src/metadata.mts": "export type Metadata = { version: number };",
+  }, ["src/helpers.mts"]);
+  for (const priority of [[], ["src/order-flow.mts"]]) {
+    const selection = await freezePlanningSources(repo, evidence.repository.revision, ["src/helpers.mts"], 3,
+      { ...orderQuery, priority });
+    assert.ok(selection);
+    assert.deepEqual(new Set(selection.files.filter(file => file.status === "read").map(file => file.path)),
+      new Set(["tests/orders.test.mts", "src/order-flow.mts", "src/order-policy.mts"]));
+    assert.equal(selection.files.length, 3);
+    const packet = await frozenPlanningInput(repo, { ...evidence, planningSources: selection });
+    assert.ok(packet);
+    assert.equal(JSON.parse(packet).revision, evidence.repository.revision);
+    assert.ok(selection.omitted > 0);
+  }
+});
+
+test("[Issue #500] 条件依赖优先于无关同目录入口，纯类型导入不作为调用线索", async t => {
+  const { repo, evidence } = await frozenNavigationFixture(t, {
+    "tests/orders.test.mts": 'test("订单额度", () => {});',
+    "src/order-flow.mts": [
+      'import { type OrderDetails } from "./details.mts";',
+      'import { orderReport } from "./report.mts";',
+      'import { orderPolicy } from "./policy.mts";',
+      'export function orderAllowed(count: number, details?: OrderDetails) { orderReport(); if (!orderPolicy(count)) return false; return true; }',
+    ].join("\n"),
+    "src/details.mts": "export type OrderDetails = { version: number };",
+    "src/policy.mts": "export function orderPolicy(count: number) { return count < 5; }",
+    "src/report.mts": "export function orderReport() { return true; }",
+    "src/order-preview.mts": "export function orderPreview() { return true; }",
+  }, ["src/order-flow.mts"]);
+  const selection = await freezePlanningSources(repo, evidence.repository.revision, [], 3,
+    { ...orderQuery, priority: ["src/order-flow.mts"] });
+  assert.ok(selection);
+  assert.deepEqual(selection.files.map(file => file.path),
+    ["src/order-flow.mts", "tests/orders.test.mts", "src/policy.mts"]);
+  assert.ok(selection.files.every(file => file.status === "read"));
+});
+
 test("[AC-1] [Issue #500] 无路径时按测试用例、调用方和转导出补查固定版本", async t => {
   const { repo, evidence, commit } = await orderRepository(t);
   const { revision } = evidence.repository;

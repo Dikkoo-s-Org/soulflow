@@ -38,23 +38,29 @@ const vocabulary: Record<string, string> = {
   版本: "revision version", 验收: "acceptance", 复核: "review", 审计: "audit", 历史: "history", 归档: "archive",
   对话: "conversation", 账号: "account", 授权: "authorization", 成员: "member", 知识: "knowledge", 经验: "experience",
   连接: "connection", 同步: "sync", 依赖: "dependency", 合并: "merge", 质量: "quality", 配置: "config",
+  错误: "error diagnostics", 等待: "wait waiting queue",
+  重启: "restart replay", 调度: "schedule scheduler", 审批: "approval",
 };
 
 function terms(text: string) {
-  return text.replace(/([a-z])([A-Z])/g, "$1 $2").toLowerCase().match(/[a-z][a-z0-9]+/g) ?? [];
+  const words = text.replace(/([a-z])([A-Z])/g, "$1 $2").toLowerCase().match(/[a-z][a-z0-9]+/g) ?? [];
+  return words.map(word => word.length > 4 && /s$/.test(word) && !/(?:ss|us|is)$/.test(word) ? word.slice(0, -1) : word);
 }
 
-function queryScores(question: string) {
+function queryScores(question: string, paths: readonly string[]) {
   const plain = question.replace(sourceName, " ");
   const keys = new Set(terms(plain));
   for (const [term, words] of Object.entries(vocabulary)) {
-    if (plain.includes(term)) for (const word of words.split(" ")) keys.add(word);
+    if (plain.includes(term)) for (const word of terms(words)) keys.add(word);
   }
   const pairs = new Set([...plain.matchAll(/(?=([\p{Script=Han}]{2}))/gu)].map(match => match[1]));
+  const frequency = new Map<string, number>();
+  // 只利用 Git 目录统计词频，不额外读取正文；广泛出现的业务词不能压过更具体的线索。
+  for (const path of paths) for (const word of new Set(terms(path))) frequency.set(word, (frequency.get(word) ?? 0) + 1);
   return (text: string) => {
     const words = new Set(terms(text));
     let score = 0;
-    for (const word of words) if (keys.has(word)) score++;
+    for (const word of words) if (keys.has(word)) score += 1 / Math.log2(2 + (frequency.get(word) ?? 0));
     const matched = new Set<string>();
     for (const [, pair] of text.matchAll(/(?=([\p{Script=Han}]{2}))/gu)) {
       if (pair && pairs.has(pair)) matched.add(pair);
@@ -68,6 +74,21 @@ type Score = ReturnType<typeof queryScores>;
 function relatedSources(ts: PlanningCompiler, path: string, text: string, score: Score) {
   const tree = ts.createSourceFile(path, text, ts.ScriptTarget.Latest, true);
   const names = new Set<string>();
+  const conditions = new Set<string>();
+  function branch(node: TS.Node) {
+    const expression = ts.isIfStatement(node) ? node.expression : ts.isConditionalExpression(node) ? node.condition
+      : ts.isBinaryExpression(node) && (node.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken
+        || node.operatorToken.kind === ts.SyntaxKind.BarBarToken) ? node : undefined;
+    if (expression) {
+      const collect = (part: TS.Node) => {
+        if (ts.isIdentifier(part)) conditions.add(part.text);
+        ts.forEachChild(part, collect);
+      };
+      collect(expression);
+      if (expression === node) return;
+    }
+    ts.forEachChild(node, child => { if (child !== expression) branch(child); });
+  }
   // 只把命中测试说明的代码块用于提权。下方的类型检查器另行验证实际调用绑定。
   function inspect(node: TS.Node) {
     if (ts.isCallExpression(node) && node.arguments[0] && ts.isStringLiteralLike(node.arguments[0])
@@ -80,6 +101,7 @@ function relatedSources(ts: PlanningCompiler, path: string, text: string, score:
     } else ts.forEachChild(node, inspect);
   }
   if (planningTestPath.test(path)) inspect(tree);
+  else branch(tree);
   const links = new Map<string, number>();
   for (const node of tree.statements) {
     if (!ts.isImportDeclaration(node) && !ts.isExportDeclaration(node)) continue;
@@ -87,10 +109,20 @@ function relatedSources(ts: PlanningCompiler, path: string, text: string, score:
     if (!specifier || !ts.isStringLiteral(specifier) || !/^\.\.?\//u.test(specifier.text)) continue;
     const target = posix.join(posix.dirname(path), specifier.text);
     const binding = ts.isImportDeclaration(node) ? node.importClause?.namedBindings : node.exportClause;
-    const used = binding && (ts.isNamedImports(binding) || ts.isNamedExports(binding))
-      && binding.elements.some(item => names.has(item.name.text));
-    // 命中用例时先跟进该用例真正提及的导入，其他测试的依赖保留为低优先候选。
-    const relevance = used ? Infinity : names.size ? -1 : score(node.getText(tree));
+    if (ts.isImportDeclaration(node) && node.importClause?.isTypeOnly || ts.isExportDeclaration(node) && node.isTypeOnly) continue;
+    const elements = binding && (ts.isNamedImports(binding) || ts.isNamedExports(binding))
+      ? binding.elements.filter(item => !item.isTypeOnly) : [];
+    const runtimeBindings = elements.map(item => ({ name: item.name.text, text: item.getText(tree) }));
+    const defaultBinding = ts.isImportDeclaration(node) ? node.importClause?.name : undefined;
+    if (defaultBinding) runtimeBindings.push({ name: defaultBinding.text, text: defaultBinding.text });
+    if (binding && runtimeBindings.length === 0 && (ts.isNamedImports(binding) || ts.isNamedExports(binding))) continue;
+    const used = runtimeBindings.filter(item => names.has(item.name));
+    const controlsBranch = runtimeBindings.some(item => conditions.has(item.name));
+    // 测试夹具也会在命中用例中出现，不能获得与人工指定路径相同的优先级。
+    // 实际使用的中性别名保留有限加权，避免只因不含问题词就丢掉真实入口。
+    // 条件依赖用于发现候选，实际调用关系仍由固定资料的绑定导航核对。
+    const relevance = used.length ? 1 + score(used.map(item => item.text).join(" ")) * 2
+      : names.size ? -1 : score(node.getText(tree)) * (controlsBranch ? 2 : 1);
     links.set(target, Math.max(links.get(target) ?? -1, relevance));
   }
   return links;
@@ -124,15 +156,15 @@ export async function freezePlanningSources(workspace: string, revision: string,
     return unique ? [unique] : [];
   }));
   const question = query?.question ?? "";
-  const score = queryScores(question);
-  const queue = new Map<string, { weight: number; reason: string }>();
+  const candidates = [...catalog.keys()].filter(path => /^(?:src|tests)\/.*\.[cm]?[jt]s$/u.test(path));
+  const score = queryScores(question, candidates);
+  const queue = new Map<string, { weight: number; reason: string; linked: boolean }>();
   const files: (PlanningSourceFile & { reason?: string })[] = [];
-  function suggest(path: string, weight: number, reason: string) {
-    if (!files.some(file => file.path === path) && (queue.get(path)?.weight ?? -1) < weight) queue.set(path, { weight, reason });
+  function suggest(path: string, weight: number, reason: string, linked = false) {
+    if (!files.some(file => file.path === path) && (queue.get(path)?.weight ?? -1) < weight) queue.set(path, { weight, reason, linked });
   }
   for (const path of paths([...(query?.priority ?? []), question])) suggest(path, Infinity, "问题或复核明确指定");
   for (const path of paths(material)) suggest(path, 0, "辅助资料提及");
-  const candidates = [...catalog.keys()].filter(path => /^(?:src|tests)\/.*\.[cm]?[jt]s$/u.test(path));
   const rank = (path: string) => {
     const stem = basename(path).replace(/(?:\.(?:test|spec))?\.[^.]+$/, "");
     // 同分时优先选择名称更贴合问题的入口，减少仅因父目录命中而反复读取同类文件。
@@ -170,8 +202,8 @@ export async function freezePlanningSources(workspace: string, revision: string,
     check();
     // 优先保留明确指定的入口。其余名额先覆盖匹配的测试和实现，避免沿单条依赖链耗尽预算。
     const seenFolders = new Set(files.filter(file => file.status === "read").map(file => posix.dirname(file.path)));
-    const priority = ([path, item]: [string, { weight: number }]) =>
-      seenFolders.has(posix.dirname(path)) ? item.weight / 2 : item.weight;
+    const priority = ([path, item]: [string, { weight: number; linked: boolean }]) =>
+      !item.linked && seenFolders.has(posix.dirname(path)) ? item.weight / 2 : item.weight;
     const ranked = [...queue].sort((a, b) => priority(b) - priority(a));
     const has = (test: boolean) => files.some(file => file.status === "read" && planningTestPath.test(file.path) === test);
     const needTest = !has(true);
@@ -196,7 +228,7 @@ export async function freezePlanningSources(workspace: string, revision: string,
     files.push({ path, status: "read", bytes, sha256: sha256Hex(selected), ...(query ? { reason } : {}) });
     if (!compiler || !/\.[cm]?[jt]s$/u.test(path)) continue;
     for (const [target, relevance] of relatedSources(compiler, path, selected, score)) {
-      if (catalog.has(target)) suggest(target, 1 + rank(target) + relevance, "已读文件的相对导入或转导出，调用关系待核对");
+      if (catalog.has(target)) suggest(target, 1 + rank(target) + relevance, "已读文件的相对导入或转导出，调用关系待核对", true);
     }
   }
   await yieldTurn();
