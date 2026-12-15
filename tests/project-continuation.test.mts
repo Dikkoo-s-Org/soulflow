@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import test from "node:test";
@@ -175,6 +175,10 @@ test("continuing a project binds every stage to the same committed plan, with un
   await mkdir(join(repo, "docs"));
   await mkdir(join(repo, "document"));
   const originalPlan = "\uFEFF已跟踪的首版计划\n";
+  // 隔离检查不一定带有仓库历史。把本轮实际计划原样写入夹具，交给工作台的 Git 读取入口判定。
+  const selfPlan = "docs/requirements-workflow.md";
+  const planBytes = await readFile(new URL(`../${selfPlan}`, import.meta.url));
+  await writeFile(join(repo, selfPlan), planBytes);
   const plans = [
     ["docs/plan.md", originalPlan],
     ["document/development_standards.md", "跨仓开发规范\n"],
@@ -190,6 +194,15 @@ test("continuing a project binds every stage to the same committed plan, with un
   await git("remote", "add", "origin", "https://github.com/example/other.git");
   const revision = await git("rev-parse", "HEAD");
   const digest = (text: string | Uint8Array) => createHash("sha256").update(text).digest("hex");
+  await t.test("[AC-1] [AC-2] [Issue #475] 自开发计划可从固定提交完整读取并绑定原文摘要", async () => {
+    await writeFile(join(repo, selfPlan), "未提交的计划");
+    const { evidence, planText } = await createWorkbenchProjectContext(repo, { planPath: selfPlan })();
+    assert.equal(evidence.repository?.revision, revision);
+    assert.equal(evidence.plan.status, "read", "工作台无法读取自开发计划，请核对文件大小、编码和路径");
+    assert.equal(evidence.plan.sha256, digest(planBytes));
+    assert.ok(planText?.trim());
+    assert.equal(planText, planBytes.toString("utf8"));
+  });
   for (const [planPath, committedText] of plans) {
     await writeFile(join(repo, planPath), "本机未提交的改动");
     const { evidence, planText } = await createWorkbenchProjectContext(repo, { planPath })();
