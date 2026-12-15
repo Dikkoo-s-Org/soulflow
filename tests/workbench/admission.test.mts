@@ -16,8 +16,9 @@ import { makeIssue } from "../conversation/fixtures/batch.mts";
 import { start } from "../fixtures/workbench/demo.mts";
 
 test("[Issue #473] [AC-1] [AC-2] 冻结工单先校验证据，计划保存后才允许唯一一次正式选单", async t => {
-  for (const mode of ["frozen", "changed", "missing", "no-create", "risk"]) await t.test(mode, async () => {
-    const issue = makeIssue(1, mode === "risk" ? "修改成员权限" : "校正按钮文案。无依赖。AC-1 显示确认提交。");
+  for (const mode of ["frozen", "changed", "missing", "no-create", "risk", "wrong", "dependency", "pending"]) await t.test(mode, async () => {
+    const body: Record<string, string> = { risk: "修改成员权限", dependency: "依赖：#777", pending: "验收条件待定" };
+    const issue = makeIssue(1, body[mode] ?? "校正按钮文案。无依赖。AC-1 显示确认提交。");
     const candidates = snapshotIssueCandidates([issue]);
     if (mode === "changed") {
       assert.ok(candidates[0]);
@@ -52,7 +53,8 @@ test("[Issue #473] [AC-1] [AC-2] 冻结工单先校验证据，计划保存后�
     }, 1, audit.record, async () => ({ evidence, planText: "固定项目计划" }), store, delivery.begin);
     try {
       const request = randomUUID();
-      const submit = () => service.admit("推进工单 #1", "owner", request, { repo: "a/b", number: 1 });
+      const submit = () => service.admit(mode === "wrong" ? "请只推进 #2" : "推进工单 #1", "owner", request,
+        mode === "wrong" ? undefined : { repo: "a/b", number: 1 });
       assert.equal(submit().status, 202);
       service.openQueue(() => true);
       await delay(0);

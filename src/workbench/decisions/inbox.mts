@@ -6,7 +6,7 @@ import { readDecisionAnswers } from "../../decisions/questions.mts";
 import { startCodexQuestionAttempt, type CodexAttemptEvent } from "../../execution/codex/attempt.mts";
 import type { DispatchMonitor } from "../../execution/dispatch-monitor.mts";
 import { frozenPlanningInput } from "../frozen-planning-sources.mts";
-import { clarificationOrigin, type Flow, makePhasePrompt, type Phase, type PhaseRunResult, type PhaseTarget } from "../../planning/conversation/flow.mts";
+import { maxArtifactTextLength, clarificationOrigin, type Flow, makePhasePrompt, type Phase, type PhaseRunResult, type PhaseTarget } from "../../planning/conversation/flow.mts";
 import { parsePhaseOutput } from "../../planning/conversation/phase-io.mts";
 import type { DecisionCard } from "./demo.mts";
 
@@ -205,6 +205,8 @@ export function createCodexInbox(workspace: string, options: {
           record?.({ kind: "model.started", ...trace, details: { model, phase: step?.phase.title } });
         },
         ...(fields ? {
+          // 合并产物后仍逐字段校验长度。传输上限按 JSON 转义最坏每个 UTF-16 码元六字节计算。
+          ...(fields.length > 2 ? { outputMaxBytes: 512 + fields.length * 6 * maxArtifactTextLength } : {}),
           outputSchema: {
             type: "object", additionalProperties: false, required: fields,
             properties: Object.fromEntries(fields.map(key => [key, { type: "string" }])),

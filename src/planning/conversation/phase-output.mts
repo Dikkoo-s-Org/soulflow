@@ -1,10 +1,10 @@
+import { issueReferences } from "../issue-references.mts";
 import { issueRevision } from "../../connections/issue-tracker.mts";
 import { gitSha1Pattern } from "../../connections/git/object-id.mts";
 import { scrubAuditText } from "../../audit/redaction.mts";
 import { isRepositorySource } from "./checkpoint.mts";
 import { definitions, planningPath, type PlanningRoute } from "./phases.mts";
 import type { ArtifactKind, ArtifactVersion, ClarificationOrigin, Flow, Phase, PhaseTarget, PlanningRound } from "./state.mts";
-import { hasRiskConflict, contradictsConfirmation } from "./replay/confirmation.mts";
 import { isRecord, isPositiveInteger } from "../../audit/checkpoint-validation.mts";
 
 function readPlanningDecision(input: string | undefined): (Record<string, unknown> & { reason: string }) | undefined {
@@ -18,22 +18,48 @@ function readPlanningDecision(input: string | undefined): (Record<string, unknow
   }
 }
 
+// 这些检查只能否决精简，不能代替调研判断、质量复核或执行授权。
+function conflictsWithShortcut(text: string) {
+  return /权限|鉴权|认证|授权|并发|竞态|迁移|沙箱|安全边界|持久化|permission|auth(?:orization|entication)?\b|concurren|migration|sandbox|race condition/iu.test(text)
+    || /(?:验收|范围|依赖|前置|方案|结果|标准|边界)[^。；\n]{0,16}(?:待定|待确认|未定|不明确|未确定|未知|待补充|待明确)|尚?未(?:就绪|合入|合并)|\b(?:tbd|blocked by|depends on)\b/iu.test(text);
+}
+
+function referencedIssues(text: string) {
+  return [...text.matchAll(/(?:[#＃]|\/issues\/|(?:工单|issue)\s*)([1-9]\d*)/giu)].map(match => Number(match[1]));
+}
+
 function planningEvidenceMatches(flow: Flow, basis: unknown, issue: unknown) {
   const { project, discoveredIssue } = flow;
-  if (hasRiskConflict(flow.prompt) || hasRiskConflict(flow.replan?.findings ?? "")) return false;
+  if (conflictsWithShortcut(flow.prompt) || conflictsWithShortcut(flow.replan?.findings ?? "")) return false;
   const frozen = gitSha1Pattern.test(project?.repository?.revision ?? "");
+  const cited = referencedIssues(flow.prompt);
   if (basis === "issue") {
     if (!isPositiveInteger(issue) || project?.github.status !== "read" || !project.github.repo || !frozen) return false;
+    if (cited.some(number => number !== issue) || (!discoveredIssue && !cited.length)) return false;
     if (discoveredIssue && (discoveredIssue.number !== issue
-      || discoveredIssue.repo.toLowerCase() !== project.github.repo?.toLowerCase())) return false;
-    return !!project.issueCandidates?.some(candidate => candidate.number === issue && !candidate.truncated
-      && candidate.body?.trim() && candidate.revision === issueRevision({ title: candidate.title, body: candidate.body })
-      && !hasRiskConflict(candidate.title) && !hasRiskConflict(candidate.body));
+      || discoveredIssue.repo.toLowerCase() !== project.github.repo.toLowerCase())) return false;
+    const candidate = project.issueCandidates?.find(item => item.number === issue);
+    if (!candidate?.body?.trim() || candidate.truncated
+      || candidate.revision !== issueRevision({ title: candidate.title, body: candidate.body })) return false;
+    // 引用其他工单时需要核对交付与依赖，单凭候选正文不能证明前置已满足。
+    const text = [candidate.title, candidate.body].join("\n");
+    const references = issueReferences(text, new Set([project.github.repo.toLowerCase()]));
+    return !conflictsWithShortcut(text) && !references.some(item => item.dependency || item.number !== issue)
+      && !referencedIssues(text).some(number => number !== issue)
+      && !/依赖于|需要先|必须先|合并后|合入后|前置条件[：:]\s*(?!无)/u.test(text);
   }
-  if (discoveredIssue || issue !== null || /#\d+/u.test(flow.prompt)) return false;
-  if (basis === "request") return !!flow.prompt.trim() && !contradictsConfirmation(flow.prompt);
+  if (discoveredIssue || issue !== null || cited.length) return false;
+  if (basis === "request") return !!flow.prompt.trim();
   return basis === "repository" && frozen && project?.planningSources?.omitted === 0
     && project.planningSources.files.length > 0 && project.planningSources.files.every(file => file.status === "read");
+}
+
+function requestedDepth(prompt: string) {
+  const instruction = prompt.replace(/「[^」]*」|“[^”]*”|\x60[^\x60]*\x60/gu, "");
+  const clauses = instruction.split(/[，,。！？!?\n；;]/u);
+  const asksFor = (pattern: RegExp) => clauses.some(part => pattern.test(part) && !/不要|不需要|无需|取消|不是|禁止/u.test(part));
+  if (asksFor(/(?:仅|只)(?:需|要|做|进行)?调研|仅做研究|\bresearch[ -]only\b/iu)) return "research-only";
+  if (asksFor(/(?:深度|深入|完整)规划|\bdeep planning\b/iu)) return "deep";
 }
 
 export function selectPlanningRound(flow: Flow, researchVersion: number, text: string | undefined,
@@ -42,14 +68,15 @@ export function selectPlanningRound(flow: Flow, researchVersion: number, text: s
   let route: PlanningRoute = "full";
   let reason = "首次调研缺少一致、可核对的规划判断，采用完整流程。";
   // 用户明确指定的入口优先于模型建议，避免判断字段缺失后继续交付。
-  const researchOnly = /^(?:请|本次|这次)?\s*(?:仅|只)(?:做)?调研(?:[，,。！!：:\s]|$)/u.test(flow.prompt.trim());
-  const deep = /^(?:请|本次|这次)?\s*(?:进行)?深度规划(?:[，,。！!：:\s]|$)/u.test(flow.prompt.trim());
-  if (researchOnly || (!deep && !flow.discoveredIssue && decision?.intent === "research-only")) {
+  const explicit = requestedDepth(flow.prompt);
+  const intent = explicit ?? decision?.intent;
+  if (intent === "research-only" && !flow.discoveredIssue
+    && (explicit === "research-only" || !/实现|开发|修改|交付|建单|派发|工单|提交|规划/u.test(flow.prompt))) {
     route = "research-only";
     reason = "本轮只调研，不创建或派发工单。";
-  } else if (deep || decision?.intent === "deep") {
+  } else if (intent === "deep") {
     reason = "需求明确要求深度规划，保留全部步骤。";
-  } else if (decision?.intent === "implementation") {
+  } else if (decision && intent === "implementation") {
     const { risk, permission, dependency, gap, technology, basis, issue } = decision;
     if (risk === "high" || permission === "sensitive" || gap === "material") {
       reason = `调研识别到高风险、权限事项或重大歧义，采用完整流程。${decision.reason}`;
