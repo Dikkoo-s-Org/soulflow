@@ -169,6 +169,9 @@ export function createIssueAutoMerge({ policy, connection, store }: AutoMergeDis
     const [account, checks] = await Promise.all([connection.account(), remote.mergeChecks(input, signal)]);
     if (account.toLowerCase() !== policy.account.toLowerCase()) return pause("merge-account-mismatch");
     if (typeof checks === "string") return pause(`required-ci-${checks}`);
+    // 目标前进时共同祖先可以不变，不能用旧目标上的补验替代当前检查。
+    const reviewedBase = "reviewedBaseRevision" in receipt ? receipt.reviewedBaseRevision : pull.baseRevision;
+    if (reviewedBase !== undefined && reviewedBase !== checks.baseRevision) return pause("review-base-changed");
     const [latest, comparison] = await Promise.all([
       remote.find(target.branch, head, pull.number),
       remote.reviewChanges(observed, signal, checks.baseRevision),

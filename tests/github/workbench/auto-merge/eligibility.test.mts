@@ -4,6 +4,27 @@ import { setTimeout as delay } from "node:timers/promises";
 import { createIssueDispatch } from "../../../../src/workbench/issue/dispatch.mts";
 import { baseHead, merge, policy, mergeKey, fixture } from "./fixtures.mts";
 
+test("[AC-2] [Issue #466] 只有受审目标与实时提交一致时才请求合并，头和共同祖先相同也不能沿用旧结论", async () => {
+  for (const live of [baseHead, "9".repeat(40)]) {
+    const { start, claim, controls, receipts, connection, writes, calls } = fixture();
+    assert.ok(claim.pull);
+    claim.pull.baseRevision = baseHead;
+    Object.assign(receipts.review, { reviewedBaseRevision: baseHead });
+    controls.pull.baseRevision = live;
+    controls.checks = { baseRevision: live };
+    connection.delivery.reviewChanges = async (_pull, _signal, expected) => {
+      assert.equal(expected, live);
+      return { mergeBase: baseHead, files: [] };
+    };
+    const workbench = start();
+    workbench.recordReview();
+    await workbench.sync();
+    assert.ok(calls.includes("checks"));
+    assert.equal(writes.length, live === baseHead ? 1 : 0);
+    assert.equal(calls.includes("auto-merge-reserved"), live === baseHead);
+  }
+});
+
 test("AC-1 正常 GitHub 交付轮询复用已保存的双项评审，无人工操作完成合并", async t => {
   const { claim, receipts, connection, store, rows, calls } = fixture();
   let saved = claim;
