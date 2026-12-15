@@ -66,7 +66,7 @@ function appendDefinitionNavigation(compiler: PlanningCompiler, contents: Record
     if (/\.(?:[cm]?[jt]s|[jt]sx)$/.test(path)) files.set(`${frozenRoot}${path}`, text);
   }
   const program = compiler.createProgram([...files.keys()], {
-    module: compiler.ModuleKind.NodeNext, noEmit: true, allowJs: true,
+    module: compiler.ModuleKind.NodeNext, noEmit: true, allowJs: true, checkJs: true,
     allowImportingTsExtensions: true, noLib: true, types: [],
   }, {
     getSourceFile(name, version) {
@@ -88,7 +88,9 @@ function appendDefinitionNavigation(compiler: PlanningCompiler, contents: Record
   function reliable(file: TS.SourceFile) {
     const cached = reliability.get(file);
     if (cached !== undefined) return cached;
-    const result = program.getSyntacticDiagnostics(file).length === 0
+    // 跳过可能抑制冲突诊断的文件，不能把没有报错当成唯一绑定。
+    const result = !/@ts-(?:nocheck|ignore|expect-error)\b/i.test(file.text)
+      && program.getSyntacticDiagnostics(file).length === 0
       && !program.getSemanticDiagnostics(file).some(diagnostic => bindingConflicts.has(diagnostic.code));
     reliability.set(file, result);
     return result;
@@ -112,6 +114,9 @@ function appendDefinitionNavigation(compiler: PlanningCompiler, contents: Record
     const file = module?.declarations?.[0];
     if (module?.declarations?.length !== 1 || !file || !compiler.isSourceFile(file)
       || !files.has(file.fileName) || !reliable(file)) return;
+    // TypeScript 可能优先把 .mjs 映射到 .mts。原路径也在清单时不能替调用方二选一。
+    const explicit = frozenRoot + relative;
+    if (files.has(explicit) && file.fileName !== explicit) return;
     const exported = checker.getExportsOfModule(module).find(candidate => candidate.name === name);
     // 只沿当前模块声明的导出定位，避免从通配转导出中选择一个候选。
     if (!exported?.declarations?.length || !exported.declarations.every(declaration => declaration.getSourceFile() === file)) return;

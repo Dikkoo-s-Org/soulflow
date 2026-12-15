@@ -246,6 +246,31 @@ test("[AC-1] [Issue #479] 冻结测试按实际绑定定位直接调用、别名
   t.diagnostic(`TypeScript ${compiler.version}，整包 ${Buffer.byteLength(input)} 字节`);
 });
 
+test("[AC-1] [Issue #479] 跳过重复转导出、诊断被抑制和同名扩展名冲突，保留无歧义调用", async t => {
+  const calls = "tests/calls.test.mts";
+  const duplicate = 'export { choose } from "./one.mts";\nexport { choose } from "./two.mts";\n';
+  const { repo, evidence, original } = await frozenNavigationFixture(t, {
+    [calls]: [
+      'import { choose as duplicate } from "../src/barrel.mjs";',
+      'import { choose as suppressed } from "../src/suppressed.mts";',
+      'import { choose as conflict } from "../src/dual.mjs";',
+      'import { choose as direct } from "../src/one.mts";',
+      "duplicate(); suppressed(); conflict(); direct();",
+    ].join("\n"),
+    "src/barrel.mjs": duplicate,
+    "src/suppressed.mts": `// @ts-nocheck\n${duplicate}`,
+    "src/one.mts": "export function choose() { return 1; }\n",
+    "src/two.mts": "export function choose() { return 2; }\n",
+    "src/dual.mjs": "export const unrelated = 3;\n",
+    "src/dual.mts": "export function choose() { return 4; }\n",
+  });
+  const input = await frozenPlanningInput(repo, evidence);
+  assert.ok(input);
+  const { definitionNavigation, ...base } = JSON.parse(input);
+  assert.deepEqual(base, original);
+  assert.deepEqual(definitionNavigation.map((entry: { symbol: string }) => entry.symbol), ["direct"]);
+});
+
 test("[AC-1] [Issue #479] 编译器缺失时返回完整冻结原包", async t => {
   const { repo, evidence, original } = await frozenNavigationFixture(t, {
     "tests/calls.test.mts": 'import { choose } from "../src/one.mts";\nchoose();\n',
