@@ -38,8 +38,10 @@ test("[AC-5] 公开题目的指令词不改变正文的调研或交付意图", a
   const inbox = createCodexInbox(process.cwd(), { limit: 1, answerMaxLength: 100,
     startAttempt(options) {
       if (options.research) sent.push(options.research.query);
+      const fields = options.outputSchema?.required;
+      assert.ok(Array.isArray(fields));
       return { ...completed(), output: () => JSON.stringify(Object.fromEntries(
-        (options.outputSchema?.required as string[]).map(field => [field, "示例正文"]))) };
+        fields.map(field => [field, "示例正文"]))) };
     } });
   let offered = 0;
   const manager = createConversationFlows(inbox.runPhase, 1, undefined, undefined, undefined, () => { offered++; return true; });
