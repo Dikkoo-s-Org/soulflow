@@ -79,7 +79,8 @@ function requestedDepth(prompt: string) {
     const before = instruction.slice(0, match.index);
     // 冒号后的换行、列表项仍可属于上文的示例或验收描述。不能把整段功能说明当成本轮指令。
     const clause = before.split(/[。！？；，,;!?\n]/u).at(-1)?.trim() ?? "";
-    const context = before.trimEnd().split(/[。！？；;!?]/u).at(-1) ?? "";
+    // 分号分隔的编号项仍在同一个示例中，独立分句从新的上下文开始。
+    const context = before.trimEnd().split(/[。！？!?]|[；;](?!\s*\d+[.)、])/u).at(-1) ?? "";
     const directed = /(?:请|本次|本轮|这次|现在|帮我|务必)(?:先|暂时|只需|仅需|希望|请|帮忙|帮我|你)*$/u.test(clause);
     // 逗号也可连接多个示例。仅在示例之后另起明确的本轮要求时切回指令语境。
     const example = /(?:示例|例子|例如|比如|验收|用例|输入|引文|引用|样例|文案|名称|标题|标签|按钮名|显示名|文字|文本)[^\n。！？；，,]*[：:]\s*([^\n]*)$/u.exec(context);
@@ -90,8 +91,12 @@ function requestedDepth(prompt: string) {
       || (example && !separateRequest)
       || /(?:(?:名(?:称|字)?|文案|标题|标签|文字|文本)\s*(?:为|是|(?:设[置定]?|改|更改|修改|调整|命名)[为成])|名叫|叫[作做]?|命名为)$/u.test(clause)
       || !directed && !topic && /验收|覆盖|示例|例如|比如|用例|引文|引用|场景|当用户|如果用户/u.test(clause)) continue;
-    if (/(?:不|不要|不需要|无需|取消|不是|禁止|别|不用|不想|没必要|do not|don't)(?:再|进行|做)*$/iu.test(clause)) {
-      if (/调研|研究|research/iu.test(match[0])) depth = "full";
+    const negation = /(?:不|不要|不需要|无需|取消|不是|禁止|别|不用|不想|没必要|do not|don't)(?:再|进行|做)*$/iu.exec(clause);
+    if (negation) {
+      // 已限定本轮范围时，故障描述中的否定不等于撤销指令。
+      const prefix = clause.slice(0, negation.index).trim();
+      const revokes = !prefix || /(?:本次|本轮|这次|现在|请|改为|改成|我|我们|我要|我希望)$/u.test(prefix);
+      if (/调研|研究|research/iu.test(match[0]) && (depth !== "research-only" || revokes)) depth = "full";
       continue;
     }
     if (/(?:实现|增加|添加|新增|开发|修改|修复|支持|设计|提供|创建|叫做)(?:一个|这个|一个叫|一个叫做)?$/u.test(clause)) continue;
