@@ -1,70 +1,35 @@
-import { execFileSync } from "node:child_process";
-import { basename, dirname, extname, join } from "node:path/posix";
+import { performance } from "node:perf_hooks";
+import { inspectLayout } from "./quality/layout/report.mjs";
 
-const base = process.argv[2];
-if (!base) {
-  console.error("用法：node scripts/check-module-layout.mjs <基准提交>");
+const args = process.argv.slice(2);
+const full = args.includes("--all");
+const json = args.includes("--json");
+const positional = args.filter(argument => !argument.startsWith("--"));
+if (args.some(argument => argument.startsWith("--") && !["--all", "--json"].includes(argument)) ||
+    (!full && positional.length !== 1) || positional.length > 1) {
+  console.error("用法：node scripts/check-module-layout.mjs <基准提交> [--json] 或 --all [提交] [--json]");
   process.exit(2);
 }
 
-function git(...args) {
-  return execFileSync("git", args, { encoding: "utf8" });
-}
-
-const sourceRoots = ["src", "scripts", "tests"];
-const codeFile = /\.(?:[cm]?[jt]sx?|css|html|py|sh)$/i;
-const minimumGroupSize = 3;
-const baseCommit = git("rev-parse", "--verify", "--end-of-options", `${base}^{commit}`).trim();
-const changedFiles = new Set(git("diff", "--find-renames", "--diff-filter=AR", "--name-only", "-z",
-  baseCommit, "HEAD", "--", ...sourceRoots).split("\0").filter(file => codeFile.test(file)));
-if (changedFiles.size === 0) process.exit(0);
-
-const directories = new Set(git("ls-tree", "-d", "-r", "--name-only", "-z", "HEAD", "--", ...sourceRoots).split("\0"));
-const trackedFiles = git("ls-tree", "-r", "--name-only", "-z", "HEAD", "--", ...sourceRoots)
-  .split("\0").filter(file => codeFile.test(file));
-const filesByDirectory = new Map();
-
-function notice(message) {
-  if (process.env.GITHUB_ACTIONS === "true") {
-    console.log(`::notice title=模块目录归属::${message.replaceAll("%", "%25")}`);
+try {
+  const start = performance.now();
+  const report = inspectLayout({ full, revision: positional[0] ?? "HEAD" });
+  report.elapsedMs = Math.round(performance.now() - start);
+  if (json) {
+    console.log(JSON.stringify(report, null, 2));
   } else {
-    console.log(message);
-  }
-}
-
-function* possibleDirectories(file) {
-  const parent = dirname(file);
-  const stem = basename(file, extname(file));
-  for (let end = stem.lastIndexOf("-"); end > 0; end = stem.lastIndexOf("-", end - 1)) {
-    yield join(parent, stem.slice(0, end));
-  }
-}
-
-for (const file of trackedFiles) {
-  const candidates = [...possibleDirectories(file)];
-  const existing = candidates.find(directory => directories.has(directory));
-  if (existing) {
-    if (changedFiles.has(file)) {
-      notice(`请核对 ${JSON.stringify(file)} 的职责是否属于同级目录 ${JSON.stringify(`${existing}/`)}。`);
+    console.log(`目录检查：${report.mode}，版本 ${report.revision}；覆盖 ${JSON.stringify(report.coverage)}；${report.findings.length} 条待复核，${report.exceptions.length} 条例外，耗时 ${report.elapsedMs}ms。`);
+    for (const finding of [...report.findings, ...report.exceptions]) {
+      const evidence = finding.references.map(edge => `${JSON.stringify(edge.from)}:${edge.line} → ${JSON.stringify(edge.to)} (${edge.kind})`).join("、");
+      const message = `[${finding.status}/${finding.rule}] ${JSON.stringify(finding.file)} → ${JSON.stringify(finding.suggestion)}；调用方：${finding.callers.map(path => JSON.stringify(path)).join("、") || "未找到静态调用方"}；相关路径：${finding.relatedPaths.map(path => JSON.stringify(path)).join("、") || "无"}；${finding.reason}；引用方向：${evidence || "没有可解析的静态引用"}${finding.exception ? `；保留依据：${finding.exception}` : ""}`;
+      console.log(process.env.GITHUB_ACTIONS === "true"
+        ? `::notice title=模块目录归属::${message.replaceAll("%", "%25").replaceAll("\r", "%0D").replaceAll("\n", "%0A")}`
+        : message);
     }
-    continue;
+    for (const blindSpot of report.blindSpots) console.log(`需人工复核：${JSON.stringify(blindSpot)}`);
+    for (const warning of report.warnings) console.log(`例外记录待复核：${warning}`);
   }
-  for (const directory of candidates) {
-    const files = filesByDirectory.get(directory) ?? [];
-    files.push(file);
-    filesByDirectory.set(directory, files);
-  }
-}
-
-// 优先提示更具体的前缀，同一个文件只列入一组。
-const groups = [...filesByDirectory].sort(([left], [right]) => right.length - left.length);
-const reportedFiles = new Set();
-for (const [directory, files] of groups) {
-  const remaining = files.filter(file => !reportedFiles.has(file));
-  const names = new Set(remaining.map(file => basename(file, extname(file))));
-  if (names.size < minimumGroupSize || !remaining.some(file => changedFiles.has(file))) continue;
-
-  const paths = remaining.map(file => JSON.stringify(file)).join("、");
-  notice(`发现同级文件共用前缀。请核对 ${paths} 是否应归入新目录 ${JSON.stringify(`${directory}/`)}，并省去文件名中重复的前缀。`);
-  for (const file of remaining) reportedFiles.add(file);
+} catch (error) {
+  console.error(`目录检查未完成：${error.message}`);
+  process.exitCode = 2;
 }
