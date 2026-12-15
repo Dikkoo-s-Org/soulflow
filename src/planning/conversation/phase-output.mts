@@ -83,7 +83,7 @@ function requestedDepth(prompt: string) {
     const directed = /(?:请|本次|本轮|这次|现在|帮我|务必)(?:先|暂时|只需|仅需|希望|请|帮忙|帮我|你)*$/u.test(clause);
     // 逗号也可连接多个示例。仅在示例之后另起明确的本轮要求时切回指令语境。
     const example = /(?:示例|例子|例如|比如|验收|用例|输入|引文|引用|样例|文案|名称)[^\n。！？；，,]*[：:]\s*([^\n]*)$/u.exec(context);
-    const separateRequest = directed && /[，,]/u.test(example?.[1] ?? "");
+    const separateRequest = (directed || /^(?:先|暂时|先暂时)$/u.test(clause)) && /[，,]/u.test(example?.[1] ?? "");
     if (isDescriptiveList(before)
       || (example && !separateRequest)
       || /(?:(?:名(?:称|字)?|文案|标题|标签)\s*(?:为|是|(?:设[置定]?|改|更改|修改|调整|命名)[为成])|名叫|叫[作做]?|命名为)$/u.test(clause)
