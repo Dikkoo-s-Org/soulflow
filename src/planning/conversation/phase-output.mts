@@ -58,15 +58,31 @@ function planningEvidenceMatches(flow: Flow, basis: unknown, issue: unknown) {
 }
 
 function requestedDepth(prompt: string) {
-  // 按短语判断否定范围。“只调研不要开发”与“不只调研”含义相反，功能名也不代表本次意图。
-  const instruction = prompt.replace(/「[^」]*」|“[^”]*”|\x60[^\x60]*\x60/gu, "");
+  // 引文和代码是任务材料。留一个占位符，避免删除后将两侧文字拼成新指令。
+  const instruction = prompt.replace(/\x60{3}[\s\S]*?\x60{3}|\x60[^\x60\n]*\x60|「[^」]*」|『[^』]*』|“[^”]*”|‘[^’]*’|"[^"\n]*"|'[^'\n]*'/gu, "…");
   const modes = /(?:仅|只)(?:需|要|做|进行)?调研|仅做研究|\bresearch[ -]only\b|(?:深度|深入|完整)规划|\bdeep planning\b/giu;
+  let depth: "research-only" | "deep" | "full" | undefined;
   for (const match of instruction.matchAll(modes)) {
-    const before = instruction.slice(0, match.index).trimEnd();
-    if (/(?:不|不要|不需要|无需|取消|不是|禁止|别|不用|不想|没必要|do not|don't)$/iu.test(before)
-      || /(?:实现|增加|添加|新增|开发|修改|修复|支持|设计|提供)(?:一个|这个|名为|名叫)?$/u.test(before)) continue;
-    return /调研|研究|research/iu.test(match[0]) ? "research-only" : "deep";
+    const before = instruction.slice(0, match.index);
+    // 冒号后的换行、列表项仍可属于上文的示例或验收描述。不能把整段功能说明当成本轮指令。
+    const clause = before.split(/[。！？；，,;!?\n]/u).at(-1)?.trim() ?? "";
+    const context = before.trimEnd().split(/[。！？；;!?]/u).at(-1) ?? "";
+    const directed = /(?:请|本次|本轮|这次|帮我|务必)(?:先|暂时|只需|仅需|希望|请|帮忙|帮我|你)*$/u.test(clause);
+    if (/(?:示例|例子|例如|比如|验收|用例|输入|引文|引用|样例|文案|名称)[^\n。！？；，,]*[：:]\s*(?:[-*]|\d+[.)、])?\s*[^\n，,]*$/u.test(context)
+      || /(?:名(?:称)?为|名叫|文案为|叫做)$/u.test(clause)
+      || !directed && /验收|覆盖|示例|例如|比如|用例|引文|引用|场景|当用户|如果用户/u.test(clause)) continue;
+    if (/(?:不|不要|不需要|无需|取消|不是|禁止|别|不用|不想|没必要|do not|don't)(?:再|进行|做)*$/iu.test(clause)) {
+      if (/调研|研究|research/iu.test(match[0])) depth = "full";
+      continue;
+    }
+    if (/(?:实现|增加|添加|新增|开发|修改|修复|支持|设计|提供|创建|叫做)(?:一个|这个|一个叫|一个叫做)?$/u.test(clause)) continue;
+    const after = instruction.slice(match.index + match[0].length);
+    // “只调研按钮应显示”描述按钮，“只调研按钮失效的原因”仍是明确的范围限制。
+    if (!directed
+      && /^(?:时(?:不|应|需|要|可|，)|等检查|的?(?:模式|按钮|选项|功能|场景|入口)(?:应|需|要|将|可|不|在|显示|展示|必须))/u.test(after)) continue;
+    depth = /调研|研究|research/iu.test(match[0]) ? "research-only" : "deep";
   }
+  return depth;
 }
 
 export function selectPlanningRound(flow: Flow, researchVersion: number, text: string | undefined,
@@ -76,10 +92,11 @@ export function selectPlanningRound(flow: Flow, researchVersion: number, text: s
   let reason = "首次调研缺少一致、可核对的规划判断，采用完整流程。";
   // 用户明确指定的入口优先于模型建议，避免判断字段缺失后继续交付。
   const explicit = requestedDepth(flow.prompt);
-  const intent = explicit ?? decision?.intent;
+  // 否定调研限定只排除提前结束，仍保留已核实的精简开发路径。
+  const intent = explicit === "full" && decision?.intent === "implementation" ? decision.intent : explicit ?? decision?.intent;
   const action = flow.prompt.replace(/(?:不需要|不要|无需|不用|禁止|不得|不|别)\s*(?:再|进行|自动)?(?:开发|修改|建单|派发|交付|提交|规划|实现)/gu, "");
   if (intent === "research-only" && !flow.discoveredIssue
-    && (explicit === "research-only" || !/实现|开发|修改|交付|建单|派发|提交|规划/u.test(action))) {
+    && (explicit === "research-only" || !/实现|开发|修改|交付|建单|派发|提交|规划|修复|新增|添加/u.test(action))) {
     route = "research-only";
     reason = "本轮只调研，不创建或派发工单。";
   } else if (intent === "deep") {

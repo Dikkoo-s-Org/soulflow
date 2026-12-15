@@ -61,7 +61,35 @@ function planningFixture(t: TestContext, decision: () => string,
 
 test("自适应规划使用首次调研结果", async t => {
   const full = ["research", "requirements", "technology", "documents", "drafts"];
+  const development = [
+    "请开发一张新工单。验收覆盖仅调研等检查不重复询问。",
+    "请开发一张新工单。验收覆盖仅做资料核对等检查不重复询问。",
+    "请新增一个名为只调研的按钮。",
+    "修复输入框。示例：仅调研，不开发。",
+    "开发模式切换，验收条件如下：\n- 只调研时不建单。",
+    "实现提示：『仅调研』、\"只调研\"、‘只调研’。",
+    "修改解析器。\n```text\n只调研\n```",
+    "不只调研，还要开发计划。",
+    "不要只调研，还要输出可执行方案。",
+    "新增功能，验收场景：\n只调研，不建单。",
+    "开发切换入口。验收示例：\n请只调研，不开发。",
+    "开发一个配置页面。\n只调研按钮应展示在右上角。",
+    "请开发一项功能，名称为只调研。",
+    "新增一个按钮，按钮文案如下：\n只调研",
+  ];
   const cases = [
+    ...development.flatMap(prompt => ["", planningDecision({ intent: "research-only" })].map(decision => ({
+      issue: 498, name: `${prompt}（${decision ? "错误判断" : "无判断"}）`, prompt, decision, ac: 1, formal: false, steps: full,
+    }))),
+    ...["只调研，不开发", "核对当前功能现状。本轮只要调研，不开发。", "分析开发流程，本轮只要调研。",
+      "本次任务：只调研，不开发。", "请先只调研时区问题，不要建单。", "请只调研模式切换失败的原因，不开发。", "请帮忙只调研，不开发。",
+      "请只调研按钮不工作的原因。", "对于验收方案，本轮只调研，不开发。",
+      "这个验收方案本轮只调研，不开发。", "这个场景本次只调研，不开发。", "本次只调研，不要进行深度规划。",
+      "这个功能先不要开发，请帮我只调研。", "核对现状，只调研，不要生成工单。", "这个问题只调研，不开发。"]
+      .flatMap(prompt => ["", planningDecision(), planningDecision({ intent: "research-only" })].map(decision => ({
+        issue: 498, name: `${prompt}（${decision.includes("research-only") ? "正常判断" : decision ? "冲突判断" : "无判断"}）`,
+        prompt, decision, ac: 2, formal: true, steps: ["research"],
+      }))),
     { name: "简单需求有正式承接时两次调用生成五份文档", ac: 1, decision: planningDecision(), formal: true,
       steps: ["research", "integrated-documents"] },
     { name: "没有正式承接时保留建议草稿", ac: 1, decision: planningDecision(), formal: false,
@@ -103,7 +131,7 @@ test("自适应规划使用首次调研结果", async t => {
       decision: planningDecision({ technology: "compare" }), formal: true, steps: full },
   ];
   for (const sample of cases) {
-    await t.test(`[AC-${sample.ac}] [Issue #473] ${sample.name}`, async child => {
+    await t.test(`[AC-${sample.ac}] [Issue #${"issue" in sample ? sample.issue : 473}] ${sample.name}`, async child => {
       const { calls, runPhase } = planningFixture(child, () => sample.decision);
       const { store, saved, events } = captureConversation();
       let offers = 0;
@@ -129,10 +157,22 @@ test("自适应规划使用首次调研结果", async t => {
       const firstResult = events.find(event => event.kind === "phase.completed");
       assert.ok(firstResult && "planning" in firstResult.details);
       const artifacts = flow.outputs.flatMap(output => output.artifacts);
+      if ("issue" in sample) {
+        const only = sample.ac === 2;
+        assert.equal(flow.planning?.route, only ? "research-only" : "full");
+        assert.deepEqual(artifacts.map(item => item.kind), only ? ["research"]
+          : ["research", "requirements", "technology", "prd", "development-plan", "ticket-drafts"]);
+      }
       if (sample.steps.length === 1) {
         assert.deepEqual(artifacts.map(artifact => artifact.kind), ["research"]);
         assert.equal(probes, 0);
-        createConversationFlows(runPhase, 1, undefined, undefined, store, offer).reopenReady();
+        const reopened = createConversationFlows(runPhase, 1, undefined, undefined, store, offer);
+        reopened.reopenReady();
+        const restored = reopened.list()[0];
+        assert.ok(restored);
+        assert.equal(reopened.retryIssueSelection(restored), false);
+        assert.deepEqual(restored.planning, flow.planning);
+        assert.equal(calls.length, 1);
         assert.equal(offers, 0);
         return;
       }
@@ -149,6 +189,33 @@ test("自适应规划使用首次调研结果", async t => {
       assert.equal(artifacts.some(artifact => artifact.kind === "ticket-drafts"), sample.steps.some(step => step.endsWith("drafts")));
     });
   }
+});
+
+test("[AC-3] [Issue #498] 重启沿用已保存轮次，重新规划重新判断但保留原请求", async t => {
+  let decision = "";
+  const { runPhase, calls } = planningFixture(t, () => decision);
+  const { store } = captureConversation();
+  const open = () => createConversationFlows(runPhase, 1, undefined, async () => ({
+    evidence: { plan: { status: "unconfigured" }, github: { status: "unconfigured" } },
+  }), store);
+  const initial = open();
+  const request = initial.begin("开发工单，验收包含仅调研。", "owner");
+  assert.ok(request);
+  await initial.settled();
+  assert.equal(request.planning?.route, "full");
+  decision = planningDecision({ intent: "research-only" });
+  const restarted = open();
+  const restored = restarted.list()[0];
+  assert.ok(restored);
+  assert.deepEqual(restored.planning, request.planning);
+  assert.equal(calls.length, 5);
+  assert.equal(restarted.replan(restored, { batchId: "review", findings: "补充示例" }, "owner"), 200);
+  await restarted.settled();
+  assert.equal(restored.status, "ready");
+  assert.equal(restored.planning?.route, "full");
+  assert.equal(restored.planning?.researchVersion, 2);
+  assert.deepEqual(restored.planningHistory, [request.planning]);
+  assert.equal(calls.length, 10);
 });
 
 test("[AC-2] [Issue #473] 合并阶段缺少字段时只保留调研及已选路径", async t => {
