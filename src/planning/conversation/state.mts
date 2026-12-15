@@ -17,8 +17,37 @@ export type ClarificationOrigin = {
   phase: string;
   revision?: string;
 };
-export type Artifact = PhaseTarget & { sections: readonly Section[]; clarificationInputs?: readonly ClarificationLink[];
-  repositorySource?: { repo: string; revision: string } };
+export type EvidenceSource =
+  | { kind: "code"; repo: string; revision: string; path: string; line: number; endLine?: number }
+  | { kind: "web"; url: string; accessedAt: string }
+  | { kind: "paper"; identifier: string; url?: string }
+  | { kind: "experiment"; revision: string; record: string; command: string; result: string };
+export type PlanningEvidence = { id: string; visibility: "public"; source: EvidenceSource };
+export type PlanningConclusion = {
+  id: string;
+  visibility: "public";
+  sectionIndex: number;
+  text: string;
+  judgment: "fact" | "inference" | "recommendation" | "unverified";
+  evidenceIds: readonly string[];
+  conditions?: string;
+  limitations?: string;
+};
+export type EvidenceDiagnostic = {
+  code: "missing" | "duplicate" | "invalid" | "stale" | "acceptance-mismatch" | "acceptance-missing" | "acceptance-duplicate" | "acceptance-order";
+  id: string;
+  sectionIndex: number;
+};
+export type Artifact = PhaseTarget & {
+  sections: readonly Section[];
+  clarificationInputs?: readonly ClarificationLink[];
+  repositorySource?: { repo: string; revision: string };
+  evidence?: readonly PlanningEvidence[];
+  conclusions?: readonly PlanningConclusion[];
+  evidenceDiagnostics?: readonly EvidenceDiagnostic[];
+  evidenceStatus?: "verified" | "unverified" | "missing";
+  acceptanceIds?: readonly string[];
+};
 export type ReplanFeedback = { batchId: string; findings: string; sourcePaths?: readonly string[] };
 export type DiscoveredIssue = Readonly<{ repo: string; number: number }>;
 

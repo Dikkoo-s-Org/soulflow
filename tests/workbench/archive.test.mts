@@ -5,6 +5,63 @@ import { readFile, } from "node:fs/promises";
 import { runInNewContext } from "node:vm";
 import test, { type TestContext } from "node:test";
 
+test("[AC-2] 公开检索回执约束文档来源、导出和后续规划，残缺标记不能吞掉回执", async t => {
+  const { createCodexInbox } = await import("../../src/workbench/decisions/inbox.mts");
+  const { createConversationFlows } = await import("../../src/planning/conversation/flow.mts");
+  const { documentMarkdown } = await import(new URL("../../src/workbench/public/archive/markdown.mjs", import.meta.url).href);
+  const url = "https://example.org/real";
+  const date = "2026-01-01";
+  const receipt = (status: string) => "公开检索 · " + date + "T00:00:00.000Z · 50 ms · 100 tokens · 完成\nE1 · "
+    + status + " · " + url + (status === "原文片段匹配" ? " · SHA-256 " + "b".repeat(64) : "");
+  for (const mode of ["摘要", "错址", "日期", "错号", "残缺", "匹配", "推断", "禁止联网", "无回执"]) {
+    await t.test(mode, async () => {
+      const prompts: string[] = [];
+      const proof = receipt(mode === "摘要" ? "仅搜索结果" : "原文片段匹配");
+      const id = mode === "错号" ? "E9" : "E1";
+      const source = { kind: "web", url: mode === "错址" ? "https://example.org/other" : url,
+        accessedAt: mode === "日期" ? "2025-12-31" : date };
+      const data = { evidence: [{ id, visibility: "public", source }], conclusions: [
+        { id: "C1", visibility: "public", text: "支持新接口", judgment: ["推断", "禁止联网", "无回执"].includes(mode) ? "inference" : "fact",
+          sectionIndex: 0, evidenceIds: [id] }] };
+      const marker = "\n<!-- souflow-evidence:v1\n" + JSON.stringify(data) + (mode === "残缺" ? "" : "\n-->");
+      const inbox = createCodexInbox(process.cwd(), { limit: 1, answerMaxLength: 100, startAttempt(options) {
+        prompts.push(options.prompt);
+        assert.equal(options.disableWebSearch, true);
+        if (mode === "禁止联网") assert.equal(options.research, undefined);
+        if (mode !== "无回执") options.research?.receipt(proof);
+        const fields = options.outputSchema?.required;
+        assert.ok(Array.isArray(fields));
+        const output = Object.fromEntries(fields.map(field => [field, "有效正文" +
+          (field === "待核实事项" || field === "PRD" ? marker : "")]));
+        return { finished: Promise.resolve("completed"), close() {}, answerQuestions: () => false, output: () => JSON.stringify(output) };
+      } });
+      try {
+        const manager = createConversationFlows(inbox.runPhase, 1);
+        const offline = mode === "禁止联网";
+        const flow = manager.begin("公开调研：接口设计\n请深度规划并实现" + (offline ? "，不要联网" : ""));
+        assert.ok(flow);
+        await manager.settled();
+        assert.equal(flow.status, "ready");
+        const artifacts = flow.outputs.flatMap(output => output.artifacts);
+        const report = artifacts.find(item => item.kind === "research");
+        assert.ok(report);
+        const hasReceipt = !offline && mode !== "无回执";
+        assert.equal(report.sections.some(section => section.text.includes(proof)), hasReceipt);
+        const markdown = documentMarkdown(flow, report);
+        assert.equal(markdown.includes(proof), hasReceipt);
+        assert.ok(!markdown.includes("example.org/other"));
+        assert.equal(prompts.slice(1).some(prompt => prompt.includes(url)), hasReceipt);
+        assert.ok(prompts.every(prompt => !prompt.includes('"judgment":"fact"')));
+        if (mode !== "残缺") {
+          const expected = mode === "推断" ? "inference" : "unverified";
+          assert.equal(report.conclusions?.[0]?.judgment, expected);
+          assert.equal(artifacts.find(item => item.kind === "prd")?.conclusions?.[0]?.judgment, expected);
+        }
+      } finally { await inbox.close(); }
+    });
+  }
+});
+
 test("#195 归档按版本恢复段落位置，回调保留挂载节点与原文", async () => {
   const { createDocumentMarkdown } = await import(new URL("../../src/workbench/public/archive/markdown.mjs", import.meta.url).href);
   const { default: MarkdownIt } = await import("markdown-it/browser");
@@ -368,4 +425,153 @@ test("AC-2 切换对话后迟到的历史不能覆盖当前活动，丢失回执
   assert.equal(view.submissions.descendants("button").length, 1);
   assert.deepEqual(view.requests, [`GET ${view.historyPath(view.original)}`, `GET ${view.historyPath(next)}`,
     "POST /api/workflows", "POST /api/workflows", `GET ${view.historyPath(view.sent)}`]);
+});
+
+function parsePlanningHeader(text: string) {
+  assert.ok(text.startsWith("---\n"));
+  const end = text.indexOf("\n---\n", 4);
+  assert.ok(end > 4);
+  return Object.fromEntries(text.slice(4, end).split("\n").map(line => {
+    const colon = line.indexOf(":");
+    assert.ok(colon > 0);
+    return [line.slice(0, colon), JSON.parse(line.slice(colon + 1).trim())];
+  }));
+}
+
+test("规划文档的版本化 Markdown", async t => {
+  const { documentMarkdown, documentIntroduction, createDocumentMarkdown } = await import(new URL("../../src/workbench/public/archive/markdown.mjs", import.meta.url).href);
+  const { default: MarkdownIt } = await import("markdown-it/browser");
+  const render = createDocumentMarkdown(MarkdownIt);
+  const kinds = ["research", "requirements", "technology", "prd", "development-plan"];
+  await t.test("[AC-3] [Issue #501] 导出和阅读摘要隐藏受限编号，实测自述保留待核实", () => {
+    const artifact = { kind: "prd", id: "flow/prd", version: 1, upstream: [],
+      sections: [{ title: "PRD", text: '正文\n<!-- souflow-evidence:v1 {"evidence":[{"id":"PrivateId","visibility":"restricted","text":"-->PRIVATE_TAIL"}]} -->' }],
+      evidence: [{ id: "PrivateId", visibility: "restricted", source: { kind: "web", url: "https://private.invalid/", accessedAt: "2026-12-15" } },
+        { id: "Run", visibility: "public", source: { kind: "experiment", revision: "a".repeat(40), record: "run.log", command: "npm test", result: "模型自述" } }],
+      conclusions: [{ id: "C1", visibility: "public", sectionIndex: 0, text: "公开结论", judgment: "fact", evidenceIds: ["PrivateId", "Run"] }],
+      evidenceDiagnostics: [{ id: "PrivateId", code: "missing", sectionIndex: 0 }], evidenceStatus: "verified" };
+    const text = documentMarkdown({}, artifact);
+    assert.doesNotMatch(text + documentIntroduction(artifact), /PrivateId|PRIVATE_TAIL|private\.invalid/);
+    const header = parsePlanningHeader(text);
+    assert.equal(header.evidenceStatus, "unverified");
+    assert.equal(header.conclusions[0].judgment, "unverified");
+    assert.deepEqual(header.conclusions[0].evidenceIds, ["Run"]);
+  });
+  for (const kind of kinds) await t.test(`[AC-1] [Issue #501] ${kind} 的文件头逐字段对应所选历史版本，正文及特殊字符可读`, () => {
+    const evidence = kind === "research" ? [] : [{ id: "E1", visibility: "public", source: {
+      kind: "web", url: "https://example.com/a?q=%22quoted%22&x=1", accessedAt: "2026-12-15",
+    } }];
+    const conclusions = kind === "technology" ? [
+      { id: "C2", visibility: "public", sectionIndex: 0, text: "比较：方案 B", judgment: "inference", evidenceIds: ["E1"] },
+      { id: "C1", visibility: "public", sectionIndex: 0, text: "采用方案 A", judgment: "recommendation", evidenceIds: ["E1"], conditions: "已有入口可复用", limitations: "不适合离线模式" },
+    ] : [];
+    const artifact = { kind, id: `flow/${kind}:含"引号`, version: 2,
+      upstream: [{ id: "flow/request", version: 1 }], repositorySource: { repo: "owner/repo", revision: "a".repeat(40) },
+      sections: [{ title: kind, text: kind === "research" ? "问：继续吗？\n答：继续。" : "AC-1：冒号:、#、引号\"、反斜线\\、换行\n😀" }],
+      evidence, conclusions, acceptanceIds: kind === "research" ? [] : ["AC-1"], evidenceDiagnostics: [],
+      evidenceStatus: evidence.length ? "verified" : "missing" };
+    const flow = { id: "flow", outputs: [{ artifacts: [{ ...artifact, version: 3 }] }], planHistory: [artifact] };
+    const text = documentMarkdown(flow, artifact);
+    assert.equal(typeof text, "string");
+    assert.deepEqual(parsePlanningHeader(text), {
+      type: kind, id: artifact.id, version: 2, upstream: artifact.upstream, repository: artifact.repositorySource,
+      evidenceStatus: artifact.evidenceStatus, evidence, conclusions, acceptanceIds: artifact.acceptanceIds, diagnostics: [],
+    });
+    const section = artifact.sections[0];
+    assert.ok(section);
+    assert.ok(text.includes(section.text));
+    assert.doesNotMatch(text, /v3|undefined|souflow-evidence/);
+    if (kind === "research") {
+      assert.match(text, /缺少来源/);
+      assert.doesNotMatch(text, /## 来源记录|## 比较|## 局限/);
+    }
+    if (kind === "technology") {
+      const introduction = documentIntroduction(artifact);
+      assert.ok(introduction.indexOf("采用方案 A") < introduction.indexOf("比较：方案 B"));
+      assert.match(introduction, /适用条件：已有入口可复用/);
+      assert.match(introduction, /局限：不适合离线模式/);
+    }
+    assert.doesNotMatch(render(text + "\n<script>unsafe</script> ![x](https://example.com/image)"), /<(?:script|img)\b/i);
+  });
+});
+
+test("归档来源的实际定位和返回", async t => {
+  const sourceText = await readFile(new URL("../../src/workbench/public/archive/references.mjs", import.meta.url), "utf8");
+  class ReferenceElement extends EventTarget {
+    children: ReferenceElement[] = [];
+    dataset: Record<string, string> = {};
+    hidden = false;
+    open = false;
+    value = "";
+    clientTop = 0;
+    siblings: ReferenceElement[] = [];
+    label: string;
+    constructor(text = "") { super(); this.label = text; }
+    get textContent(): string { return this.label + this.children.map(child => child.textContent).join(""); }
+    set textContent(value: string) { this.label = value; this.children = []; }
+    append(...children: ReferenceElement[]) { this.children.push(...children); }
+    replaceChildren(...children: ReferenceElement[]) { this.children = children; }
+    after(...elements: ReferenceElement[]) { this.siblings.push(...elements); }
+    select() {}
+    setAttribute() {}
+    querySelector() { return new ReferenceElement(); }
+    querySelectorAll() { return []; }
+    getBoundingClientRect() { return { top: 0 }; }
+    showModal() { this.open = true; }
+    close() { this.open = false; this.dispatchEvent(new Event("close")); }
+  }
+  for (const kind of ["research", "technology", "prd"]) await t.test(`[AC-4] [Issue #501] ${kind} 样例解析文件头、跳转确切证据并返回原段落，受限目标不可导航`, async () => {
+    const { documentMarkdown } = await import(new URL("../../src/workbench/public/archive/markdown.mjs", import.meta.url).href);
+    const evidence = { id: "E1", visibility: "public", source: { kind: "web", url: "https://example.com/original", accessedAt: "2026-12-15" } };
+    const artifact = { id: `flow/${kind}`, kind, version: 2, upstream: [], sections: [{ title: kind, text: "AC-1：样例正文" }, { title: "后续段落", text: "后续结论" }],
+      evidence: [evidence, { ...evidence, id: "restricted", visibility: "restricted",
+        source: { ...evidence.source, url: "https://private.invalid/PRIVATE_REFERENCE" } }],
+      conclusions: [{ id: "C1", visibility: "public", sectionIndex: 1, text: "后续结论", judgment: "fact", evidenceIds: ["E1"] }], evidenceStatus: "verified", evidenceDiagnostics: [], acceptanceIds: ["AC-1"] };
+    const flow = { id: "flow", outputs: [{ artifacts: [{ ...artifact, version: 3, evidence: [] }] }], planHistory: [artifact] };
+    const exported = documentMarkdown(flow, artifact);
+    const header = parsePlanningHeader(exported);
+    assert.equal(header.version, 2);
+    assert.deepEqual(header.evidence, [evidence]);
+    assert.doesNotMatch(exported, /PRIVATE_REFERENCE|private\.invalid/);
+    const place = [flow.id, artifact.id, 2, 1, 37];
+    const location = { hash: "#reference=" + encodeURIComponent(JSON.stringify([place, ["evidence", "E1", 2]])), pathname: "/", search: "" };
+    const body = new ReferenceElement();
+    const archiveDialog = new ReferenceElement();
+    const reader = new ReferenceElement();
+    const shown: unknown[] = [];
+    const archive = { visible: true, show(selected: unknown, target: unknown) { shown.push({ selected, target }); } };
+    const createArchiveReferences = runInNewContext(sourceText.replace("export function createArchiveReferences", "function createArchiveReferences") + "\ncreateArchiveReferences", {
+      document: { body, querySelector: (selector: string) => selector === "#archive-dialog" ? archiveDialog : reader },
+      location, history: { state: null, replaceState() { location.hash = ""; } },
+    });
+    const references = createArchiveReferences((_tag: string, _className = "", text = "") => new ReferenceElement(text),
+      (text: string, _className: string, action: () => void) => {
+        const button = new ReferenceElement(text); button.addEventListener("click", action); return button;
+      }, archive, () => ({ memberReadState: "ready", flows: [flow], requests: [], selectedFlow: flow.id }));
+    const second = new ReferenceElement();
+    references.register({ artifact, sectionIndex: 1, node: second });
+    const evidenceLink = second.siblings[0]?.children[1]?.children[0]?.children[0] as (ReferenceElement & { href: string }) | undefined;
+    assert.ok(evidenceLink);
+    const registered = JSON.parse(decodeURIComponent(evidenceLink.href.split("#reference=")[1] ?? ""));
+    assert.deepEqual(registered[0], [flow.id, artifact.id, 2, 1, 0]);
+    assert.deepEqual(registered[1], ["evidence", "E1", 2]);
+    const reference = references.current();
+    assert.equal(reference.target.evidence.source.url, evidence.source.url);
+    references.render(reference);
+    const dialog = body.children[0];
+    assert.ok(dialog?.open);
+    assert.ok(dialog.textContent.includes(`${artifact.id} v2`));
+    const fields = dialog.children[1]?.children ?? [];
+    assert.ok(fields.some(field => field.children.some(child => child.value === evidence.source.url)));
+    dialog.children.at(-1)?.dispatchEvent(new Event("click"));
+    assert.equal(location.hash, "");
+    assert.deepEqual(JSON.parse(JSON.stringify(shown.at(-1))), { selected: flow,
+      target: { flowId: "flow", artifactId: artifact.id, version: 2, sectionIndex: 1, offset: 37 } });
+    location.hash = "#reference=" + encodeURIComponent(JSON.stringify([place, ["evidence", "restricted", 2]]));
+    const denied = references.current();
+    assert.equal(denied.target, undefined);
+    references.render(denied);
+    assert.match(dialog.textContent, /此引用当前不可查看/);
+    assert.equal(dialog.children[1]?.children.some(child => child.children.some(field => field.value === evidence.source.url)), false);
+  });
 });

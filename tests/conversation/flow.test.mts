@@ -1005,3 +1005,127 @@ test("在原会话沿用答复重新规划，锁定新基线并保留旧版产�
   }
   assert.deepEqual(planned, [{ version: 1, base: oldBase }, { version: 2, base: newBase }]);
 });
+
+test("规划文档的来源定义、结论和验收关联", async t => {
+  const { readDocumentEvidence, checkDocumentAcceptance, projectArtifact } = await import("../../src/planning/conversation/phase-output.mts");
+  const repository = { repo: "owner/repo", revision: "a".repeat(40) };
+  await t.test("[AC-1] [Issue #501] 元数据不能代替阶段非空正文", () => {
+    const phase = phases[0];
+    assert.ok(phase);
+    const marker = '<!-- souflow-evidence:v1 {"evidence":[],"conclusions":[]} -->';
+    assert.equal(readPhaseOutput(phase, JSON.stringify(Object.fromEntries(phase.fields.map(field => [field, marker])))), undefined);
+  });
+  const sources = [
+    { id: "Code", visibility: "public", source: { kind: "code", ...repository, path: "src/entry.mts", line: 10, endLine: 20 } },
+    { id: "Web", visibility: "public", source: { kind: "web", url: "https://example.com/original", accessedAt: "2026-12-15" } },
+    { id: "Paper", visibility: "public", source: { kind: "paper", identifier: "doi:10.1234/example", url: "https://example.com/paper" } },
+    { id: "Run", visibility: "public", source: { kind: "experiment", revision: repository.revision, record: "artifacts/run-1.txt", command: "node --test tests/example.test.mts", result: "fixture result" } },
+  ];
+  const statement = (judgment: string, id = judgment) => ({ id, visibility: "public", sectionIndex: 0,
+    text: `结论 ${id}`, judgment, evidenceIds: ["Code", "Web", "Paper", "Run", "Web"] });
+  const data = (evidence: unknown[], conclusions: unknown[], body = "AC-1：完整验收") => readDocumentEvidence([
+    { title: "技术选型", text: `${body}\n<!-- souflow-evidence:v1\n${JSON.stringify({ evidence, conclusions })}\n-->` },
+  ], repository, [], ["src/entry.mts"]);
+  await t.test("[AC-2] [Issue #501] 一项结论关联多种来源，四类判断保留，正常重复引用不误报", () => {
+    const output = data(sources, ["fact", "inference", "recommendation", "unverified"].map(kind => ({ ...statement(kind), evidenceIds: ["Web", "Paper", "Web"] })));
+    assert.equal(output.evidence?.length, 4);
+    assert.deepEqual(output.conclusions?.map(item => item.judgment), ["fact", "inference", "recommendation", "unverified"]);
+    assert.deepEqual(output.conclusions?.[0]?.evidenceIds, ["Web", "Paper"]);
+    assert.deepEqual(output.evidenceDiagnostics, []);
+    assert.deepEqual(output.acceptanceIds, ["AC-1"]);
+    assert.doesNotMatch(output.sections[0]?.text ?? "", /souflow-evidence/);
+    assert.deepEqual(output.evidence?.map(item => item.source), sources.map(item => item.source));
+  });
+  await t.test("[AC-2] [Issue #501] 模型自述实测记录没有可信回执时保持待核实", () => {
+    const output = data(sources, [{ ...statement("fact"), evidenceIds: ["Run"] }]);
+    assert.equal(output.evidence?.find(item => item.id === "Run")?.source.kind, "experiment");
+    assert.equal(output.conclusions?.[0]?.judgment, "unverified");
+    assert.equal(output.evidenceStatus, "unverified");
+  });
+  await t.test("[AC-2] [Issue #501] 未核对的源码行和未来网页查阅日期不能声明事实或已核实", () => {
+    const output = data([{ ...sources[0], source: { ...sources[0]?.source, line: 100000000, endLine: 100000001 } }],
+      [{ ...statement("fact"), evidenceIds: ["Code"] }]);
+    assert.equal(output.conclusions?.[0]?.judgment, "unverified");
+    assert.equal(output.evidenceStatus, "unverified");
+    const projected = projectArtifact({ kind: "research", id: "flow/research", version: 1, upstream: [], repositorySource: repository, ...output });
+    assert.equal(projected.evidenceStatus, "unverified");
+    const future = data([{ ...sources[1], source: { ...sources[1]?.source, accessedAt: "2999-03-03" } }],
+      [{ ...statement("fact"), evidenceIds: ["Web"] }]);
+    assert.equal(future.conclusions?.[0]?.judgment, "unverified");
+    assert.deepEqual(future.evidence, []);
+    assert.ok(future.evidenceDiagnostics?.some(item => item.code === "invalid" && item.id === "Web"));
+  });
+  await t.test("[AC-2] [Issue #501] 需求验收缺号、重号、跳号单独提示，按实际非空行与下游对应", () => {
+    for (const [text, code, id] of [
+      ["未编号的第一条", "acceptance-missing", "AC-1"],
+      ["AC-1：正常\nAC-1：异常", "acceptance-duplicate", "AC-1"],
+      ["AC-1：正常\nAC-3：异常", "acceptance-order", "AC-3"],
+      ["", "acceptance-missing", "AC-1"],
+    ]) {
+      assert.ok(typeof text === "string");
+      const requirement = { kind: "requirements" as const, id: "flow/requirements", version: 1, upstream: [],
+        ...readDocumentEvidence([{ title: "目标与范围", text: "引用 AC-1 并复验 AC-1。" }, { title: "验收条件", text }]) };
+      assert.ok(requirement.evidenceDiagnostics?.some(item => item.code === code && item.id === id && item.sectionIndex === 1));
+      const lines = text.split(/\r?\n/).filter(Boolean);
+      assert.deepEqual(requirement.acceptanceIds, lines.map((_line, index) => `AC-${index + 1}`));
+      const prd = { kind: "prd" as const, id: "flow/prd", version: 1, upstream: [{ id: requirement.id, version: 1 }],
+        ...readDocumentEvidence([{ title: "PRD", text: "AC-1：正常\nAC-3：异常\n实现时参考 AC-1 和 AC-1。" }]) };
+      if (lines.length === 2) assert.ok(checkDocumentAcceptance(prd, [requirement]).evidenceDiagnostics?.some(item => item.code === "acceptance-mismatch" && item.id === "AC-2"));
+      const again = projectArtifact(requirement);
+      assert.ok(again.evidenceDiagnostics?.some(item => item.code === code && item.id === id));
+    }
+    const references = readDocumentEvidence([{ title: "PRD", text: "AC-1：正常\nAC-2：异常\n重试引用 AC-1 与 AC-1。" }]);
+    assert.deepEqual(references.acceptanceIds, ["AC-1", "AC-2"]);
+    assert.deepEqual(references.evidenceDiagnostics, []);
+  });
+  await t.test("[AC-3] [Issue #501] 字符串内结束符不截断受限标记，受限编号和诊断不泄漏", () => {
+    const output = data([{ id: "SecretSource", visibility: "restricted", source: { kind: "web", url: "https://example.com/-->PRIVATE_SOURCE", accessedAt: "2026-12-15" } }],
+      [{ ...statement("fact"), evidenceIds: ["SecretSource"] }, { ...statement("fact", "SecretConclusion"), visibility: "restricted", text: "-->PRIVATE_CONCLUSION" }], "公开正文");
+    assert.equal(output.sections[0]?.text, "公开正文");
+    assert.equal(output.conclusions?.[0]?.judgment, "unverified");
+    assert.deepEqual(output.conclusions?.[0]?.evidenceIds, []);
+    assert.doesNotMatch(JSON.stringify(output), /SecretSource|SecretConclusion|PRIVATE_/);
+    const malformed = readDocumentEvidence([{ title: "PRD", text: '公开正文<!-- souflow-evidence:v1 {"secret":"-->PRIVATE_TAIL' }]);
+    assert.equal(malformed.sections[0]?.text, "公开正文");
+  });
+  await t.test("[AC-3] [Issue #501] 修订仅继承完整原句，旧引用不会错绑同名新来源", () => {
+    const old = data(sources.slice(0, 3), [{ ...statement("fact", "Keep"), text: "使用方案 A", evidenceIds: ["Web"] }]).conclusions ?? [];
+    const changed = readDocumentEvidence([{ title: "PRD", text: "不要使用方案 A" }], repository, old);
+    assert.deepEqual(changed.conclusions, []);
+    const revised = readDocumentEvidence([{ title: "PRD", text: '使用方案 A\n<!-- souflow-evidence:v1 {"evidence":[{"id":"Web","visibility":"public","source":{"kind":"web","url":"https://example.com/new","accessedAt":"2026-12-15"}}]} -->' }], repository, old);
+    assert.equal(revised.conclusions?.[0]?.judgment, "unverified");
+    assert.deepEqual(revised.conclusions?.[0]?.evidenceIds, []);
+    assert.equal(projectArtifact({ kind: "prd", id: "flow/prd", version: 2, upstream: [], ...revised }).conclusions?.[0]?.judgment, "unverified");
+  });
+  const cases = [
+    { name: "缺失引用", evidence: sources, conclusions: [{ ...statement("fact"), evidenceIds: ["Absent"] }], code: "missing", id: "Absent" },
+    { name: "重复来源定义", evidence: [...sources, sources[0]], conclusions: [statement("fact")], code: "duplicate", id: "Code" },
+    { name: "失效源码版本", evidence: [{ ...sources[0], source: { ...sources[0]?.source, revision: "b".repeat(40) } }], conclusions: [statement("fact")], code: "stale", id: "Code" },
+    { name: "未读源码位置", evidence: [{ ...sources[0], source: { ...sources[0]?.source, path: "src/unread.mts" } }], conclusions: [statement("fact")], code: "invalid", id: "Code" },
+  ];
+  for (const sample of cases) await t.test(`[AC-2] [Issue #501] ${sample.name} 定位到当前版本和段落并使结论待核实`, () => {
+    const output = data(sample.evidence, sample.conclusions);
+    assert.equal(output.conclusions?.[0]?.judgment, "unverified");
+    assert.ok(output.evidenceDiagnostics?.some(item => item.code === sample.code && item.id === sample.id && item.sectionIndex === 0));
+    assert.ok(!output.evidence?.some(item => item.id === sample.id));
+    const artifact = { kind: "technology" as const, id: "flow/technology", version: 7, upstream: [], repositorySource: repository, ...output };
+    const projected = projectArtifact(artifact);
+    assert.equal(projected.id, "flow/technology");
+    assert.equal(projected.version, 7);
+    assert.ok(projected.evidenceDiagnostics?.some(item => item.code === sample.code && item.id === sample.id));
+  });
+  await t.test("[AC-2] [Issue #501] 需求、PRD 与开发计划逐版本比较验收编号，遗漏和新增均可定位", () => {
+    const requirement = { kind: "requirements" as const, id: "flow/requirements", version: 1, upstream: [],
+      ...readDocumentEvidence([{ title: "验收条件", text: "AC-1：正常\nAC-2：异常" }]) };
+    const prd = { kind: "prd" as const, id: "flow/prd", version: 2, upstream: [{ id: requirement.id, version: 1 }],
+      ...readDocumentEvidence([{ title: "PRD", text: "AC-1：正常\nAC-2：异常" }]) };
+    assert.deepEqual(checkDocumentAcceptance(prd, [requirement]).evidenceDiagnostics, []);
+    const plan = { kind: "development-plan" as const, id: "flow/development-plan", version: 3,
+      upstream: [{ id: prd.id, version: 2 }], ...readDocumentEvidence([{ title: "开发计划", text: "AC-1：正常\nAC-3：额外条件" }]) };
+    const checked = checkDocumentAcceptance(plan, [requirement, prd]);
+    assert.equal(checked.evidenceStatus, "unverified");
+    assert.deepEqual(checked.evidenceDiagnostics?.filter(item => item.code === "acceptance-mismatch").map(item => item.id), ["AC-2", "AC-3"]);
+    const changedPrd = checkDocumentAcceptance({ ...prd, ...readDocumentEvidence([{ title: "PRD", text: "AC-1：正常" }]) }, [requirement]);
+    assert.ok(changedPrd.evidenceDiagnostics?.some(item => item.code === "acceptance-mismatch" && item.id === "AC-2"));
+  });
+});

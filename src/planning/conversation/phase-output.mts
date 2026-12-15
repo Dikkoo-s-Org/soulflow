@@ -3,9 +3,238 @@ import { issueRevision } from "../../connections/issue-tracker.mts";
 import { gitSha1Pattern } from "../../connections/git/object-id.mts";
 import { scrubAuditText } from "../../audit/redaction.mts";
 import { isRepositorySource } from "./checkpoint.mts";
-import { definitions, planningPath, publicResearchHeader, type PlanningRoute } from "./phases.mts";
+import { definitions, planningPath, publicResearchHeader, publicResearchQuery, type PlanningRoute } from "./phases.mts";
 import type { ArtifactKind, ArtifactVersion, ClarificationOrigin, Flow, Phase, PhaseTarget, PlanningRound } from "./state.mts";
 import { isRecord, isPositiveInteger } from "../../audit/checkpoint-validation.mts";
+
+type DocumentArtifact = import("./state.mts").Artifact;
+type Evidence = import("./state.mts").PlanningEvidence;
+type Conclusion = import("./state.mts").PlanningConclusion;
+type Diagnostic = import("./state.mts").EvidenceDiagnostic;
+type DocumentData = Pick<DocumentArtifact, "sections" | "evidence" | "conclusions" | "evidenceDiagnostics" | "evidenceStatus" | "acceptanceIds">;
+const evidenceId = /^[a-z][a-z\d._-]{0,63}$/i;
+const diagnosticCodes = new Set(["missing", "duplicate", "invalid", "stale", "acceptance-mismatch", "acceptance-missing", "acceptance-duplicate", "acceptance-order"]);
+const judgments = new Set(["fact", "inference", "recommendation", "unverified"]);
+// JSON 字符串内的注释结束符属于数据；不完整标记从起点起整段隐藏。
+const evidenceMarker = /<!--\s*souflow-evidence:v1\b((?:"(?:\\[\s\S]|[^"\\])*"|(?!"|-->)[\s\S])*?)(?:-->|$)|<!--\s*souflow-evidence:v1\b[\s\S]*$/g;
+
+export function documentEvidenceMarkers(text: string) {
+  return text.matchAll(evidenceMarker);
+}
+
+export function stripDocumentEvidence(text: string): string {
+  return text.replace(evidenceMarker, "").trim();
+}
+
+function publicText(value: unknown): value is string {
+  return typeof value === "string" && !!value.trim() && value.length <= 6000;
+}
+
+function publicUrl(value: unknown): value is string {
+  if (!publicText(value)) return false;
+  try {
+    const url = new URL(value);
+    return (url.protocol === "https:" || url.protocol === "http:") && !url.username && !url.password;
+  } catch { return false; }
+}
+
+function readEvidenceSource(value: unknown, repository: DocumentArtifact["repositorySource"], codePaths?: readonly string[]): Evidence["source"] | undefined {
+  if (!isRecord(value)) return;
+  if (value.kind === "code") {
+    if (!repository || value.repo !== repository.repo || value.revision !== repository.revision
+      || !publicText(value.path) || value.path.startsWith("/") || value.path.includes("\\")
+      || value.path.split("/").some(part => !part || part === "." || part === "..")
+      || (codePaths && !codePaths.includes(value.path)) || !isPositiveInteger(value.line)
+      || (value.endLine !== undefined && (!isPositiveInteger(value.endLine) || value.endLine < value.line))) return;
+    return { kind: "code", repo: repository.repo, revision: repository.revision, path: value.path,
+      line: value.line, ...(typeof value.endLine === "number" ? { endLine: value.endLine } : {}) };
+  }
+  if (value.kind === "web" && publicUrl(value.url) && typeof value.accessedAt === "string"
+    && /^\d{4}-\d{2}-\d{2}$/.test(value.accessedAt)) {
+    const date = new Date(`${value.accessedAt}T00:00:00Z`);
+    if (!Number.isNaN(date.valueOf()) && date.toISOString().slice(0, 10) === value.accessedAt
+      && value.accessedAt <= new Date().toISOString().slice(0, 10)) {
+      return { kind: "web", url: scrubAuditText(value.url), accessedAt: value.accessedAt };
+    }
+  }
+  if (value.kind === "paper" && publicText(value.identifier)
+    && /^(?:doi:10\.\d{4,9}\/\S+|arxiv:\d{4}\.\d{4,5}(?:v[1-9]\d*)?)$/i.test(value.identifier)
+    && (value.url === undefined || publicUrl(value.url))) {
+    return { kind: "paper", identifier: scrubAuditText(value.identifier),
+      ...(typeof value.url === "string" ? { url: scrubAuditText(value.url) } : {}) };
+  }
+  if (value.kind === "experiment" && repository && value.revision === repository.revision
+    && publicText(value.record) && publicText(value.command) && publicText(value.result)) {
+    return { kind: "experiment", revision: repository.revision, record: scrubAuditText(value.record),
+      command: scrubAuditText(value.command), result: scrubAuditText(value.result) };
+  }
+}
+
+function documentData(sections: DocumentArtifact["sections"], repository: DocumentArtifact["repositorySource"],
+  definitions: readonly unknown[], statements: readonly unknown[], previousDiagnostics: readonly Diagnostic[] = [],
+  codePaths?: readonly string[]): DocumentData {
+  const evidence: Evidence[] = [];
+  const conclusions: Conclusion[] = [];
+  const restricted = new Set([...definitions, ...statements].filter(value => isRecord(value)
+    && value.visibility !== "public" && typeof value.id === "string").map(value => (value as { id: string }).id));
+  const diagnostics: Diagnostic[] = previousDiagnostics.filter(item => diagnosticCodes.has(item.code)
+    && evidenceId.test(item.id) && !restricted.has(item.id) && Number.isSafeInteger(item.sectionIndex) && item.sectionIndex >= 0
+    && item.sectionIndex < sections.length).map(({ code, id, sectionIndex }) => ({ code, id, sectionIndex }));
+  const add = (code: Diagnostic["code"], id: string, sectionIndex = 0) => {
+    if (!diagnostics.some(item => item.code === code && item.id === id && item.sectionIndex === sectionIndex)) {
+      diagnostics.push({ code, id, sectionIndex });
+    }
+  };
+  // 分别核对证据和结论的标识。重复定义全部作废，不能因输入顺序不同就选中某个来源。
+  function uniquePublic(values: readonly unknown[]) {
+    const entries = new Map<string, (Record<string, unknown> & { id: string }) | undefined>();
+    for (const value of values) {
+      if (!isRecord(value) || value.visibility !== "public" || restricted.has(String(value.id))) continue;
+      if (typeof value.id !== "string" || !evidenceId.test(value.id)) { add("invalid", "metadata"); continue; }
+      if (entries.has(value.id)) {
+        const index = value.sectionIndex;
+        add("duplicate", value.id, typeof index === "number" && Number.isSafeInteger(index)
+          && index >= 0 && index < sections.length ? index : 0);
+        entries.set(value.id, undefined);
+      } else entries.set(value.id, { ...value, id: value.id });
+    }
+    return [...entries.values()].filter(value => value !== undefined);
+  }
+  for (const value of uniquePublic(definitions)) {
+    const source = readEvidenceSource(value.source, repository, codePaths);
+    if (!source) {
+      const stale = isRecord(value.source) && (value.source.kind === "code" || value.source.kind === "experiment")
+        && value.source.revision !== repository?.revision;
+      add(stale ? "stale" : "invalid", value.id);
+      continue;
+    }
+    evidence.push({ id: value.id, visibility: "public", source });
+  }
+  for (const value of uniquePublic(statements)) {
+    const sectionIndex = typeof value.sectionIndex === "number" && Number.isSafeInteger(value.sectionIndex)
+      && value.sectionIndex >= 0 && value.sectionIndex < sections.length ? value.sectionIndex : undefined;
+    if (sectionIndex === undefined || !publicText(value.text) || typeof value.judgment !== "string"
+      || !judgments.has(value.judgment) || !Array.isArray(value.evidenceIds) || value.evidenceIds.length > 64
+      || !value.evidenceIds.every(id => typeof id === "string" && evidenceId.test(id))
+      || (value.conditions !== undefined && !publicText(value.conditions))
+      || (value.limitations !== undefined && !publicText(value.limitations))) {
+      add("invalid", value.id, sectionIndex ?? 0); continue;
+    }
+    // 同一来源可以支撑多项结论，重复引用不是重复定义。
+    const evidenceIds = [...new Set(value.evidenceIds as string[])].filter(id => !restricted.has(id));
+    const missing = evidenceIds.filter(id => !evidence.some(item => item.id === id));
+    for (const id of missing) add("missing", id, sectionIndex);
+    if (!evidenceIds.length) add("missing", value.id, sectionIndex);
+    conclusions.push({ id: value.id, visibility: "public", sectionIndex, text: scrubAuditText(value.text),
+      judgment: missing.length || !evidenceIds.length || evidenceIds.length !== new Set(value.evidenceIds as string[]).size
+        || evidence.some(item => evidenceIds.includes(item.id) && (item.source.kind === "experiment" || item.source.kind === "code"))
+        ? "unverified" : value.judgment as Conclusion["judgment"], evidenceIds,
+      ...(typeof value.conditions === "string" ? { conditions: scrubAuditText(value.conditions) } : {}),
+      ...(typeof value.limitations === "string" ? { limitations: scrubAuditText(value.limitations) } : {}) });
+  }
+  // 需求验收以每个非空行分配 AC 编号，与实际拆单入口保持一致；正文中的交叉引用不是定义。
+  const acceptanceLine = /^\s*(?:[-*+]\s+|#{1,6}\s+|\d+[.)]\s+)?(?:\*{1,2}|\[)?(AC-[1-9]\d*)\b/;
+  const criteriaSection = sections.findIndex(section => section.title === "验收条件");
+  const requirementLines = criteriaSection < 0 ? undefined : sections[criteriaSection]?.text.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+  const acceptanceIds = requirementLines ? requirementLines.map((_line, index) => `AC-${index + 1}`)
+    : [...new Set(sections.flatMap(section => section.text.split(/\r?\n/).flatMap(line => acceptanceLine.exec(line)?.[1] ?? [])))];
+  if (requirementLines) {
+    const seen = new Set<string>();
+    requirementLines.forEach((line, index) => {
+      const expected = `AC-${index + 1}`;
+      const actual = acceptanceLine.exec(line)?.[1];
+      if (!actual) add("acceptance-missing", expected, criteriaSection);
+      else {
+        if (seen.has(actual)) add("acceptance-duplicate", actual, criteriaSection);
+        if (actual !== expected) add("acceptance-order", actual, criteriaSection);
+        seen.add(actual);
+      }
+    });
+    if (!requirementLines.length) add("acceptance-missing", "AC-1", criteriaSection);
+  }
+  return { sections, evidence, conclusions, evidenceDiagnostics: diagnostics, acceptanceIds,
+    // 目前只有已读文件清单，没有可核对的行正文；源码位置与实测自述都不能冒充已核实事实。
+    evidenceStatus: !evidence.length ? "missing" : diagnostics.length || evidence.some(item => item.source.kind === "experiment" || item.source.kind === "code")
+      || conclusions.some(item => item.judgment === "unverified")
+      ? "unverified" : "verified" };
+}
+
+export function readDocumentEvidence(sections: DocumentArtifact["sections"], repository?: DocumentArtifact["repositorySource"],
+  previous: readonly Conclusion[] = [], codePaths?: readonly string[]): DocumentData {
+  const definitions: unknown[] = [];
+  const statements: unknown[] = [];
+  const diagnostics: Diagnostic[] = [];
+  const clean = sections.map((section, sectionIndex) => ({ title: section.title,
+    text: section.text.replace(evidenceMarker, (_marker, json: string | undefined) => {
+      try {
+        const value: unknown = JSON.parse(json?.trim() ?? "");
+        if (!isRecord(value) || (value.evidence !== undefined && !Array.isArray(value.evidence))
+          || (value.conclusions !== undefined && !Array.isArray(value.conclusions))
+          || (Array.isArray(value.evidence) && value.evidence.length > 128)
+          || (Array.isArray(value.conclusions) && value.conclusions.length > 128)) throw Error();
+        definitions.push(...(Array.isArray(value.evidence) ? value.evidence : []));
+        statements.push(...(Array.isArray(value.conclusions) ? value.conclusions : []));
+      } catch { diagnostics.push({ code: "invalid", id: "metadata", sectionIndex }); }
+      return "";
+    }).trim(),
+  }));
+  // 修订没有重新提供依据时，仅保留正文仍出现的旧结论，重新按缺失来源处理。
+  for (const conclusion of previous) {
+    const sectionIndex = clean.findIndex(section => section.text.split(/\r?\n/).some(line => line.trim() === conclusion.text.trim()));
+    if (conclusion.visibility === "public" && sectionIndex >= 0
+      && !statements.some(value => isRecord(value) && value.id === conclusion.id)) {
+      // 旧编号不能绑定到修订中同名的新来源，保留的文字需要重新提供依据。
+      statements.push({ ...conclusion, sectionIndex, judgment: "unverified", evidenceIds: [] });
+    }
+  }
+  return documentData(clean, repository, definitions, statements, diagnostics, codePaths);
+}
+
+export function projectArtifact(artifact: DocumentArtifact): DocumentArtifact {
+  const repositorySource = isRepositorySource(artifact.repositorySource) ? {
+    repo: artifact.repositorySource.repo, revision: artifact.repositorySource.revision,
+  } : undefined;
+  // 旧记录中的标记不代表曾获准读取，不从标记或当前项目快照补造历史来源。
+  const sections = artifact.sections.map(({ title, text }) => ({ title, text: stripDocumentEvidence(text) }));
+  const data = documentData(sections, repositorySource, artifact.evidence ?? [], artifact.conclusions ?? [], artifact.evidenceDiagnostics ?? []);
+  return { kind: artifact.kind, id: artifact.id, version: artifact.version,
+    upstream: artifact.upstream.map(({ id, version }) => ({ id, version })), ...data,
+    ...(artifact.replaces ? { replaces: { id: artifact.replaces.id, version: artifact.replaces.version } } : {}),
+    ...(artifact.clarificationInputs ? { clarificationInputs: artifact.clarificationInputs.map(({ cardId, questionId }) => ({ cardId, questionId })) } : {}),
+    ...(repositorySource ? { repositorySource } : {}) };
+}
+
+// 公开检索只核对原文片段。后续生成和手工修订必须沿用本轮来源，不能用同名编号换网址或把推论改成事实。
+function bindResearchSources(artifact: DocumentArtifact, flow: Flow): DocumentArtifact {
+  if (flow.discoveredIssue || !publicResearchHeader.test(flow.prompt.split(/\r?\n/u, 1)[0]?.trim() ?? "")) return artifact;
+  const query = !flow.replan && publicResearchQuery(flow.prompt);
+  const initial = artifact.kind === "research" && query && scrubAuditText(query) === query
+    && artifact.sections[1]?.text.includes("\n\n公开检索 · ");
+  const original = flow.outputs.flatMap(output => output.artifacts).find(item => item.kind === "research");
+  const evidence = (artifact.evidence ?? []).filter(({ id, source }) => {
+    if (source.kind !== "web" && source.kind !== "paper") return true;
+    if (initial) return source.kind === "web";
+    return original?.evidence?.some(item => item.id === id && item.source.kind === "web" && source.kind === "web"
+      && item.source.url === source.url && item.source.accessedAt === source.accessedAt);
+  });
+  const conclusions = artifact.conclusions?.map(item => item.judgment === "fact"
+    ? { ...item, judgment: "unverified" as const } : item);
+  return projectArtifact({ ...artifact, evidence, conclusions: conclusions ?? [] });
+}
+
+export function checkDocumentAcceptance(artifact: DocumentArtifact, parents: readonly DocumentArtifact[], flow?: Flow): DocumentArtifact {
+  if (flow) artifact = bindResearchSources(artifact, flow);
+  const parentKind = artifact.kind === "prd" ? "requirements" : artifact.kind === "development-plan" ? "prd" : undefined;
+  if (!parentKind) return artifact;
+  const parent = parents.find(item => item.kind === parentKind && artifact.upstream.some(ref => ref.id === item.id && ref.version === item.version));
+  if (!parent) return artifact;
+  const expected = projectArtifact(parent).acceptanceIds ?? [];
+  const actual = artifact.acceptanceIds ?? [];
+  const changed = [...new Set([...expected, ...actual])].filter(id => expected.includes(id) !== actual.includes(id));
+  if (!changed.length) return artifact;
+  return { ...artifact, evidenceStatus: "unverified", evidenceDiagnostics: [...(artifact.evidenceDiagnostics ?? []),
+    ...changed.map(id => ({ code: "acceptance-mismatch" as const, id, sectionIndex: 0 }))] };
+}
 
 function readPlanningDecision(input: string | undefined): (Record<string, unknown> & { reason: string }) | undefined {
   try {
@@ -229,10 +458,17 @@ export function buildPhaseOutput(flow: Flow, phase: Phase, targets: readonly Pha
     ? { repo: flow.project.github.repo, revision: flow.project.repository?.revision }
     : undefined;
   const content = new Map(phase.fields.map((title, index) => [title, redact ? scrubAuditText(result[index] ?? "") : result[index] ?? ""]));
-  const output = { title: phase.title, artifacts: targets.map(target => ({
-    ...target, ...(clarificationInputs.length ? { clarificationInputs } : {}),
-    ...(isRepositorySource(repositorySource) ? { repositorySource } : {}),
-    sections: definitions[target.kind].fields.map(title => ({ title, text: content.get(title) ?? "" })),
-  })) };
-  return { output, clarificationInputs };
+  const artifacts: DocumentArtifact[] = [];
+  const codePaths = flow.project?.planningSources?.files.filter(file => file.status === "read").map(file => file.path) ?? [];
+  for (const target of targets) {
+    const source = isRepositorySource(repositorySource) ? repositorySource : undefined;
+    const sections = definitions[target.kind].fields.map(title => ({ title, text: content.get(title) ?? "" }));
+    const artifact: DocumentArtifact = { kind: target.kind, id: target.id, version: target.version, upstream: target.upstream,
+      ...readDocumentEvidence(sections, source, [], codePaths),
+      ...(target.replaces ? { replaces: target.replaces } : {}),
+      ...(clarificationInputs.length ? { clarificationInputs } : {}),
+      ...(source ? { repositorySource: source } : {}) };
+    artifacts.push(checkDocumentAcceptance(artifact, [...flow.outputs.flatMap(output => output.artifacts), ...artifacts], flow));
+  }
+  return { output: { title: phase.title, artifacts }, clarificationInputs };
 }

@@ -56,7 +56,23 @@ function isStoredArtifact(value: unknown) {
     && isListOf(value.upstream, isVersionRef) && (value.replaces === undefined || isVersionRef(value.replaces))
     && isListOf(value.sections, section => isRecord(section) && isText(section.title) && isText(section.text))
     && (value.repositorySource === undefined || isRepositorySource(value.repositorySource))
-    && (value.clarificationInputs === undefined || isListOf(value.clarificationInputs, isClarificationLink));
+    && (value.clarificationInputs === undefined || isListOf(value.clarificationInputs, isClarificationLink))
+    && (value.evidenceStatus === undefined || value.evidenceStatus === "verified" || value.evidenceStatus === "unverified" || value.evidenceStatus === "missing")
+    && (value.acceptanceIds === undefined || isListOf(value.acceptanceIds, id => isText(id) && /^AC-[1-9]\d*$/.test(id)))
+    && (value.evidence === undefined || isListOf(value.evidence, item => isRecord(item) && isText(item.id)
+      && /^[a-z][a-z\d._-]{0,63}$/i.test(item.id) && item.visibility === "public" && isRecord(item.source)
+      && (item.source.kind === "code" || item.source.kind === "web" || item.source.kind === "paper" || item.source.kind === "experiment")))
+    && (value.conclusions === undefined || isListOf(value.conclusions, item => isRecord(item) && isText(item.id)
+      && /^[a-z][a-z\d._-]{0,63}$/i.test(item.id) && item.visibility === "public" && isText(item.text)
+      && Number.isSafeInteger(item.sectionIndex) && typeof item.sectionIndex === "number" && item.sectionIndex >= 0
+      && (item.judgment === "fact" || item.judgment === "inference" || item.judgment === "recommendation" || item.judgment === "unverified")
+      && isListOf(item.evidenceIds, id => isText(id) && /^[a-z][a-z\d._-]{0,63}$/i.test(id))
+      && optionalText(item.conditions) && optionalText(item.limitations)))
+    && (value.evidenceDiagnostics === undefined || isListOf(value.evidenceDiagnostics, item => isRecord(item)
+      && isText(item.id) && /^[a-z][a-z\d._-]{0,63}$/i.test(item.id)
+      && Number.isSafeInteger(item.sectionIndex) && typeof item.sectionIndex === "number" && item.sectionIndex >= 0
+      && (item.code === "missing" || item.code === "duplicate" || item.code === "invalid" || item.code === "stale" || item.code === "acceptance-mismatch"
+        || item.code === "acceptance-missing" || item.code === "acceptance-duplicate" || item.code === "acceptance-order")));
 }
 
 export function isRepositorySource(value: unknown): value is NonNullable<Artifact["repositorySource"]> {
