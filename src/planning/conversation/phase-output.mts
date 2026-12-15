@@ -82,7 +82,7 @@ function requestedDepth(prompt: string) {
     const context = before.trimEnd().split(/[。！？；;!?]/u).at(-1) ?? "";
     const directed = /(?:请|本次|本轮|这次|现在|帮我|务必)(?:先|暂时|只需|仅需|希望|请|帮忙|帮我|你)*$/u.test(clause);
     // 逗号也可连接多个示例。仅在示例之后另起明确的本轮要求时切回指令语境。
-    const example = /(?:示例|例子|例如|比如|验收|用例|输入|引文|引用|样例|文案|名称)[^\n。！？；，,]*[：:]\s*([^\n]*)$/u.exec(context);
+    const example = /(?:示例|例子|例如|比如|验收|用例|输入|引文|引用|样例|文案|名称|标题|标签|按钮名|显示名|按钮文字)[^\n。！？；，,]*[：:]\s*([^\n]*)$/u.exec(context);
     const separateRequest = (directed || /^(?:先|暂时|先暂时)$/u.test(clause)) && /[，,]/u.test(example?.[1] ?? "");
     if (isDescriptiveList(before)
       || (example && !separateRequest)
@@ -98,8 +98,12 @@ function requestedDepth(prompt: string) {
     const research = /调研|研究|research/iu.test(match[0]);
     const subject = clause.split(/[：:]/u).at(-1)?.trim() ?? "";
     if (!directed && /(?:比较|对比|介绍|分析|解释|总结|了解|讨论|说明)(?:一下)?(?:[^。！？；，,;!?]*(?:与|和|跟|及))?$/u.test(subject)) continue;
-    if (!research && !directed && (/^\s*(?:与|和|跟|及|还是|相比|的)/u.test(after)
-      || (depth === "research-only" && subject && !/(?:改为|转为|改成|切换到|现在|开始|请进行)$/u.test(subject)))) continue;
+    if (!research) {
+      // 指定只调研后，提到另一种模式不改变授权范围。必须有明确的切换动作。
+      const switchMode = /(?:改为|转为|改成|切换到|开始|请进行)$/u.test(subject);
+      if (depth === "research-only" && !directed && !switchMode) continue;
+      if (/^\s*(?:与|和|跟|及|还是|相比|的|有哪|是什|怎么|如何|是否|为何|为什么|能否)/u.test(after)) continue;
+    }
     // “只调研按钮应显示”描述按钮，“只调研按钮失效的原因”仍是明确的范围限制。
     if (!directed
       && /^(?:时(?:不|应|需|要|可|，)|等检查|的?(?:模式|按钮|选项|功能|场景|入口)(?:应|需|要|将|可|不|在|显示|展示|必须))/u.test(after)) continue;
