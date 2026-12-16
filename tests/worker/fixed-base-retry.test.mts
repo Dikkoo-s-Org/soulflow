@@ -117,6 +117,7 @@ const promiseScenarios: Readonly<Record<string, {
   "promise-hidden-comment": { name: "片段外开启的多行注释无法核实时不续派",
     prefix: "/*", second: "Promise.withResolvers();" },
   "promise-unknown": { name: "匹配的调用和未知诊断混合时不触发续派", code: "TS9999" },
+  "promise-mixed": { name: "不借用普通类型诊断的行号规则放行混合失败", code: "TS2322", second: "const x: boolean = 42;", member: "x:" },
   "promise-old-line": { name: "旧的上下文行上的调用不触发续派", unchanged: true },
   "promise-no-authorization": { name: "两处调用均匹配但缺少授权时不触发续派" },
 };

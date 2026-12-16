@@ -129,6 +129,8 @@ function coversDiagnostics(patch: string, lines: readonly string[], revision: st
       : !/^TS(?:1005|1109|1128|1136|2322|2339|2345|2352|2551|2554|2741|2769|7006|18048)$/.test(code ?? "")) return false;
     required.add(location);
   }
+  // 普通诊断只按补丁行号归属。不能据此放宽原先必须人工核对的混合失败。
+  if (promiseCalls.size && required.size) return false;
   let path: string | undefined;
   let next = 0;
   const hunks: Hunk[] = [];
