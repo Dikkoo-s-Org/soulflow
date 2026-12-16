@@ -59,13 +59,14 @@ export function createGitHubDelivery(repo: string, api: (args: string[]) => Prom
   const apiRepo = `repos/${remoteRepo}`;
   const repoKey = remoteRepo.toLowerCase();
   const url = `https://github.com/${remoteRepo}.git`;
-  async function git(args: string[], signal: AbortSignal, env?: NodeJS.ProcessEnv) {
+  async function git(args: string[], signal: AbortSignal, env?: NodeJS.ProcessEnv, rawOutput = false) {
     // 凭据只进入固定 Git 命令。测试与 Codex 不使用此环境，也不读取全局 Git 助手。
     try {
-      return (await exec("git", ["-c", "credential.helper=", "-c", "credential.helper=!gh auth git-credential",
+      const { stdout } = await exec("git", ["-c", "credential.helper=", "-c", "credential.helper=!gh auth git-credential",
         "-c", "core.hooksPath=/dev/null", ...args], {
         ...commandLimit, env: { ...(env ?? await credentialEnv()), GIT_NO_REPLACE_OBJECTS: "1" }, signal,
-      })).stdout.trim();
+      });
+      return rawOutput ? stdout : stdout.trim();
     } catch { throw Error("GitHub 工作区操作失败。"); }
   }
   async function find(branch: string, head: string, knownPull?: number) {
@@ -269,6 +270,29 @@ export function createGitHubDelivery(repo: string, api: (args: string[]) => Prom
         }
         if (await read() !== base && comparison === base) throw Error("PR 目标分支提交已变化。");
         return { mergeBase, files };
+      } finally {
+        await rm(workspace, { recursive: true, force: true });
+      }
+    },
+    async takeoverPaths({ pull, branch, base, from, head }, signal) {
+      if (!Number.isSafeInteger(pull) || pull < 1 || !isIssueBranch(branch) || !base
+        || !revision.test(from) || !revision.test(head)) return null;
+      signal.throwIfAborted();
+      const workspace = await mkdtemp(join(tmpdir(), "souflow-takeover-"));
+      try {
+        const env = await credentialEnv();
+        const run = (args: string[], rawOutput = false) => git(["-C", workspace, ...args], signal, env, rawOutput);
+        await run(["init", "--bare", "--template="]);
+        await run(["fetch", "--no-tags", url, `refs/pull/${pull}/head:refs/review/head`, `${from}:refs/review/start`]);
+        if (await run(["rev-parse", "refs/review/head"]) !== head || await run(["merge-base", from, head]) !== from) return null;
+        // 逐个提交核对路径，避免漏掉区间内改动后又还原的文件。
+        const paths = (await run(["log", "--format=", "--name-only", "-z", "--no-renames", "--diff-merges=first-parent",
+          `${from}..${head}`, "--"], true)).split("\0").filter(Boolean);
+        if (paths.some(path => path.includes("\ufffd"))) throw Error("无法无损读取接手提交路径。");
+        const observed = await find(branch, head, pull);
+        if (observed?.number !== pull || observed.head !== head || observed.baseName !== base
+          || (observed.state !== "OPEN" && observed.state !== "MERGED")) return null;
+        return [...new Set(paths)];
       } finally {
         await rm(workspace, { recursive: true, force: true });
       }

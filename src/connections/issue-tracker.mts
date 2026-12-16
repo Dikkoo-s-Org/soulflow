@@ -63,6 +63,8 @@ export type IssuePublisher = {
   publish(input: { workspace: string; issue: number; branch: string; base: string; head: string; title: string; body?: string }, signal: AbortSignal): Promise<IssuePull>;
   find(branch: string, head: string, knownPull?: number): Promise<IssuePull | undefined>;
   reviewChanges?(pull: IssuePull, signal: AbortSignal, expectedBaseRevision?: string): Promise<IssuePullChanges>;
+  takeoverPaths?(target: { pull: number; branch: string; base: string; from: string; head: string },
+    signal: AbortSignal): Promise<readonly string[] | null>;
   checkoutPublished?(workspace: string, target: { branch: string; head: string }, signal: AbortSignal): Promise<void>;
   updatePublished?(input: { workspace: string; branch: string; from: string; head: string; pull: number; base: string;
     integrationRevision?: string; tested?: { baseRevision: string; tree: string } }, signal: AbortSignal): Promise<IssuePull>;

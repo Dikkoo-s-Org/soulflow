@@ -5,7 +5,11 @@ import { X509Certificate } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { json as readJson } from "node:stream/consumers";
-import { loadLocalEnv, runtimeInteger } from "../config/runtime.mts";
+import { createInterface } from "node:readline";
+import { uuidPattern } from "../audit/checkpoint-validation.mts";
+import { isTakeoverOutcome, type TakeoverOutcome } from "../delivery/issue/repair.mts";
+import { readTakeoverRequest } from "./issue/contracts.mts";
+import { loadLocalEnv, runtimeInteger, runtimeTimeout } from "../config/runtime.mts";
 import { auditThresholds as readAuditThresholds, dispatchConcurrency as readDispatchConcurrency,
   githubExecutionMode as readGitHubExecutionMode, inputLimits as readInputLimits, workbenchLimits } from "../config/workbench.mts";
 import { createGitHubIssues, verifyGitHubRepositoryTransfer } from "../connections/github/tracker.mts";
@@ -163,7 +167,89 @@ async function runReplayCheck(options: ReplayCheckOptions) {
   process.stdout.write(`${JSON.stringify({ comparable: reasons.length === 0, reasons })}\n`);
 }
 
+async function recordCodexTakeover(args: string[], address: string) {
+  const [repo, issue, rawOrigin, binding, pull, from, head] = args;
+  if (args.length !== 7 || !repo || !issue || !rawOrigin || !binding || !pull || !from || !head) {
+    throw Error("接手登记参数不完整。");
+  }
+  const origin = new URL(rawOrigin);
+  if (origin.protocol !== "http:" || origin.hostname !== address || !origin.port || origin.href !== `${origin.origin}/`) {
+    throw Error("接手登记需要本机工作台地址和端口。");
+  }
+  const declaration = { repo, issue: Number(issue), binding, kind: "codex",
+    ...(pull === "-" ? {} : { pull: Number(pull) }), ...(from === "-" ? {} : { from }) };
+  const endHead = head === "-" ? {} : { head };
+  const headers = new Headers({ "Content-Type": "application/json", Origin: origin.origin });
+  const memberHeader = process.env.SOULFLOW_TAKEOVER_AUTHORIZATION;
+  if (memberHeader) headers.set("Authorization", memberHeader);
+  const endpoint = new URL("/api/github/issues/takeover", origin);
+  endpoint.searchParams.set("repo", repo);
+  async function post(id: string, outcome?: TakeoverOutcome) {
+    const body = outcome ? { ...declaration, id, action: "end", outcome, ...endHead }
+      : { ...declaration, id, action: "start" };
+    readTakeoverRequest(body, declaration.repo);
+    const response = await fetch(endpoint, { method: "POST", headers, body: JSON.stringify(body),
+      redirect: "error", signal: AbortSignal.timeout(runtimeTimeout("SOULFLOW_GITHUB_QUERY_TIMEOUT_MS")) });
+    if (!response.ok) throw Error("工作台未确认接手回执。");
+    return response.json() as Promise<unknown>;
+  }
+  const lines = createInterface({ input: process.stdin, crlfDelay: Infinity, terminal: false });
+  let thread: string | undefined;
+  let started = false;
+  let interrupted = false;
+  let outcome: TakeoverOutcome | undefined;
+  const interrupt = () => { interrupted = true; lines.close(); };
+  process.on("SIGINT", interrupt);
+  process.on("SIGTERM", interrupt);
+  try {
+    for await (const line of lines) {
+      if (interrupted) break;
+      if (!line.trim()) continue;
+      const event: unknown = JSON.parse(line);
+      if (!replayObject(event) || outcome) throw Error("接手事件顺序无效。");
+      if (!thread) {
+        if (event.type !== "thread.started" || typeof event.thread_id !== "string" || !uuidPattern.test(event.thread_id)) {
+          throw Error("接手事件缺少有效会话标识。");
+        }
+        thread = event.thread_id;
+        readTakeoverRequest({ ...declaration, id: thread, action: "end", outcome: "completed", ...endHead }, declaration.repo);
+      } else if (event.thread_id !== undefined && event.thread_id !== thread) {
+        throw Error("接手事件来自另一会话。");
+      } else if (!started) {
+        if (event.type !== "turn.started") throw Error("缺少 Codex 开始事件。");
+        await post(thread);
+        started = true;
+      } else if (typeof event.type === "string" && event.type.startsWith("turn.")) {
+        const result = event.type.slice("turn.".length);
+        if (!isTakeoverOutcome(result)) throw Error("Codex 结束事件无效。");
+        outcome = result;
+      } else if (!(event.type === "error" && typeof event.message === "string")
+        && !((event.type === "item.started" || event.type === "item.updated" || event.type === "item.completed")
+          && replayObject(event.item) && typeof event.item.id === "string" && typeof event.item.type === "string")) {
+        throw Error("无法识别 Codex 接手事件。");
+      }
+    }
+    if (interrupted) outcome ??= "interrupted";
+    if (!thread || !started || !outcome) throw Error("缺少 Codex 结束回执。");
+    const receipt = await post(thread, outcome);
+    process.stdout.write(`${JSON.stringify(receipt)}\n`);
+  } finally {
+    process.off("SIGINT", interrupt);
+    process.off("SIGTERM", interrupt);
+    lines.close();
+    process.stdin.pause();
+  }
+}
+
 export async function runWorkbenchCli(start: StartWorkbench, address: string) {
+  if (process.argv[2] === "--record-codex-takeover") {
+    try { await recordCodexTakeover(process.argv.slice(3), address); }
+    catch {
+      process.stderr.write("接手回执未确认。用法 --record-codex-takeover <仓库> <原单> <本机地址> <审批绑定> <PR|-> <起始提交|-> <结束提交|->，从标准输入读取获准会话的 Codex JSON 事件。\n");
+      process.exitCode = 1;
+    }
+    return;
+  }
   if (process.argv.includes("--check-replay")) {
     return runReplayCheck({
       requireCandidateChange: process.argv.includes("--require-candidate-change"),

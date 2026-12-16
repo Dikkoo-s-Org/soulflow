@@ -1,3 +1,7 @@
+import { isPositiveInteger, isRecord, isText, uuidPattern } from "../../audit/checkpoint-validation.mts";
+import { gitSha1Pattern } from "../../connections/git/object-id.mts";
+import { isTakeoverOutcome, type TakeoverOutcome } from "../../delivery/issue/repair.mts";
+import { sha256HexPattern } from "../../integrity/sha256.mts";
 import type { IssuePublisher, IssueTracker } from "../../connections/issue-tracker.mts";
 import type { DeliveryReviewReceipt } from "../../planning/delivery-review.mts";
 import type { DeviceWaitPolicy } from "../../delivery/device-wait.mts";
@@ -16,6 +20,30 @@ import type { createPlannedIssuePublication } from "./publication.mts";
 export class IssueActionError extends Error {
   status: number;
   constructor(status: number, message: string) { super(message); this.status = status; }
+}
+
+type TakeoverRequest = {
+  issue: number; id: string; binding: string; kind: "codex" | "manual";
+  pull?: number; from?: string;
+} & ({ action: "start" } | { action: "end"; head?: string; outcome: TakeoverOutcome });
+
+export function readTakeoverRequest(value: unknown, repo: string): TakeoverRequest {
+  if (!isRecord(value)) throw new IssueActionError(422, "接手登记格式无效。");
+  if (!isText(value.repo) || value.repo.toLowerCase() !== repo.toLowerCase()) {
+    throw new IssueActionError(403, "接手登记须使用原工单仓库。");
+  }
+  const { issue, id, binding, kind, action, pull, from, head, outcome } = value;
+  if (!isPositiveInteger(issue) || !isText(id) || !uuidPattern.test(id) || !isText(binding) || !sha256HexPattern.test(binding)
+    || (kind !== "codex" && kind !== "manual") || (action !== "start" && action !== "end")
+    || (pull !== undefined && !isPositiveInteger(pull))
+    || (from !== undefined && (pull === undefined || !isText(from) || !gitSha1Pattern.test(from)))
+    || (head !== undefined && (pull === undefined || !isText(head) || !gitSha1Pattern.test(head)))
+    || (action === "start" && (head !== undefined || outcome !== undefined))) throw new IssueActionError(422, "接手登记格式无效。");
+  const declaration = { issue, id: id.toLowerCase(), binding, kind,
+    ...(pull === undefined ? {} : { pull }), ...(from === undefined ? {} : { from }) } as const;
+  if (action === "start") return { ...declaration, action };
+  if (!isTakeoverOutcome(outcome)) throw new IssueActionError(422, "接手结束状态无效。");
+  return { ...declaration, action, outcome, ...(head === undefined ? {} : { head }) };
 }
 
 export type ApprovedSourceRefresh = { issue: number; requestId: string; version: number; issueRevision: string; revision: string; attemptId?: string;
@@ -50,6 +78,7 @@ export type IssueDeliveryOptions = DeviceWaitPolicy & { specs: ReadonlyMap<numbe
   recoverDeviceTestAttempts?: ReadonlySet<string>;
   recoverCheckedHeads?: Readonly<Record<string, string>>;
   localCandidates?: ReadonlyMap<number, ApprovedLocalCandidate>;
+  issueRecoveryEvents?: ReturnType<typeof import("../../delivery/recovery-history.mts").createDeliveryRecoveryHistory>["issueRecoveryEvents"];
   legacyReviewTestFailure?: (subject: string, head: string, repairId: string) => boolean;
   integrationStoppedBeforeSession?: (subject: string, head: string, repairId: string, revision: string | null) => boolean;
   integrationCheckoutFailureSource?: (subject: string, head: string, repairId: string, revision: string) => DeliveryFailure | undefined;

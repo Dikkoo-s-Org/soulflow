@@ -12,6 +12,7 @@ type GitHubIssuePayload = Partial<NonNullable<Claim["approval"]>> & {
   failure?: Omit<DeliveryFailure, "candidatePatch"> & { candidatePatch?: never };
   retryCount?: number; patchCheck?: DeliveryFailure["patchIssue"];
   reviewFix?: Claim["reviewFix"]; repairContinuation?: Claim["repairContinuation"]; deviceWait?: Claim["deviceWait"];
+  roundId?: string;
   repair?: NonNullable<Claim["reviewRepairs"]>[number] | undefined; acceptance?: Claim["repairAcceptance"];
   codexAccount?: AccountAssignment | undefined; workerAttempt?: string | undefined; recoveredAttempt?: string | undefined;
   sourceHandoff?: Claim["sourceHandoff"]; sourceRefresh?: Claim["sourceRefresh"]; original?: string | undefined;

@@ -1,7 +1,8 @@
 import { gitSha1Pattern } from "../connections/git/object-id.mts";
 import { sha256HexPattern } from "../integrity/sha256.mts";
 import { isGitFileMode } from "../connections/git/file-mode.mts";
-import { isRecord, isText } from "../audit/checkpoint-validation.mts";
+import { isPositiveInteger, isRecord, isText, uuidPattern } from "../audit/checkpoint-validation.mts";
+import type { Claim } from "./issue/state.mts";
 import type { ReadBusinessDetails } from "../audit/contracts.mts";
 import { type DeliveryFailure, deliveryFailureReasons, deliveryFailureStages } from "./execution-contracts.mts";
 
@@ -13,6 +14,8 @@ const issueKind = "github.issue";
 const beforeExecution = new Set(["reserved", "queued", "dispatched", "claim-recovered", "reconcile", "failed", "waiting-device",
   "quality-check-required", "authorization-changed", "quality-source-changed", "restart"]);
 const executionFields = ["session", "codexAccount", "branch", "head", "patchCheck", "reviewFix", "workerAttempt", "recoveredAttempt"];
+const takeoverActions = new Set(["takeover-started", "takeover-ended"]);
+const roundStarts = new Set(["review-fix-started", "review-fix-test-retry-started", "review-fix-draft-replay-started"]);
 const repairActions = new Set(["review-fix-started", "review-fix-failed"]);
 const integrationActions = new Set([...repairActions, "review-fix-model-ready", "review-fix-connected",
   "review-fix-checked", "review-fix-published"]);
@@ -76,8 +79,44 @@ export function createDeliveryRecoveryHistory(readDetails: ReadBusinessDetails) 
   }
 
   return {
+    issueRecoveryEvents(subject: string, claim: Pick<Claim, "claimedBy" | "account" | "requestId" | "reviewFix" | "approval">) {
+      const rounds = new Set<string>();
+      const events: {
+        action: string; roundId?: string; legacy?: true; pull?: number; head?: string;
+        failure?: Pick<DeliveryFailure, "stage" | "reason">;
+      }[] = [];
+      let legacyRoundsUnknown = !!claim.reviewFix && !claim.reviewFix.roundId;
+      for (const value of readDetails(issueKind, subject, true)) {
+        if (!isRecord(value) || !isText(value.action) || !/^[a-z][a-z0-9-]{0,63}$/.test(value.action)
+          || value.actor !== claim.claimedBy || !isText(value.githubAccount)
+          || value.githubAccount.toLowerCase() !== claim.account.toLowerCase()
+          || (value.requestId !== undefined && value.requestId !== claim.requestId)
+          || (value.flowId !== undefined && value.flowId !== claim.approval?.flowId)
+          || (value.planId !== undefined && value.planId !== claim.approval?.planId)
+          || (value.version !== undefined && value.version !== claim.approval?.version)
+          || (value.issueRevision !== undefined && value.issueRevision !== claim.approval?.issueRevision)) continue;
+        const { action } = value;
+        const legacy = value.requestId === undefined;
+        const roundId = !legacy && matches(value.roundId, uuidPattern) ? value.roundId.toLowerCase() : undefined;
+        if (roundStarts.has(action)) {
+          if (roundId) rounds.add(roundId);
+          else legacyRoundsUnknown = true;
+        }
+        // 启动、连接等事件携带的旧失败快照不能再计作一次失败。
+        const failure = (action === "failed" || action.endsWith("-failed")) && isRecord(value.failure) ? value.failure : undefined;
+        const stage = deliveryFailureStages.find(candidate => candidate === failure?.stage);
+        const reason = deliveryFailureReasons.find(candidate => candidate === failure?.reason);
+        events.push({ action, ...(legacy ? { legacy: true } : {}), ...(roundId ? { roundId } : {}),
+          ...(stage && reason ? { failure: { stage, reason } } : {}),
+          ...(isPositiveInteger(value.pull) ? { pull: value.pull } : {}),
+          ...(matches(value.head, gitSha1Pattern) ? { head: value.head } : {}) });
+      }
+      if (claim.reviewFix?.roundId && !rounds.has(claim.reviewFix.roundId)) legacyRoundsUnknown = true;
+      return { events: events.reverse(), reviewFixCount: rounds.size, legacyRoundsUnknown };
+    },
     hasIssueExecutionHistory(subject: string) {
       for (const event of readDetails(issueKind, subject, true)) {
+        if (isRecord(event) && isText(event.action) && takeoverActions.has(event.action)) continue;
         if (!isRecord(event) || !isText(event.action) || !beforeExecution.has(event.action)
           || executionFields.some(field => event[field] !== undefined)
           || (event.failure !== undefined && (!isRecord(event.failure)
