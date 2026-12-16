@@ -397,6 +397,9 @@ export function createGitHubDeliveryReviewer(workspace: string, getScope: (claim
     const evidence: DeliveryEvidence[] = files.map(({ path, diff }) => ({ id: `change:${path}`, kind: "change", text: scrubAuditText(diff) }));
     for (const [path, text] of Object.entries(rules)) evidence.push({ id: `rule:${path}`, kind: "rule", text });
     evidence.push(...trustedEvidence, ...tests.evidence);
+    // 当版执行凭据已损坏时，保留其他真实材料供复核，但不能据此掩盖凭据冲突。
+    if (invalidRun && trustedEvidence.length) evidence.push({ kind: "verification", id: "verification:invalid-run", outcome: "partial",
+      criteria: scope.criteria.map(row => row.criterion), text: "当前提交的执行凭据核验失败，请先核对凭据来源。" });
     const runs: ValidationSource[] = [{ source: device?.receipt ? "device" : reviewedRun ? "review-fix" : "local", tests }];
     if (rechecked) {
       const result = deliveryValidationEvidence({ head, passingTests: [], validation: rechecked.validation },
@@ -407,12 +410,20 @@ export function createGitHubDeliveryReviewer(workspace: string, getScope: (claim
     }
     const evidenceSummary: ReviewEvidenceSummary = summarizeEvidence(scope, runs, trustedEvidence);
     const state = recheck?.status(claim, upstream);
-    const recheckState = rechecked ? "complete" : state === "interrupted" || state === "failed" ? state
+    const recheckState = invalidRun ? "unavailable" : rechecked ? "complete" : state === "interrupted" || state === "failed" ? state
       : trustedRun && !needsRecheck && !uncovered ? "reused"
-        : invalidRun || state === "eligible" || state === "complete" ? "unavailable" : state ?? "not-authorized";
+        : state === "eligible" || state === "complete" ? "unavailable" : state ?? "not-authorized";
     const missing = runs.some(run => run.tests.validation?.focusedRun || run.tests.validation?.focusedCounts)
       ? missingReviewEvidence(scope, evidenceSummary.criteria, runs.map(run => run.tests), claim.number)
       : missingReviewEvidence(scope, evidenceSummary.criteria, runs.at(-1)?.tests ?? tests, !!device?.receipt);
+    if (invalidRun) {
+      for (const { criterion } of scope.criteria) {
+        const reason = "当前提交的执行凭据核验失败，请核对原始回执与版本";
+        const entry = missing.find(row => row.criterion === criterion);
+        if (entry) entry.items.unshift(reason);
+        else missing.push({ criterion, items: [reason] });
+      }
+    }
     if (device?.receipt) {
       const { binding: _binding, ...deviceRun } = device.receipt;
       evidenceSummary.deviceRun = deviceRun;
