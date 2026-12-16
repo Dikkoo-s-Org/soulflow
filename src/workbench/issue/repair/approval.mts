@@ -1,6 +1,6 @@
 import { gitSha1Pattern } from "../../../connections/git/object-id.mts";
 import { exactKeys } from "../../../integrity/fields.mts";
-import { deliveryPath } from "../../../delivery/plan.mts";
+import { deliveryPath, deliveryPlanMaxFiles } from "../../../delivery/plan.mts";
 import { isCandidateArtifactId, type FailedReviewDraft } from "../../../delivery/candidate-evidence.mts";
 import { workerDigest } from "../../../execution/code-worker/protocol.mts";
 
@@ -37,7 +37,7 @@ export function readReviewIntegrationRetry(raw: string): ReviewIntegrationRetry 
     || typeof value.repairId !== "string" || !workerDigest.test(value.repairId)
     || typeof value.revision !== "string" || !gitSha1Pattern.test(value.revision)
     || typeof value.note !== "string" || !value.note.trim() || value.note.length > approvedReviewFixInstructionLimit
-    || (value.testFiles !== undefined && (!Array.isArray(value.testFiles) || !value.testFiles.length || value.testFiles.length > 16
+    || (value.testFiles !== undefined && (!Array.isArray(value.testFiles) || !value.testFiles.length || value.testFiles.length > deliveryPlanMaxFiles
       || new Set(value.testFiles).size !== value.testFiles.length || !value.testFiles.every(path => typeof path === "string"
         && deliveryPath.test(path) && testPath.test(path))))) {
     throw Error("集成续修需要指定原修复 ID、目标分支提交和失败依据。");
@@ -53,12 +53,12 @@ export function readApprovedReviewFix(raw: string): ApprovedReviewFix {
     || typeof value.head !== "string" || !gitSha1Pattern.test(value.head)
     || typeof value.base !== "string" || !/^[a-zA-Z0-9][a-zA-Z0-9_./-]{0,199}$/.test(value.base) || value.base.includes("..")
     || typeof value.instructions !== "string" || !value.instructions.trim() || value.instructions.length > approvedReviewFixInstructionLimit
-    || !Array.isArray(value.files) || !value.files.length || value.files.length > 16
+    || !Array.isArray(value.files) || !value.files.length || value.files.length > deliveryPlanMaxFiles
     || new Set(value.files).size !== value.files.length
     || !value.files.every((path: unknown) => typeof path === "string" && deliveryPath.test(path))
     || (value.testFiles !== undefined && (!Array.isArray(value.testFiles) || !value.testFiles.length
       || new Set([...value.files, ...value.testFiles]).size !== value.files.length + value.testFiles.length
-      || value.files.length + value.testFiles.length > 16 || !value.testFiles.every((path: unknown) =>
+      || value.files.length + value.testFiles.length > deliveryPlanMaxFiles || !value.testFiles.every((path: unknown) =>
         typeof path === "string" && deliveryPath.test(path) && testPath.test(path))))
     || (value.testFailureNote !== undefined && (!value.testFiles || typeof value.testFailureNote !== "string"
       || !value.testFailureNote.trim() || value.testFailureNote.length > approvedReviewFixInstructionLimit))

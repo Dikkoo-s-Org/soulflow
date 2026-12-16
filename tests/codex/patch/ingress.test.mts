@@ -40,9 +40,9 @@ for await (const line of createInterface({ input: process.stdin })) {
         source: readdirSync("src").sort(), archive: readdirSync("..").sort() };
       assert.deepEqual(snapshot, config.snapshot, "提案返回前源码、权限和归档必须仍与冻结版本一致");
       const diagnostic = request.params.input.some(item => item.type === "text"
-        && item.text.includes(JSON.stringify({ code: "edit-count", count: 17 })));
+        && item.text.includes(JSON.stringify({ code: "edit-count", count: 129 })));
       appendFileSync(config.capture, JSON.stringify({ schema: request.params.outputSchema, snapshot, diagnostic }) + "\n");
-      const count = prior.length ? config.secondCount : 17;
+      const count = prior.length ? config.secondCount : 129;
       const edits = Array.from({ length: count }, (_, index) => ({ path: config.path,
         before: "export const x" + index + " = " + index + ";", after: "export const x" + index + " = 41;" }));
       respond({ turn: { id: "fixture-turn" } });
@@ -82,7 +82,7 @@ function fixtureGit(workspace: string, ...args: string[]) {
 
 async function ingressFixture(t: TestContext, secondCount: number) {
   const root = await patchWorkspace(t), repo = join(root, "repo"), bin = join(root, "bin");
-  const original = `${Array.from({ length: 17 }, (_, index) => `export const x${index} = ${index};`).join("\n")}\n`;
+  const original = `${Array.from({ length: 129 }, (_, index) => `export const x${index} = ${index};`).join("\n")}\n`;
   await mkdir(join(repo, "src"), { recursive: true });
   await mkdir(bin);
   await writeFile(join(repo, path), original);
@@ -112,7 +112,7 @@ async function ingressFixture(t: TestContext, secondCount: number) {
     for (const [index, record] of records.entries()) {
       assert.deepEqual(record.schema, codeResultSchema);
       assert.deepEqual(record.snapshot, snapshot);
-      assert.equal(record.diagnostic, index === 1, "仅第二次生成携带 edit-count=17 纠正通知");
+      assert.equal(record.diagnostic, index === 1, "仅第二次生成携带 edit-count=129 纠正通知");
     }
   }
   async function verifyUnwritten(workspace: string) {
@@ -123,7 +123,7 @@ async function ingressFixture(t: TestContext, secondCount: number) {
   return { root, repo, bin, revision, original, dockerLog, start, verifyRequests, verifyUnwritten };
 }
 
-for (const secondCount of [1, 17]) test(`AC-3 AC-4 主机实际请求与 17→${secondCount} 的单次纠正`, { timeout: 20_000 }, async t => {
+for (const secondCount of [1, 129]) test(`[AC-2] [Issue #517] 主机实际请求与 129→${secondCount} 的单次纠正`, { timeout: 20_000 }, async t => {
   const fixture = await ingressFixture(t, secondCount);
   const priorPath = process.env.PATH;
   process.env.PATH = `${fixture.bin}:${priorPath ?? ""}`;
@@ -147,16 +147,16 @@ for (const secondCount of [1, 17]) test(`AC-3 AC-4 主机实际请求与 17→${
   } else {
     await assert.rejects(prepared, error => error instanceof IssueDeliveryFailed && error.failure.stage === "patch"
       && JSON.stringify(error.failure.patchDiagnostics) === JSON.stringify([
-        { code: "edit-count", count: 17, attempt: 1 }, { code: "edit-count", count: 17, attempt: 2 }]));
+        { code: "edit-count", count: 129, attempt: 1 }, { code: "edit-count", count: 129, attempt: 2 }]));
     await fixture.verifyUnwritten(workspace);
     assert.equal(await readFile(fixture.dockerLog, "utf8"), "");
   }
-  assert.deepEqual(notices, [{ code: "edit-count", count: 17 }]);
+  assert.deepEqual(notices, [{ code: "edit-count", count: 129 }]);
   await fixture.verifyRequests(2);
 });
 
-test("AC-3 AC-4 普通本地任务发送共享结构且 17 项直接拒绝", { timeout: 15_000 }, async t => {
-  const fixture = await ingressFixture(t, 17);
+test("[AC-2] [Issue #517] 普通本地任务发送共享结构且 129 项只生成一次并直接拒绝", { timeout: 15_000 }, async t => {
+  const fixture = await ingressFixture(t, 129);
   const plan = { id: "flow/plan", version: 1 };
   const flow: Flow = { id: "flow", title: "fixture", prompt: "fixture", status: "ready",
     source: { id: "request", version: 1, kind: "request", upstream: [] }, outputs: [{ title: "fixture", artifacts: [
@@ -181,8 +181,8 @@ test("AC-3 AC-4 普通本地任务发送共享结构且 17 项直接拒绝", { t
 });
 
 for (const scenario of ["host-interrupted", "tested", "patch-failed", "rejected-evidence", "rejected-failure-evidence", "rejected-terminal"] as const) test(
-  `AC-3 AC-4 设备 CLI 真实领单和回执 · ${scenario}`, { timeout: 25_000 }, async t => {
-  const secondCount = scenario === "patch-failed" || scenario === "rejected-failure-evidence" ? 17 : 1;
+  `[AC-2] [Issue #517] 设备 CLI 合成协议领单和 129 项纠正回执 · ${scenario}`, { timeout: 25_000 }, async t => {
+  const secondCount = scenario === "patch-failed" || scenario === "rejected-failure-evidence" ? 129 : 1;
   const fixture = await ingressFixture(t, secondCount);
   execFileSync("openssl", ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", "key.pem", "-out", "cert.pem",
     "-days", "1", "-subj", "/CN=souflow-test", "-addext", "subjectAltName=IP:127.0.0.1"],
@@ -283,8 +283,8 @@ for (const scenario of ["host-interrupted", "tested", "patch-failed", "rejected-
       if (terminal.phase === "interrupted") assert.deepEqual(terminal.tokenTurns, original.tokenTurns);
     } else {
       assert.ok(terminal.phase === "tested" || terminal.phase === "failed");
-      assert.deepEqual(terminal.patchDiagnostics, secondCount === 1 ? [{ code: "edit-count", count: 17, attempt: 1 }]
-        : [{ code: "edit-count", count: 17, attempt: 1 }, { code: "edit-count", count: 17, attempt: 2 }]);
+      assert.deepEqual(terminal.patchDiagnostics, secondCount === 1 ? [{ code: "edit-count", count: 129, attempt: 1 }]
+        : [{ code: "edit-count", count: 129, attempt: 1 }, { code: "edit-count", count: 129, attempt: 2 }]);
     }
     if (terminal.phase === "tested") assert.ok(terminal.patch);
     if (terminal.phase === "failed") assert.equal(terminal.failureStage, "patch");

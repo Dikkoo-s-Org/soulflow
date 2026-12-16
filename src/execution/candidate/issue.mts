@@ -11,9 +11,9 @@ import { assertGitPathMissing } from "../../connections/git/sources.mts";
 import { isCandidateArtifactId, type IssueCandidate } from "../../delivery/candidate-evidence.mts";
 import type { CheckedIssue, IssueRunReceipt, ReviewRun, ReviewRunReceipt, TestedDeviceAttempt, PreparedDelivery, WorkerProof } from "../../delivery/execution-contracts.mts";
 import { uuidPattern } from "../../audit/checkpoint-validation.mts";
-import { deliveryPath, validateCreateFiles, type DeliverySpec } from "../../delivery/plan.mts";
+import { deliveryPath, deliveryPlanMaxFiles, validateCreateFiles, type DeliverySpec } from "../../delivery/plan.mts";
 import { sha256Hex, sha256HexPattern } from "../../integrity/sha256.mts";
-import { maxEdits, readEditableFile, readLocalCodePatch, type LocalCodePatch } from "../local-code-changes.mts";
+import { readEditableFile, readLocalCodePatch, type LocalCodePatch } from "../local-code-changes.mts";
 
 const exec = promisify(execFile);
 type Scope = { issue: number; proof: WorkerProof; spec: DeliverySpec; head: string; round: number;
@@ -37,7 +37,7 @@ async function reconstruct(root: string, workspace: string, scope: Scope, artifa
   if (await realpath(folder) !== folder) throw invalid();
   const patch = await readLocalCodePatch(join(folder, "changes.patch"), sha256);
   const created = new Set(validateCreateFiles({ files: spec.files, sourcePaths: spec.sourcePaths ?? [],
-    createFiles: spec.createFiles, maxFiles: maxEdits, isAllowed: path => !!spec.createFiles?.includes(path) }));
+    createFiles: spec.createFiles, maxFiles: deliveryPlanMaxFiles, isAllowed: path => !!spec.createFiles?.includes(path) }));
   const temporary = await mkdtemp(join(tmpdir(), "souflow-index-"));
   const git = async (...args: string[]) => (await exec("git", ["-C", workspace, "-c", "core.hooksPath=/dev/null", ...args], {
     signal, encoding: "buffer", timeout: evidenceGitTimeoutMs(), maxBuffer: Math.max(codeEditFileBytes(), 65536),
@@ -53,7 +53,7 @@ async function reconstruct(root: string, workspace: string, scope: Scope, artifa
     if (!gitSha1Pattern.test(tree)) throw invalid();
     const raw = (await git("diff-tree", "-r", "--no-renames", "--raw", "--no-abbrev", "-z", head, tree, "--")).toString();
     const entries = raw.split("\0").slice(0, -1);
-    if (!entries.length || entries.length > maxEdits * 2) throw invalid();
+    if (!entries.length || entries.length > deliveryPlanMaxFiles * 2) throw invalid();
     const files: IssueCandidate["files"] = [];
     const contents = new Map<string, string>();
     for (let i = 0; i < entries.length; i += 2) {

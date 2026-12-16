@@ -7,7 +7,7 @@ import { basename, join } from "node:path";
 import { promisify } from "node:util";
 import { codeEditFileBytes, evidenceGitTimeoutMs } from "../../config/runtime.mts";
 import { contentDigest, type CandidateFile, workerCommit, workerDigest } from "../code-worker/protocol.mts";
-import { deliveryPath } from "../../delivery/plan.mts";
+import { deliveryPath, deliveryPlanMaxFiles } from "../../delivery/plan.mts";
 import { maxCodeProposalBytes, readEditableFile } from "../local-code-changes.mts";
 import { verifyCandidatePatch } from "./patch.mts";
 import type { DeliveryFailure } from "../../delivery/execution-contracts.mts";
@@ -20,7 +20,7 @@ const git = async (workspace: string, signal: AbortSignal, ...args: string[]) =>
     env: { ...process.env, GIT_NO_REPLACE_OBJECTS: "1" } })).stdout;
 
 function validCandidateFiles(files: readonly CandidateFile[], allowed: readonly string[]) {
-  return files.length > 0 && files.length <= 16 && new Set(files.map(file => file.path)).size === files.length
+  return files.length > 0 && files.length <= deliveryPlanMaxFiles && new Set(files.map(file => file.path)).size === files.length
     && files.every(file => deliveryPath.test(file.path) && allowed.includes(file.path)
       && workerDigest.test(file.before) && workerDigest.test(file.after) && file.before !== file.after
       && isGitFileMode(file.mode));

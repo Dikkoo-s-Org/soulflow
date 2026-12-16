@@ -122,8 +122,8 @@ test("AC-4 zero and invalid create quotas cannot grant paths", () => {
   }
 });
 
-test("AC-4 the caller can explicitly approve 16 creations independently of existing files", () => {
-  assert.equal(deliveryPlanMaxFiles, 16);
+test("[AC-1] [Issue #517] explicit creation quotas remain independent of the 32-file edit limit", () => {
+  assert.equal(deliveryPlanMaxFiles, 32);
   const approved = Array.from({ length: deliveryPlanMaxFiles + 1 },
     (_, index) => `docs/acceptance/research/sample-${index}.md`);
   const policy = {
@@ -137,10 +137,19 @@ test("AC-4 the caller can explicitly approve 16 creations independently of exist
   assert.throws(() => validateCreateFiles({ ...policy, createFiles: approved }));
 });
 
-test("AC-4 static plans retain their original edit limit and input order", () => {
-  const files = Array.from({ length: deliveryPlanMaxFiles }, (_, index) => `src/file-${index}.mts`).reverse();
-  const spec = { instructions: "更新源码", files, dependsOn: [] };
-  assert.deepEqual(parseDeliveryPlan(JSON.stringify({ 341: spec })), new Map([[341, spec]]));
-  const oversized = { ...spec, files: [...files, "tests/extra.mts"], createFiles: [], maxFiles: 17 };
-  assert.throws(() => parseDeliveryPlan(JSON.stringify({ 341: oversized })));
+test("[AC-1] [Issue #517] delivery parsing accepts 16, 17 and 32 edits while preserving order and rejects 33", () => {
+  assert.equal(deliveryPlanMaxFiles, 32);
+  const files = Array.from({ length: 33 }, (_, index) => `src/file-${index}.mts`).reverse();
+  const parse = (paths: string[]) => parseDeliveryPlan(JSON.stringify({ 341: {
+    instructions: "更新源码", files: paths, dependsOn: [], createFiles: [manifest], maxFiles: 128,
+  } }));
+  for (const count of [16, 17, 32]) {
+    const approved = files.slice(0, count);
+    assert.deepEqual(parse(approved), new Map([[341, { instructions: "更新源码", files: approved, dependsOn: [] }]]));
+  }
+  for (const paths of [[], files, ["../outside.mts"], [files[0], files[0]]]) {
+    assert.throws(() => parse(paths as string[]));
+  }
+  assert.deepEqual(validateCreateFiles({ ...createPolicy, maxFiles: 1, createFiles: [manifest] }), [manifest]);
+  assert.throws(() => validateCreateFiles({ ...createPolicy, maxFiles: 1, createFiles: [manifest, sources] }));
 });

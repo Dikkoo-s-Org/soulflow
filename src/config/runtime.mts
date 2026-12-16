@@ -40,7 +40,7 @@ export const qualitySourceInputBytes = (env?: NodeJS.ProcessEnv) =>
 export const qualitySourceFileBytes = (env?: NodeJS.ProcessEnv) =>
   runtimeInteger("SOULFLOW_QUALITY_SOURCE_FILE_MAX_BYTES", 1, sourceTransferHardLimit, env);
 export const qualitySourceMaxFiles = (env?: NodeJS.ProcessEnv) =>
-  runtimeInteger("SOULFLOW_QUALITY_SOURCE_MAX_FILES", 1, 32, env);
+  runtimeInteger("SOULFLOW_QUALITY_SOURCE_MAX_FILES", 1, 64, env);
 export const qualitySourceGitTimeoutMs = (env?: NodeJS.ProcessEnv) =>
   runtimeInteger("SOULFLOW_QUALITY_SOURCE_GIT_TIMEOUT_MS", 1, 120_000, env);
 export const githubPrDiffMaxBytes = (env?: NodeJS.ProcessEnv) =>
@@ -68,7 +68,7 @@ export function readCodeWorkerConfig(env?: NodeJS.ProcessEnv) {
     recentAttempts: runtimeInteger("SOULFLOW_CODE_WORKER_RECENT_ATTEMPTS", 1, 256, env),
     activityMs: runtimeInteger("SOULFLOW_CODE_WORKER_ACTIVITY_MS", 100, 60_000, env),
     maxUpstream: runtimeInteger("SOULFLOW_CODE_WORKER_MAX_UPSTREAM", 0, 256, env),
-    maxFiles: runtimeInteger("SOULFLOW_CODE_WORKER_MAX_FILES", 1, 16, env),
+    maxFiles: runtimeInteger("SOULFLOW_CODE_WORKER_MAX_FILES", 1, 32, env),
     maxInstructions: runtimeInteger("SOULFLOW_CODE_WORKER_INSTRUCTIONS_MAX_LENGTH", 1, messageBytes, env),
     maxContextBytes: runtimeInteger("SOULFLOW_CODE_WORKER_CONTEXT_MAX_BYTES", 1, messageBytes, env),
     diagnosticMaxBytes: runtimeInteger("SOULFLOW_CODE_WORKER_DIAGNOSTIC_MAX_BYTES", 256, 32 * 1024, env),
