@@ -47,6 +47,7 @@ test("[AC-3] [Issue #517] qualitySources reads every explicitly budgeted frozen 
 test("[AC-3] [Issue #517] 合成固定版本的 32 加 12 文件经交付入口完整读取，缺失或低预算阻止复核", async t => {
   const { qualitySources } = await import("../../src/connections/git/sources.mts");
   const { planConversationDelivery, MissingBatchSources } = await import("../../src/planning/conversation/delivery-loop.mts");
+  const { createConversationDelivery } = await import("../../src/workbench/conversation/delivery.mts");
   const { currentDevelopmentPlan } = await import("../../src/planning/conversation/flow.mts");
   const { readGitHubSelection } = await import("../../src/planning/github-selection.mts");
   const { readyQualityFlow, passingQualityReview } = await import("../fixtures/planning-quality.mts");
@@ -124,6 +125,56 @@ test("[AC-3] [Issue #517] 合成固定版本的 32 加 12 文件经交付入口�
       assert.ok(saved.every(value => value.status !== "pending" && value.status !== "submitted"));
     }
     assert.equal(reads, 1);
+
+    const stored = new Map<string, import("../../src/workbench/conversation/delivery.mts").IssueProposal>();
+    const effects = { claims: 0, reviews: 0, reads: 0 };
+    type Proposal = import("../../src/workbench/conversation/delivery.mts").IssueProposal;
+    let finish: (proposal: Proposal) => void = () => {};
+    const terminal = new Promise<Proposal>(resolve => { finish = resolve; });
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const service = createConversationDelivery({
+      permits: () => true,
+      suggest: async () => [issue],
+      claimApproved: async () => {
+        effects.claims++;
+        assert.fail("准备及缺失源码处理不得认领工单");
+      },
+    }, {
+      load: () => [...stored.values()],
+      save(id, value) {
+        const snapshot = structuredClone(value);
+        stored.set(id, snapshot);
+        if (snapshot.status !== "selecting" && snapshot.status !== "reviewing") finish(snapshot);
+        return true;
+      },
+    }, async () => selection, async packet => {
+      effects.reviews++;
+      assert.equal(scenario, "complete");
+      return passingQualityReview(packet, signal);
+    }, async (base, paths, cancellation) => {
+      effects.reads++;
+      assert.equal(base, revision);
+      assert.deepEqual(paths, requested);
+      const actualPaths = scenario === "missing" ? [...paths.slice(0, -1), "src/missing.mts"] : paths;
+      return qualitySources(dir, base, actualPaths, cancellation,
+        scenario === "bytes" ? totalBytes - 1 : totalBytes, 1048576);
+    });
+    try {
+      assert.equal(service.begin(flow, "冻结计划"), true);
+      const latest = await Promise.race([
+        terminal,
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new Error(`${scenario}：交付入口未在60秒内保存终态；当前状态为 ${[...stored.values()].at(-1)?.status ?? "未保存"}`)), 60_000);
+        }),
+      ]);
+      assert.equal(latest.status, scenario === "complete" ? "pending" : "uncertain", latest.error);
+      assert.deepEqual(effects, { claims: 0, reviews: scenario === "complete" ? 1 : 0, reads: 1 });
+      if (scenario !== "complete") assert.equal(latest.failureReason, "missing-batch-sources");
+    } finally {
+      clearTimeout(timer);
+      await service.close();
+    }
+    assert.equal(effects.claims, 0);
   }
 });
 

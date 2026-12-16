@@ -78,6 +78,88 @@ test("[AC-2] [Issue #517] 32 文件候选按原授权恢复，拒绝缺少授权
   await assert.rejects(readCandidateSnapshot(workspace, head, paths, signal), /清单无效/);
 });
 
+test("[AC-2] [Issue #517] 32 文件归档在新检出中恢复续修并拒绝过期版本和审批不符", { timeout: 30_000 }, async t => {
+  const { captureIssueCandidate, readIssueCandidate, resumeIssueFiles } =
+    await import("../../src/execution/candidate/issue.mts");
+  const { applyCheckedCodeChanges } = await import("../../src/execution/local-code-changes.mts");
+  const root = await diagnosticDirectory(t);
+  const workspace = join(root, "checkout");
+  const archive = join(root, "issue-517-capacity");
+  const restored = join(root, "restored");
+  await mkdir(join(workspace, "src"), { recursive: true });
+  await mkdir(archive);
+  const paths = Array.from({ length: 32 }, (_, index) => `src/restore-${index}.mts`);
+  const original = "export const value = 0;\n";
+  await Promise.all(paths.map(path => writeFile(join(workspace, path), original)));
+  const git = (directory: string, ...args: string[]) => execFileSync("git",
+    ["-C", directory, "-c", "core.hooksPath=/dev/null", ...args], { encoding: "utf8", stdio: "pipe" }).trim();
+  git(workspace, "init", "-q");
+  git(workspace, "add", "src");
+  git(workspace, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+    "commit", "--no-gpg-sign", "-qm", "freeze");
+  const head = git(workspace, "rev-parse", "HEAD");
+  git(root, "clone", "-q", "--no-hardlinks", workspace, restored);
+  const digest = contentDigest("approved issue");
+  const scope = {
+    issue: 517,
+    proof: { repo: fixtureRepo, issue: 517, issueRevision: digest,
+      plan: { flowId: randomUUID(), version: 1, flowDigest: digest, batchDigest: digest } },
+    spec: { instructions: "修改批准的 32 个文件", files: paths, dependsOn: [], baseRevision: head },
+    head, round: 1, authorization: contentDigest("original approval"),
+  };
+  const signal = new AbortController().signal;
+  const baseline = await readEditableFiles(workspace, paths);
+  const checked = await prepareCodeProposal(archive, baseline, async () => JSON.stringify({
+    report: "first candidate", edits: paths.map(path => ({ path, before: "value = 0", after: "value = 1" })),
+  }));
+  const applied = await applyCheckedCodeChanges(archive, workspace, baseline, checked);
+  const candidate = await captureIssueCandidate(root, archive, workspace, scope, applied, signal);
+  assert.equal(candidate.files.length, 32);
+  // 恢复依赖归档和固定提交，不依赖原候选的源码目录。
+  await rm(workspace, { recursive: true });
+  const freshBaseline = await readEditableFiles(restored, paths);
+  const contents = await readIssueCandidate(root, restored, scope, candidate, signal);
+  assert.deepEqual(contents, new Map(paths.map(path => [path, "export const value = 1;\n"])));
+  const resumed = await resumeIssueFiles(root, restored, scope, candidate, freshBaseline, signal);
+  assert.equal(resumed.size, 32);
+  assert.ok([...resumed.values()].every(file => file.content === "export const value = 1;\n"));
+  const first = paths[0];
+  assert.ok(first);
+  const repairArchive = join(root, "issue-517-repair");
+  await mkdir(repairArchive);
+  const repaired = await prepareCodeProposal(repairArchive, resumed, async () => JSON.stringify({
+    report: "resume", edits: [{ path: first, before: "value = 1", after: "value = 2" }],
+  }), undefined, undefined, freshBaseline);
+  assert.equal(repaired.files.length, 32);
+  await applyCheckedCodeChanges(repairArchive, restored, freshBaseline, repaired);
+  for (const path of paths) {
+    assert.equal(await readFile(join(restored, path), "utf8"),
+      `export const value = ${path === first ? 2 : 1};\n`);
+  }
+  const invalidScopes = [
+    { ...scope, round: 2 },
+    { ...scope, head: "f".repeat(40) },
+    { ...scope, authorization: contentDigest("different approval") },
+    { ...scope, authorization: undefined },
+    { ...scope, proof: { ...scope.proof, issueRevision: contentDigest("changed issue") } },
+    { ...scope, proof: { ...scope.proof, plan: { ...scope.proof.plan, version: 2 } } },
+    { ...scope, spec: { ...scope.spec, files: paths.slice(1) } },
+  ];
+  for (const invalidScope of invalidScopes) {
+    await assert.rejects(readIssueCandidate(root, restored, invalidScope, candidate, signal), /批准范围/);
+    await assert.rejects(resumeIssueFiles(root, restored, invalidScope, candidate, freshBaseline, signal), /批准范围/);
+  }
+  await assert.rejects(resumeIssueFiles(root, restored, scope, { ...candidate, version: 2 } as unknown as typeof candidate,
+    freshBaseline, signal), /批准范围/);
+  const changedBaseline = new Map(freshBaseline);
+  changedBaseline.set(first, { content: "export const value = 99;\n", mode: 0o644 });
+  await assert.rejects(resumeIssueFiles(root, restored, scope, candidate, changedBaseline, signal), /批准范围/);
+  await writeFile(join(archive, "changes.patch"), "changed archived bytes\n");
+  await assert.rejects(readIssueCandidate(root, restored, scope, candidate, signal), /补丁版本已变化/);
+  await assert.rejects(resumeIssueFiles(root, restored, scope, candidate, freshBaseline, signal), /补丁版本已变化/);
+  assert.equal(await readFile(join(restored, first), "utf8"), "export const value = 2;\n");
+});
+
 function configureFileLimit(t: TestContext) {
   const prior = process.env.SOULFLOW_CODE_EDIT_FILE_MAX_BYTES;
   t.after(() => {

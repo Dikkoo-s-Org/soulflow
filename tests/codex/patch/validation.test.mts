@@ -65,6 +65,72 @@ test("[AC-2] [Issue #517] replacement and file budgets independently accept 128 
   assert.equal(generated, 2);
 });
 
+test("[AC-1] [Issue #517] 扩容后的补丁入口仍只接受旧工单原批准路径", async t => {
+  const { parseDeliveryPlan } = await import("../../../src/delivery/plan.mts");
+  const target = await patchWorkspace(t);
+  const paths = Array.from({ length: 32 }, (_, index) => `src/approved-${index}.mts`);
+  const approved = paths[0];
+  const outside = paths[31];
+  assert.ok(approved && outside);
+  const spec = parseDeliveryPlan(JSON.stringify({ 517: {
+    instructions: "只修改原批准文件", files: [approved], dependsOn: [],
+  } })).get(517);
+  assert.ok(spec);
+  const catalog = new Map(paths.map(path => [path, { content: "export const value = 0;\n", mode: 0o644 }]));
+  const frozen = new Map(spec.files.map(path => {
+    const source = catalog.get(path);
+    assert.ok(source);
+    return [path, source] as const;
+  }));
+  const edit = { path: approved, before: "value = 0", after: "value = 1" };
+  const accepted = await prepareCodeProposal(target, frozen, async () => reply([edit]));
+  assert.deepEqual(accepted.files, [approved]);
+  assert.equal(accepted.proposed.get(approved), "export const value = 1;\n");
+  for (const edits of [[{ ...edit, path: outside }], [edit, { ...edit, path: outside }]]) {
+    let calls = 0;
+    await assert.rejects(prepareCodeProposal(target, frozen, async () => {
+      calls++;
+      return reply(edits);
+    }), error => error instanceof PatchRejection && error.reason === "scope"
+      && error.issue.code === "unauthorized-file");
+    assert.equal(calls, 1);
+  }
+  assert.deepEqual(spec.files, [approved]);
+  assert.deepEqual(await readdir(target), []);
+});
+
+test("[AC-1] [Issue #517] 新建额度不授予相邻路径，补丁入口保留精确新建授权", async t => {
+  const { validateCreateFiles } = await import("../../../src/delivery/plan.mts");
+  const target = await patchWorkspace(t);
+  const approved = "docs/acceptance/research/approved.md";
+  const outside = "docs/acceptance/research/unapproved.md";
+  const policy = {
+    files: [path], sourcePaths: [], maxFiles: 32,
+    isAllowed: (candidate: string) => candidate === approved,
+  };
+  const creation = new Set(validateCreateFiles({ ...policy, createFiles: [approved] }));
+  const accepted = await prepareCodeProposal(target, sources,
+    async () => reply([{ path: approved, before: "", after: "批准的正文\n" }]), undefined, creation);
+  assert.deepEqual(accepted.files, [approved]);
+  assert.equal(accepted.proposed.get(approved), "批准的正文\n");
+  assert.equal(accepted.changes[0]?.created, true);
+  for (const createFiles of [[outside], [approved, outside]]) {
+    assert.throws(() => validateCreateFiles({ ...policy, createFiles }), /新建文件清单/);
+  }
+  let calls = 0;
+  await assert.rejects(prepareCodeProposal(target, sources, async () => {
+    calls++;
+    return reply([
+      { path: approved, before: "", after: "批准的正文\n" },
+      { path: outside, before: "", after: "未批准的正文\n" },
+    ]);
+  }, undefined, creation), error => error instanceof PatchRejection
+    && error.reason === "scope" && error.issue.code === "unauthorized-file");
+  assert.equal(calls, 1);
+  assert.deepEqual([...creation], [approved]);
+  assert.deepEqual(await readdir(target), []);
+});
+
 test("代码回复超过 16 KiB 时完整接收，超出独立容量时保留安全诊断", async t => {
   const fixture = fileURLToPath(new URL("../../fixtures/codex/app-server.mjs", import.meta.url));
   const run = (outputMaxBytes?: number) => {
