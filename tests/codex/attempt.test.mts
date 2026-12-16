@@ -211,13 +211,44 @@ const researchTurnServer = scriptedServer(`
     send({ id, result: { turn: { id: "fixture-turn" } } });
     send({ method: "item/completed", params: {
       threadId: "fixture-thread", turnId: "fixture-turn",
-      item: { type: "agentMessage", text: JSON.stringify({ context: params.additionalContext, config: globalThis.threadConfig }) },
+      item: { type: "agentMessage", text: JSON.stringify({ context: params.additionalContext, config: globalThis.threadConfig,
+        schema: params.outputSchema, prompt: params.input[0].text }) },
     } });
     send({ method: "turn/completed", params: {
       threadId: "fixture-thread", turn: { id: "fixture-turn", status: "completed" },
     } });
   }
 `);
+
+for (const available of [true, false]) {
+  test(`[AC-2] [Issue #533] 实际规划请求按补充交接决定资料与回执字段 (${available ? "交接" : "回退"})`, { timeout: 5_000 }, async t => {
+    const base = JSON.stringify({ kind: "frozen-planning-sources", files: { "src/base.mts": "base" } });
+    const supplement = JSON.stringify({ kind: "authorized-planning-sources", files: { "src/public.mts": "public" } });
+    const attempt = startCodexQuestionAttempt({
+      workspace: await workspace(t), prompt: "生成开发计划", model: scriptedModel, command: researchTurnServer,
+      untrustedContext: base, outputSchema: { type: "object", required: ["开发计划"], properties: { 开发计划: { type: "string" } } },
+      onEvent() {}, lateContextPurpose: "planning",
+      async lateUntrustedContext(original, signal, send) {
+        assert.equal(original, base);
+        assert.equal(signal.aborted, false);
+        if (!available) throw Error("可选资料读取失败");
+        assert.equal(send(supplement), true);
+        assert.equal(send(supplement), false);
+      },
+    });
+    t.after(attempt.close);
+    assert.equal(await attempt.finished, "completed");
+    const { context, config, schema, prompt } = JSON.parse(attempt.output() ?? "null") as {
+      context: Record<string, { value: string; kind: string }>; config: { web_search: string };
+      schema: { required: string[] }; prompt: string;
+    };
+    assert.equal(config.web_search, "disabled");
+    assert.ok(Object.values(context).every(part => part.kind === "untrusted"));
+    assert.equal(Object.values(context).map(part => part.value).join(""), available ? `${base}\n${supplement}` : base);
+    assert.deepEqual(schema.required, available ? ["开发计划", "planningSourceUse"] : ["开发计划"]);
+    assert.equal(prompt.includes("authorized-planning-sources"), available);
+  });
+}
 
 for (const mode of ["available", "unavailable", "closed"] as const) {
   test(`[AC-2] [Issue #497] 实际发送前读取临时调研资料 (${mode})`, { timeout: 5_000 }, async t => {

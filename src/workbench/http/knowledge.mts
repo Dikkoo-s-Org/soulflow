@@ -1,5 +1,6 @@
 import { isEntryId, parseCommand } from "../../knowledge/entries.mts";
 import type { Knowledge } from "../../knowledge/store.mts";
+import { uuidPattern } from "../../audit/checkpoint-validation.mts";
 import { readJson, type WorkbenchRequest } from "./request.mts";
 
 const root = "/api/knowledge";
@@ -9,12 +10,23 @@ export async function routeKnowledge({ request, path, member, send }: WorkbenchR
   const { repo } = store;
   try {
     if (request.method === "GET") {
-      if (path === root) return send(200, { repo, researchPathAvailable: await store.researchPathAvailable() });
+      if (path === root) {
+        const [researchPathAvailable, planningAvailable] = await Promise.all([store.researchPathAvailable(), store.planningAvailable()]);
+        return send(200, { repo, researchPathAvailable, planningAvailable });
+      }
+      const usage = `${root}/planning-usage`;
+      if (path === usage || path.startsWith(`${usage}/`)) {
+        const flowId = path === usage ? null : path.slice(usage.length + 1);
+        if (flowId !== null && !uuidPattern.test(flowId)) return send(404, { error: "未找到会话。" });
+        return send(200, { repo, events: await store.planningUsage(flowId) });
+      }
       if (path === `${root}/approved`) return send(200, { repo, items: await store.list(true) });
       const id = path.slice(root.length + 1);
       if (!isEntryId(id)) return send(404, { error: "未找到经验。" });
-      const [history, permissions] = await Promise.all([store.history(id), store.researchPermissions(id)]);
-      return send(200, { repo, history, permissions });
+      const [history, permissions, planning] = await Promise.all([
+        store.history(id), store.researchPermissions(id), store.planningPermissions(id),
+      ]);
+      return send(200, { repo, history, permissions, planning });
     }
     if (request.method !== "POST" || path !== root) return false;
     const body = await readJson(request, 48 * 1024);

@@ -9,7 +9,7 @@ import test from "node:test";
 import postgres from "postgres";
 import { createWorkbenchServer } from "../../src/workbench/demo-server.mts";
 import type { WorkbenchOptions } from "../../src/workbench/server-options.mts";
-import { openKnowledge } from "../../src/knowledge/store.mts";
+import { openKnowledge, planningPathQuery } from "../../src/knowledge/store.mts";
 import { projectExperienceDraft } from "../../src/planning/delivery-review.mts";
 import { code, packet, requirements, runReviews } from "../delivery/review/fixtures.mts";
 
@@ -104,6 +104,118 @@ test("[AC-1] [Issue #497] HTTP 独立授权、并发撤销和重启只读取确�
   } finally { await restarted.close(); }
 });
 
+test("[AC-1] [Issue #533] HTTP 独立追加规划许可，连续调研版本可沿用，冲突与断链失效", integration, async t => {
+  assert.ok(database);
+  const repo = `fixture/${randomUUID()}`;
+  const options = { knowledgeDatabase: database, project: { githubRepo: repo } };
+  const sql = postgres(database, { max: 1 });
+  const app = await start(options);
+  const id = randomUUID();
+  const path = "AGENTS.md";
+  const source = "Use the checked-in verifications.\n";
+  try {
+    const git = (...args: string[]) => execFileSync("git", ["-C", app.workspace, ...args], { encoding: "utf8" }).trim();
+    writeFileSync(join(app.workspace, path), source);
+    git("add", path);
+    git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "fixture");
+    const revision = git("rev-parse", "HEAD");
+    const realFetch = globalThis.fetch;
+    const identity = 533;
+    t.mock.method(globalThis, "fetch", (url: RequestInfo | URL, init?: RequestInit) => {
+      const href = String(url);
+      if (href === `https://api.github.com/repos/${repo}`) return Promise.resolve(Response.json({
+        id: identity, full_name: repo, default_branch: "main", private: false, visibility: "public",
+      }));
+      if (href === `https://api.github.com/repos/${repo}/git/ref/heads/main`) {
+        assert.equal(init?.credentials, "omit");
+        return Promise.resolve(Response.json({ object: { type: "commit", sha: revision } }));
+      }
+      return realFetch(url, init);
+    });
+    const config = async () => (await app.read()).json();
+    const read = async (workbench = app) => (await workbench.read(`/${id}`)).json();
+    const initial = await config();
+    const content = { title: "依据", category: "规划", body: "核对固定版本的入口。" };
+    const grant = { action: "authorize-planning", id, version: 2, generation: 0, confirmed: true, revision, path };
+    assert.equal((await app.post({ action: "create", id, version: 0, reason: "试用", content })).status, 200);
+    assert.equal((await app.post({ action: "approve", id, version: 1 })).status, 200);
+    if (!initial.planningAvailable) {
+      assert.equal((await app.post(grant)).status, 409);
+      assert.deepEqual((await read()).planning.history, []);
+      t.diagnostic("旧库拒绝规划许可。应用 research.sql 和 planning.sql 后复跑许可及撤销断言。");
+      return;
+    }
+    assert.equal(initial.researchPathAvailable, true);
+    assert.equal((await app.post(grant, "https://example.invalid")).status, 403);
+    assert.equal((await app.post({ ...grant, confirmed: false })).status, 422);
+    assert.equal((await app.post({ ...grant, path: "missing.mts" })).status, 422);
+    assert.equal((await app.post({ ...grant, path: "src/missing.mts" })).status, 409);
+    const research = { action: "authorize", id, version: 2, confirmed: true, revision, path };
+    assert.equal((await app.post(research)).status, 200);
+    assert.equal((await read()).planning.active, undefined);
+    const race = await Promise.all([app.post({ ...grant, version: 3 }), app.post({ ...grant, version: 3 })]);
+    assert.deepEqual(race.map(response => response.status).sort(), [200, 409]);
+    assert.equal((await read()).history[0].version, 3);
+    assert.equal((await read()).planning.active.generation, 1);
+    assert.equal((await app.post({ action: "revoke", id, version: 3 })).status, 200);
+    assert.equal((await read()).planning.active.version, 3);
+    assert.equal((await app.post({ ...research, version: 4 })).status, 200);
+    assert.equal((await read()).planning.active.generation, 1);
+    const plan = await sql`EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ${planningPathQuery(sql, repo, true, revision, id)}`;
+    t.diagnostic(JSON.stringify(plan));
+    const store = openKnowledge(database, repo, () => []);
+    const probe = postgres(database, { max: 1 });
+    try {
+      const scope = { flowId: randomUUID(), attemptId: randomUUID(), artifactId: randomUUID(), artifactVersion: 2, phase: "开发文档" };
+      await store.recordPlanningUsage(scope, [{ state: "matched", path, revision }]);
+      await store.sendPlanning(revision, scope, async current => {
+        const [lock] = await probe`SELECT pg_try_advisory_xact_lock(hashtextextended(${repo}, 0)) AS acquired`;
+        assert.equal(lock?.acquired, false);
+        assert.equal(current()[0]?.generation, 1);
+        return [{ state: "sent", path, revision }];
+      });
+      const revoke = { action: "revoke-planning", id, version: 5, generation: 1 };
+      const revoked = await Promise.all([app.post(revoke), app.post(revoke)]);
+      assert.deepEqual(revoked.map(response => response.status).sort(), [200, 409]);
+      await store.sendPlanning(revision, scope, async current => {
+        assert.deepEqual(current(), []);
+        return [{ state: "skipped", reason: "permission-changed", revision, path }];
+      });
+      const { events } = await (await app.read(`/planning-usage/${scope.flowId}`)).json();
+      assert.deepEqual(events.map((event: { state: string }) => event.state), ["skipped", "sent", "matched"]);
+      assert.ok(events.every((event: { attemptId: string; artifactVersion: number }) => event.attemptId === scope.attemptId && event.artifactVersion === 2));
+      assert.equal((await store.currentResearchPaths(revision))[0]?.version, 5);
+    } finally {
+      await Promise.all([store.close(), probe.end()]);
+    }
+    assert.equal((await app.post({ ...grant, version: 5, generation: 2 })).status, 200);
+    assert.equal((await app.post({ action: "revoke", id, version: 5 })).status, 200);
+    assert.equal((await app.post({ ...research, version: 6 })).status, 200);
+    assert.equal((await read()).planning.active.generation, 3);
+    // 仅在本测试的新条目上模拟缺失版本，不删除历史。
+    await sql`INSERT INTO public.souflow_experience (repo, id, version, title, category, body, source, status, author, reason)
+      SELECT repo, id, 9, title, category, body, source, status, author, reason FROM public.souflow_experience
+      WHERE repo = ${repo} AND id = ${id} AND version = 7`;
+    assert.equal((await read()).planning.active, undefined);
+    // 以断档后的当前版本重新授权，独立确认重审本身使许可失效。
+    assert.equal((await app.post({ ...grant, version: 9, generation: 3 })).status, 200);
+    assert.equal((await read()).planning.active.generation, 4);
+    assert.equal((await app.post({ action: "revise", id, version: 9, content, reason: "复核" })).status, 200);
+    assert.equal((await app.post({ action: "approve", id, version: 10 })).status, 200);
+    assert.equal((await read()).planning.active, undefined);
+    assert.equal((await app.post({ ...grant, version: 11, generation: 4 })).status, 200);
+    const restarted = await start(options);
+    try {
+      assert.equal((await read(restarted)).planning.active.generation, 5);
+      assert.deepEqual((await read(restarted)).planning.history.map((row: { generation: number }) => row.generation), [5, 4, 3, 2, 1]);
+      assert.equal((await restarted.post({ action: "withdraw", id, version: 11 })).status, 200);
+      assert.equal((await read(restarted)).planning.active, undefined);
+    } finally { await restarted.close(); }
+  } finally {
+    await Promise.all([app.close(), sql.end()]);
+  }
+});
+
 async function start(options: WorkbenchOptions, origin = options.project?.githubRepo) {
   const workspace = mkdtempSync(join(tmpdir(), "knowledge-"));
   execFileSync("git", ["init", "-q", workspace]);
@@ -152,7 +264,7 @@ test("[AC-1] [Issue #490] 重复整理不覆盖退回或已批准的记录，当
   const draft = projectExperienceDraft(snapshot.key, await runReviews(code(), requirements(), snapshot));
   assert.ok(draft);
   const sources = [draft];
-  const store = openKnowledge(database, repo, () => sources);
+  const store = openKnowledge(database, repo, () => sources, async () => "17");
   try {
     await Promise.all([store.refresh(), store.refresh()]);
     assert.equal((await store.list(false)).length, 1);
@@ -169,8 +281,14 @@ test("[AC-1] [Issue #490] 重复整理不覆盖退回或已批准的记录，当
     assert.equal((await store.change({ action: "approve", version: 3, id }))?.status, "approved");
     await store.refresh();
     assert.equal((await store.list(true))[0]?.version, 4);
+    if (await store.planningAvailable()) {
+      await store.change({ action: "authorize-planning", id, version: 4, generation: 0,
+        reference: { path: "AGENTS.md", revision: "a".repeat(40) } });
+      assert.equal((await store.planningPermissions(id)).active?.generation, 1);
+    }
     sources.pop();
     assert.equal((await store.list(true)).length, 0);
+    assert.equal((await store.planningPermissions(id)).active, undefined);
   } finally { await store.close(); }
 });
 

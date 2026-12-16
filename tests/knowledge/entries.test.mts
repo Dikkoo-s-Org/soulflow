@@ -6,6 +6,23 @@ import { nextEntry, parseCommand, projectDraft, isCurrent, type Entry } from "..
 const id = randomUUID();
 const content = { title: "提交核对", category: "交付", body: "提交变化后重新复核。" };
 
+test("[AC-1] [Issue #533] 规划许可要求独立确认与许可版本，且不产生经验修订", () => {
+  const reference = { revision: "a".repeat(40), path: "src/knowledge/entries.mts" };
+  const input = { action: "authorize-planning", id, version: 2, generation: 0, confirmed: true, ...reference };
+  const command = parseCommand(input);
+  assert.deepEqual(command, { action: "authorize-planning", id, version: 2, generation: 0, reference });
+  assert.ok(command);
+  const entry: Entry = { id, ...content, source: "试用", status: "approved", author: "owner", reason: "本人批准", version: 2, at: new Date() };
+  assert.equal(nextEntry(command, entry), undefined);
+  for (const change of [{ confirmed: false }, { generation: undefined }, { generation: -1 }, { version: 0 },
+    { revision: "main" }, { path: "src/../private.mts" }, { action: "authorize" }, { repositoryId: "claimed-id" }]) {
+    assert.equal(parseCommand({ ...input, ...change }), undefined);
+  }
+  assert.deepEqual(parseCommand({ action: "revoke-planning", id, version: 2, generation: 1 }),
+    { action: "revoke-planning", id, version: 2, generation: 1 });
+  assert.equal(parseCommand({ action: "revoke-planning", id, version: 2 }), undefined);
+});
+
 test("[AC-1] [Issue #497] 调研引用需要明确同意，并与已批准的确切版本绑定", () => {
   const reference = { revision: "b".repeat(40), path: "src/knowledge/entries.mts" };
   const input = { action: "authorize", id, version: 2, confirmed: true, ...reference };

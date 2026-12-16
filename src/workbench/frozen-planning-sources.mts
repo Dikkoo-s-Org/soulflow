@@ -1,7 +1,7 @@
 import { gitObjectIdPattern } from "../connections/git/object-id.mts";
 import { publicRepositoryId } from "../connections/github/public-source.mts";
 import { matchesGitHubOrigin } from "../connections/github/tracker.mts";
-import type { ResearchPath, ResearchPermission } from "../knowledge/entries.mts";
+import type { PlanningUseEvent, PlanningUseScope, ResearchPath, ResearchPermission } from "../knowledge/entries.mts";
 import type { Knowledge } from "../knowledge/store.mts";
 import type { Flow } from "../planning/conversation/flow.mts";
 import { sha256Hex } from "../integrity/sha256.mts";
@@ -315,6 +315,163 @@ export async function researchExperienceInput(workspace: string,
   } catch {
     return undefined;
   }
+}
+
+type SentPlanningSource = { revision: string; path: string; source: string };
+
+// 对照已交接的文件和归档正文。未给行号时只接受唯一命中，显式错误的行号不能靠搜索纠正。
+function quotedLine(lines: readonly string[], quote: unknown, position: unknown) {
+  if (typeof quote !== "string" || !/[\p{L}\p{N}]/u.test(quote) || /^<\/?[\w-]+>$/.test(quote.trim())) return;
+  const text = quote.trim();
+  if (position !== undefined) {
+    if (typeof position === "number" && Number.isSafeInteger(position) && position > 0 && lines[position - 1]?.trim() === text) return position;
+    return;
+  }
+  const at = lines.findIndex(line => line.trim() === text);
+  if (at >= 0 && !lines.slice(at + 1).some(line => line.trim() === text)) return at + 1;
+}
+
+export function planningUseOutcomes(sent: readonly SentPlanningSource[], plan?: string, receipt?: string): PlanningUseEvent[] {
+  let citations: Record<string, unknown>[] | undefined;
+  if (receipt && plan) {
+    try {
+      const parsed: unknown = JSON.parse(receipt);
+      if (Array.isArray(parsed) && parsed.every(item => item && typeof item === "object" && !Array.isArray(item))) citations = parsed;
+    } catch { /* 结论证据缺失，保留原计划。 */ }
+  }
+  const conclusionLines = plan?.split(/\r?\n/u) ?? [];
+  return sent.map(({ path, revision, source }) => {
+    const location = { path, revision };
+    if (!citations) return { ...location, state: "unknown", reason: "missing-receipt" };
+    const matches = citations.filter(item => item.path === path && item.revision === revision);
+    if (!matches.length) return { ...location, state: "unknown", reason: citations.length ? "unmatched-receipt" : "not-referenced" };
+    const [claim] = matches;
+    if (matches.length === 1 && claim?.decision === "discarded"
+      && (claim.reason === "irrelevant" || claim.reason === "conflicting" || claim.reason === "insufficient")) {
+      return { ...location, state: "discarded", reason: claim.reason };
+    }
+    if (matches.length === 1 && claim?.decision === "adopted") {
+      const planLine = quotedLine(conclusionLines, claim.conclusion, claim.planLine);
+      const sourceLine = quotedLine(source.split(/\r?\n/u), claim.excerpt, claim.sourceLine);
+      if (planLine && sourceLine) {
+        return { ...location, state: "adopted", planLine, sourceLine };
+      }
+    }
+    return { ...location, state: "unknown", reason: "invalid-evidence" };
+  });
+}
+
+export function createPlanningExperience(workspace: string, store: Pick<Knowledge, "repo" | "planningAvailable" |
+  "recommendPlanningPaths" | "sendPlanning" | "recordPlanningUsage">, flow: Pick<Flow, "project" | "prompt">, scope: PlanningUseScope) {
+  const sent: SentPlanningSource[] = [];
+  let handoff: Promise<void> | undefined;
+  const record = (events: PlanningUseEvent[]) => store.recordPlanningUsage(scope, events);
+  const skip = (reason: NonNullable<PlanningUseEvent["reason"]>, reference?: ResearchPath): PlanningUseEvent => ({
+    ...(reference ? { path: reference.path, revision: reference.revision } : {}), state: "skipped", reason,
+  });
+  return {
+    async load(base: string | undefined, cancel: AbortSignal, send: (extra: string) => boolean) {
+      const { signal, check } = sourceBudget(cancel);
+      let available = false;
+      let failure: NonNullable<PlanningUseEvent["reason"]> = "lookup-failed";
+      try {
+        available = await store.planningAvailable();
+        if (!available) return;
+        check();
+        const project = flow.project;
+        const revision = project?.repository?.revision;
+        if (!revision || project.github.repo?.toLowerCase() !== store.repo) return await record([skip("project-mismatch")]);
+        const frozen = new Set(project.planningSources?.files.filter(file => file.status === "read").map(file => file.path));
+        const maxFiles = qualitySourceMaxFiles() - frozen.size;
+        const remaining = qualitySourceInputBytes() - (base ? Buffer.byteLength(base) + 1 : 0);
+        const pack = (files: Record<string, string>) => JSON.stringify({ kind: "authorized-planning-sources", revision, files });
+        let empty: NonNullable<PlanningUseEvent["reason"]> = "no-match";
+        const ranked = await store.recommendPlanningPaths(revision, flow.prompt, signal, reason => { empty = reason; });
+        check();
+        if (!ranked.length) return await record([skip(empty)]);
+        await record(ranked.map(({ path, revision }) => ({ state: "matched", path, revision })));
+        if (maxFiles <= 0 || remaining <= Buffer.byteLength(pack({}))) return await record(ranked.map(row => skip("budget", row)));
+        check();
+        const score = queryScores(flow.prompt, ranked.map(row => row.path));
+        failure = "handoff-unavailable";
+        handoff = store.sendPlanning(revision, scope, async readCurrent => {
+          check();
+          // 等待仓库锁时公开状态可能变化，不能沿用取锁前的仓库身份。
+          failure = "public-identity-unverified";
+          const repositoryId = await publicRepositoryId(workspace, store.repo, revision, signal);
+          check();
+          if (!repositoryId) return ranked.map(row => skip("public-identity-unverified", row));
+          failure = "handoff-unavailable";
+          const files: Record<string, string> = Object.create(null);
+          const selected = new Map<string, { grant: typeof ranked[number]; source: string }>();
+          const events: PlanningUseEvent[] = [];
+          const sameProject = () => flow.project?.repository?.revision === revision && flow.project.github.repo?.toLowerCase() === store.repo;
+          const matches = (row: typeof ranked[number], latest?: typeof ranked[number]) => latest?.generation === row.generation
+            && latest.version === row.version && latest.revision === revision && row.revision === revision
+            && latest.path === row.path && latest.repositoryId === repositoryId && row.repositoryId === repositoryId;
+          const active = new Map(readCurrent().map(row => [row.id, row]));
+          if (!sameProject()) return ranked.map(row => skip("project-mismatch", row));
+          for (const grant of ranked) {
+            check();
+            const { path } = grant;
+            if (grant.repositoryId !== repositoryId) events.push(skip("public-identity-unverified", grant));
+            else if (!matches(grant, active.get(grant.id))) events.push(skip("permission-changed", grant));
+            else if (frozen.has(path)) events.push(skip("already-frozen", grant));
+            else if (selected.has(path)) events.push(skip("duplicate-path", grant));
+            else if (selected.size >= maxFiles) events.push(skip("budget", grant));
+            else {
+              const source = (await qualitySources(workspace, revision, [path], signal, remaining))[path];
+              check();
+              if (!source) { events.push(skip("source-unavailable", grant)); continue; }
+              if (!flow.prompt.includes(path) && score(path) === 0 && score(source) < 2) {
+                events.push(skip("source-unrelated", grant));
+                continue;
+              }
+              files[path] = source;
+              if (Buffer.byteLength(pack(files)) > remaining) {
+                delete files[path];
+                events.push(skip("budget", grant));
+                continue;
+              }
+              selected.set(path, { grant, source });
+            }
+          }
+          if (!selected.size) return events;
+          if (!await matchesGitHubOrigin(workspace, store.repo, signal) || !sameProject()) {
+            return [...events, ...[...selected.values()].map(({ grant }) => skip("project-mismatch", grant))];
+          }
+          const latest = new Map(readCurrent().map(row => [row.id, row]));
+          const verified: SentPlanningSource[] = [];
+          for (const [path, { grant, source }] of selected) {
+            if (matches(grant, latest.get(grant.id))) verified.push({ revision, path, source });
+            else {
+              delete files[path];
+              events.push(skip("permission-changed", grant));
+            }
+          }
+          check();
+          if (verified.length && send(pack(files))) {
+            const at = new Date().toISOString();
+            sent.push(...verified);
+            events.push(...verified.map(({ path, revision }) => ({ state: "sent" as const, path, revision, at })));
+          } else events.push(...verified.map(row => skip("handoff-unavailable", row)));
+          return events;
+        });
+        await handoff;
+      } catch {
+        if (available) await record([sent.length ? { state: "unknown", reason: "handoff-receipt-failed" }
+          : skip(signal.aborted ? "timeout-or-cancelled" : failure)]).catch(() => undefined);
+      }
+    },
+    async finish(plan?: string, receipt?: string) {
+      if (!sent.length) return;
+      // 只有实际交接已成功写入回执，才追加模型报告的使用结果。
+      try {
+        await handoff;
+        await record(planningUseOutcomes(sent, plan, receipt));
+      } catch { /* 缺回执时，界面仅显示已持久化的记录。 */ }
+    },
+  };
 }
 
 type PlanningCompiler = typeof import("typescript");

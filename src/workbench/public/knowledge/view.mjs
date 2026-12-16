@@ -8,6 +8,7 @@ const message = byId("message");
 const states = { pending: "待审核", approved: "已生效", withdrawn: "已撤回", rejected: "已退回" };
 let repo;
 let researchPathAvailable = false;
+let planningAvailable = false;
 let items = [];
 let selected;
 let search = false;
@@ -60,13 +61,15 @@ async function save(command) {
     if (current !== generation) return;
     selected = entry.id;
     filter.value = "";
-    const referenceFeedback = { authorize: "已授权调研引用。", revoke: "已撤销调研引用，经验仍可检索。" };
+    const referenceFeedback = { authorize: "已授权调研引用。", revoke: "已撤销调研引用，经验仍可检索。",
+      "authorize-planning": "已授权开发计划引用。", "revoke-planning": "已撤销开发计划引用。" };
     await load(false, referenceFeedback[command.action]
       || (entry.status === "pending" ? "已保存，批准后才能检索。" : states[entry.status]));
   } catch (error) {
     if (current !== generation) return;
     feedback(error.message, true);
     if (error.status === 409 && command.action === "revise") await compare(command, current);
+    if (error.status === 409 && command.action === "authorize-planning") await comparePlanning(command, current);
   } finally {
     detail.inert = false;
   }
@@ -96,7 +99,7 @@ async function compare(command, current) {
 
 function editing(active) {
   list.inert = active;
-  for (const input of [filter, byId("review"), byId("search"), byId("new")]) input.disabled = active;
+  for (const input of [filter, byId("review"), byId("search"), byId("new"), openPlanningUsage]) input.disabled = active;
 }
 
 function edit(row, saved) {
@@ -144,22 +147,64 @@ function showPermission(controls, row, permission) {
   controls.append(panel);
 }
 
-function editPermission(row) {
+function showPlanningPermission(controls, row, planning) {
+  const latest = planning.history[0];
+  const active = planning.active;
+  const panel = node("div", "", "knowledge-controls");
+  panel.append(node("strong", active ? `开发计划引用 · 授权时为 v${active.version}` : "开发计划引用 · 未授权"));
+  if (active) panel.append(node("small", `${active.path} · ${active.revision}`));
+  if (row.available) panel.append(button(active ? "更改规划许可" : "授权规划引用", () =>
+    editPermission(row, latest?.generation ?? 0, active)));
+  if (latest?.action === "authorize") panel.append(button("撤销规划引用", () =>
+    save({ action: "revoke-planning", id: row.id, version: row.version, generation: latest.generation })));
+  controls.append(panel);
+}
+
+async function comparePlanning(command, current) {
+  try {
+    const { history, planning } = await request(`/${command.id}`);
+    if (current !== generation || !history[0]) return;
+    const latest = history[0];
+    const grant = planning.history[0];
+    const comparison = node("aside");
+    comparison.append(node("h3", `当前经验 v${latest.version}`), node("p", `${states[latest.status]} · ${latest.title}`));
+    if (grant) comparison.append(node("p", `${grant.action === "authorize" ? "最近一次授权" : "最近一次撤销"} · ${grant.revision} · ${grant.path}`));
+    if (latest.status === "approved" && (latest.version !== command.version || (grant?.generation ?? 0) !== command.generation)) {
+      comparison.append(button("按最新记录继续核对", () => {
+        const saved = Object.fromEntries(new FormData(detail.querySelector("form")));
+        editPermission(latest, grant?.generation ?? 0, saved);
+      }));
+    }
+    detail.querySelector("aside")?.remove();
+    detail.prepend(comparison);
+    detail.scrollTop = 0;
+    detail.querySelector('input[type="checkbox"]').checked = false;
+    feedback("授权未保存，输入已保留。请核对当前版本和许可记录。", true);
+  } catch {
+    if (current === generation) feedback("未能读取最新许可，输入已保留。", true);
+  }
+}
+
+function editPermission(row, planningGeneration, saved) {
   ++generation;
   editing(true);
-  detail.replaceChildren(node("h3", "授权调研引用"),
-    node("p", `${repo} · 当前经验 v${row.version} · 许可绑定新版本 v${row.version + 1}`),
-    node("p", "用途为在调研阶段引用该提交中的公开源码。"));
+  const planning = planningGeneration !== undefined;
+  detail.replaceChildren(node("h3", planning ? "授权规划引用" : "授权调研引用"),
+    node("p", planning ? `${repo} · 当前经验 v${row.version}`
+      : `${repo} · 当前经验 v${row.version} · 许可绑定新版本 v${row.version + 1}`),
+    node("p", planning ? "仅在生成开发计划时提供公开源码。跨对话和重启有效，直到撤销或资料失效。撤销无法收回已发送的内容。" : "用途为在调研阶段引用该提交中的公开源码。"));
   const form = node("form");
   for (const [name, title] of [["revision", "固定提交号"], ["path", "公开文件的仓库相对路径"]]) {
     const label = node("label", title);
     const input = node("input");
     input.name = name;
     input.required = true;
+    if (saved) input.value = saved[name];
     label.append(input);
     form.append(label);
   }
-  const confirm = node("label", "我授权在本项目调研中引用上述版本和路径的公开源码");
+  const confirm = node("label", planning ? "我授权本项目的开发计划引用上述提交和路径的公开源码"
+    : "我授权在本项目调研中引用上述版本和路径的公开源码");
   const checkbox = node("input");
   checkbox.type = "checkbox";
   checkbox.required = true;
@@ -174,7 +219,8 @@ function editPermission(row) {
     event.preventDefault();
     if (!checkbox.checked) return;
     const fields = new FormData(form);
-    void save({ action: "authorize", id: row.id, version: row.version, confirmed: true,
+    void save({ action: planning ? "authorize-planning" : "authorize", id: row.id, version: row.version, confirmed: true,
+      ...(planning ? { generation: planningGeneration } : {}),
       revision: fields.get("revision").trim(), path: fields.get("path").trim() });
   };
   detail.append(form);
@@ -197,10 +243,11 @@ function show(row) {
   }
   if (row.status === "approved") {
     controls.append(button("撤回", () => decide("withdraw")));
-    void request(`/${row.id}`).then(({ permissions }) => {
+    void request(`/${row.id}`).then(({ permissions, planning }) => {
       if (current !== generation) return;
       const permission = permissions.find(item => item.version === row.version);
       if (permission || (researchPathAvailable && row.available)) showPermission(controls, row, permission);
+      if (planningAvailable && (row.available || planning.history[0]?.action === "authorize")) showPlanningPermission(controls, row, planning);
     }).catch(error => {
       if (current === generation) feedback(error.message, true);
     });
@@ -208,7 +255,7 @@ function show(row) {
   if (row.available) controls.append(button("修订", () => edit(row)));
   controls.append(button("版本记录", async () => {
     try {
-      const { history, permissions } = await request(`/${row.id}`);
+      const { history, permissions, planning } = await request(`/${row.id}`);
       if (current !== generation) return;
       const byVersion = new Map(permissions.map(item => [item.version, item]));
       const timeline = node("div");
@@ -219,6 +266,11 @@ function show(row) {
         const permission = byVersion.get(item.version);
         if (permission) entry.append(node("p", `${repo} · ${permission.revision} · ${permission.path} · 调研引用许可`));
         timeline.append(entry);
+      }
+      if (planning.history.length) {
+        timeline.append(node("h4", "规划许可记录"));
+        for (const grant of planning.history) timeline.append(node("p", `许可第 ${grant.generation} 次变更 · ${
+          grant.action === "authorize" ? "授权" : "撤销"} · 经验 v${grant.version} · ${grant.revision} · ${grant.path}`));
       }
       detail.querySelector(".timeline")?.remove();
       timeline.className = "timeline";
@@ -254,6 +306,55 @@ function render() {
   }
 }
 
+const useStates = { matched: "命中", sent: "已交接", skipped: "已跳过", adopted: "模型报告采用", discarded: "模型报告放弃", unknown: "未知" };
+const useReasons = {
+  "no-match": "无匹配", "lookup-failed": "读取许可失败", "encoder-unavailable": "本机编码器不可用",
+  "encoding-failed": "编码失败", "ranking-failed": "相似度计算失败", "timeout-or-cancelled": "超时或取消",
+  "project-mismatch": "仓库或固定提交已变化", "public-identity-unverified": "无法确认公开仓库身份",
+  "permission-changed": "当前许可或来源已变化", "already-frozen": "固定资料已包含", "duplicate-path": "本轮已有该路径",
+  "source-unavailable": "源码不可读或超过读取额度", "source-unrelated": "源码关联不足", budget: "资料额度不足",
+  "handoff-unavailable": "交接未完成", "handoff-receipt-failed": "交接记录未写入", "missing-receipt": "缺少模型依据",
+  "not-referenced": "模型未标注引用", "unmatched-receipt": "回执无法匹配此提交与路径", "invalid-evidence": "源码行或计划结论未匹配",
+  irrelevant: "与结论无关", conflicting: "依据冲突", insufficient: "依据不足",
+};
+
+function showPlanningUsage() {
+  const current = ++generation;
+  const form = node("form");
+  const label = node("label", "会话 ID（可选）");
+  const input = node("input");
+  label.append(input);
+  const results = node("div");
+  form.append(label, node("button", "查询", "button"), button("返回经验", () => render()));
+  detail.replaceChildren(node("h3", "规划引用记录"), form, results);
+  input.focus();
+  let query = 0;
+  async function read() {
+    const requested = ++query;
+    const flow = input.value.trim();
+    results.replaceChildren();
+    feedback("正在读取最近的规划引用记录…");
+    try {
+      const { events } = await request(`/planning-usage${flow ? `/${encodeURIComponent(flow)}` : ""}`);
+      if (current !== generation || requested !== query) return;
+      for (const item of events) {
+        const state = [useStates[item.state], useReasons[item.reason], item.path, item.revision].filter(Boolean).join(" · ");
+        results.append(node("p", state), node("small", `${new Date(item.at).toLocaleString("zh-CN")} · 会话 ${item.flowId} · ${item.phase} · 尝试 ${item.attemptId} · 产物 ${item.artifactId} v${item.artifactVersion}${
+          item.planLine ? ` · 开发计划第 ${item.planLine} 行 · 源码第 ${item.sourceLine} 行` : ""}`));
+      }
+      feedback(events.length ? `最近 ${events.length} 条记录` : "暂无规划引用记录。");
+    } catch (error) {
+      if (current === generation && requested === query) feedback(error.message, true);
+    }
+  }
+  form.onsubmit = event => { event.preventDefault(); void read(); };
+  void read();
+}
+
+const openPlanningUsage = button("规划引用记录", showPlanningUsage);
+openPlanningUsage.hidden = true;
+byId("refresh").after(openPlanningUsage);
+
 async function load(approved, note) {
   const current = ++generation;
   editing(false);
@@ -272,6 +373,8 @@ async function load(approved, note) {
       if (current !== generation) return;
       repo = config.repo;
       researchPathAvailable = config.researchPathAvailable === true;
+      planningAvailable = config.planningAvailable === true;
+      openPlanningUsage.hidden = !planningAvailable;
       byId("project").textContent = `${repo} · 个人工作台`;
     }
     const data = search ? await request("/approved") : await request("", { action: "refresh" });
@@ -301,6 +404,7 @@ dialog.onclose = () => {
   ++generation;
   repo = selected = undefined;
   byId("project").textContent = filter.value = "";
+  openPlanningUsage.hidden = true;
   items = [];
   detail.replaceChildren();
   list.replaceChildren();

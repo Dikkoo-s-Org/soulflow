@@ -10,7 +10,8 @@ import { runtimeTimeout } from "../../config/runtime.mts";
 import { researchEvaluationPrompt } from "../../planning/conversation/research-evaluation.mts";
 import type { ResearchEvaluator, ResearchRun } from "../../planning/conversation/state.mts";
 import type { DispatchMonitor } from "../../execution/dispatch-monitor.mts";
-import { frozenPlanningInput } from "../frozen-planning-sources.mts";
+import { frozenPlanningInput, type createPlanningExperience } from "../frozen-planning-sources.mts";
+import type { PlanningUseScope } from "../../knowledge/entries.mts";
 import { maxArtifactTextLength, clarificationOrigin, type Flow, makePhasePrompt, type Phase, type PhaseRunResult, type PhaseTarget } from "../../planning/conversation/flow.mts";
 import { checkResearchReferences, parsePhaseOutput } from "../../planning/conversation/phase-io.mts";
 import type { DecisionCard } from "./demo.mts";
@@ -35,6 +36,7 @@ export function createCodexInbox(workspace: string, options: {
   researchModel?: string | undefined;
   researchTimeoutMs?: number;
   researchContext?: (flow: Flow, base: string | undefined, signal: AbortSignal, send: (extra: string) => void) => Promise<void> | undefined;
+  planningContext?: (flow: Flow, scope: PlanningUseScope) => ReturnType<typeof createPlanningExperience> | undefined;
   record?: RecordEvents<CodexInboxEvent>;
   monitor?: DispatchMonitor;
   store?: Checkpoint<DecisionCard, CodexInboxEvent>;
@@ -45,6 +47,7 @@ export function createCodexInbox(workspace: string, options: {
   const routes = new Map<string, (answers: Answers) => boolean>();
   const unsavedTerminals = new Map<DecisionCard, { card: DecisionCard; event: CodexInboxEvent }>();
   const active = new Set<Attempt>();
+  const settlements = new Set<Promise<void>>();
   const evaluations = new Set<ReturnType<typeof startCodexReadOnlyTask>>();
   const parkedAttempts = new Set<Attempt>();
   let sequence = 0;
@@ -107,6 +110,13 @@ export function createCodexInbox(workspace: string, options: {
     let unanswered = false;
     let outputTooLong = false;
     let researchReceipt = "";
+    const planIndex = step?.phase.artifacts.indexOf("development-plan") ?? -1;
+    const target = planIndex >= 0 ? step?.targets[planIndex] : undefined;
+    const scope = step && target && {
+      flowId: step.flow.id, attemptId: String(attemptId), phase: step.phase.title, artifactId: target.id, artifactVersion: target.version,
+    };
+    const planning = step && scope && options.planningContext?.(step.flow, scope);
+    let handedOffPlanning = false;
     let attempt: Attempt;
     let parked = false;
     const waiting = new Map<string, DecisionCard>();
@@ -211,6 +221,13 @@ export function createCodexInbox(workspace: string, options: {
       const researchContext = step?.phase.title === "调研" && options.researchContext;
       attempt = startAttempt({ workspace, prompt, onEvent, answerMaxLength, admissionGroup: flowId,
         ...(step && researchContext ? { lateUntrustedContext: (base, signal, send) => researchContext(step.flow, base, signal, send) } : {}),
+        ...(planning && scope ? { lateContextPurpose: "planning" as const,
+          onPlanningAdmission: id => { scope.attemptId = id; },
+          lateUntrustedContext: (base, signal, send) => planning.load(base, signal, extra => {
+            const handedOff = send(extra);
+            if (handedOff) handedOffPlanning = true;
+            return handedOff;
+          }) } : {}),
         ...(flowId ? { issueUsage: { stage: "planning", flowId } } : {}),
         ...(query && scrubAuditText(query) === query ? { research: { query, receipt(value) { researchReceipt = value; } } } : {}),
         // 项目资料只进入禁搜的规划会话。
@@ -223,7 +240,7 @@ export function createCodexInbox(workspace: string, options: {
         },
         ...(fields ? {
           // 合并产物后仍逐字段校验长度。传输上限按 JSON 转义最坏每个 UTF-16 码元六字节计算。
-          ...(fields.length > 2 ? { outputMaxBytes: 512 + fields.length * 6 * maxArtifactTextLength } : {}),
+          ...(fields.length > 2 || planning ? { outputMaxBytes: 512 + (fields.length + (planning ? 1 : 0)) * 6 * maxArtifactTextLength } : {}),
           outputSchema: {
             type: "object", additionalProperties: false, required: fields,
             properties: Object.fromEntries(fields.map(key => [key, { type: "string" }])),
@@ -240,7 +257,7 @@ export function createCodexInbox(workspace: string, options: {
     else recordStart();
     active.add(attempt);
     lastMessage = "";
-    void attempt.finished.then(outcome => {
+    const settlement = attempt.finished.then(async outcome => {
       active.delete(attempt);
       attempt.slot?.cancelResume();
       setParked(false);
@@ -253,21 +270,44 @@ export function createCodexInbox(workspace: string, options: {
       record?.({ kind: "attempt.finished", ...trace, details: { outcome } });
       if (step) {
         const interrupted = unanswered || outcome === "needs-reconciliation" || outcome === "interrupted" || closed;
-        if (interrupted) step.complete("interrupted");
-        else if (outcome !== "completed") step.complete("execution-failed");
-        else if (outputTooLong) step.complete("output-too-long");
-        else {
-          const values = parsePhaseOutput(step.phase, attempt.output());
+        if (interrupted || outcome !== "completed" || outputTooLong) {
+          if (handedOffPlanning) await planning?.finish();
+          step.complete(interrupted ? "interrupted" : outcome !== "completed" ? "execution-failed" : "output-too-long");
+        } else {
+          let output = attempt.output();
+          let planningReceipt: string | undefined;
+          if (handedOffPlanning && output) {
+            try {
+              const envelope: unknown = JSON.parse(output);
+              if (envelope && typeof envelope === "object" && "planningSourceUse" in envelope) {
+                const { planningSourceUse, ...fields } = envelope;
+                planningReceipt = typeof planningSourceUse === "string" ? planningSourceUse : undefined;
+                output = JSON.stringify(fields);
+              }
+            } catch { /* 原产物仍由阶段解析器校验。 */ }
+          }
+          const values = parsePhaseOutput(step.phase, output);
           if (Array.isArray(values) && researchReceipt && values[1]) {
             values[0] = checkResearchReferences(values[0] ?? "", researchReceipt);
             values[1] = checkResearchReferences(values[1], researchReceipt) + "\n\n" + researchReceipt;
             if (values.some(value => value.length > maxArtifactTextLength)) return step.complete("output-too-long");
           }
+          const previous = step.flow.outputs;
           step.complete(values);
+          if (handedOffPlanning && target) {
+            // 阶段完成后回读新保存的正文。校验或保存失败、旧版本及仅模型原文都不能证明采用。
+            await new Promise<void>(resolve => setImmediate(resolve));
+            const saved = step.flow.outputs.slice(previous.length).flatMap(output => output.artifacts)
+              .find(item => item.kind === "development-plan" && item.id === target.id && item.version === target.version);
+            await planning?.finish(saved?.sections[0]?.text, planningReceipt);
+          }
         }
       } else if (outcome !== "completed") lastMessage = `${session} 已结束，状态需核对。`;
       else if (!asked) lastMessage = `${session} 本轮未发出结构化提问。`;
     });
+    settlements.add(settlement);
+    const settled = () => { settlements.delete(settlement); };
+    void settlement.then(settled, settled);
     return 200;
   }
 
@@ -352,7 +392,7 @@ export function createCodexInbox(workspace: string, options: {
       closed = true;
       const attempts = [...active, ...evaluations];
       for (const attempt of attempts) attempt.close();
-      return Promise.allSettled(attempts.map(attempt => attempt.finished)).then(retryTerminals);
+      return Promise.allSettled([...settlements, ...attempts.map(attempt => attempt.finished)]).then(retryTerminals);
     },
   };
 }
