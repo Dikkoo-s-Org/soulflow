@@ -31,8 +31,43 @@ export function readFocusedCounts(raw: unknown, recorded: number): FocusedCounts
   return { passed, failed, skipped, todo };
 }
 
+type FocusedTestEvent = {
+  path: string;
+  line: number;
+  column: number;
+  name: string;
+  kind: "leaf" | "parent" | "suite";
+  status: "passed" | "skipped" | "todo";
+};
+
+export type FocusedRun = { counts: FocusedCounts & { suites: number }; events: FocusedTestEvent[] };
+
+export function readFocusedRun(raw: unknown): FocusedRun | undefined {
+  if (!raw || typeof raw !== "object" || !("counts" in raw) || !("events" in raw)
+    || !raw.counts || typeof raw.counts !== "object" || !("suites" in raw.counts)
+    || !isCount(raw.counts.suites) || !Array.isArray(raw.events) || !raw.events.length) return;
+  const counts = readFocusedCounts(raw.counts, 0);
+  if (!counts) return;
+  const observed = { passed: 0, skipped: 0, todo: 0, suites: 0 };
+  const events: FocusedTestEvent[] = [];
+  for (const value of raw.events) {
+    if (!value || typeof value !== "object" || Array.isArray(value)) return;
+    const { path, line, column, name, kind, status } = value as Partial<FocusedTestEvent>;
+    if (typeof path !== "string" || !deliveryTestPath.test(path) || !isCount(line) || !isCount(column)
+      || typeof name !== "string" || !name.trim() || (kind !== "leaf" && kind !== "parent" && kind !== "suite")
+      || (status !== "passed" && status !== "skipped" && status !== "todo") || (kind === "leaf" && (!line || !column))) return;
+    observed[kind === "suite" ? "suites" : status]++;
+    events.push({ path, line, column, name, kind, status });
+  }
+  // Node 将父用例计入测试汇总，套件另计。两者都要核对，避免删掉终态后仍可归属。
+  if (observed.passed !== counts.passed || observed.skipped !== counts.skipped || observed.todo !== counts.todo
+    || observed.suites !== raw.counts.suites) return;
+  return { counts: { ...counts, suites: observed.suites }, events };
+}
+
 export type DeliveryValidation = {
   focusedCounts?: FocusedCounts;
+  focusedRun?: FocusedRun;
   commands: { step: "install" | "focused" | "hardcoding" | "check" | "jest"; exitCode: 0 }[];
   testFiles: string[];
   nodeVersion?: string;

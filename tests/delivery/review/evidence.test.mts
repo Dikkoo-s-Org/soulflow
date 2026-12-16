@@ -1,6 +1,13 @@
 import assert from "node:assert/strict";
-import test from "node:test";
-import { type DeliveryReviewPacket, reviewDelivery } from "../../../src/planning/delivery-review.mts";
+import test, { type TestContext } from "node:test";
+import { spawnSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { readFocusedTests } from "../../../src/execution/issue/validation-output.mts";
+import { deliveryValidationEvidence, missingReviewEvidence } from "../../../src/workbench/issue/validation-evidence.mts";
+import { type DeliveryReviewPacket, deliveryReviewEligibility, reviewDelivery } from "../../../src/planning/delivery-review.mts";
 import { packet, code, requirements, runReviews, expectedReceipt, editReply } from "./fixtures.mts";
 
 test("额外属性使该侧结论缺席，另一侧的完整回执决定整体状态", async t => {
@@ -88,4 +95,119 @@ test("同一 PR 的新提交或验收版本变化产生不同的复核标识", a
   const head = await reviewDelivery({ ...packet, key: { ...packet.key, head: "e".repeat(40) } }, run, signal);
   const plan = await reviewDelivery({ ...packet, key: { ...packet.key, plan: { ...packet.key.plan, version: 3 } } }, run, signal);
   assert.equal(new Set([first.packetId, head.packetId, plan.packetId]).size, 3);
+});
+
+const evidenceIssue = 494;
+const focusedPath = "tests/focused.test.mjs";
+const secondPath = "tests/second.test.mjs";
+const evidenceScope = { request: packet.request, criteria: packet.criteria.filter(item => item.criterion === "AC-1"),
+  files: [focusedPath, secondPath] };
+
+function runFocusedFixture(t: TestContext, body: string) {
+  const cwd = mkdtempSync(join(tmpdir(), "souflow-review-evidence-"));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  mkdirSync(join(cwd, "tests"));
+  writeFileSync(join(cwd, focusedPath), `import test, { describe } from "node:test";\n${body}`);
+  const reporter = fileURLToPath(new URL("../../../src/execution/issue/acceptance-reporter.mjs", import.meta.url));
+  // 子进程需要独立测试运行器，继承父进程标记会让 Node 跳过嵌套执行。
+  const env = { ...process.env };
+  delete env.NODE_TEST_CONTEXT;
+  const result = spawnSync(process.execPath, ["--test", `--test-reporter=${reporter}`, focusedPath], { cwd, env, encoding: "utf8" });
+  assert.ifError(result.error);
+  return result;
+}
+
+function currentEvidence(output: string, expected = [focusedPath], reported = expected) {
+  const head = packet.key.head;
+  return deliveryValidationEvidence({ head, passingTests: [], validation: {
+    commands: [{ step: "focused", exitCode: 0 }], testFiles: reported, skipped: [], ...readFocusedTests(output, reported),
+  } }, head, evidenceScope, new Set(expected), evidenceIssue);
+}
+
+test("[AC-2] [Issue #494] 实际叶子事件按工单归属并单列无关跳过", t => {
+  assert.equal(evidenceScope.criteria.length, 1);
+  const run = runFocusedFixture(t, `
+    test("[AC-1] [Issue #494] 父用例", async t => {
+      await t.test("[AC-1] [Issue #494] 实际通过的叶子", () => {});
+      await t.test("[AC-9] [Issue #494] 范围外对照", { skip: true }, () => {});
+    });
+  `);
+  assert.equal(run.status, 0, run.stderr);
+  const result = currentEvidence(run.stdout);
+  assert.equal(result.diagnostic, undefined);
+  assert.equal(result.counts.get("AC-1"), 1);
+  assert.equal(result.unrelatedSkipped, 1);
+  assert.match(result.evidence.find(item => item.kind === "verification" && item.criteria.includes("AC-1"))?.text ?? "", /实际通过的叶子/u);
+});
+
+test("[AC-2] [Issue #494] 同项通过无法抵消必测跳过或待办", t => {
+  for (const option of ["skip", "todo"]) {
+    const run = runFocusedFixture(t, `
+      test("[AC-1] [Issue #494] 通过的场景", () => {});
+      test("[AC-1] [Issue #494] 尚未验证的场景", { ${option}: "需要设备" }, () => {});
+    `);
+    assert.equal(run.status, 0, run.stderr);
+    const result = currentEvidence(run.stdout);
+    assert.equal(result.counts.get("AC-1"), undefined);
+    assert.ok(result.evidence.some(item => item.kind === "verification" && item.outcome === "partial" && item.criteria.includes("AC-1")));
+    const missing = missingReviewEvidence(evidenceScope, [{ criterion: "AC-1", passedTests: 0 }], [result], evidenceIssue);
+    assert.match(missing[0]?.items.join("\n") ?? "", /必测用例跳过或待办，请补跑/u);
+  }
+});
+
+test("[AC-2] [Issue #494] 套件标题、错绑和身份不明的跳过无法提供通过依据", t => {
+  const wrong = runFocusedFixture(t, `
+    describe("[AC-1] [Issue #494] 套件", () => {
+      test("无编号叶子", () => {});
+      test("[AC-1] [Issue #493] 其他工单的叶子", () => {});
+    });
+  `);
+  assert.equal(wrong.status, 0, wrong.stderr);
+  const mismatched = currentEvidence(wrong.stdout);
+  assert.equal(mismatched.counts.get("AC-1"), undefined);
+  assert.match(mismatched.problems.get("AC-1") ?? "", /标注不匹配/u);
+  const unknown = runFocusedFixture(t, `
+    test("[AC-1] [Issue #494] 完整对照", () => {});
+    test("归属不明的用例", { skip: true }, () => {});
+  `);
+  assert.equal(unknown.status, 0, unknown.stderr);
+  const evidence = currentEvidence(unknown.stdout);
+  assert.equal(evidence.counts.get("AC-1"), undefined);
+  assert.match(evidence.diagnostic ?? "", /验收归属不明/u);
+});
+
+test("[AC-2] [Issue #494] 旧报告、删减明细、漏跑文件及失败运行被拦截", t => {
+  const complete = runFocusedFixture(t, `
+    test("[AC-1] [Issue #494] 完整对照", () => {});
+    test("[AC-9] [Issue #494] 对照跳过", { skip: true }, () => {});
+  `);
+  assert.equal(complete.status, 0, complete.stderr);
+  const { events, ...legacy } = JSON.parse(complete.stdout) as { events: unknown[] };
+  assert.ok(events.length > 1);
+  assert.equal(currentEvidence(complete.stdout).counts.get("AC-1"), 1);
+  const failed = runFocusedFixture(t, `
+    test("[AC-1] [Issue #494] 实际通过", () => {});
+    test("[AC-1] [Issue #494] 实际失败", () => { throw Error("fixture failed"); });
+  `);
+  assert.equal(failed.status, 1);
+  for (const evidence of [currentEvidence(JSON.stringify(legacy)),
+    currentEvidence(JSON.stringify({ ...legacy, events: events.slice(0, -1) })), currentEvidence(failed.stdout),
+    currentEvidence(complete.stdout, [focusedPath, secondPath], [focusedPath]),
+    currentEvidence(complete.stdout, [focusedPath, secondPath])]) {
+    assert.ok(evidence.diagnostic);
+    assert.equal(evidence.counts.get("AC-1"), undefined);
+  }
+});
+
+test("[AC-2] [Issue #494] 错仓回执、PR 文案、评论和绿色 CI 无法提供逐项通过依据", async () => {
+  const signal = new AbortController().signal;
+  const review = async (axis: "implementation" | "requirements") => axis === "implementation" ? code() : requirements();
+  const accepted = await reviewDelivery(packet, review, signal);
+  assert.equal(accepted.status, "pass");
+  assert.equal(deliveryReviewEligibility({ ...packet.key, repo: "other/repository" }, accepted).eligible, false);
+  for (const text of ["PR 文案称验收完成", "评论称验收完成", "GitHub CI SUCCESS"]) {
+    const snapshot = { ...packet, evidence: [...packet.evidence.filter(item => item.kind !== "verification"),
+      { id: "verification:generic", kind: "verification" as const, criteria: [], text }] };
+    assert.equal((await reviewDelivery(snapshot, review, signal)).status, "incomplete");
+  }
 });

@@ -35,12 +35,16 @@ function createPublishedRecheck({ raw, repo, image, timeoutMs, store, execute = 
   const id = sha256Hex(JSON.stringify(permit));
   let record: RecheckRecord | undefined;
   let unavailable = false;
-  try {
-    record = store.load(storedRecheckField).find(item => item.id === id);
-    if (record && !isDeepStrictEqual(record.permit, permit)) unavailable = true;
-  } catch {
-    unavailable = true;
+  function refreshRecord() {
+    try {
+      const saved = store.load(storedRecheckField).find(item => item.id === id);
+      if (saved) record = saved;
+      if (record && !isDeepStrictEqual(record.permit, permit)) unavailable = true;
+    } catch {
+      unavailable = true;
+    }
   }
+  refreshRecord();
 
   function authorization(claim: Claim, upstream: readonly string[] = []) {
     const { approval, delivery, pull, target } = claim;
@@ -57,7 +61,7 @@ function createPublishedRecheck({ raw, repo, image, timeoutMs, store, execute = 
   }
 
   function savedResult(binding: string) {
-    if (record?.state !== "complete" || record.authorization !== binding) return;
+    if (unavailable || record?.state !== "complete" || record.authorization !== binding) return;
     const { digest, tree, validation, mergeBase } = record;
     if (typeof tree !== "string" || !gitSha1Pattern.test(tree) || !validation || !Array.isArray(validation.commands)
       || !Array.isArray(validation.testFiles) || !Array.isArray(validation.passed) || !Array.isArray(validation.skipped)
@@ -80,19 +84,24 @@ function createPublishedRecheck({ raw, repo, image, timeoutMs, store, execute = 
     version(claim: Claim, upstream?: readonly string[]) {
       const binding = authorization(claim, upstream);
       if (!binding) return;
-      const digest = claim.checked?.head === claim.pull?.head ? undefined : savedResult(binding)?.digest;
+      const digest = savedResult(binding)?.digest;
       return { id, binding, state: status(claim, upstream), digest };
     },
     async run(claim: Claim, input: Omit<Parameters<typeof recheckPublishedWorkspace>[0], "head" | "image" | "timeoutMs">,
-      upstream?: readonly string[]) {
+      upstream: readonly string[] | undefined, observationCurrent: () => boolean) {
       const binding = authorization(claim, upstream);
       if (!binding || unavailable || claim.reviewFix?.state === "running" || claim.reviewFix?.state === "publishing") return;
-      const saved = savedResult(binding);
-      if (record) return saved?.mergeBase === input.mergeBase ? saved : undefined;
+      const reusable = () => {
+        const saved = savedResult(binding);
+        return saved?.mergeBase === input.mergeBase ? saved : undefined;
+      };
+      if (record) return reusable();
       await input.verifyCurrent();
       input.signal.throwIfAborted();
-      // 预留须先落盘。重启读到预留时保留状态，等待维护者核对。
-      if (record) return;
+      if (!observationCurrent()) return;
+      // 回读与预留间没有异步操作。重启后保留已写入的预留，等待维护者核对。
+      refreshRecord();
+      if (unavailable || record) return reusable();
       const attempt = { id, permit, authorization: binding, mergeBase: input.mergeBase };
       const reserved = { ...attempt, state: "started" as const };
       if (!store.save(id, reserved)) throw Error("无法保存补验尝试。");
@@ -220,18 +229,34 @@ function publicCriterion(text: string) {
   return value.length > 100 ? `${value.slice(0, 100)}…` : value;
 }
 
-function summarizeEvidence(scope: DeliveryReviewScope, tests: ReturnType<typeof deliveryValidationEvidence>,
-  trustedEvidence: readonly DeliveryEvidence[]) {
-  const { identifiableIds, counts, validation, unattributed } = tests;
+type ValidationSource = {
+  source: "device" | "local" | "review-fix" | "recheck";
+  tests: ReturnType<typeof deliveryValidationEvidence>;
+};
+
+function summarizeEvidence(scope: DeliveryReviewScope, runs: readonly ValidationSource[], trustedEvidence: readonly DeliveryEvidence[]) {
+  const validation = [...runs].reverse().find(run => run.tests.validation)?.tests.validation;
   const criteria = scope.criteria.map(({ criterion, text }) => {
-    const identifiable = identifiableIds.has(criterion);
+    const identifiable = !!runs[0]?.tests.identifiableIds.has(criterion);
+    const passed = new Set<string>();
+    const testSources: ValidationSource["source"][] = [];
+    if (!runs.some(run => run.tests.requiredSkipped.has(criterion))) {
+      for (const { source, tests } of runs) {
+        if (!tests.counts.get(criterion)) continue;
+        if (tests.validation?.focusedRun) testSources.push(source);
+        for (const item of tests.evidence) {
+          if (item.kind === "verification" && item.outcome === undefined && item.criteria.includes(criterion)) passed.add(item.text);
+        }
+      }
+    }
     const outcomes = trustedEvidence.flatMap(item => item.kind === "verification" && item.criteria.includes(criterion)
       ? [item.outcome] : []);
     const outcome = identifiable && outcomes.length === 1 ? outcomes[0] : undefined;
     return {
       criterion: identifiable ? criterion : "编号待核对",
       description: publicCriterion(text),
-      passedTests: counts.get(criterion) ?? 0,
+      passedTests: passed.size,
+      ...(testSources.length ? { testSources } : {}),
       ...(outcome ? { outcome } : {}),
       ...(!identifiable || outcomes.length > 0 && !outcome ? { uncertain: true } : {}),
     };
@@ -240,7 +265,8 @@ function summarizeEvidence(scope: DeliveryReviewScope, tests: ReturnType<typeof 
     criteria,
     testAttribution: "issue-and-criterion-id" as const,
     commands: validation?.commands.map(({ step, exitCode }) => ({ step, exitCode })) ?? [],
-    unattributed,
+    unattributed: runs.some(run => run.tests.unattributed),
+    ...(runs.some(run => run.tests.unrelatedSkipped) ? { unrelatedSkipped: Math.max(...runs.map(run => run.tests.unrelatedSkipped)) } : {}),
     ...(validation?.skipped.length ? { skipped: validation.skipped.length } : {}),
   };
 }
@@ -277,7 +303,8 @@ export function issueReviewDeviceRun(claim: Claim, repo: string, upstream: reado
   return { digest, receipt };
 }
 
-export type ReviewEvidenceSummary = Omit<ReturnType<typeof summarizeEvidence>, "testAttribution"> & {
+export type ReviewEvidenceSummary = Omit<ReturnType<typeof summarizeEvidence>, "testAttribution" | "unrelatedSkipped"> & {
+  unrelatedSkipped?: number;
   testAttribution: "file-and-criterion-id-only" | "issue-and-criterion-id";
   deviceRun?: Omit<DeviceReceipt, "binding">;
   reviewRun?: ReviewRunReceipt;
@@ -296,10 +323,11 @@ export function createGitHubDeliveryReviewer(workspace: string, getScope: (claim
   const verificationNow = trusted?.now ?? Date.now;
   const bundle = trusted && ("bundle" in trusted ? trusted.bundle : loadTrustedVerifications(trusted.configs, workspace, verificationNow));
   const observe = (claim: Claim, force = false) => trusted && bundle?.observe(trusted.repo, claim, getScope(claim), force);
-  const review: IssueDeliveryReviewerWithClock = async (claim, connection, remote, signal, upstream, stillCurrent = () => false) => {
+  const review: IssueDeliveryReviewerWithClock = async (claim, connection, remote, signal, upstream,
+    stillCurrent = () => false, observationCurrent = () => true) => {
     const { approval, delivery, pull } = claim;
-    const scope = getScope(claim);
-    if (!scope || !approval?.quality || !delivery?.baseRevision || !pull?.head || !remote.reviewChanges) return;
+    const scope = structuredClone(getScope(claim));
+    if (!scope || !approval?.quality || !delivery?.baseRevision || !pull?.head || !remote.reviewChanges || !observationCurrent()) return;
     const localRun = issueReviewRun(claim, () => connection.repo, upstream);
     const observeDevice = () => issueReviewDeviceRun(claim, connection.repo, upstream, devices);
     const device = observeDevice();
@@ -322,11 +350,23 @@ export function createGitHubDeliveryReviewer(workspace: string, getScope: (claim
     // 同头损坏的凭据不能靠重跑掩盖，旧头上的结果则不决定本轮是否补验。
     const invalidRun = sameHead && rejectedRun;
     const trustedRun = checkedRun || !!external?.verification;
+    const changedFiles = new Set(files.map(file => file.path));
+    const checked = rejectedRun ? undefined : claim.checked;
+    const spec = device?.receipt && amendedSpec(claim);
+    const testScope = reviewedRun ? { ...scope, files: scope.files.filter(path => reviewedRun.run.scope.files.includes(path)) }
+      : spec ? { ...scope, files: scope.files.filter(path => spec.files.includes(path) || spec.createFiles?.includes(path)) } : scope;
+    const tests = deliveryValidationEvidence(checked, head, testScope, changedFiles, claim.number);
+    const trustedEvidence = external?.verification ? external.evidence ?? [] : [];
+    const covers = (items: readonly DeliveryEvidence[], criterion: string) => items.some(item =>
+      item.kind === "verification" && item.criteria.includes(criterion));
     const available = recheck?.status(claim, upstream);
-    // 外部证明可能只覆盖一项。保留已有补验的其他引文，不为此再执行检查。
+    const uncovered = scope.criteria.some(({ criterion }) => tests.identifiableIds.has(criterion)
+      && !covers(tests.evidence, criterion) && !covers(trustedEvidence, criterion));
     const authorized = recheck && available !== "not-authorized";
-    const needsRecheck = authorized && !checkedRun && !invalidRun
-      && (!external?.verification || available === "complete");
+    const needsRecheck = authorized && !invalidRun && !checkedRun && (!external?.verification || available === "complete");
+    const evidenceCurrent = () => observationCurrent() && isDeepStrictEqual(getScope(claim), scope)
+      && observe(claim, true)?.version === external?.version && observeDevice()?.digest === device?.digest
+      && issueReviewRun(claim, () => connection.repo, upstream)?.digest === localRun?.digest;
     const verifyCurrent = async () => {
       signal.throwIfAborted();
       if (!stillCurrent() || !isDeepStrictEqual(getScope(claim), scope) || !branch
@@ -346,60 +386,76 @@ export function createGitHubDeliveryReviewer(workspace: string, getScope: (claim
     const rechecked = needsRecheck && recheck && branch && checkout ? await recheck.run(claim, {
       mergeBase, dependencyRevision: delivery.baseRevision, files: files.map(file => file.path), signal, verifyCurrent,
       checkout: (workspace, deadline) => checkout(workspace, { branch, head }, deadline),
-    }, upstream) : undefined;
-    if (authorized) await verifyCurrent();
+    }, upstream, evidenceCurrent) : undefined;
+    if (rechecked) await verifyCurrent();
+    if (!evidenceCurrent()) return;
     const rules = await qualitySources(workspace, delivery.baseRevision, ["AGENTS.md", "docs/engineering-quality.md"], signal);
     const evidence: DeliveryEvidence[] = files.map(({ path, diff }) => ({ id: `change:${path}`, kind: "change", text: scrubAuditText(diff) }));
     for (const [path, text] of Object.entries(rules)) evidence.push({ id: `rule:${path}`, kind: "rule", text });
-    if (external?.evidence) evidence.push(...external.evidence);
-    const changedFiles = new Set(files.map(file => file.path));
-    const checked = rechecked ? { head, passingTests: [], validation: rechecked.validation }
-      : rejectedRun ? undefined : claim.checked;
-    const spec = device?.receipt && amendedSpec(claim);
-    const testScope = reviewedRun ? { ...scope, files: scope.files.filter(path => reviewedRun.run.scope.files.includes(path)) }
-      : spec ? { ...scope, files: scope.files.filter(path => spec.files.includes(path) || spec.createFiles?.includes(path)) } : scope;
-    const tests = deliveryValidationEvidence(checked, pull.head, testScope, changedFiles, claim.number);
+    evidence.push(...trustedEvidence, ...tests.evidence);
+    const runs: ValidationSource[] = [{ source: device?.receipt ? "device" : reviewedRun ? "review-fix" : "local", tests }];
     if (rechecked) {
-      // 让每一条独立引用同时标识当前结果，即使只取开头的引文也能追溯。
-      for (const item of tests.evidence) item.text = `隔离补验摘要 ${rechecked.digest}\n${item.text}`;
+      const result = deliveryValidationEvidence({ head, passingTests: [], validation: rechecked.validation },
+        head, scope, changedFiles, claim.number);
+      runs.push({ source: "recheck", tests: result });
+      evidence.push(...result.evidence.map(item => ({ ...item, id: `verification:recheck:${item.id}`,
+        text: `隔离补验摘要 ${rechecked.digest}\n${item.text}` })));
     }
-    evidence.push(...tests.evidence);
-    const evidenceSummary: ReviewEvidenceSummary = summarizeEvidence(scope, tests, external?.verification ? external.evidence ?? [] : []);
+    const evidenceSummary: ReviewEvidenceSummary = summarizeEvidence(scope, runs, trustedEvidence);
     const state = recheck?.status(claim, upstream);
-    const recheckState = rechecked ? "complete" : trustedRun ? "reused"
-      : invalidRun || state === "eligible" || state === "complete" ? "unavailable" : state ?? "not-authorized";
-    const missing = missingReviewEvidence(scope, evidenceSummary.criteria, tests, !!device?.receipt);
+    const recheckState = rechecked ? "complete" : state === "interrupted" || state === "failed" ? state
+      : trustedRun && !needsRecheck && !uncovered ? "reused"
+        : invalidRun || state === "eligible" || state === "complete" ? "unavailable" : state ?? "not-authorized";
+    const missing = runs.some(run => run.tests.validation?.focusedRun || run.tests.validation?.focusedCounts)
+      ? missingReviewEvidence(scope, evidenceSummary.criteria, runs.map(run => run.tests), claim.number)
+      : missingReviewEvidence(scope, evidenceSummary.criteria, runs.at(-1)?.tests ?? tests, !!device?.receipt);
     if (device?.receipt) {
       const { binding: _binding, ...deviceRun } = device.receipt;
       evidenceSummary.deviceRun = deviceRun;
     }
     if (reviewedRun && checked) {
       evidenceSummary.reviewRun = reviewedRun;
-      evidenceSummary.reviewTests = tests.evidence.flatMap(item => item.kind === "verification" && item.criteria.length
+      evidenceSummary.reviewTests = tests.evidence.flatMap(item => item.kind === "verification" && item.outcome === undefined && item.criteria.length
         ? [{ criteria: item.criteria, test: scrubAuditText(item.text), runDigest: reviewedRun.digest }] : []);
     }
-    const receipt = await reviewDelivery({
+    const packet: Parameters<typeof reviewDelivery>[0] = {
       key: { repo: connection.repo, issue: claim.number, issueRevision: approval.issueRevision, pull: pull.number,
         head: pull.head, mergeBase, plan: { id: approval.planId, version: approval.version, quality: approval.quality },
         ...(external?.verification ? { verification: external.verification } : {}) },
       request: scrubAuditText(scope.request), criteria: scope.criteria.map(({ criterion, text, procedure, expected }) => ({
         criterion, text: scrubAuditText(text), procedure: scrubAuditText(procedure), expected: scrubAuditText(expected),
       })), evidence,
-    }, reviewer, signal, approval.flowId);
-    const readBack = await remote.find(claim.target?.branch ?? "", pull.head, pull.number);
-    const latest = await connection.read(claim.number);
-    const linked = latest.pulls.find(other => other.number === pull.number);
-    if (latest.number !== claim.number || issueRevision(latest) !== approval.issueRevision
-      || !linked || (reviewedRun && (!samePullRevision(pull, linked) || !samePullRevision(pull, readBack)))
-      || readBack?.number !== pull.number || readBack.head !== pull.head || readBack.baseName !== pull.baseName || !getScope(claim)
-      || (expectedBase !== undefined && (readBack.baseRevision !== expectedBase || (!rejectedRun && linked.baseRevision !== expectedBase)
-        || readBack.state !== pull.state || linked.state !== pull.state))
-      || (localRun?.reviewFix && issueReviewRun(claim, () => connection.repo, upstream)?.digest !== localRun.digest)
-      || observe(claim, true)?.version !== external?.version || observeDevice()?.digest !== device?.digest) return;
+    };
+    const readCurrent = async () => {
+      const [readBack, latest] = await Promise.all([
+        remote.find(branch ?? "", head, pull.number), connection.read(claim.number),
+      ]);
+      signal.throwIfAborted();
+      const linked = latest.pulls.find(other => other.number === pull.number);
+      // 关联列表只证明 PR 编号归属，原始设备回执的提交以 PR 直接回读为准。
+      return latest.number === claim.number && issueRevision(latest) === approval.issueRevision && latest.state === issue.state
+        && isDeepStrictEqual(latest.assignees, issue.assignees) && !!linked
+        && readBack?.number === pull.number && readBack.head === head && readBack.baseName === pull.baseName
+        && (!reviewedRun || samePullRevision(pull, linked) && samePullRevision(pull, readBack))
+        && (expectedBase === undefined || readBack.baseRevision === expectedBase && (rejectedRun || linked.baseRevision === expectedBase)
+          && readBack.state === pull.state && linked.state === pull.state)
+        && evidenceCurrent();
+    };
+    const ready = scope.criteria.length > 0 && scope.criteria.every(({ criterion }) =>
+      tests.identifiableIds.has(criterion) && covers(evidence, criterion));
+    // 材料不足也可能发现真实缺陷，保留独立复核的阻塞意见。
+    const receipt = await reviewDelivery(packet, reviewer, signal, approval.flowId);
+    if (!await readCurrent()) return;
     if (authorized) await verifyCurrent();
-    if (receipt.status === "pass" && ((needsRecheck && !rechecked) || (expectedBase && linked.baseRevision !== expectedBase))) return;
+    if (!evidenceCurrent() || (receipt.status === "pass" && ((needsRecheck && !rechecked)
+      || (expectedBase && !issue.pulls.some(row => row.number === pull.number && row.baseRevision === expectedBase))))) return;
     return { ...receipt, evidenceSummary, missing, recheck: recheckState,
+      ...(!ready && state !== "eligible" ? { waitingForEvidence: true } : {}),
       ...(rechecked ? { recheckDigest: rechecked.digest } : {}), ...(expectedBase === undefined ? {} : { reviewedBaseRevision: expectedBase }) };
+  };
+  review.scopeVersion = claim => {
+    const scope = getScope(claim);
+    return scope && sha256Hex(JSON.stringify(scope));
   };
   if (recheck) review.recheckVersion = recheck.version;
   if (trusted) {

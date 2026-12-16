@@ -146,6 +146,7 @@ function renderCurrentReview(details, node, review) {
 const commandLabels = { install: "npm ci --ignore-scripts", focused: "node --test", hardcoding: "npm run check:hardcoding",
   check: "npm run check", jest: "Jest 专项检查" };
 const proofLabels = { pass: "通过", partial: "部分完成", fail: "失败" };
+const testSourceLabels = { device: "设备执行", local: "本机检查", "review-fix": "续修检查", recheck: "隔离补验" };
 
 function reviewEvidence(node, review, entry) {
   const section = node("div", "archive-text");
@@ -194,13 +195,16 @@ function reviewEvidence(node, review, entry) {
     if (summary.skipped) line(`记录了 ${summary.skipped} 项跳过或待办，未计入通过。`);
     const issueBound = summary.testAttribution === "issue-and-criterion-id";
     if (issueBound) line(`专项用例按受检改动文件及测试名中的 [AC-1] [Issue #${number}] 等标注匹配。`);
+    if (summary.unrelatedSkipped) line(`专项记录了 ${summary.unrelatedSkipped} 个明确归属其他验收项的跳过或待办用例。`);
     if (summary.unattributed) line(issueBound
       ? "未匹配受检改动文件、工单或验收编号的通过用例未计入。"
       : "部分用例无法按受检改动文件和验收编号匹配，未计入同编号通过用例数。");
     const list = node("ul");
     for (const item of summary.criteria) {
       const requirement = `${item.criterion} · 验收要求摘要 · ${item.description}`;
-      const tests = issueBound ? `标注本工单和该编号的通过用例 ${item.passedTests} 个`
+      const sources = (item.testSources ?? []).filter(source => Object.hasOwn(testSourceLabels, source))
+        .map(source => testSourceLabels[source]);
+      const tests = issueBound ? `标注本工单和该编号的通过用例 ${item.passedTests} 个${sources.length ? ` · 来源 ${sources.join("、")}` : ""}`
         : `同编号通过用例 ${item.passedTests} 个${item.passedTests ? " · 工单归属需核对" : ""}`;
       const outcome = proof && Object.hasOwn(proofLabels, item.outcome) ? item.outcome : undefined;
       const integration = outcome ? `受控集成结果 · ${proofLabels[outcome]}` : "缺少该项受控集成证明";

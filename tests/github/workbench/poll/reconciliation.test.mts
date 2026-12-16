@@ -1,7 +1,12 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { openActivityStore } from "../../../../src/audit/store.mts";
-import type { IssueTracker } from "../../../../src/connections/issue-tracker.mts";
+import { issueRevision, type IssueTracker } from "../../../../src/connections/issue-tracker.mts";
+import { fixture as submittedFixture } from "../auto-merge/fixtures.mts";
+import { createIssueDeliveryReviews } from "../../../../src/workbench/issue/reviews.mts";
+import type { ReviewIssueDelivery } from "../../../../src/workbench/issue/contracts.mts";
+import { deliveryReviewPacketId, reviewDelivery } from "../../../../src/planning/delivery-review.mts";
+import { code, packet, requirements } from "../../../delivery/review/fixtures.mts";
 import type { Claim } from "../../../../src/workbench/issue/dispatch.mts";
 import { createIssueDeliveryPoll } from "../../../../src/workbench/issue/poll.mts";
 import { createPlannedIssuePublication, type IssuePublication } from "../../../../src/workbench/issue/publication.mts";
@@ -165,3 +170,118 @@ test("后台回读缺少发布回执的工单，显示外部关闭并保留原�
   assert.equal(workbench.calls.writes, 0);
   assert.equal(workbench.scans.length, 0);
 });
+
+for (const order of ["外部证明先到", "当前提交检查先到"] as const) {
+  test(`[AC-1] [Issue #494] 同一 PR 换头后${order}，只写回当前证据的双审`, async () => {
+    const fixture = deliveryPollFixture();
+    const active = fixture.seed(494, false);
+    const tracker = fixture.tracker;
+    const publisher = submittedFixture().connection.delivery;
+    const remote = { ...publisher, reviewChanges: async () => ({ mergeBase: packet.key.mergeBase, files: [] }) };
+    const headA = active.target.head;
+    const headB = (headA === "e".repeat(40) ? "f" : "e").repeat(40);
+    const approval = { planId: packet.key.plan.id, version: packet.key.plan.version, quality: packet.key.plan.quality,
+      flowId: "flow-494", issueRevision: issueRevision(active.issue) };
+    const a: Claim = { ...active.claim, approval, observedIssueRevision: approval.issueRevision, observedReviewLink: true,
+      checked: { head: headA, passingTests: [] } };
+    const verification = { digest: "a".repeat(64), integration: "b".repeat(40),
+      observedAt: "2026-12-15T00:00:00Z", expiresAt: "2026-12-17T00:00:00Z" };
+    let now = Date.parse(verification.observedAt);
+    let proof = false;
+    let scopeVersion = "approved-scope";
+    const started = scanGate();
+    const release = scanGate();
+    const inputs: { head: string; checked: boolean; trusted: boolean }[] = [];
+    const axes: string[] = [];
+    const firstCriterion = packet.criteria[0]?.criterion;
+    assert.ok(firstCriterion);
+    assert.ok(packet.criteria.length > 1);
+    const trusted = (claim: Claim) => proof && claim.pull?.head === headB && now < Date.parse(verification.expiresAt);
+    const review: ReviewIssueDelivery = async (claim, _connection, _remote, signal) => {
+      assert.ok(claim.pull?.head);
+      const head = claim.pull.head;
+      const checked = claim.checked?.head === head;
+      const hasProof = trusted(claim);
+      inputs.push({ head, checked, trusted: hasProof });
+      const evidence = packet.evidence.flatMap(item => {
+        if (item.kind !== "verification" || head === headA) return [item];
+        const criteria = item.criteria.filter(id => id === firstCriterion ? hasProof : checked);
+        return criteria.length ? [{ ...item, criteria }] : [];
+      });
+      const { verification: _otherProof, ...packetKey } = packet.key;
+      const key = { ...packetKey, repo: tracker.repo, issue: claim.number, issueRevision: approval.issueRevision,
+        pull: claim.pull.number, head, ...(hasProof ? { verification } : {}) };
+      const snapshot = { ...packet, key, evidence };
+      if (inputs.length === 2) {
+        started.release();
+        await release.ready;
+      }
+      const covered = packet.criteria.every(({ criterion }) => evidence.some(item =>
+        item.kind === "verification" && item.criteria.includes(criterion)));
+      const receipt = covered ? await reviewDelivery(snapshot, async axis => {
+        axes.push(`${head}:${axis}`);
+        return axis === "implementation" ? code() : requirements();
+      }, signal) : { packetId: deliveryReviewPacketId(snapshot), key, status: "incomplete" as const };
+      const base = claim.pull.baseRevision;
+      return { ...receipt, ...(base === undefined ? {} : { reviewedBaseRevision: base }) };
+    };
+    review.version = claim => trusted(claim) ? `verified:${verification.digest}` : undefined;
+    review.scopeVersion = () => scopeVersion;
+    const reviews = createIssueDeliveryReviews({ claims: fixture.claims, repo: tracker.repo, signal: fixture.controller.signal,
+      maxActive: 1, connectionFor: () => tracker, permits: () => true, syncDelivery: async () => {}, log: () => true,
+      save: claim => { fixture.claims.set(claim.number, claim); }, delivery: { review, reviewScopeCurrent: () => true } });
+    const claim = () => {
+      const current = fixture.claims.get(494);
+      assert.ok(current);
+      return current;
+    };
+    const queue = () => reviews.queueReview(claim(), tracker, remote, false);
+    const drain = () => Promise.all(reviews.pending());
+    fixture.claims.set(494, a);
+    assert.equal(queue(), true);
+    await drain();
+    assert.equal(reviews.currentDeliveryReview(claim())?.status, "pass");
+
+    proof = order === "外部证明先到";
+    fixture.claims.set(494, { ...claim(), pull: { ...active.pull, head: headB }, target: { ...active.target, head: headB },
+      checked: { head: proof ? headA : headB, passingTests: [] } });
+    assert.equal(reviews.currentDeliveryReview(claim()), undefined);
+    assert.equal(queue(), true);
+    await started.ready;
+    try {
+      assert.equal(queue(), false);
+      proof = true;
+      fixture.claims.set(494, { ...claim(), checked: { head: headB, passingTests: [] } });
+      assert.equal(queue(), false);
+    } finally {
+      release.release();
+      await drain();
+    }
+    assert.equal(claim().deliveryReviews?.length, 1);
+    assert.equal(reviews.currentDeliveryReview(claim()), undefined);
+    assert.equal(queue(), true);
+    await drain();
+    assert.equal(queue(), true);
+    await drain();
+    assert.deepEqual(inputs, [{ head: headA, trusted: false, checked: true },
+      { head: headB, trusted: order === "外部证明先到", checked: order !== "外部证明先到" },
+      { head: headB, trusted: true, checked: true }]);
+    for (const head of [headA, headB]) {
+      assert.deepEqual(axes.filter(item => item.startsWith(head)).sort(), [`${head}:implementation`, `${head}:requirements`]);
+    }
+    assert.deepEqual(claim().deliveryReviews?.map(row => row.receipt.key.head), [headA, headB]);
+    assert.equal(reviews.currentDeliveryReview(claim())?.key.head, headB);
+    const approved = claim();
+    assert.equal(reviews.currentDeliveryReview({ ...approved, number: 495 }), undefined);
+    assert.equal(reviews.currentDeliveryReview({ ...approved, observedIssueRevision: "changed-body" }), undefined);
+    assert.equal(reviews.currentDeliveryReview({ ...approved, approval: { ...approval, version: approval.version + 1 } }), undefined);
+    assert.equal(reviews.currentDeliveryReview({ ...approved, pull: { ...active.pull, number: active.pull.number + 1, head: headB } }), undefined);
+    scopeVersion = "updated-scope";
+    assert.equal(reviews.currentDeliveryReview(approved), undefined);
+    scopeVersion = "approved-scope";
+    assert.equal(reviews.currentDeliveryReview(approved)?.status, "pass");
+    now = Date.parse(verification.expiresAt);
+    assert.equal(reviews.currentDeliveryReview(approved), undefined);
+    assert.deepEqual(reviews.reviewStatus(approval.flowId, a.claimedBy)[0]?.reviews.map(row => row.current), [false, false]);
+  });
+}
