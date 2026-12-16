@@ -34,7 +34,7 @@ export function workerRecoveryAttemptId(delivery: WorkerReceiptLookup, scope: Wo
     : delivery.failedWorkerAttempt?.(scope)?.id;
 }
 
-type Hunk = { from: number; removed: number; lines: string[] };
+type Hunk = { from: number; removed: number; to: number; count: number; lines: string[] };
 
 // 片段外可能有多行注释、模板或 new。只有还原出与受检摘要完全一致的全文，才能判断调用语法。
 function candidateSource(revision: string, file: CandidateFile, hunks: readonly Hunk[]) {
@@ -43,6 +43,12 @@ function candidateSource(revision: string, file: CandidateFile, hunks: readonly 
     const text = lines.join("\n");
     if (contentDigest(text) === file.after) return text;
     if (contentDigest(text + "\n") === file.after) return text + "\n";
+  }
+  // git apply 可以按上下文纠正偏移。逐段核对增删后的实际起点，避免按偏移的片段头认领旧行。
+  let delta = 0;
+  for (const { from, removed, to, count, lines } of hunks) {
+    if (from < 0 || to !== from + delta || count !== lines.length) return;
+    delta += lines.length - removed;
   }
   const only = hunks.length === 1 && hunks[0];
   if (only && only.from === 0) {
@@ -140,11 +146,13 @@ function coversDiagnostics(patch: string, lines: readonly string[], revision: st
       next = 0;
     } else if (!next && line.startsWith("+++ b/after/")) path = line.slice("+++ b/after/".length);
     else if (line.startsWith("@@ ")) {
-      const hunk = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,\d+)? @@/.exec(line);
+      const hunk = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/.exec(line);
       if (!path || !hunk) return false;
       next = Number(hunk[3]);
       const removed = Number(hunk[2] ?? 1);
-      if (promiseCalls.size) hunks.push({ from: Number(hunk[1]) - (removed ? 1 : 0), removed, lines: [] });
+      const count = Number(hunk[4] ?? 1);
+      if (promiseCalls.size) hunks.push({ from: Number(hunk[1]) - (removed ? 1 : 0), removed,
+        to: next - (count ? 1 : 0), count, lines: [] });
     } else if (next && (line.startsWith("+") || line.startsWith(" "))) {
       if (line.startsWith("+")) {
         required.delete(`${path}:${next}`);
