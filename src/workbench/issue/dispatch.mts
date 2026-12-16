@@ -73,13 +73,19 @@ export function createIssueDispatch(tracker: IssueTracker, store: Checkpoint<Sto
       const { candidatePatch: _candidatePatch, ...safeFailure } = c.failure;
       failure = safeFailure;
     }
+    // 原交付目标用于恢复，换头后的轮询和复核事件应记录当次实际观察到的提交。
+    const observedHead = event === "pull-sync" || event?.startsWith("delivery-review-");
+    const eventHead = takeover
+      ? takeover.ended ? takeover.ended.verification.head === "verified" && takeover.ended.head
+        : takeover.started.verification.from === "verified" && takeover.from
+      : observedHead ? c.pull?.head : c.target?.head;
     if (!store.save(String(c.number), c, event ? { kind: "github.issue", subject: subject(c.number),
       ...(c.approval ? { flowId: c.approval.flowId } : {}), details: {
       action: event, requestId: c.requestId, ...c.approval,
       ...(c.reviewFix?.roundId && (event.startsWith("review-fix-")
         || (c.reviewFix.state === "running" && (event === "patch-repair" || event === "account-assigned")))
         ? { roundId: c.reviewFix.roundId } : {}),
-      ...(c.target ? { branch: c.target.branch, head: c.target.head } : {}),
+      ...(c.target ? { branch: c.target.branch } : {}), ...(eventHead ? { head: eventHead } : {}),
       ...(failure ? { failure } : {}), ...(c.retryCount ? { retryCount: c.retryCount } : {}),
       ...(patchCheck ? { patchCheck } : {}),
       ...(!takeover && c.reviewFix ? { reviewFix: c.reviewFix } : {}),
@@ -222,7 +228,7 @@ export function createIssueDispatch(tracker: IssueTracker, store: Checkpoint<Sto
     const publisher = issuePublisher(connection);
     let head = input.action === "start" ? input.from : input.head;
     let files: string[] | undefined;
-    if (input.action === "start" && head && target && (head !== claim.target?.head || head !== claim.pull?.head)) {
+    if (input.action === "start" && head && target && head !== claim.pull?.head) {
       throw new IssueActionError(409, "起始提交与交付回执不一致。");
     }
     const validPull = (row: IssuePull) => row.number === target?.pull && row.baseName === target?.base
@@ -282,8 +288,8 @@ export function createIssueDispatch(tracker: IssueTracker, store: Checkpoint<Sto
     const previous = registeredTakeover(claim, input);
     if (previous && (input.action === "start" || previous.ended)) return Promise.resolve(previous);
     const target = takeoverTarget(claim, input.pull);
-    // 建 PR 前失败也可登记接手，仍无提交归属实证。已有 PR 时不能省略绑定。
-    const beforePull = !claim.pull && !claim.pulls.length && !input.pull && !input.from;
+    // 起始时没有 PR 的接手按原声明收尾，不能把后来出现的 PR 归到该会话。
+    const beforePull = !input.pull && !input.from && (previous !== undefined || (!claim.pull && !claim.pulls.length));
     if (!beforePull && (!target || !input.from)) throw new IssueActionError(409, "接手须绑定原交付 PR 和起始提交。");
     if (input.action === "start" && (!claim.failure && claim.reviewFix?.state !== "failed"
       && reviews.currentDeliveryReview(claim)?.status !== "block")) {

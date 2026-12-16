@@ -103,7 +103,12 @@ export function createDeliveryRecoveryHistory(readDetails: ReadBusinessDetails) 
           else legacyRoundsUnknown = true;
         }
         // 启动、连接等事件携带的旧失败快照不能再计作一次失败。
-        const failure = (action === "failed" || action.endsWith("-failed")) && isRecord(value.failure) ? value.failure : undefined;
+        // 恢复逻辑仍要用到上一轮快照。没有本轮诊断时，不把旧原因记到新轮次。
+        const inherited = action === "review-fix-failed" && isRecord(value.reviewFix)
+          && (value.reviewFix.failureKnown === false || (value.reviewFix.testCheckFailed === false
+            && isRecord(value.failure) && value.failure.stage === "tests" && value.failure.reason === "check-failed"));
+        const failure = !inherited && (action === "failed" || action.endsWith("-failed")) && isRecord(value.failure)
+          ? value.failure : undefined;
         const stage = deliveryFailureStages.find(candidate => candidate === failure?.stage);
         const reason = deliveryFailureReasons.find(candidate => candidate === failure?.reason);
         events.push({ action, ...(legacy ? { legacy: true } : {}), ...(roundId ? { roundId } : {}),

@@ -62,7 +62,8 @@ function waitingDependencyDetails(claims: ReadonlyMap<number, Claim>, number: nu
 export function resolutionEvidence(repo: string, claim: Claim, takeovers: readonly TakeoverRecord[], receipt?: DeliveryReviewReceipt) {
   const pull = claim.pull;
   const head = pull?.head;
-  if (!pull || !head || !gitSha1Pattern.test(head) || claim.target?.head !== head
+  if (!pull || !head || !gitSha1Pattern.test(head) || !claim.target
+    || (claim.observedIssueRevision !== undefined && claim.observedIssueRevision !== claim.approval?.issueRevision)
     || (pull.state !== "OPEN" && pull.state !== "MERGED")) return;
   const observed = claim.pulls.find(item => item.number === pull.number);
   if (!observed || !samePullRevision(pull, observed) || observed.mergeCommit !== pull.mergeCommit

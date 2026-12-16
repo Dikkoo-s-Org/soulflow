@@ -327,7 +327,7 @@ export function createIssueReviewRepairs({ delivery, claims, jobs, maxActive, si
         // 开始推送后只回读 GitHub，避免因响应丢失重复推送。
         if (latest.reviewFix?.state === "running") {
           const failure = error instanceof IssueDeliveryFailed ? error.failure : undefined;
-          save({ ...latest, reviewFix: { ...state, state: "failed",
+          save({ ...latest, reviewFix: { ...state, state: "failed", failureKnown: failure !== undefined,
             testCheckFailed: failure?.stage === "tests" && failure.reason === "check-failed" },
             ...(failure ? { failure } : {}) }, "review-fix-failed");
           if (failure?.stage === "tests" && failure.reason === "check-failed" && failure.candidatePatch

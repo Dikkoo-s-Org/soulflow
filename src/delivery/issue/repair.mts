@@ -69,6 +69,7 @@ export function isStoredTakeover(value: unknown): value is TakeoverRecord {
 
 export type ReviewFix = {
   roundId?: string;
+  failureKnown?: boolean;
   from: string; state: "running" | "publishing" | "complete" | "failed"; pendingHead?: string; base?: string; repairId?: string;
   receiptDigest?: string | null;
   testFiles?: string[]; retriedTests?: boolean; testFailureNote?: string; testCheckFailed?: boolean; replayedDraft?: FailedReviewDraft;

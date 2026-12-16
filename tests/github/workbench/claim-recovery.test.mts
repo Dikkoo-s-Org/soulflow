@@ -13,7 +13,7 @@ import { IssueVerificationUncertain } from "../../../src/execution/issue/verify.
 import type { Claim } from "../../../src/workbench/issue/dispatch.mts";
 import { createIssueDispatch } from "../../../src/workbench/issue/dispatch.mts";
 import { fixture as submittedFixture, head } from "./auto-merge/fixtures.mts";
-import { formalRepairFixture } from "./auto-merge/repair-fixture.mts";
+import { formalRepairFixture, waitForDelivery } from "./auto-merge/repair-fixture.mts";
 import { resolutionEvidence } from "../../../src/workbench/issue/view.mts";
 
 function fixture() {
@@ -276,10 +276,11 @@ test("[AC-1] [Issue #526] 建 PR 前的失败允许登记，但不能证明接�
     approval: { flowId: randomUUID(), planId: randomUUID(), version: 1, issueRevision: issueRevision(f.item),
       quality: { policy: 1, flowDigest: "a".repeat(64), batchDigest: "b".repeat(64) } },
     delivery: { files: ["src/approved.mts"], dependsOn: [], instructions: "仅执行原批准范围" } });
-  const service = createIssueDispatch(f.tracker, f.store, async () => assert.fail("不可核验"), () => true, 1, new Map(), {
+  const open = () => createIssueDispatch(f.tracker, f.store, async () => assert.fail("不可核验"), () => true, 1, new Map(), {
     specs: new Map(), conversation: true, pollMs: 60_000, reviewScopeCurrent: () => true,
     prepare: async () => assert.fail("不可执行"),
   });
+  let service = open();
   try {
     const item = service.snapshot(true, "member").items[0];
     assert.ok(item && "recoveryHistory" in item);
@@ -287,7 +288,15 @@ test("[AC-1] [Issue #526] 建 PR 前的失败允许登记，但不能证明接�
     const input = { repo: "a/b", issue: 4, binding, id: randomUUID(), kind: "codex" };
     const start = await service.recordTakeover({ ...input, action: "start" }, "member");
     assert.equal(start.started.verification.from, "unknown");
-    const end = await service.recordTakeover({ ...input, action: "end", outcome: "completed" }, "member");
+    f.item.pulls = [{ number: 91, state: "OPEN", head, baseName: "main", url: "https://github.com/a/b/pull/91" }];
+    await service.refresh();
+    await service.close();
+    service = open();
+    assert.equal(service.amendmentClaim(4)?.pulls[0]?.number, 91);
+    const finish = { ...input, action: "end", outcome: "completed" };
+    assert.throws(() => service.recordTakeover({ ...finish, pull: 91, from: head }, "member"), /另一份登记/);
+    const end = await service.recordTakeover(finish, "member");
+    assert.deepEqual(await service.recordTakeover(finish, "member"), end);
     assert.equal(end.ended?.verification.account, "verified");
     assert.equal(end.ended?.verification.scope, "unknown");
     assert.equal(end.ended?.head, undefined);
@@ -363,4 +372,70 @@ test("[AC-1] [Issue #526] 同版验收要求当前双审、CI 和合并回执一
   assert.equal(evidence()?.acceptedAt, undefined);
   claim.pulls = [{ ...pull, head: receipts.review.key.head }];
   assert.equal(evidence(), undefined);
+});
+
+test("[AC-1] [Issue #526] 换头后重新同步和双审使用新提交，保留原发布目标", async () => {
+  const { claim, connection, controls, receipts } = submittedFixture();
+  const next = "2".repeat(40);
+  connection.account = async () => claim.account;
+  connection.delivery.takeoverPaths = async () => claim.delivery?.files ?? [];
+  claim.reviewFix = { state: "failed", from: head };
+  const events: GitHubIssueEvent[] = [];
+  const service = createIssueDispatch(connection, {
+    load: () => [claim], save(_key, _row, event) { if (event) events.push(event); return true; },
+  }, async () => assert.fail("不可认领"), () => true, 1, new Map(), {
+    specs: new Map(), conversation: true, pollMs: 60_000, reviewScopeCurrent: () => true,
+    prepare: async () => assert.fail("不可启动"),
+    async review() { return { ...receipts.review, key: { ...receipts.review.key, head: next } }; },
+  });
+  function history() {
+    const item = service.snapshot(true, claim.claimedBy).items[0];
+    assert.ok(item && "recoveryHistory" in item);
+    return item.recoveryHistory as { binding: string; evidence?: { head: string; reviewPassed?: boolean } };
+  }
+  try {
+    const base = { issue: claim.number, repo: connection.repo, binding: history().binding,
+      kind: "manual", id: randomUUID(), pull: claim.pull?.number, from: head };
+    await service.recordTakeover({ ...base, action: "start" }, claim.claimedBy);
+    controls.pull = { ...controls.pull, head: next };
+    await service.recordTakeover({ ...base, action: "end", outcome: "completed" }, claim.claimedBy);
+    assert.equal(history().evidence, undefined);
+    await service.refresh();
+    await waitForDelivery("换头后取得同版双审", () => events.some(e => e.details.action === "delivery-review-pass"));
+    for (const action of ["takeover-ended", "pull-sync", "delivery-review-pass"]) {
+      assert.equal(events.find(e => e.details.action === action)?.details.head, next, action);
+    }
+    assert.equal(service.amendmentClaim(claim.number)?.target?.head, head);
+    assert.deepEqual(history().evidence, { head: next, pull: claim.pull?.number, ciPassed: true, reviewPassed: true });
+  } finally { await service.close(); }
+});
+
+test("[AC-2] [Issue #526] 本轮读取账号失败时上一轮测试失败只保留在恢复快照", async () => {
+  const { claim, connection } = submittedFixture();
+  assert.ok(claim.delivery && claim.pull);
+  claim.failure = { stage: "tests", reason: "check-failed" };
+  connection.account = async () => { throw Error("账号读取失败"); };
+  connection.delivery.checkoutPublished = async () => assert.fail("不可检出");
+  connection.delivery.updatePublished = async () => assert.fail("不可发布");
+  const events: GitHubIssueEvent[] = [];
+  const history = createDeliveryRecoveryHistory(function* () { for (const row of [...events].reverse()) yield row.details; });
+  let starts = 0;
+  const service = createIssueDispatch(connection, {
+    load: () => [claim], save(_key, _row, event) { if (event) events.push(event); return true; },
+  }, async () => assert.fail("不可认领"), () => true, 1, new Map(), {
+    specs: new Map(), conversation: true, pollMs: 60_000, reviewScopeCurrent: () => true,
+    reviewFix: { issue: claim.number, pull: claim.pull.number, head, base: "main", files: claim.delivery.files, instructions: "按原授权续修" },
+    prepare: async () => { starts++; assert.fail("不可启动"); }, ...history,
+  });
+  try {
+    await service.refresh();
+    await waitForDelivery("预检失败已写回", () => events.some(row => row.details.action === "review-fix-failed"));
+    const recorded = history.issueRecoveryEvents(`${connection.repo}#${claim.number}`, claim);
+    assert.equal(recorded.reviewFixCount, 1);
+    const failed = recorded.events.find(row => row.action === "review-fix-failed");
+    assert.ok(failed?.roundId);
+    assert.equal(failed.failure, undefined);
+    assert.deepEqual(service.amendmentClaim(claim.number)?.failure, claim.failure);
+    assert.equal(starts, 0);
+  } finally { await service.close(); }
 });

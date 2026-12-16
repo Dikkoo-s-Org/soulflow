@@ -1,13 +1,14 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { once } from "node:events";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { openActivityStore } from "../../../src/audit/store.mts";
+import { createGitHubDelivery } from "../../../src/connections/github/delivery.mts";
 import { issueRevision, type DeliveryTracker, type IssueDetail, } from "../../../src/connections/issue-tracker.mts";
 import { currentDevelopmentPlan, type StoredFlow } from "../../../src/planning/conversation/flow.mts";
 import { createWorkbenchServer } from "../../../src/workbench/demo-server.mts";
@@ -184,7 +185,7 @@ test("[AC-1] [Issue #526] HTTP 与 Codex CLI 登记接手并按归属和精确�
   const head = "b".repeat(40);
   const baseRevision = "c".repeat(40);
   const path = "src/allowed.mts";
-  const branch = "souflow/issue-1";
+  const branch = "feat/1-0123456789ab";
   const pull = { number: 22, state: "OPEN", url: `https://github.com/${repo}/pull/22`, head: from, baseName: "main", baseRevision, ci: "SUCCESS" };
   const issue = { ...candidateIssue(1), assignees: ["fixture"], pulls: [pull] };
   const claim: Claim = { ...issue, requestId: randomUUID(), account: "fixture", claimedBy: "implementer", phase: "uncertain", syncedAt: 0,
@@ -337,4 +338,37 @@ test("[AC-1] [Issue #526] HTTP 与 Codex CLI 登记接手并按归属和精确�
     server.closeAllConnections();
     await closed;
   }
+});
+
+test("[AC-1] [Issue #526] 真实 Git 逐提交检查接手范围，不能漏掉中途改动后还原的文件", async t => {
+  const root = await mkdtemp(join(tmpdir(), "souflow-takeover-git-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const git = (...args: string[]) => execFileSync("git", ["-C", root, "-c", "user.name=Test",
+    "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false", ...args], { encoding: "utf8" }).trim();
+  const repo = "fixture/takeover";
+  const branch = "feat/1-0123456789ab";
+  git("init", "-q", "--initial-branch=main");
+  git("commit", "--allow-empty", "-qm", "base");
+  const from = git("rev-parse", "HEAD");
+  git("switch", "-qc", branch);
+  await writeFile(join(root, "out.txt"), "out");
+  await writeFile(join(root, "ok.txt"), "one");
+  git("add", ".");
+  git("commit", "-qm", "change");
+  git("rm", "-q", "out.txt");
+  await writeFile(join(root, "ok.txt"), "two");
+  git("commit", "-qam", "restore");
+  const head = git("rev-parse", "HEAD");
+  git("update-ref", "refs/pull/22/head", head);
+  const publisher = createGitHubDelivery(repo, async () => JSON.stringify({ data: { repository: { pullRequests: { nodes: [{
+    number: 22, state: "OPEN", isDraft: true, headRefOid: head, baseRefName: "main", headRepository: { nameWithOwner: repo },
+    mergeCommit: null, commits: { nodes: [] },
+  }] } } } }), async () => ({ ...process.env, GIT_CONFIG_COUNT: "2",
+    GIT_CONFIG_KEY_0: `url.${pathToFileURL(root)}.insteadOf`, GIT_CONFIG_VALUE_0: `https://github.com/${repo}.git`,
+    GIT_CONFIG_KEY_1: "protocol.file.allow", GIT_CONFIG_VALUE_1: "always" }));
+  assert.ok(publisher.takeoverPaths);
+  const target = { pull: 22, branch, base: "main", from, head };
+  const signal = new AbortController().signal;
+  assert.deepEqual(await publisher.takeoverPaths(target, signal), ["ok.txt", "out.txt"]);
+  assert.equal(await publisher.takeoverPaths({ ...target, head: from }, signal), null);
 });
