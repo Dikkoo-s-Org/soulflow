@@ -40,13 +40,8 @@ export function deliveryValidationEvidence(checked: CheckedIssue | undefined, he
       const key = JSON.stringify([path, name]);
       if (seen.has(key)) continue;
       seen.add(key);
-      const [, criterion, taggedIssue] = /^\[(AC-\d+)\]\s+\[Issue #([1-9]\d*)\](?=\s|$)/u.exec(name) ?? [];
-      const criteria: string[] = [];
-      if (!validation?.focusedCounts && nodeTests && deliveryTestPath.test(path) && criterion && identifiableIds.has(criterion) && taggedIssue === String(issue)) {
-        criteria.push(criterion);
-        counts.set(criterion, (counts.get(criterion) ?? 0) + 1);
-      } else legacyUnattributed = true;
-      if (/\bAC-\d+\b/.test(name)) evidence.push({ id: `verification:${evidence.length + 1}`, kind: "verification", criteria,
+      legacyUnattributed = true;
+      if (/\bAC-\d+\b/.test(name)) evidence.push({ id: `verification:${evidence.length + 1}`, kind: "verification", criteria: [],
         text: path ? `${path} · ${name}` : name });
     }
   }
@@ -85,7 +80,9 @@ export function deliveryValidationEvidence(checked: CheckedIssue | undefined, he
   }
   if (!diagnostic) {
     for (const [text, criterion] of passed) {
-      if (problems.has(criterion)) continue;
+      if (requiredSkipped.has(criterion)) continue;
+      // 其他工单同编号的通过用例不计数，也不应抵消本单的有效通过。
+      problems.delete(criterion);
       counts.set(criterion, (counts.get(criterion) ?? 0) + 1);
       evidence.push({ id: `verification:${evidence.length + 1}`, kind: "verification", criteria: [criterion], text });
     }

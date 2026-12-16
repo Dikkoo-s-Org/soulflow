@@ -38,6 +38,11 @@ test("部分或失败材料不能被模型或普通 passingTests 报成完整通
   assert.equal((await reviewer(f.claim, f.tracker, f.tracker.delivery, new AbortController().signal))?.status, "block");
 });
 
+function successfulLeaf(path: string, name: string) {
+  return { counts: { passed: 1, failed: 0, skipped: 0, todo: 0, suites: 0 },
+    events: [{ path, name, line: 1, column: 1, kind: "leaf" as const, status: "passed" as const }] };
+}
+
 test("[AC-1] [Issue #436] 重复叶子只归属一次，复核与摘要仅认可当前工单的首个验收编号", async t => {
   const f = await fixture(t);
   const path = "tests/device.test.mts";
@@ -55,6 +60,7 @@ test("[AC-1] [Issue #436] 重复叶子只归属一次，复核与摘要仅认可
     });
   const checked: NonNullable<Claim["checked"]> = { head: f.head, passingTests: [], validation: {
     commands: [{ step: "focused", exitCode: 0 }], testFiles: [path], passed: [{ path, name }, { path, name }], skipped: [],
+    focusedRun: successfulLeaf(path, name),
   } };
   const receipt = await reviewer({ ...f.claim, checked }, f.tracker, { ...f.tracker.delivery,
     reviewChanges: async () => ({ mergeBase: f.head, files: [{ path, diff: "+test" }, { path: "src/device.mts", diff: "+guarded" }] }),
@@ -84,6 +90,7 @@ test("[AC-2] [Issue #436] 模型坚持引用单条测试也不能放行未归属
     if (scenario !== "legacy") checked.validation = {
       commands: [{ step: scenario === "jest" ? "jest" : "focused", exitCode: 0 }],
       testFiles: scenario === "untested" ? [] : [testedPath], passed: [{ path: testedPath, name }], skipped: [],
+      focusedRun: successfulLeaf(testedPath, name),
     };
     const receipt = await reviewer({ ...f.claim, checked }, f.tracker, publisher, new AbortController().signal);
     assert.ok(receipt && "evidenceSummary" in receipt);
@@ -142,7 +149,7 @@ test("[AC-1] [Issue #383] 专项计数区分同文件的其他工单用例并保
     return receipt.evidenceSummary;
   };
   const criteria = [{ criterion: "AC-1", description: "设备上线", passedTests: 0, outcome: "partial" },
-    { criterion: "AC-2", description: "撤销后拒绝", passedTests: 1, outcome: "fail" },
+    { criterion: "AC-2", description: "撤销后拒绝", passedTests: 0, outcome: "fail" },
     { criterion: "AC-3", description: "摘要已隐藏，请核对原工单", passedTests: 0 },
     { criterion: "AC-4", description: "显示状态：设备在线", passedTests: 0 }];
   const testAttribution = "issue-and-criterion-id";
@@ -366,6 +373,7 @@ async function localReview(t: Parameters<typeof fixture>[0], devices?: Parameter
   const claim = { ...f.claim, delivery: spec, pull: { ...pull, head: f.integration }, target: { ...target, head: f.integration } };
   const checked = { head: f.integration, passingTests: [name], validation: {
     commands: [{ step: "focused" as const, exitCode: 0 as const }], testFiles: [path], passed: [{ path, name }], skipped: [],
+    focusedRun: successfulLeaf(path, name),
   } };
   // 独立组装发布后留下的记录，复核侧拿不到候选工作区或补丁文件。
   const candidate = (round: number, parentDigest?: string, issue = claim.number) => {
@@ -530,7 +538,11 @@ test("[AC-1] [Issue #462] 待发布重启比对实际设备回执与 Git 对象�
     repo: tracker.repo, signal: new AbortController().signal, maxActive: 1, connectionFor: () => tracker,
     save: x => { claims.set(x.number, x); }, log: () => true, permits: () => false, syncDelivery: async () => {},
   });
-  let current: Claim = { ...c, checked: mixed };
+  const outside = await review({ ...c, checked: mixed }, tracker, remote, new AbortController().signal, f.upstream);
+  assert.ok(outside && "evidenceSummary" in outside);
+  assert.partialDeepStrictEqual(outside.evidenceSummary, { criteria: [{ passedTests: 0 }] });
+  assert.notEqual(outside.status, "pass");
+  let current: Claim = { ...c, checked: sign(checked) };
   for (let i = 0; i < 2; i++) {
     claims.set(c.number, current);
     const service = open();

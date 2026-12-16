@@ -166,6 +166,12 @@ test("[AC-2] [Issue #494] 套件标题、错绑和身份不明的跳过无法提
   const mismatched = currentEvidence(wrong.stdout);
   assert.equal(mismatched.counts.get("AC-1"), undefined);
   assert.match(mismatched.problems.get("AC-1") ?? "", /标注不匹配/u);
+  const mixed = runFocusedFixture(t, `
+    test("AC-1 旧用例", () => {});
+    test("[AC-1] [Issue #493] 其他工单", () => {});
+    test("[AC-1] [Issue #494] 本单用例", () => {});
+  `);
+  assert.equal(currentEvidence(mixed.stdout).counts.get("AC-1"), 1);
   const unknown = runFocusedFixture(t, `
     test("[AC-1] [Issue #494] 完整对照", () => {});
     test("归属不明的用例", { skip: true }, () => {});
@@ -190,7 +196,9 @@ test("[AC-2] [Issue #494] 旧报告、删减明细、漏跑文件及失败运行
     test("[AC-1] [Issue #494] 实际失败", () => { throw Error("fixture failed"); });
   `);
   assert.equal(failed.status, 1);
-  for (const evidence of [currentEvidence(JSON.stringify(legacy)),
+  const old = JSON.parse(complete.stdout);
+  for (const evidence of [currentEvidence(JSON.stringify({ passed: old.passed, nodeVersion: old.nodeVersion })),
+    currentEvidence(JSON.stringify(legacy)),
     currentEvidence(JSON.stringify({ ...legacy, events: events.slice(0, -1) })), currentEvidence(failed.stdout),
     currentEvidence(complete.stdout, [focusedPath, secondPath], [focusedPath]),
     currentEvidence(complete.stdout, [focusedPath, secondPath])]) {

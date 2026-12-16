@@ -363,7 +363,11 @@ export function createGitHubDeliveryReviewer(workspace: string, getScope: (claim
     const uncovered = scope.criteria.some(({ criterion }) => tests.identifiableIds.has(criterion)
       && !covers(tests.evidence, criterion) && !covers(trustedEvidence, criterion));
     const authorized = recheck && available !== "not-authorized";
-    const needsRecheck = authorized && !invalidRun && !checkedRun && (!external?.verification || available === "complete");
+    const moved = (claim.target?.head !== undefined && claim.target.head !== head)
+      || (claim.checked !== undefined && claim.checked.head !== head);
+    // 补验完成后即使同头 checked 迟到也要复用同一摘要。部分外证仅在换头且缺少运行时允许补验。
+    const needsRecheck = authorized && !invalidRun && (available === "complete" ||
+      (available === "eligible" && !checkedRun && (!external?.verification || (moved && uncovered))));
     const evidenceCurrent = () => observationCurrent() && isDeepStrictEqual(getScope(claim), scope)
       && observe(claim, true)?.version === external?.version && observeDevice()?.digest === device?.digest
       && issueReviewRun(claim, () => connection.repo, upstream)?.digest === localRun?.digest;
