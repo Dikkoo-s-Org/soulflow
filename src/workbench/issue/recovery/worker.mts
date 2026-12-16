@@ -1,11 +1,14 @@
+import { execFileSync } from "node:child_process";
 import { createRequire } from "node:module";
 import { isDeepStrictEqual } from "node:util";
 import type { DiagnosticWithLocation, Node } from "typescript";
+import { codeEditFileBytes, localGitTimeoutMs } from "../../../config/runtime.mts";
+import { gitSha1Pattern } from "../../../connections/git/object-id.mts";
 import { blockingTestDiagnostic, validIsolationDiagnostics } from "../../../execution/isolation-evidence.mts";
 import { deviceWaitBinding } from "../../../delivery/device-wait.mts";
 import { decideWorkerReceipt, workerRecoveryKind } from "../../../delivery/issue/recovery.mts";
 import { workerDeliveryFailure, type WorkerAttempt, type WorkerFailureScope } from "../../../execution/code-worker/attempt.mts";
-import { contentDigest, readCodeReceipt } from "../../../execution/code-worker/protocol.mts";
+import { contentDigest, readCodeReceipt, type CandidateFile } from "../../../execution/code-worker/protocol.mts";
 import type { DeliveryFailure } from "../../../delivery/execution-contracts.mts";
 import type { Claim } from "../../../delivery/issue/state.mts";
 import type { IssueDeliveryOptions, WorkerRecoveryCapabilities } from "../contracts.mts";
@@ -31,51 +34,73 @@ export function workerRecoveryAttemptId(delivery: WorkerReceiptLookup, scope: Wo
     : delivery.failedWorkerAttempt?.(scope)?.id;
 }
 
-// 片段保留补丁上下文供语法解析，只有新增行可以消费修复授权。
-function consumePromiseCalls(path: string, start: number, lines: readonly string[], added: ReadonlySet<number>,
+type Hunk = { from: number; removed: number; lines: string[] };
+
+// 片段外可能有多行注释、模板或 new。只有还原出与受检摘要完全一致的全文，才能判断调用语法。
+function candidateSource(revision: string, file: CandidateFile, hunks: readonly Hunk[]) {
+  // Git 的末行换行标记不属于文件内容，由回执摘要确定末行是否带换行。
+  function verified(lines: string[]) {
+    const text = lines.join("\n");
+    if (contentDigest(text) === file.after) return text;
+    if (contentDigest(text + "\n") === file.after) return text + "\n";
+  }
+  const only = hunks.length === 1 && hunks[0];
+  if (only && only.from === 0) {
+    const complete = verified(only.lines);
+    if (complete !== undefined) return complete;
+  }
+  if (!gitSha1Pattern.test(revision)) return;
+  // 运行目录没有原提交时保留人工核对。绝不读取当前工作树或为恢复主动下载对象。
+  const before = execFileSync("git", ["cat-file", "blob", `${revision}:${file.path}`], {
+    env: { ...process.env, GIT_NO_REPLACE_OBJECTS: "1", GIT_NO_LAZY_FETCH: "1" },
+    timeout: localGitTimeoutMs(), maxBuffer: codeEditFileBytes(), encoding: "utf8", stdio: ["ignore", "pipe", "ignore"],
+  });
+  if (contentDigest(before) !== file.before) return;
+  const original = before.split("\n");
+  if (original.at(-1) === "") original.pop();
+  let cursor = 0;
+  const parts: string[][] = [];
+  for (const { from, removed, lines } of hunks) {
+    if (from < cursor || from + removed > original.length) return;
+    parts.push(original.slice(cursor, from), lines);
+    cursor = from + removed;
+  }
+  parts.push(original.slice(cursor));
+  return verified(parts.flat());
+}
+
+function consumePromiseCalls(revision: string, file: CandidateFile, hunks: readonly Hunk[], added: ReadonlySet<number>,
   pending: Map<string, Set<number>>) {
-  if (![...added].some(line => pending.has(`${path}:${line}`))) return;
+  if (![...added].some(line => pending.has(`${file.path}:${line}`))) return true;
   try {
+    const text = candidateSource(revision, file, hunks);
+    if (!text) return false;
     const ts = createRequire(import.meta.url)("typescript") as typeof import("typescript");
-    const source = ts.createSourceFile(path, lines.join("\n"), ts.ScriptTarget.Latest, true);
+    const source = ts.createSourceFile(file.path, text, ts.ScriptTarget.Latest, true);
     const syntax = (source as typeof source & { parseDiagnostics?: readonly DiagnosticWithLocation[] }).parseDiagnostics;
-    if (!syntax) return;
-    const matched: { location: string; column: number }[] = [];
+    if (syntax?.length !== 0) return false;
     function visit(node: Node) {
       if (ts.isCallExpression(node) && !node.questionDotToken && ts.isPropertyAccessExpression(node.expression)) {
         const { expression: receiver, name, questionDotToken } = node.expression;
         if (!questionDotToken && ts.isIdentifier(receiver) && receiver.getText(source) === "Promise"
           && ts.isIdentifier(name) && name.getText(source) === "withResolvers") {
           const { line, character } = source.getLineAndCharacterOfPosition(name.getStart(source));
-          const number = start + line;
-          const location = `${path}:${number}`;
-          const column = character + 1;
-          if (added.has(number) && pending.get(location)?.has(column)) {
-            let statement: Node = node;
-            while (statement.parent && !ts.isStatement(statement)) statement = statement.parent;
-            // 补丁边界可能截断相邻语句。调用所在语句若有语法错误，解析器补出的节点不作为证据。
-            const statementStart = statement.getStart(source);
-            if (!syntax?.some(error => error.start <= statement.end && error.start + error.length >= statementStart)) {
-              matched.push({ location, column });
-            }
-          }
+          const location = `${file.path}:${line + 1}`;
+          const columns = pending.get(location);
+          if (added.has(line + 1) && columns?.delete(character + 1) && !columns.size) pending.delete(location);
         }
       }
       ts.forEachChild(node, visit);
     }
     visit(source);
-    for (const { location, column } of matched) {
-      const columns = pending.get(location);
-      columns?.delete(column);
-      if (columns?.size === 0) pending.delete(location);
-    }
+    return true;
   } catch {
-    // 无法解析时保留待核对的诊断，由成员接手。
+    return false;
   }
 }
 
 // 设备池已用 git apply 验过补丁，诊断位置使用应用后的行号。
-function coversDiagnostics(patch: string, lines: readonly string[]) {
+function coversDiagnostics(patch: string, lines: readonly string[], revision: string, files: readonly CandidateFile[]) {
   const required = new Set<string>();
   const promiseCalls = new Map<string, Set<number>>();
   for (const line of lines) {
@@ -98,36 +123,37 @@ function coversDiagnostics(patch: string, lines: readonly string[]) {
   }
   let path: string | undefined;
   let next = 0;
-  let start = 0;
-  const hunkLines: string[] = [];
+  const hunks: Hunk[] = [];
   const added = new Set<number>();
-  function finishHunk() {
-    if (path && promiseCalls.size) consumePromiseCalls(path, start, hunkLines, added, promiseCalls);
-    hunkLines.length = 0;
+  function finishFile() {
+    const file = path && promiseCalls.size && files.find(item => item.path === path);
+    if (file && !consumePromiseCalls(revision, file, hunks, added, promiseCalls)) return false;
+    hunks.length = 0;
     added.clear();
+    return true;
   }
   for (const line of patch.split("\n")) {
     if (line.startsWith("diff --git ")) {
-      finishHunk();
+      if (!finishFile()) return false;
       path = undefined;
       next = 0;
     } else if (!next && line.startsWith("+++ b/after/")) path = line.slice("+++ b/after/".length);
     else if (line.startsWith("@@ ")) {
-      const hunk = /^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(line);
+      const hunk = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,\d+)? @@/.exec(line);
       if (!path || !hunk) return false;
-      finishHunk();
-      start = next = Number(hunk[1]);
+      next = Number(hunk[3]);
+      const removed = Number(hunk[2] ?? 1);
+      if (promiseCalls.size) hunks.push({ from: Number(hunk[1]) - (removed ? 1 : 0), removed, lines: [] });
     } else if (next && (line.startsWith("+") || line.startsWith(" "))) {
       if (line.startsWith("+")) {
         required.delete(`${path}:${next}`);
         if (promiseCalls.size) added.add(next);
       }
-      if (promiseCalls.size) hunkLines.push(line.slice(1));
+      if (promiseCalls.size) hunks.at(-1)?.lines.push(line.slice(1));
       next++;
     }
   }
-  finishHunk();
-  return required.size === 0 && promiseCalls.size === 0;
+  return finishFile() && required.size === 0 && promiseCalls.size === 0;
 }
 
 // 只采纳设备池已验证并持久化的原补丁。重读协议会复算文件清单和补丁摘要。
@@ -144,7 +170,7 @@ function attributedCheckFailure(row: WorkerAttempt, c: Claim, files: readonly st
   const check = receipt.isolation;
   return check?.step === "quality" && check.outcome === "exit" && (check.exitCode === 1 || check.exitCode === 2)
     && !check.diagnosticsIncomplete && !check.reviewCheckout && !!check.diagnostics?.length
-    && validIsolationDiagnostics(check, changed) && coversDiagnostics(receipt.candidatePatch, check.diagnostics);
+    && validIsolationDiagnostics(check, changed) && coversDiagnostics(receipt.candidatePatch, check.diagnostics, row.revision, receipt.candidateFiles);
 }
 
 function automaticRecovery(repo: string, c: Claim, delivery: IssueDeliveryOptions | undefined): IssueDeliveryOptions | undefined {

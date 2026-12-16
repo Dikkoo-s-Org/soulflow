@@ -90,6 +90,7 @@ const firstPromiseCall = "const first = Promise.withResolvers<boolean>();";
 const secondPromiseCall = "const second = Promise.withResolvers<string>();";
 const promiseScenarios: Readonly<Record<string, {
   name: string; second?: string; member?: string; shift?: number; sameLine?: boolean; unchanged?: boolean; code?: string;
+  prefix?: string; syntaxError?: boolean;
 } | undefined>> = {
   "promise-calls": { name: "两处新增 Promise.withResolvers 调用在原批准提交上只续派一次" },
   "promise-digest": { name: "回执摘要冲突时两处调用均不能触发续派" },
@@ -99,6 +100,12 @@ const promiseScenarios: Readonly<Record<string, {
   "promise-wrong-column": { name: "同一新增行的错列不触发续派", shift: 1 },
   "promise-same-line": { name: "同一行的正确列不能覆盖另一处非调用诊断", second: `${secondPromiseCall} Promise.withResolvers;`, sameLine: true },
   "promise-incomplete": { name: "未闭合的调用不触发续派", second: "const second = Promise.withResolvers(" },
+  "promise-next-error": { name: "未闭合调用的语法错误落在下一条语句时拒绝续派",
+    second: "const second = Promise.withResolvers(42", syntaxError: true },
+  "promise-hidden-new": { name: "补丁片段外的 new 无法核实时不把构造器当作调用",
+    prefix: "export const value = new", second: "Promise.withResolvers();" },
+  "promise-hidden-comment": { name: "片段外开启的多行注释无法核实时不续派",
+    prefix: "/*", second: "Promise.withResolvers();" },
   "promise-unknown": { name: "匹配的调用和未知诊断混合时不触发续派", code: "TS9999" },
   "promise-old-line": { name: "旧的上下文行上的调用不触发续派", unchanged: true },
   "promise-no-authorization": { name: "两处调用均匹配但缺少授权时不触发续派" },
@@ -118,7 +125,8 @@ async function originalFailure(scenario: string) {
     : typeMismatch ? "export const ready: boolean = false;" : fileText.trimEnd();
   const below = promise?.unchanged ? [secondPromiseCall]
     : !assertion && oldError ? ["export const previous: number = true;"] : [];
-  const beforeLines = [...above, sourceLine, ...below];
+  const prefix = promise?.prefix ? [promise.prefix, "// one", "// two", "// three"] : [];
+  const beforeLines = [...prefix, ...above, sourceLine, ...below];
   const before = [...beforeLines, ""].join("\n");
   const fixture = await queueFixture([1], base, new Map([[1, { path, text: before }]]));
   const original = fixture.claims.get("1");
@@ -139,11 +147,14 @@ async function originalFailure(scenario: string) {
       : (assertion || typeMismatch) && !oldError ? '"true"' : "true";
     const changedLine = sourceLine.replace("false", replacement);
     const second = promise?.second ?? secondPromiseCall;
-    const additions = promise ? [firstPromiseCall, ...(promise.unchanged ? [] : [second])] : [changedLine];
-    const after = [...above, ...additions, ...below, ""].join("\n");
+    const additions = promise?.prefix ? [second] : promise
+      ? [firstPromiseCall, ...(promise.unchanged ? [] : [second]), ...(promise.syntaxError ? ["", "const y = 2;"] : [])]
+      : [changedLine];
+    const after = [...prefix, ...above, ...additions, ...below, ""].join("\n");
     const candidateFiles = [{ path, before: contentDigest(before), after: contentDigest(after), mode: 0o100644 }];
     const candidatePatch = [`diff --git a/before/${path} b/after/${path}`, `--- a/before/${path}`, `+++ b/after/${path}`,
-      `@@ -1,${beforeLines.length} +1,${above.length + additions.length + below.length} @@`,
+      ...(prefix.length ? ["@@ -2,4 +2,4 @@", ...prefix.slice(1).map(line => ` ${line}`)]
+        : [`@@ -1,${beforeLines.length} +1,${above.length + additions.length + below.length} @@`]),
       ...above.map(line => ` ${line}`), `-${sourceLine}`, ...additions.map(line => `+${line}`),
       ...below.map(line => ` ${line}`), ""].join("\n");
     const code = assertion ? "TEST:ERR_ASSERTION" : scenario === "environment" ? "TS2307"
@@ -151,10 +162,11 @@ async function originalFailure(scenario: string) {
     const diagnosticLine = oldError ? 2 : above.length + 1;
     const column = assertion ? (beforeLines[diagnosticLine - 1]?.indexOf("assert.equal") ?? -1) + 1 : 14;
     assert.ok(column > 0);
-    const diagnostics = promise ? [
+    const diagnostics = prefix.length ? [`${path}:5:9 TS2550`] : promise ? [
       `${path}:1:${firstPromiseCall.indexOf("withResolvers") + 1} TS2550`,
       ...(promise.sameLine ? [`${path}:2:${second.indexOf("withResolvers") + 1} TS2550`] : []),
       `${path}:2:${second.lastIndexOf(promise.member ?? "withResolvers") + 1 + (promise.shift ?? 0)} ${promise.code ?? "TS2550"}`,
+      ...(promise.syntaxError ? [`${path}:4:1 TS1005`] : []),
     ] : [`${path}:${diagnosticLine}:${column} ${code}`];
     const failure = readCodeReceipt({ id: offer.id, digest: offer.digest, phase: "failed", at: 3, failureStage: "tests",
       isolation: { step: "quality", outcome: "exit", exitCode: promise ? 2 : 1, diagnostics,
