@@ -2,10 +2,11 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import postgres from "postgres";
 import { createWorkbenchServer } from "../../src/workbench/demo-server.mts";
 import type { WorkbenchOptions } from "../../src/workbench/server-options.mts";
 import { openKnowledge } from "../../src/knowledge/store.mts";
@@ -14,6 +15,94 @@ import { code, packet, requirements, runReviews } from "../delivery/review/fixtu
 
 const database = process.env.SOULFLOW_TEST_KNOWLEDGE_DATABASE;
 const integration = { skip: !database && "需提供已初始化的隔离 PostgreSQL 项目经验库" };
+
+test("[AC-1] [Issue #497] HTTP 独立授权、并发撤销和重启只读取确切版本的许可", integration, async t => {
+  assert.ok(database);
+  const repo = `fixture/${randomUUID()}`;
+  const options = { knowledgeDatabase: database, project: { githubRepo: repo } };
+  const id = randomUUID();
+  const path = "AGENTS.md";
+  const source = "Use the checked-in verifications.\n";
+  const app = await start(options);
+  const git = (...args: string[]) => execFileSync("git", ["-C", app.workspace, ...args], { encoding: "utf8" });
+  try {
+    writeFileSync(join(app.workspace, path), source);
+    git("add", path);
+    git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "fixture");
+    const revision = git("rev-parse", "HEAD").trim();
+    const realFetch = globalThis.fetch;
+    let publicRepository = true;
+    t.mock.method(globalThis, "fetch", (url: RequestInfo | URL, init?: RequestInit) => {
+      const href = String(url);
+      if (href === `https://api.github.com/repos/${repo}`) return Promise.resolve(Response.json({
+        id: 497, full_name: repo, default_branch: "main", private: !publicRepository, visibility: publicRepository ? "public" : "private",
+      }));
+      if (href === `https://api.github.com/repos/${repo}/git/ref/heads/main`) {
+        assert.equal(init?.credentials, "omit");
+        return Promise.resolve(Response.json({ object: { type: "commit", sha: revision } }));
+      }
+      return realFetch(url, init);
+    });
+    const content = { title: "引用", category: "调研", body: "核对固定版本的入口。" };
+    const config = await (await app.read()).json();
+    assert.equal((await app.post({ action: "create", id, version: 0, reason: "试用", content })).status, 200);
+    assert.equal((await app.post({ action: "approve", id, version: 1 })).status, 200);
+    const read = async (workbench = app) => (await workbench.read(`/${id}`)).json();
+    assert.deepEqual((await read()).permissions, []);
+    const grant = { action: "authorize", id, version: 2, confirmed: true, revision, path };
+    if (!config.researchPathAvailable) {
+      assert.equal((await app.post(grant)).status, 409);
+      assert.equal((await read()).history[0].status, "approved");
+      t.diagnostic("已验证缺许可表时的原审核和历史。预建表环境用于后续授权断言。");
+      return;
+    }
+    assert.equal((await app.post(grant, "https://example.invalid")).status, 403);
+    assert.equal((await app.post({ ...grant, confirmed: false })).status, 422);
+    publicRepository = false;
+    assert.equal((await app.post(grant)).status, 409);
+    publicRepository = true;
+    const granted = await Promise.all([app.post(grant), app.post(grant)]);
+    assert.deepEqual(granted.map(response => response.status).sort(), [200, 409]);
+    assert.deepEqual((await read()).permissions, [{ id, version: 3, revision, path, repositoryId: "497" }]);
+    const readStore = openKnowledge(database, repo, () => []);
+    const probe = postgres(database, { max: 1 });
+    try {
+      assert.equal((await readStore.currentResearchPaths(revision))[0]?.version, 3);
+      const observe = async () => {
+        const versions: number[][] = [];
+        await readStore.sendCurrent(revision, async current => {
+          // 用独立连接在模拟的仓库核对期间探测撤销所需的锁，不靠延时猜测并发顺序。
+          const [row] = await probe`SELECT pg_try_advisory_xact_lock(hashtextextended(${repo}, 0)) AS acquired`;
+          assert.equal(row?.acquired, false);
+          versions.push(current().map(row => row.version));
+        });
+        return versions;
+      };
+      assert.deepEqual(await observe(), [[3]]);
+      const revoke = { action: "revoke", id, version: 3 };
+      const revoked = await Promise.all([app.post(revoke), app.post(revoke)]);
+      assert.deepEqual(revoked.map(response => response.status).sort(), [200, 409]);
+      assert.deepEqual(await observe(), [[]]);
+      assert.deepEqual(await readStore.currentResearchPaths(revision), []);
+      assert.equal((await read()).history[0].status, "approved");
+      assert.equal((await app.post({ ...grant, version: 4 })).status, 200);
+      assert.equal((await app.post({ action: "revise", id, version: 5, reason: "更正", content })).status, 200);
+      assert.deepEqual(await readStore.currentResearchPaths(revision), []);
+      assert.equal((await app.post({ action: "approve", id, version: 6 })).status, 200);
+      assert.equal((await app.post({ ...grant, version: 7 })).status, 200);
+      assert.equal((await app.post({ action: "withdraw", id, version: 8 })).status, 200);
+      assert.deepEqual(await readStore.currentResearchPaths(revision), []);
+    } finally {
+      await Promise.all([readStore.close(), probe.end()]);
+    }
+  } finally { await app.close(); }
+  const restarted = await start(options);
+  try {
+    const { history, permissions } = await (await restarted.read(`/${id}`)).json();
+    assert.equal(history[0].status, "withdrawn");
+    assert.deepEqual(permissions.map((item: { version: number }) => item.version), [8, 5, 3]);
+  } finally { await restarted.close(); }
+});
 
 async function start(options: WorkbenchOptions, origin = options.project?.githubRepo) {
   const workspace = mkdtempSync(join(tmpdir(), "knowledge-"));

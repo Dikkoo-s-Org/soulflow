@@ -1,5 +1,5 @@
 import type { LiveOptions, WorkbenchOptions } from "./server-options.mts";
-import { openKnowledge, validateKnowledge } from "../knowledge/store.mts";
+import { openKnowledge, validateKnowledge, type Knowledge } from "../knowledge/store.mts";
 import { createGitHubSelector } from "../planning/github-selection.mts";
 import { createConversationDelivery, type IssueProposal } from "./conversation/delivery.mts";
 import { createPlannedIssuePublication, type IssuePublication } from "./issue/publication.mts";
@@ -38,7 +38,7 @@ import { createConversationFlows, type Artifact, type Flow, type StoredFlow } fr
 import { readRelatedIssues, snapshotIssueCandidates } from "../planning/project-context.mts";
 import { createWorkbenchProjectContext } from "./project-sources.mts";
 import { createCodexInbox } from "./decisions/inbox.mts";
-import { freezePlanningSources } from "./frozen-planning-sources.mts";
+import { freezePlanningSources, publicPlanningFile, researchExperienceInput } from "./frozen-planning-sources.mts";
 import { createDecisionDemo, type DecisionCard } from "./decisions/demo.mts";
 import { createAcceptance, maxAcceptanceNote, type StoredAcceptance } from "./acceptance.mts";
 import { createMembers } from "./members.mts";
@@ -187,6 +187,7 @@ function createSingleWorkbenchServer(receiptDelay?: number, live?: LiveOptions, 
     },
   );
   const localCodex = initialize(() => createLocalCodexRuntime(dispatchConcurrency, issueUsage, repository?.codex));
+  let knowledge: Knowledge | undefined;
   let queueFlows: ReturnType<typeof createConversationFlows> | undefined;
   let ticketDrafts: ReturnType<typeof createTicketDrafts> | undefined;
   const { codex, inbox, flows, dispatch, acceptance, github, issuePlanning, issueAmendments } = initialize(
@@ -199,6 +200,9 @@ function createSingleWorkbenchServer(receiptDelay?: number, live?: LiveOptions, 
         audit.checkpoint("public-research"), issueUsage);
       const codex = live ? createCodexInbox(live[0], {
         limit: limits.codex, answerMaxLength,
+        ...(knowledgeDatabase && personal && repo ? {
+          researchContext: (flow, base, signal, send) => knowledge && researchExperienceInput(live[0], knowledge, flow, base, signal, send),
+        } : {}),
         startResearchEvaluation: readOnly, researchModel: qualityModel ?? issueDelivery?.planningModel,
         researchTimeoutMs: issueDelivery?.timeoutMs ?? runtimeTimeout("SOULFLOW_QUALITY_REVIEW_TIMEOUT_MS"),
         record(event) {
@@ -433,8 +437,9 @@ function createSingleWorkbenchServer(receiptDelay?: number, live?: LiveOptions, 
     };
     const dispatchStatus = createDispatchStatus({ flows, dispatch, monitor, localCodex, remoteLink });
     // 只使用服务端的单仓绑定。未配置或启用成员、多仓时不创建知识连接。
-    const knowledge = knowledgeDatabase && personal && repo
-      ? openKnowledge(knowledgeDatabase, repo, () => github?.experienceDrafts() ?? []) : undefined;
+    knowledge = knowledgeDatabase && personal && repo
+      ? openKnowledge(knowledgeDatabase, repo, () => github?.experienceDrafts() ?? [],
+        reference => publicPlanningFile(live[0], repo, reference)) : undefined;
     const server: Server = createServer(createWorkbenchRequestHandler({
       ...(knowledge ? { knowledge } : {}),
       address, getAddress: repository?.getAddress ?? (() => server.address()), memberFor, workspace: live?.[0], audit, codexLimit: limits.codex,

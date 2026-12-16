@@ -9,11 +9,12 @@ export async function routeKnowledge({ request, path, member, send }: WorkbenchR
   const { repo } = store;
   try {
     if (request.method === "GET") {
-      if (path === root) return send(200, { repo });
+      if (path === root) return send(200, { repo, researchPathAvailable: await store.researchPathAvailable() });
       if (path === `${root}/approved`) return send(200, { repo, items: await store.list(true) });
       const id = path.slice(root.length + 1);
       if (!isEntryId(id)) return send(404, { error: "未找到经验。" });
-      return send(200, { repo, history: await store.history(id) });
+      const [history, permissions] = await Promise.all([store.history(id), store.researchPermissions(id)]);
+      return send(200, { repo, history, permissions });
     }
     if (request.method !== "POST" || path !== root) return false;
     const body = await readJson(request, 48 * 1024);

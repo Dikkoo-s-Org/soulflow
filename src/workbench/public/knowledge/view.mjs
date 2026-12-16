@@ -7,6 +7,7 @@ const detail = byId("detail");
 const message = byId("message");
 const states = { pending: "待审核", approved: "已生效", withdrawn: "已撤回", rejected: "已退回" };
 let repo;
+let researchPathAvailable = false;
 let items = [];
 let selected;
 let search = false;
@@ -59,7 +60,9 @@ async function save(command) {
     if (current !== generation) return;
     selected = entry.id;
     filter.value = "";
-    await load(false, entry.status === "pending" ? "已保存，批准后才能检索。" : states[entry.status]);
+    const referenceFeedback = { authorize: "已授权调研引用。", revoke: "已撤销调研引用，经验仍可检索。" };
+    await load(false, referenceFeedback[command.action]
+      || (entry.status === "pending" ? "已保存，批准后才能检索。" : states[entry.status]));
   } catch (error) {
     if (current !== generation) return;
     feedback(error.message, true);
@@ -129,6 +132,56 @@ function edit(row, saved) {
   feedback("保存后需单独批准。修订会立即停用旧版本。");
 }
 
+function showPermission(controls, row, permission) {
+  const panel = node("div", "", "knowledge-controls");
+  panel.append(node("p", `${repo} · 经验 v${row.version} · 用于调研时引用公开源码`));
+  if (permission) {
+    panel.append(node("p", `${permission.revision} · ${permission.path}`),
+      button("撤销调研引用", () => save({ action: "revoke", id: row.id, version: row.version })));
+  } else {
+    panel.append(button("授权调研引用", () => editPermission(row)));
+  }
+  controls.append(panel);
+}
+
+function editPermission(row) {
+  ++generation;
+  editing(true);
+  detail.replaceChildren(node("h3", "授权调研引用"),
+    node("p", `${repo} · 当前经验 v${row.version} · 许可绑定新版本 v${row.version + 1}`),
+    node("p", "用途为在调研阶段引用该提交中的公开源码。"));
+  const form = node("form");
+  for (const [name, title] of [["revision", "固定提交号"], ["path", "公开文件的仓库相对路径"]]) {
+    const label = node("label", title);
+    const input = node("input");
+    input.name = name;
+    input.required = true;
+    label.append(input);
+    form.append(label);
+  }
+  const confirm = node("label", "我授权在本项目调研中引用上述版本和路径的公开源码");
+  const checkbox = node("input");
+  checkbox.type = "checkbox";
+  checkbox.required = true;
+  confirm.prepend(checkbox);
+  const actions = node("div", "", "knowledge-controls");
+  actions.append(node("button", "确认授权", "button button-primary"), button("取消", () => render()));
+  form.append(confirm, actions);
+  form.oninput = event => {
+    if (event.target !== checkbox) checkbox.checked = false;
+  };
+  form.onsubmit = event => {
+    event.preventDefault();
+    if (!checkbox.checked) return;
+    const fields = new FormData(form);
+    void save({ action: "authorize", id: row.id, version: row.version, confirmed: true,
+      revision: fields.get("revision").trim(), path: fields.get("path").trim() });
+  };
+  detail.append(form);
+  form.querySelector("input").focus();
+  feedback("仅支持公开主干可追溯的提交。修改输入后需重新勾选。");
+}
+
 function show(row) {
   const current = ++generation;
   const status = node("small", `${label(row)}  /  ${row.category}`, "knowledge-tag");
@@ -142,17 +195,29 @@ function show(row) {
     if (row.available) controls.append(button(`批准 v${row.version}`, () => decide("approve"), true));
     controls.append(button("退回", () => decide("reject")));
   }
-  if (row.status === "approved") controls.append(button("撤回", () => decide("withdraw")));
+  if (row.status === "approved") {
+    controls.append(button("撤回", () => decide("withdraw")));
+    void request(`/${row.id}`).then(({ permissions }) => {
+      if (current !== generation) return;
+      const permission = permissions.find(item => item.version === row.version);
+      if (permission || (researchPathAvailable && row.available)) showPermission(controls, row, permission);
+    }).catch(error => {
+      if (current === generation) feedback(error.message, true);
+    });
+  }
   if (row.available) controls.append(button("修订", () => edit(row)));
   controls.append(button("版本记录", async () => {
     try {
-      const { history } = await request(`/${row.id}`);
+      const { history, permissions } = await request(`/${row.id}`);
       if (current !== generation) return;
+      const byVersion = new Map(permissions.map(item => [item.version, item]));
       const timeline = node("div");
       for (const item of history) {
         const entry = node("details");
         entry.append(node("summary", `${states[item.status]} · ${metadata(item)}`), node("strong", `${item.title} · ${item.category}`),
           node("p", item.body));
+        const permission = byVersion.get(item.version);
+        if (permission) entry.append(node("p", `${repo} · ${permission.revision} · ${permission.path} · 调研引用许可`));
         timeline.append(entry);
       }
       detail.querySelector(".timeline")?.remove();
@@ -206,6 +271,7 @@ async function load(approved, note) {
       const config = await request("");
       if (current !== generation) return;
       repo = config.repo;
+      researchPathAvailable = config.researchPathAvailable === true;
       byId("project").textContent = `${repo} · 个人工作台`;
     }
     const data = search ? await request("/approved") : await request("", { action: "refresh" });

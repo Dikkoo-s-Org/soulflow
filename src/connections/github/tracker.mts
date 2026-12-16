@@ -14,8 +14,8 @@ export function validateGitHubRepo(repo: string) {
   if (!repoPattern.test(repo) || repo.endsWith("/.") || repo.endsWith("/..")) throw Error("GitHub 仓库应为 owner/repository。");
 }
 
-export async function matchesGitHubOrigin(workspace: string, repo: string) {
-  const { stdout } = await exec("git", ["-C", workspace, "remote", "get-url", "origin"], queryLimits());
+export async function matchesGitHubOrigin(workspace: string, repo: string, signal?: AbortSignal) {
+  const { stdout } = await exec("git", ["-C", workspace, "remote", "get-url", "origin"], { ...queryLimits(), signal });
   const found = /^(?:https:\/\/github\.com\/|git@github\.com:|ssh:\/\/git@github\.com\/)([^/]+\/[^/]+)$/i.exec(stdout.trim())?.[1];
   return found?.replace(/\.git$/i, "").toLowerCase() === repo.toLowerCase();
 }
