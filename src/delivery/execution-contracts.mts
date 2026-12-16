@@ -100,7 +100,23 @@ export type DeliveryFailure = {
   candidateSnapshot?: CandidateSnapshot;
   issueCandidateDigest?: string;
 };
+export type TaskEvidenceControl = {
+  closed(): boolean;
+  hasCurrentStart(batch: string, issue: number): boolean;
+  version(batch: string, issue: number): string | false | undefined;
+  reserve(batch: string, issue: number, expected: string, id: string): void;
+  confirm(batch: string, issue: number, expected: string, id: string, thread: string): boolean;
+};
+
+// 每轮在最后启动点占位，只有收到实际会话回执才确认。跨进程只传递标识。
+export type ModelStartGuard = {
+  version: string;
+  reserve(id: string): void;
+  confirm(id: string, thread: string): void;
+};
+
 export type PrepareIssue = (input: {
+  startGuard?: ModelStartGuard;
   number: number; flowId?: string; planVersion?: number; spec: DeliverySpec; branch: string; upstream: string[]; publisher: IssuePublisher;
   previousFailure?: DeliveryFailure;
   previousCandidate?: { patch: string; sha256: string };

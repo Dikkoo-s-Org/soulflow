@@ -29,10 +29,16 @@ export type CodeWork = WorkerProof & {
   previousCandidatePatch?: { patch: string; sha256: string };
 };
 
-export type CodeOffer = { version: number; id: string; digest: string; work: CodeWork };
+export type CodeOffer = { version: number; id: string; digest: string; work: CodeWork; startVersion?: string };
+export type ModelStartReceipt = { id: string; digest: string; at: number; request: string; process: string;
+  round: number; version: string } & ({ phase: "start-request" } | { phase: "start-confirmed"; thread: string });
+export function modelStartRequest(device: string, instance: string, receipt: Omit<ModelStartReceipt, "request" | "at" | "phase">) {
+  return contentDigest(JSON.stringify([device, instance, receipt.process, receipt.id, receipt.digest, receipt.version, receipt.round]));
+}
 export type CodexTiming = { attemptId: string; thread: string; startedAt: number; finishedAt: number };
 export type CodexInterval = { processId: string; startedMs: number; finishedMs: number };
 export type CodeReceipt = { id: string; digest: string } & (
+  | ModelStartReceipt
   | { phase: "accepted"; at: number }
   | { phase: "started"; at: number; thread: string }
   | { phase: "tested"; at: number; output: string; patch: string; patchDiagnostics?: PatchDiagnostic[];
@@ -79,7 +85,9 @@ export function readWorkerCapacity(input: unknown, maxSlots: number) {
       || !matches(value.repo, repoPattern) || !positive(value.slots) || value.slots > maxSlots || typeof value.ready !== "boolean") return;
   const bytes = value.editFileBytes;
   if (bytes !== undefined && (!positive(bytes) || bytes > codeEditFileHardLimit)) return;
+  if (value.modelStart !== undefined && value.modelStart !== true) return;
   return { instance: value.instance, repo: value.repo.toLowerCase(), slots: value.slots, ready: value.ready,
+    ...(value.modelStart === true ? { modelStart: true as const } : {}),
     ...(bytes === undefined ? {} : { editFileBytes: bytes }) };
 }
 
@@ -114,13 +122,24 @@ export function readCodeOffer(input: unknown, config = readCodeWorkerConfig()): 
   const offer = object(input);
   if (!offer || offer.version !== workerProtocolVersion || !matches(offer.id, workerId) || !matches(offer.digest, workerDigest)
       || !validCodeWork(offer.work, config) || contentDigest(JSON.stringify(offer.work)) !== offer.digest) return;
-  return { version: offer.version, id: offer.id, digest: offer.digest, work: offer.work };
+  if (offer.startVersion !== undefined && !matches(offer.startVersion, workerDigest)) return;
+  return { version: offer.version, id: offer.id, digest: offer.digest, work: offer.work,
+    ...(typeof offer.startVersion === "string" ? { startVersion: offer.startVersion } : {}) };
 }
 
 export function readCodeReceipt(input: unknown, config = readCodeWorkerConfig()): CodeReceipt | undefined {
   const value = object(input);
   if (!value || !matches(value.id, workerId) || !matches(value.digest, workerDigest) || !positive(value.at)) return;
   const phase = value.phase;
+  if (phase === "start-request" || phase === "start-confirmed") {
+    if (!matches(value.request, workerDigest) || !matches(value.version, workerDigest)
+      || !matches(value.process, workerId) || !positive(value.round)) return;
+    const start = { id: value.id, digest: value.digest, at: value.at, request: value.request,
+      version: value.version, process: value.process, round: value.round };
+    if (phase === "start-request") return { ...start, phase };
+    if (matches(value.thread, threadPattern)) return { ...start, phase, thread: value.thread };
+    return;
+  }
   const tokenTurns = readWorkerTokenTurns(value.tokenTurns);
   if (value.tokenTurns !== undefined && (!tokenTurns || !["tested", "failed", "interrupted"].includes(String(phase)))) return;
   const fields = { id: value.id, digest: value.digest, at: value.at, ...(tokenTurns ? { tokenTurns } : {}) };
@@ -193,4 +212,4 @@ export function readCodexInterval(input: unknown): CodexInterval | undefined {
   return { processId, startedMs, finishedMs };
 }
 
-export type CodeWorkerDevice = { id: string; name: string; instance: string; repo: string; slots: number; ready: boolean; local?: boolean; editFileBytes?: number };
+export type CodeWorkerDevice = { id: string; name: string; instance: string; repo: string; slots: number; ready: boolean; local?: boolean; editFileBytes?: number; modelStart?: true };

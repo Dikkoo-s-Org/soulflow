@@ -12,6 +12,7 @@ import { matchesLocalCandidate } from "./recovery/local-candidate.mts";
 import { activePrePrAmendment, amendedSpec } from "./amendment/record.mts";
 
 type Options = {
+  evidenceReady?: (claim: Claim) => boolean;
   tracker: IssueTracker;
   delivery: IssueReadyQueueCapabilities | undefined;
   claims: ReadonlyMap<number, Claim>;
@@ -30,7 +31,7 @@ type Options = {
 };
 
 export function createIssueReadyQueue({ tracker, delivery, claims, signal, maxActive, jobs, deliveries, pendingRequest,
-  dispatchReviewFix, queueWorkerRetry, connectionFor, save, permits, hasAvailableDevice, develop }: Options) {
+  dispatchReviewFix, queueWorkerRetry, connectionFor, save, permits, hasAvailableDevice, develop, evidenceReady }: Options) {
   const deviceFileNeeds = new Map<number, { binding: string; bytes: number }>();
   let deviceQueueCursor: number | undefined;
   let startedSourceRefresh = false;
@@ -52,7 +53,7 @@ export function createIssueReadyQueue({ tracker, delivery, claims, signal, maxAc
       // 切换模式后保留未启动的本机授权，直到本机执行恢复。
       if ((item.delivery?.createFiles?.length || item.failure?.issueCandidateDigest !== undefined || item.issueCandidates?.length)
         && delivery.executionMode !== "local") continue;
-      if (item.requestId === pendingRequest()) continue;
+      if (item.requestId === pendingRequest() || evidenceReady?.(item) === false) continue;
       const { claim: c, ready: receiptReady, automatic } = queueWorkerRetry(item);
       if (!c.delivery) continue;
       const claimTracker = connectionFor(c.claimedBy);

@@ -22,6 +22,196 @@ import { createWorkbenchServer } from "../../src/workbench/demo-server.mts";
 import { isStoredResearchEvaluation } from "../../src/planning/conversation/research-evaluation.mts";
 import { createConversationFlows } from "../../src/planning/conversation/flow.mts";
 import { freezePlanningSources, frozenPlanningInput } from "../../src/workbench/frozen-planning-sources.mts";
+import type { DeliveryTracker } from "../../src/connections/issue-tracker.mts";
+import type { BatchEvidence } from "../../src/planning/conversation/state.mts";
+import { currentDevelopmentPlan } from "../../src/planning/conversation/flow.mts";
+import { createConversationDelivery, type IssueProposal } from "../../src/workbench/conversation/delivery.mts";
+import { createIssueDispatch, type Claim } from "../../src/workbench/issue/dispatch.mts";
+import { passingQualityReview, readyQualityFlow, validation } from "../fixtures/planning-quality.mts";
+import { makeIssue } from "../conversation/fixtures/batch.mts";
+import { openPublicationWorkbench } from "../conversation/fixtures/environment.mts";
+import { sha256Hex } from "../../src/integrity/sha256.mts";
+import { readGitHubSelection } from "../../src/planning/github-selection.mts";
+
+test("[AC-3] [Issue #513] 真实 HTTP 按结论等待、补证逐项批准，重启保留历史且重复请求不扩大认领", async t => {
+  const root = await mkdtemp(join(tmpdir(), "souflow-task-evidence-http-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const database = join(root, "activity.sqlite");
+  const template = await readyQualityFlow("按已有工单实现功能并核对资料。");
+  const revision = "a".repeat(40);
+  const sourceText = "原始资料否定待核实结论。";
+  const project = { plan: { status: "unconfigured" as const }, github: { status: "read" as const, repo: "a/b" },
+    repository: { revision, commits: [] }, planningSources: { omitted: 0, files: [{ path: "docs/reference.md", status: "read" as const,
+      bytes: Buffer.byteLength(sourceText), sha256: sha256Hex(sourceText) }] } };
+  const issues = new Map([1, 2, 3].map(number => [number, makeIssue(number)]));
+  const assigned: number[] = [];
+  const started: number[] = [];
+  let beforeStart: (() => Promise<void>) | undefined;
+  let afterReservation: (() => Promise<void>) | undefined;
+  const evaluator: ResearchEvaluator = { async readSources() { return { "docs/reference.md": sourceText }; }, async evaluate(input) {
+    const receipt = recoveryResearchReceipt(input);
+    const conclusion = present(receipt.conclusions[0]);
+    const supplement = input.report.sections[1]?.text.includes("补充证据已验证");
+    conclusion.judgment = supplement ? "supported" : "refuted";
+    conclusion.reason = supplement ? "新增材料支持原句。" : "原材料反驳原句。";
+    conclusion.followUp = "补齐原句的直接证据。";
+    conclusion.evidence = conclusion.evidence.map(evidence => ({ ...evidence, relation: supplement ? "supports" : "refutes" }));
+    return { receipt, run: recoveryResearchRun };
+  } };
+  const tracker: DeliveryTracker = {
+    repo: "a/b", account: async () => "member", candidates: async () => [...issues.values()],
+    async read(number) { return structuredClone(present(issues.get(number))); },
+    async assign(number, login) { assigned.push(number); present(issues.get(number)).assignees = [login]; },
+    delivery: { async checkout() { return assert.fail("受控启动替身不检出"); },
+      async publish({ issue, head }) {
+        const pull = { number: 100 + issue, head, baseName: "main", state: "MERGED", mergeCommit: revision,
+          url: `https://github.com/a/b/pull/${100 + issue}` };
+        present(issues.get(issue)).pulls.push(pull);
+        return pull;
+      },
+      async find(_branch, _head, number) { return [...issues.values()].flatMap(issue => issue.pulls).find(pull => pull.number === number); },
+    },
+  };
+  let activity = openActivityStore(database);
+  let service!: ReturnType<typeof createConversationDelivery>;
+  let workflow!: ReturnType<typeof createConversationFlows>;
+  let dispatcher!: ReturnType<typeof createIssueDispatch>;
+  let http!: Awaited<ReturnType<typeof openPublicationWorkbench>>;
+  const authorization = `Basic ${Buffer.from(`member:${randomUUID()}`).toString("base64")}`;
+  const open = async () => {
+    workflow = createConversationFlows(async (flow, phase) => {
+      const admission = workflow.claimAdmission(flow.id);
+      assert.ok(admission && workflow.confirmAdmissionStart(flow.id, admission));
+      const sections = template.outputs.find(output => output.title === phase.title)?.artifacts.flatMap(artifact => artifact.sections) ?? [];
+      return phase.fields.map(field => sections.find(section => section.title === field)?.text ?? "固定结论原句。");
+    }, 1, activity.record, async () => ({ evidence: project }), activity.checkpoint<StoredFlow>("flows"), undefined, undefined, evaluator);
+    workflow.openQueue(() => true);
+    dispatcher = createIssueDispatch(tracker, activity.checkpoint<Claim>("claims"), async () => assert.fail("不进入只读核验"),
+      () => true, 3, new Map([["member", tracker]]), { specs: new Map(), conversation: true, requireQuality: true, executionMode: "local", pollMs: 60_000,
+        reviewScopeCurrent: claim => !!service.reviewScope(claim, workflow.list().find(flow => flow.id === claim.approval?.flowId)),
+        async prepare(input, connected, signal) {
+          await input.revalidateWorker?.(signal);
+          if (input.number === 1) assert.equal(input.startGuard, undefined);
+          else assert.ok(input.startGuard);
+          const id = sha256Hex(`fixture-start:${input.number}`);
+          await beforeStart?.();
+          input.startGuard?.reserve(id);
+          await afterReservation?.();
+          started.push(input.number);
+          input.startGuard?.confirm(id, `thread-${input.number}`);
+          connected(`thread-${input.number}`);
+          return { workspace: root, branch: input.branch, base: "main", head: revision };
+        } });
+    service = createConversationDelivery(dispatcher, activity.checkpoint<IssueProposal>("proposals"), async (_flow, _plan, candidates) => readGitHubSelection(JSON.stringify({ issues: [1, 2, 3].map(number => ({
+      number, reason: "实施获批范围。", instructions: "按要求验证行为。", files: [`src/task${number}.mts`], sourcePaths: [],
+      dependsOn: number === 3 ? [2] : [], criteria: ["AC-1"], validation,
+    })) }), candidates, new Set([1, 2, 3].map(number => `src/task${number}.mts`)), ["AC-1"]),
+    passingQualityReview, async (_revision, paths) => Object.fromEntries(paths.map(path => [path, "冻结源码"])));
+    http = await openPublicationWorkbench({ activity, workflow, authorization, issuePlanning: service, dispatcher });
+  };
+  const close = async () => { await http.close(); workflow.closeQueue(); await workflow.settled(); await service.close(); await dispatcher.close(); activity.close(); };
+  await open();
+  t.after(async () => { await close(); });
+  const admitted = await http.request("/api/workflows", { prompt: template.prompt, requestId: randomUUID() });
+  assert.equal(admitted.status, 202);
+  const flowId = (await admitted.json() as { flowId: string }).flowId;
+  await workflow.settled();
+  let flow = present(workflow.list().find(item => item.id === flowId));
+  assert.equal(flow.status, "ready");
+  assert.ok(service.begin(flow, "核对三个已有工单。"));
+  for (let count = 0; count < 100 && !service.cards([flow], "member").length; count++) await delay(10);
+  const card = present(service.cards([flow], "member")[0]);
+  assert.equal(card.questions[1]?.id, "taskReferences");
+  assert.equal((await http.request(`/api/decisions/${card.id}/answer`,
+    { authorization: "授权执行并开草稿 PR", taskReferences: "0\n1" })).status, 422);
+  const plan = present(currentDevelopmentPlan(flow));
+  const report = present(flow.outputs.flatMap(output => output.artifacts).find(artifact => artifact.kind === "research"));
+  const conclusion = present(report.researchEvaluation?.conclusions[0]);
+  assert.equal(conclusion.judgment, "refuted");
+  const reference = { reportId: report.id, reportVersion: report.version, reportSha256: researchReport(report).sha256, conclusionId: conclusion.id };
+  const endpoint = `/api/workflows/${flowId}/task-evidence`;
+  const request = (body: object) => http.request(endpoint, { batchId: card.id, version: plan.version, ...body });
+  const read = async () => {
+    const response = await request({ operation: "read" });
+    assert.equal(response.status, 200);
+    return (await response.json() as { taskEvidence: BatchEvidence }).taskEvidence;
+  };
+  const bindings = [1, 2, 3].map(number => ({ task: String(number), dependsOn: number === 3 ? ["2"] : [], conclusions: number === 2 ? [reference] : [] }));
+  assert.equal((await request({ revision: 0, operation: "bind", bindings })).status, 200);
+  let evidence = await read();
+  const original = structuredClone(present(evidence.history.at(-1)));
+  assert.deepEqual(original.tasks.map(task => [task.task, task.status, task.criteria]), [["1", "ready", ["AC-1"]], ["2", "waiting", ["AC-1"]], ["3", "waiting", ["AC-1"]]]);
+  assert.deepEqual(present(original.tasks[1]).waits[0]?.via, ["2"]);
+  assert.deepEqual(present(original.tasks[2]).waits[0]?.via, ["3", "2"]);
+  assert.ok(present(original.tasks[1]).waits[0]?.reason && present(original.tasks[2]).waits[0]?.followUp);
+  assert.equal((await request({ revision: 0, operation: "bind", bindings })).status, 409);
+  const answer = { authorization: "授权执行并开草稿 PR", evidenceRevision: 1 };
+  assert.equal(service.cards([flow], "member")[0]?.questions[1]?.options[0]?.label, "1");
+  assert.equal((await http.request(`/api/decisions/${card.id}/answer`, { ...answer, evidenceRevision: 0 })).status, 409);
+  assert.equal((await http.request(`/api/decisions/${card.id}/answer`, answer)).status, 200);
+  await dispatcher.refresh();
+  assert.deepEqual(assigned, [1]);
+  assert.deepEqual(started, [1]);
+  assert.equal((await http.request(`/api/decisions/${card.id}/answer`, answer)).status, 409);
+  const beforeRestart = await read();
+  const originalOutputs = structuredClone(flow.outputs);
+  assert.equal(beforeRestart.history.at(-1)?.revision, 2);
+  await close();
+  activity = openActivityStore(database);
+  await open();
+  flow = present(workflow.list().find(item => item.id === flowId));
+  assert.deepEqual(await read(), beforeRestart);
+  assert.deepEqual(flow.outputs, originalOutputs);
+  const supplement = { revision: 2, operation: "supplement", reference, text: "补充证据已验证原句适用条件。" };
+  assert.equal((await request(supplement)).status, 200);
+  assert.equal((await request(supplement)).status, 409);
+  evidence = await read();
+  assert.deepEqual(evidence.history[0], original);
+  assert.deepEqual(evidence.history.at(-1)?.tasks.map(task => [task.task, task.status, task.approved !== undefined]), [["1", "ready", true], ["2", "ready", false], ["3", "ready", false]]);
+  assert.equal((await request({ revision: 2, operation: "approve", task: "2" })).status, 409);
+  let revoked: number | undefined;
+  beforeStart = async () => {
+    beforeStart = undefined;
+    revoked = (await request({ ...supplement, revision: 4, text: "该结论仍然存在反例。" })).status;
+  };
+  assert.equal((await request({ revision: 3, operation: "approve", task: "2" })).status, 200);
+  await dispatcher.refresh();
+  for (let retry = 0; retry < 100 && revoked === undefined; retry++) await delay(10);
+  assert.equal(revoked, 200);
+  assert.deepEqual(assigned, [1, 2]);
+  assert.deepEqual(started, [1]);
+  const paused = (await read()).history.at(-1);
+  assert.deepEqual(paused?.tasks.map(row => row.status), ["ready", "waiting", "waiting"]);
+  assert.equal((await request({ ...supplement, revision: 5 })).status, 200);
+  let conflict: number | undefined;
+  afterReservation = async () => {
+    afterReservation = undefined;
+    conflict = (await request({ ...supplement, revision: 7 })).status;
+  };
+  assert.equal((await request({ revision: 6, operation: "approve", task: "2" })).status, 200);
+  await dispatcher.refresh();
+  for (let retry = 0; retry < 100 && conflict === undefined; retry++) await delay(10);
+  assert.equal(conflict, 409);
+  assert.deepEqual(assigned, [1, 2]);
+  assert.deepEqual(started, [1, 2]);
+  assert.equal((await request({ revision: 3, operation: "approve", task: "2" })).status, 409);
+  assert.equal((await request({ revision: 7, operation: "approve", task: "3" })).status, 200);
+  await dispatcher.refresh();
+  evidence = await read();
+  assert.deepEqual(assigned, [1, 2, 3]);
+  assert.deepEqual(started, [1, 2, 3]);
+  assert.deepEqual(evidence.starts.map(start => [start.task, start.thread]), [["2", "thread-2"], ["3", "thread-3"]]);
+  assert.deepEqual(evidence.history.at(-1)?.tasks.map(task => task.criteria), [["AC-1"], ["AC-1"], ["AC-1"]]);
+  const final = structuredClone(evidence);
+  await close();
+  activity = openActivityStore(database);
+  await open();
+  assert.deepEqual(await read(), final);
+  assert.equal((await request({ revision: 4, operation: "approve", task: "3" })).status, 409);
+  await dispatcher.refresh();
+  assert.deepEqual(assigned, [1, 2, 3]);
+  assert.deepEqual(started, [1, 2, 3]);
+});
 
 function present<T>(value: T) {
   assert.ok(value !== undefined && value !== null);

@@ -8,11 +8,90 @@ import test from "node:test";
 import { readCodeWorkerConfig } from "../../src/config/runtime.mts";
 import { createCodeWorkerPool, } from "../../src/execution/code-worker/pool.mts";
 import { probeCodeDeviceLogin } from "../../src/execution/code-worker/login.mts";
-import { contentDigest, readCodeOffer, validCodeWork, workerProtocolVersion, type CodeOffer, } from "../../src/execution/code-worker/protocol.mts";
+import { contentDigest, modelStartRequest, readCodeOffer, validCodeWork, workerProtocolVersion, type CodeOffer, } from "../../src/execution/code-worker/protocol.mts";
 import { IssueVerificationUncertain } from "../../src/execution/issue/verify.mts";
 import { createRemoteHandoff, type RemoteDevice, type RemoteJob } from "../../src/execution/remote/handoff.mts";
 import { handleCodeWorkerRequest } from "../../src/workbench/device/http.mts";
 import { repo, first, revalidate, work, database } from "./fixtures.mts";
+
+test("[AC-2] [Issue #513] 真实受理后启动前与复验返回之间失效均拒绝，旧设备只接无关任务", async t => {
+  const devices = new Map<string, RemoteDevice>();
+  const handoff = createRemoteHandoff({ load: () => [...devices.values()], save(id, device) { devices.set(id, device); return true; } },
+    { load: (): RemoteJob[] => [], save: () => true }, 1000);
+  const enrollment = handoff.addDevice("启动测试设备", "owner");
+  assert.equal(enrollment.status, 201);
+  const { id, key } = enrollment.bundle;
+  const device = { ...first, id, modelStart: true as const };
+  const pool = createCodeWorkerPool(database().checkpoint, new Set([id]));
+  const server = createServer((request, response) => { void handleCodeWorkerRequest(request, response, pool, handoff); });
+  server.listen(0, "127.0.0.1");
+  const stop = new AbortController();
+  t.after(() => { stop.abort(); pool.close(); server.close(); });
+  await once(server, "listening");
+  const address = server.address();
+  assert.ok(address && typeof address !== "string");
+  const send = (path: string, body: object) => fetch(`http://127.0.0.1:${address.port}/v1/code-workers/${id}/${path}`, {
+    method: "POST", headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json" }, body: JSON.stringify(body),
+  });
+  let current = true, reserved = false, confirmations = 0;
+  let blockReview: Promise<void> | undefined;
+  let enteredReview: (() => void) | undefined;
+  const guard = { version: contentDigest("evidence-v1"), reserve() {
+    if (!current) throw new IssueVerificationUncertain("needs-reconciliation");
+    reserved = true;
+  }, confirm() { confirmations++; } };
+  const execution = assert.rejects(pool.execute(work, stop.signal, 10000, () => {}, async () => {
+    enteredReview?.();
+    await blockReview;
+  }, undefined, undefined, false, guard), IssueVerificationUncertain);
+  const response = await send("wait", { ...device, version: workerProtocolVersion });
+  const offer = readCodeOffer((await response.json()).offer);
+  assert.ok(offer);
+  assert.equal(offer.startVersion, guard.version);
+  const receipt = { id: offer.id, digest: offer.digest, at: 100, phase: "accepted" };
+  assert.equal((await send("receipt", { instance: device.instance, receipt })).status, 200);
+  const fields = { ...receipt, process: randomUUID(), version: guard.version, round: 1 };
+  const intent = { ...fields, phase: "start-request", request: modelStartRequest(id, device.instance, fields) };
+  current = false;
+  assert.equal((await send("receipt", { instance: device.instance, receipt: intent })).status, 403);
+  assert.equal(reserved, false);
+  current = true;
+  let release!: () => void;
+  blockReview = new Promise<void>(resolve => { release = resolve; });
+  const entered = new Promise<void>(resolve => { enteredReview = resolve; });
+  const pending = send("receipt", { instance: device.instance, receipt: intent });
+  await entered;
+  current = false;
+  release();
+  assert.equal((await pending).status, 403);
+  assert.equal(reserved, false);
+  current = true;
+  blockReview = undefined;
+  assert.equal((await send("receipt", { instance: device.instance, receipt: intent })).status, 200);
+  assert.equal(reserved, true);
+  // 占位先提交时，补证方必须看到未决事实，不能当作新版本已经生效。
+  assert.equal(pool.attemptsForIssue(work.repo, work.issue)[0]?.modelStarts?.[0]?.thread, undefined);
+  const confirmed = { ...intent, phase: "start-confirmed", thread: "http-start" };
+  assert.equal((await send("receipt", { instance: device.instance, receipt: confirmed })).status, 200);
+  assert.equal(confirmations, 1);
+  assert.equal((await send("receipt", { instance: device.instance,
+    receipt: { ...receipt, at: 101, phase: "started", thread: "http-start" } })).status, 200);
+  pool.close();
+  await execution;
+  const oldPool = createCodeWorkerPool(database().checkpoint, new Set([id]), readCodeWorkerConfig({ SOULFLOW_CODE_WORKER_WAIT_MS: "100" }));
+  t.after(oldPool.close);
+  const legacy = { ...first, id };
+  const poll = oldPool.poll(legacy, stop.signal);
+  await assert.rejects(oldPool.execute(work, stop.signal, 1000, () => {}, revalidate,
+    undefined, undefined, true, guard), { name: "Error", message: "当前没有可接收工单的设备空位。" });
+  const ordinary = oldPool.execute({ ...work, issue: 11 }, stop.signal, 1000, () => {}, revalidate);
+  const ordinaryStopped = assert.rejects(ordinary, IssueVerificationUncertain);
+  const delivered = await poll;
+  assert.ok(delivered.status === 200 && delivered.offer);
+  assert.equal(delivered.offer.startVersion, undefined);
+  oldPool.close();
+  await ordinaryStopped;
+});
 
 test("[AC-3] [Issue #517] explicit device and review limits expand while defaults and lower budgets remain effective", async () => {
   const { codeEditFileBytes, qualitySourceMaxFiles, qualitySourceInputBytes, qualitySourceFileBytes } =

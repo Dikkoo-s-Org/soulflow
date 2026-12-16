@@ -21,7 +21,9 @@ export async function doWork(offer: CodeOffer, root: string, image: string, time
   publish: (receipt: ReceiptContent, at: number) => Promise<void>, enter: (stage: WorkerFailureStage) => void,
   patchState: { diagnostics: PatchDiagnostic[]; attempt: 1 | 2; applying: boolean },
   beginTokenTurn: (stage: WorkerTokenTurn["stage"]) => (usage: NonNullable<WorkerTokenTurn["usage"]>) => void,
-  startTask: typeof startCodexReadOnlyTask = startCodexReadOnlyTask) {
+  startTask: typeof startCodexReadOnlyTask = startCodexReadOnlyTask,
+  beforeStart?: (round: number) => Promise<(thread: string) => Promise<void>>) {
+  if (offer.startVersion && !beforeStart) throw Error("设备缺少逐轮启动许可通道。");
   const work = offer.work;
   const target = await mkdtemp(join(root, "issue-"));
   const workspace = join(target, "source");
@@ -53,6 +55,9 @@ export async function doWork(offer: CodeOffer, root: string, image: string, time
       enter("codex");
       signal.throwIfAborted();
       const outputGuard = createPatchOutputGuard();
+      const confirm = await beforeStart?.(patchState.attempt);
+      signal.throwIfAborted();
+      let confirmed: Promise<void> | undefined;
       const attempt = startTask({
         workspace, ...(model ? { model } : {}), localLoginOnly: true, disableWebSearch: true,
         outputMaxBytes: maxCodeProposalBytes, outputSchema: codeResultSchema,
@@ -62,10 +67,12 @@ export async function doWork(offer: CodeOffer, root: string, image: string, time
           ? JSON.stringify({ ...JSON.parse(work.context), previousCandidatePatch: work.previousCandidatePatch }) : work.context,
         onEvent() {},
         onThread(thread) {
+          confirmed = confirm?.(thread);
+          void confirmed?.catch(() => attempt.close());
           if (!started) {
             const startedAt = Date.now();
             codexStart = { thread, startedAt, startedMs: Math.floor(performance.now()) };
-            started = publish({ phase: "started", thread }, startedAt);
+            started = (confirmed ?? Promise.resolve()).then(() => publish({ phase: "started", thread }, startedAt));
             void started.catch(() => attempt.close());
           }
         },
@@ -91,6 +98,8 @@ export async function doWork(offer: CodeOffer, root: string, image: string, time
           if (finishedMs >= startedMs) codexInterval = { processId: codexProcessId, startedMs, finishedMs };
         }
         if (!started) throw Error("没有收到 Codex 会话确认。");
+        if (offer.startVersion && !confirmed) throw Error("没有收到本轮 Codex 会话确认。");
+        await confirmed;
         await started;
         output = attempt.output();
         enter("patch");

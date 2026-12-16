@@ -6,15 +6,116 @@ import type { SelectGitHubIssues, Selection } from "../github-selection.mts";
 import { planningDigest, qualityBlock, qualityPacket, reviewQuality, reviewTicketSources, withTicketSourceEvidence,
   type BatchAcceptance, type DraftCorrection, type PlannedTicketBatch, type QualityReceipt, type QualityReviewer,
   type QualityTicket, type TicketSourceFinding, type TicketSourceReviewer } from "../tickets/quality.mts";
-import type { Flow } from "./state.mts";
+import type { BatchEvidence, EvidenceTask, Flow, TaskConclusionReference } from "./state.mts";
+import { inspectTaskEvidence } from "./flow.mts";
 
 type CreationProof = { revision: string; tickets: { ticket: string; paths: string[] }[] };
+
+export const evidenceScope = (p: IssueProposal) => p.drafts
+  ? p.drafts.map(ticket => ({ task: ticket.id, dependsOn: ticket.dependsOn, criteria: ticket.criteria }))
+  : p.items.map(item => ({ task: String(item.number), dependsOn: item.dependsOn.map(String), criteria: item.criteria }));
+
+export const sameReference = (a: TaskConclusionReference, b: TaskConclusionReference) =>
+  a.reportId === b.reportId && a.reportVersion === b.reportVersion
+  && a.reportSha256 === b.reportSha256 && a.conclusionId === b.conclusionId;
+
+export function bindEvidence(p: IssueProposal, flow: Flow, input: unknown): BatchEvidence {
+  const scope = evidenceScope(p);
+  const { bindings, tasks } = inspectTaskEvidence(flow, scope, input);
+  const sources = new Map<string, TaskConclusionReference[]>();
+  function collect(id: string): TaskConclusionReference[] {
+    const prior = sources.get(id);
+    if (prior) return prior;
+    const item = bindings.find(binding => binding.task === id);
+    if (!item) throw Error("任务不存在。");
+    const refs = [...item.conclusions];
+    for (const parent of item.dependsOn) {
+      for (const ref of collect(parent)) if (!refs.some(r => sameReference(r, ref))) refs.push(ref);
+    }
+    sources.set(id, refs);
+    return refs;
+  }
+  const initial = tasks.map((state, i) => ({ ...state, sources: collect(state.task),
+    criteria: scope[i]?.criteria ?? [], revision: 1 }));
+  return { bindings, history: [{ operation: "bind", revision: 1, at: Date.now(), tasks: initial }], starts: [] };
+}
+
+export function taskForIssue(p: IssueProposal, number: number) {
+  return p.drafts ? p.drafts[p.published?.indexOf(number) ?? -1]?.id : String(number);
+}
+
+export function evidenceVersion(p: IssueProposal, task: EvidenceTask) {
+  return sha256Hex(JSON.stringify([p.id, p.version, p.quality?.batchDigest, task.task, task.revision, task.sources]));
+}
+
+export function approveEvidence(data: BatchEvidence, selected?: string): BatchEvidence | undefined {
+  const prior = data.history.at(-1);
+  if (!prior) return;
+  const tasks = prior.tasks.map(task => {
+    if ((selected !== undefined && task.task !== selected) || task.status !== "ready" || task.approved !== undefined) return task;
+    if (selected && task.dependsOn.some(id => !prior.tasks.find(item => item.task === id)?.approved)) return task;
+    return { ...task, approved: task.revision };
+  });
+  if (selected && tasks.every((task, i) => task === prior.tasks[i])) return;
+  return { ...data, history: [...data.history, { operation: "approve", at: Date.now(), revision: prior.revision + 1, tasks }] };
+}
+
+// 只把服务端对目标原句的独立评价用于替换该引用，其他结论即使在同一报告中也沿用原判断。
+export function supplementEvidence(data: BatchEvidence, flow: Flow, reference: TaskConclusionReference,
+  artifact: Flow["outputs"][number]["artifacts"][number]): BatchEvidence {
+  const prior = data.history.at(-1);
+  if (!prior) throw Error("缺少原始批次。");
+  const evaluation = artifact.researchEvaluation;
+  const conclusion = evaluation?.conclusions.find(item => item.locator.section === 0
+    && item.locator.quote === artifact.sections[0]?.text);
+  const updated = { reportId: artifact.id, reportVersion: artifact.version,
+    reportSha256: evaluation?.report.sha256, conclusionId: conclusion?.id ?? null };
+  const affected = prior.tasks.filter(task => task.sources.some(ref => sameReference(ref, reference)));
+  if (!affected.length || !evaluation || (!conclusion && evaluation.conclusions.length)) throw Error("无法对齐补证结论。");
+  const next = new Map<string, EvidenceTask>();
+  function revise(id: string): EvidenceTask {
+    const cached = next.get(id);
+    if (cached) return cached;
+    const current = prior?.tasks.find(task => task.task === id);
+    if (!current) throw Error("缺少原始任务。");
+    if (!affected.includes(current)) return current;
+    const direct = data.bindings.find(binding => binding.task === id)?.conclusions ?? [];
+    const waits = current.waits.filter(wait => wait.task === id && !sameReference(wait.reference, reference));
+    const conclusions = [...current.conclusions];
+    const index = direct.findIndex(ref => sameReference(ref, reference));
+    if (index >= 0) {
+      const scope = { task: id, dependsOn: [] };
+      const single: Flow = { ...flow, outputs: [{ title: "调研", artifacts: [artifact] }] };
+      const checked = inspectTaskEvidence(single, [scope], [{ ...scope, conclusions: [updated] }]).tasks[0];
+      const observation = checked?.conclusions[0];
+      if (!observation || !checked) throw Error("没有取得补证评价。");
+      conclusions[index] = observation;
+      for (const wait of checked.waits) waits.push({ ...wait, reference });
+    }
+    for (const parent of current.dependsOn) {
+      for (const wait of revise(parent).waits) {
+        if (!waits.some(w => w.task === wait.task && sameReference(w.reference, wait.reference))) {
+          waits.push({ ...wait, via: [id, ...wait.via] });
+        }
+      }
+    }
+    const { approved: _old, ...task } = current;
+    const state: EvidenceTask = { ...task, revision: current.revision + 1, conclusions, waits,
+      status: waits.length ? "waiting" : "ready" };
+    next.set(id, state);
+    return state;
+  }
+  return { ...data, history: [...data.history, { operation: "supplement", at: Date.now(), revision: prior.revision + 1,
+    tasks: prior.tasks.map(task => revise(task.task)), supplement: { reference, artifact } }] };
+}
 
 export type IssueProposal = {
   id: string; flowId: string; actor: string; planId: string; version: number; base: string;
   items: Selection[]; status: "selecting" | "reviewing" | "blocked" | "pending" | "authorizing" | "submitted" | "declined" | "empty" | "uncertain";
   createdAt: number; approvedAt?: number;
   repairAuthorization?: string;
+  taskEvidence?: BatchEvidence;
+  resumingTask?: string;
   drafts?: QualityTicket[];
   creationProof?: CreationProof;
   batchAcceptance?: BatchAcceptance[];

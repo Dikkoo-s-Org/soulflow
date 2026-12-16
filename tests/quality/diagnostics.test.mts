@@ -6,11 +6,139 @@ import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { readCodeWorkerConfig } from "../../src/config/runtime.mts";
-import { IssueDeliveryFailed } from "../../src/delivery/execution-contracts.mts";
+import { IssueDeliveryFailed, IssueVerificationUncertain, type PrepareIssue } from "../../src/delivery/execution-contracts.mts";
+import { createIssueDeveloper } from "../../src/execution/issue/deliver.mts";
+import { createDispatchMonitor } from "../../src/execution/dispatch-monitor.mts";
+import { createCodexAdmission } from "../../src/execution/codex/admission.mts";
+import type { startCodexReadOnlyTask } from "../../src/execution/codex/attempt.mts";
+import { sha256Hex, sha256HexPattern } from "../../src/integrity/sha256.mts";
 import { focusedIssueCheckFailure } from "../../src/execution/issue/isolation.mts";
 import { runLocalProposal } from "../../src/execution/issue/local-proposal.mts";
 import { readFocusedTests } from "../../src/execution/issue/validation-output.mts";
 import { blockingTestDiagnostic, diagnoseIsolationFailure, readAssertionDiagnostics, readIsolationEvidence } from "../../src/execution/isolation-evidence.mts";
+
+async function guardedDeveloper(t: TestContext, startTask: typeof startCodexReadOnlyTask) {
+  const root = await mkdtemp(join(tmpdir(), "souflow-start-guard-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const git = (cwd: string, args: string[]) => {
+    const result = spawnSync("git", ["-C", cwd, "-c", "core.hooksPath=/dev/null", ...args], { encoding: "utf8" });
+    assert.equal(result.status, 0, result.stderr);
+    return result.stdout.trim();
+  };
+  const repository = join(root, "repository");
+  await mkdir(repository);
+  git(repository, ["init", "--initial-branch=main"]);
+  await writeFile(join(repository, "example.mts"), "export const value = 1;\n");
+  git(repository, ["add", "example.mts"]);
+  git(repository, ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.test", "-c", "commit.gpgsign=false",
+    "commit", "-m", "fixture"]);
+  const revision = git(repository, ["rev-parse", "HEAD"]);
+  const publisher: Parameters<PrepareIssue>[0]["publisher"] = {
+    async checkout(workspace) {
+      git(root, ["clone", "--no-hardlinks", repository, workspace]);
+      return { base: "main", author: "Fixture", email: "fixture@example.test" };
+    },
+    async checkoutPublished() {},
+    async publish() { throw Error("测试不发布"); },
+    async find() { return undefined; },
+  };
+  const prepare = createIssueDeveloper(createDispatchMonitor("fixture"), { root, image: "unused-fixture", timeoutMs: 5000, startTask });
+  const input: Parameters<PrepareIssue>[0] = {
+    number: 513, branch: "codex/fixture", upstream: [], publisher,
+    spec: { files: ["example.mts"], instructions: "验证逐轮启动。", dependsOn: [] },
+  };
+  return { input, prepare, revision: () => revision };
+}
+
+test("[AC-2] [Issue #513] 普通本机入口在排队后重新占位，旧证据不能启动", async t => {
+  const admission = createCodexAdmission(1);
+  t.after(() => admission.close());
+  let release!: (outcome: "completed") => void;
+  const blocker = admission.schedule("holder", () => ({ close() {}, finished: new Promise<"completed">(done => { release = done; }) }));
+  await blocker.started;
+  let queued!: () => void;
+  const queuedRequest = new Promise<void>(done => { queued = done; });
+  let starts = 0;
+  const { prepare, input } = await guardedDeveloper(t, request => {
+    const scheduled = admission.schedule("issue", () => {
+      request.onStarting?.();
+      starts++;
+      return { close() {}, finished: Promise.resolve("completed" as const), output: () => "{}" };
+    });
+    queued();
+    return { ...scheduled, output: () => scheduled.attempt?.output() };
+  });
+  let current = true;
+  let validated = 0;
+  let reservations = 0;
+  input.revalidateWorker = async () => { validated++; };
+  input.startGuard = { version: sha256Hex("evidence"), reserve() {
+    if (!current) throw Error("证据已更新");
+    reservations++;
+  }, confirm() { assert.fail("没有启动不能确认"); } };
+  const result = assert.rejects(prepare(input, () => {}, new AbortController().signal), IssueDeliveryFailed);
+  await queuedRequest;
+  assert.equal(validated, 1);
+  current = false;
+  release("completed");
+  await result;
+  assert.equal(starts, 0);
+  assert.equal(reservations, 0);
+});
+
+for (const reviewFix of [false, true]) {
+  test(`[AC-2] [Issue #513] ${reviewFix ? "复核续修" : "普通开发"}和格式重试每轮独立占位并确认实际线程`, async t => {
+    let starts = 0;
+    let checks = 0;
+    let firstOnly = 0;
+    const events: string[] = [];
+    const ids: string[] = [];
+    const { prepare, input, revision } = await guardedDeveloper(t, request => {
+      request.onStarting?.();
+      starts++;
+      request.onThread?.(`thread-${starts}`);
+      return { close() {}, finished: Promise.resolve(starts === 1 ? "completed" : "interrupted"), output: () => "invalid-json" };
+    });
+    if (reviewFix) {
+      input.spec.baseRevision = revision();
+      input.reviewTarget = { branch: input.branch, head: revision(), base: "main" };
+    } else input.previousFailure = { stage: "tests", reason: "check-failed" };
+    input.revalidateWorker = async () => { checks++; };
+    input.beforeIntegratedModel = () => { firstOnly++; };
+    input.startGuard = { version: sha256Hex("evidence"), reserve(id) {
+      assert.match(id, sha256HexPattern);
+      assert.ok(!ids.includes(id));
+      ids.push(id);
+      events.push(`reserve:${id}`);
+    }, confirm(id, thread) { events.push(`confirm:${id}:${thread}`); } };
+    await assert.rejects(prepare(input, thread => { events.push(`connected:${thread}`); }, new AbortController().signal), IssueVerificationUncertain);
+    assert.equal(starts, 2);
+    assert.equal(checks, 2);
+    assert.equal(firstOnly, 1);
+    assert.equal(ids.length, 2);
+    assert.deepEqual(events, ids.flatMap((id, index) => [`reserve:${id}`, `confirm:${id}:thread-${index + 1}`, `connected:thread-${index + 1}`]));
+  });
+}
+
+test("[AC-2] [Issue #513] 格式重试前失效拒绝第二轮，首轮未收到回执保留占位", async t => {
+  let starts = 0;
+  const ids: string[] = [];
+  let current = true;
+  const { prepare, input } = await guardedDeveloper(t, request => {
+    request.onStarting?.();
+    starts++;
+    // 模拟完成回复但实际启动回执丢失，执行层不得自行解锁。
+    return { close() {}, finished: Promise.resolve("completed"), output: () => "invalid-json" };
+  });
+  input.repairing = () => { current = false; };
+  input.startGuard = { version: sha256Hex("evidence"), reserve(id) {
+    if (!current) throw Error("新版本待复核");
+    ids.push(id);
+  }, confirm() { assert.fail("没有线程回执"); } };
+  await assert.rejects(prepare(input, () => {}, new AbortController().signal), IssueDeliveryFailed);
+  assert.equal(starts, 1);
+  assert.equal(ids.length, 1);
+});
 
 test("TS 与 Biome 只保安全定位，info 不触发续修，warning 与 error 可区分且截断停止", async t => {
   const root = await mkdtemp(join(tmpdir(), "souflow-diagnostics-"));

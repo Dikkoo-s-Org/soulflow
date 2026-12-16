@@ -96,6 +96,16 @@ export async function routeWorkflowPost(context: WorkbenchRequest, options: Work
       ...state(), error: status === 503 ? "暂时无法保存重规划状态。" : "当前对话无法重新规划，请核对批次和授权状态。",
     });
   }
+  const evidenceFlow = /^\/api\/workflows\/([a-f0-9-]+)\/task-evidence$/.exec(path)?.[1];
+  if (evidenceFlow && issuePlanning) {
+    if (!allowed("implementer", "github.task-evidence", evidenceFlow)) return true;
+    const flow = flows.list().find(item => item.id === evidenceFlow && item.requestedBy === githubActor);
+    if (!flow) return send(404, { error: "未找到当前成员的批次。" });
+    const body = await readJson(request, jsonMetadataBudget + 6 * maxArtifactTextLength);
+    if ("status" in body) return send(body.status, { error: body.error });
+    const result = await issuePlanning.taskEvidence(flow, githubActor, body.value, flows.evaluateSupplement);
+    return send(result.status, result.body);
+  }
   const retrySelection = /^\/api\/workflows\/([a-f0-9-]+)\/github-selection\/retry$/.exec(path)?.[1];
   const amendmentFlow = /^\/api\/workflows\/([a-f0-9-]+)\/github-amendments$/.exec(path)?.[1];
   if (amendmentFlow && issueAmendments) {

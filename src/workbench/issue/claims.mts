@@ -13,7 +13,8 @@ export function stillAssignee(c: Claim, issue: IssueDetail) {
 }
 
 export function createIssueClaims({ claims, jobs, maxActive, delivery, allowedIssues, signal, connectionFor,
-  permits, save, saveStopped, log, verify, dispatchReady }: {
+  permits, save, saveStopped, log, verify, dispatchReady, evidenceVersion }: {
+  evidenceVersion?: (batch: string, number: number) => string | false | undefined;
   claims: ReadonlyMap<number, Claim>;
   jobs: Set<Promise<void>>;
   maxActive: number;
@@ -90,6 +91,7 @@ export function createIssueClaims({ claims, jobs, maxActive, delivery, allowedIs
     }
     if (pending) throw new IssueActionError(409, "已有成员正在认领，请重试。");
     const task = (async () => {
+      const versions = new Map([...specs.keys()].map(n => [n, evidenceVersion?.(id, n)]));
       const connection = connectionFor(actor);
       const account = await connection.account();
       const issues = await Promise.all([...specs.keys()].map(number => connection.read(number)));
@@ -116,6 +118,8 @@ export function createIssueClaims({ claims, jobs, maxActive, delivery, allowedIs
       });
       for (const entry of ready) {
         if (!entry) continue;
+        const current = evidenceVersion?.(id, entry.issue.number);
+        if (current === false || current !== versions.get(entry.issue.number)) continue;
         if (entry.resume) save({ ...entry.resume, ...observeRemoteIssue(entry.issue), phase: "waiting", claimUncertain: false }, "claim-recovered");
         else await acquire(id, actor, connection, account, entry.issue, entry.deliverySpec, entry.authorization);
       }

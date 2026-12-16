@@ -54,6 +54,11 @@ export async function handleCodeWorkerRequest(request: IncomingMessage, response
       } else {
         const receipt = readCodeReceipt(body.receipt, pool.config);
         if (!receipt) { send(422); return true; }
+        if (receipt.phase === "start-request" || receipt.phase === "start-confirmed") {
+          send(await pool.modelStartReceipt({ id, instance }, receipt,
+            () => handoff.canAuthenticateCodeDevice(id, request.headers.authorization)));
+          return true;
+        }
         if (receipt.phase === "accepted") {
           const status = await pool.revalidateAcceptance({ id, instance }, receipt);
           // 回读期间成员仍可能撤销设备。保存受理前重新核对凭据。

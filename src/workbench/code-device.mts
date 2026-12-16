@@ -1,12 +1,14 @@
 import { randomUUID, X509Certificate } from "node:crypto";
 import { chmod, mkdir, readFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 import { setTimeout as sleep } from "node:timers/promises";
+import type { Checkpoint } from "../audit/contracts.mts";
 import { openActivityStore } from "../audit/store.mts";
 import { codeEditFileBytes, type CodeWorkerConfig, loadLocalEnv, readCodeWorkerConfig, runtimeInteger, runtimeSetting } from "../config/runtime.mts";
 import { probeCodeDeviceLogin } from "../execution/code-worker/login.mts";
 import { compactCodeFailure, readCodeOffer, readWorkerCapacity, workerDigest, workerId,
-  workerProtocolVersion, type CodeOffer, type CodeReceipt, type WorkerFailureStage } from "../execution/code-worker/protocol.mts";
+  workerProtocolVersion, modelStartRequest, type ModelStartReceipt, type CodeOffer, type CodeReceipt, type WorkerFailureStage } from "../execution/code-worker/protocol.mts";
 import { readWorkerTokenTurns } from "../execution/code-worker/usage.mts";
 import { IssueDeliveryFailed } from "../delivery/execution-contracts.mts";
 import { lockWorkbench } from "./recovery.mts";
@@ -15,7 +17,48 @@ import { connector } from "./device/connector.mts";
 import { doWork, type ReceiptContent } from "./device/execute.mts";
 import { openDeviceJournal, type Pending } from "./device/journal.mts";
 
-class DeviceJobInterrupted extends Error {}
+export class DeviceJobInterrupted extends Error {}
+
+export function fitDeviceReceipt(receipt: CodeReceipt, instance: string, messageBytes: number): CodeReceipt {
+  if (Buffer.byteLength(JSON.stringify({ instance, receipt })) <= messageBytes) return receipt;
+  // 普通失败回执可精简，启动回执的成功响应却直接授予许可，不能换成另一种回执。
+  if (receipt.phase === "start-request" || receipt.phase === "start-confirmed") throw Error("模型启动回执超过消息上限。");
+  return compactCodeFailure(receipt);
+}
+
+export function openModelStartJournal(checkpoint: Checkpoint<ModelStartReceipt>, device: string, instance: string,
+  publish: (job: Pending, receipt: ReceiptContent, at: number) => Promise<unknown>) {
+  const process = randomUUID();
+  const save = (receipt: ModelStartReceipt) => {
+    if (!checkpoint.save(receipt.request, receipt)) throw Error("设备无法保存模型启动记录。");
+  };
+  return {
+    async recover() {
+      // 未决意图不可在新进程重放成许可；只有实际线程确证可补发给原派发对账。
+      for (const receipt of checkpoint.load()) if (receipt.phase === "start-confirmed") {
+        await publish(receipt, receipt, receipt.at).catch(error => {
+          if (!(error instanceof DeviceJobInterrupted)) throw error;
+        });
+      }
+    },
+    beforeStart(offer: CodeOffer) {
+      const version = offer.startVersion;
+      if (!version) return;
+      return async (round: number) => {
+        const identity = { id: offer.id, digest: offer.digest, process, round, version };
+        const request = modelStartRequest(device, instance, identity);
+        const intent: ModelStartReceipt = { ...identity, request, at: Date.now(), phase: "start-request" };
+        save(intent);
+        await publish(intent, intent, intent.at);
+        return async (thread: string) => {
+          const confirmed: ModelStartReceipt = { ...intent, at: Date.now(), phase: "start-confirmed", thread };
+          save(confirmed);
+          await publish(confirmed, confirmed, confirmed.at);
+        };
+      };
+    },
+  };
+}
 
 function retryRejectedTerminal(receipt: Extract<CodeReceipt, { phase: "tested" | "failed" }>): CodeReceipt {
   const { id, digest, at, phase } = receipt;
@@ -51,6 +94,7 @@ function readCapacity(limits: CodeWorkerConfig) {
   const repo = process.env.SOULFLOW_CODE_WORKER_REPO?.trim();
   const slots = runtimeInteger("SOULFLOW_CODE_WORKER_SLOTS", 1, limits.maxSlots);
   const capacity = readWorkerCapacity({ version: workerProtocolVersion, instance: randomUUID(), repo, slots, ready: false,
+    modelStart: true,
     editFileBytes: codeEditFileBytes() }, limits.maxSlots);
   if (!capacity) throw Error("设备需配置仓库及有效并发设置。");
   return capacity;
@@ -127,9 +171,7 @@ async function main() {
           }
         }
         // 超限是确定性失败，回报简短状态，避免在断线重试循环里反复发送。
-        if (Buffer.byteLength(JSON.stringify({ instance, receipt })) > limits.messageBytes) {
-          receipt = compactCodeFailure(receipt);
-        }
+        receipt = fitDeviceReceipt(receipt, instance, limits.messageBytes);
         while (!stop.signal.aborted) {
           const result = await send("receipt", { instance, receipt }, stop.signal).catch(() => undefined);
           if (result?.status === 200) return receipt.phase;
@@ -146,6 +188,9 @@ async function main() {
         }
         stop.signal.throwIfAborted();
       };
+      const starts = openModelStartJournal(store.checkpoint<ModelStartReceipt>("model-starts"), config.id, journal.instance,
+        publish);
+      await starts.recover();
       // 进程重启后把遗留尝试交回主机核对。重新连接期间同一进程继续报告原任务。
       for (const job of journal.pending()) {
         await publish(job, { phase: "interrupted", ...(job.tokenTurns ? { tokenTurns: job.tokenTurns } : {}) }).catch(error => {
@@ -164,7 +209,7 @@ async function main() {
           const deadline = AbortSignal.any([stop.signal, AbortSignal.timeout(timeoutMs)]);
           completed = await doWork(offer, root, checkImage, timeoutMs, deadline,
             async (detail, at) => { await publish(offer, detail, at); }, stage => { state.failureStage = stage; }, patchState,
-            stage => journal.recordTokenTurn(job, stage));
+            stage => journal.recordTokenTurn(job, stage), undefined, starts.beforeStart(offer));
         } catch (error) {
           stop.signal.throwIfAborted();
           if (state.failureStage === "patch") patchState.diagnostics.push(patchFailureDiagnostic(error, patchState.attempt, patchState.applying));
@@ -222,7 +267,7 @@ async function main() {
   } finally { closeLock(); }
 }
 
-main().catch(() => {
+if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) void main().catch(() => {
   process.stderr.write("代码设备未能继续。请检查接入文件、工作台许可和本机配置。\n");
   process.exitCode = 1;
 });

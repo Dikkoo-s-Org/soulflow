@@ -1,4 +1,6 @@
+import { randomUUID } from "node:crypto";
 import { scrubAuditText } from "../../audit/redaction.mts";
+import { sha256Hex } from "../../integrity/sha256.mts";
 import { IssueVerificationUncertain, type DeliveryFailure, type PrepareIssue } from "../../delivery/execution-contracts.mts";
 import { contentDigest } from "../code-worker/protocol.mts";
 import type { PatchIssue } from "../../delivery/candidate-evidence.mts";
@@ -33,6 +35,7 @@ export async function runLocalProposal(options: {
   hasFailedReviewDraft: boolean;
   resumedCandidate?: boolean;
   ensureCurrent: ((signal: AbortSignal) => Promise<void>) | undefined;
+  startGuard?: IssueInput["startGuard"];
   onStarting: () => void;
   setStage: (stage: "codex" | "patch") => void;
 }) {
@@ -46,6 +49,7 @@ export async function runLocalProposal(options: {
   let overflowBytes: number | undefined;
   const priorPatch = previousCandidate?.patch ?? previousFailure?.candidatePatch;
   const safePriorPatch = priorPatch ? scrubAuditText(priorPatch) : undefined;
+  const startId = sha256Hex(randomUUID());
   const attempt = startTask({
     ...accountOptions,
     issueUsage: { issue: number, stage: reviewFix ? "review-fix" : diagnostic || previousFailure ? "patch-retry" : "development" },
@@ -55,9 +59,11 @@ export async function runLocalProposal(options: {
     onStarting() {
       signal.throwIfAborted();
       onStarting();
+      // 排队期间证据可能变化，占位必须与真正启动处于同一个同步调用栈。
+      options.startGuard?.reserve(startId);
     },
     onEvent() {}, ...(session ? { onModel: session.model, onAccount: session.account } : {}),
-    onThread(id) { connected(id); session?.connected(id); },
+    onThread(id) { options.startGuard?.confirm(startId, id); connected(id); session?.connected(id); },
     prompt: [
       "对下方本机配置明确授权的工单生成代码替换。每个 before 是文件当前唯一存在的原文，after 为替换结果，按顺序应用。只编辑提供的文件。",
       `只输出 JSON。edits 必须有 1 至 ${maxEdits} 项，每项恰好包含 path、before、after 三个字符串。逐字复制简短、唯一的 before，按序考虑前一条替换后的源码；不要返回 before 与 after 相同的项。report 简述理由。你无法运行测试，请勿声称已经运行。`,

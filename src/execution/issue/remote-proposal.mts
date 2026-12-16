@@ -1,6 +1,6 @@
 import { workerDeliveryFailure } from "../code-worker/attempt.mts";
 import { basename } from "node:path";
-import { IssueDeliveryFailed, IssueDeviceUnavailable, IssueVerificationUncertain } from "../../delivery/execution-contracts.mts";
+import { IssueDeliveryFailed, IssueDeviceUnavailable, IssueVerificationUncertain, type ModelStartGuard } from "../../delivery/execution-contracts.mts";
 import type { CodeWorkerPool } from "../code-worker/pool.mts";
 import { contentDigest } from "../code-worker/protocol.mts";
 
@@ -8,7 +8,7 @@ type WorkerExecution = Parameters<CodeWorkerPool["execute"]>;
 
 export async function remoteProposal({
   workers, input, previousCandidatePatch, signal, timeoutMs, connected, ensureCurrent, verifyReceipt,
-  workerOffered, deferIfNoDevice, target, removeDeferredWorkspace,
+  workerOffered, deferIfNoDevice, startGuard, target, removeDeferredWorkspace,
 }: {
   workers: CodeWorkerPool;
   input: Omit<WorkerExecution[0], "previousCandidatePatch">;
@@ -20,6 +20,7 @@ export async function remoteProposal({
   verifyReceipt: WorkerExecution[5];
   workerOffered: WorkerExecution[6];
   deferIfNoDevice: WorkerExecution[7];
+  startGuard?: ModelStartGuard | undefined;
   target: string;
   removeDeferredWorkspace: (path: string) => Promise<void>;
 }) {
@@ -28,7 +29,7 @@ export async function remoteProposal({
     ...input,
     ...(previousCandidatePatch && candidatePatchDigest
       ? { previousCandidatePatch: { sha256: candidatePatchDigest, patch: previousCandidatePatch } } : {}),
-  }, signal, timeoutMs, connected, ensureCurrent, verifyReceipt, workerOffered, deferIfNoDevice)
+  }, signal, timeoutMs, connected, ensureCurrent, verifyReceipt, workerOffered, deferIfNoDevice, startGuard)
     .catch(async (error: unknown) => {
       if (error instanceof IssueDeviceUnavailable) {
         try { await removeDeferredWorkspace(target); }

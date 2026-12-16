@@ -3,14 +3,17 @@ import { execFileSync } from "node:child_process";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { createServer } from "node:http";
+import { once } from "node:events";
 import test, { type TestContext } from "node:test";
 import { pathToFileURL } from "node:url";
 import { verifyCandidatePatch } from "../../src/execution/candidate/patch.mts";
 import type { startCodexReadOnlyTask } from "../../src/execution/codex/attempt.mts";
 import { createCodeWorkerPool, type WorkerAttempt } from "../../src/execution/code-worker/pool.mts";
-import { contentDigest, readCodeReceipt } from "../../src/execution/code-worker/protocol.mts";
+import { contentDigest, modelStartRequest, readCodeReceipt, type ModelStartReceipt } from "../../src/execution/code-worker/protocol.mts";
 import { readEditableFiles } from "../../src/execution/local-code-changes.mts";
 import { doWork, type ReceiptContent } from "../../src/workbench/device/execute.mts";
+import { DeviceJobInterrupted, openModelStartJournal } from "../../src/workbench/code-device.mts";
 import { setImmediate } from "node:timers/promises";
 import { issueRevision, type DeliveryTracker, type IssueDetail, type IssuePull } from "../../src/connections/issue-tracker.mts";
 import { IssueDeliveryFailed, IssueDeliverySourcesChanged } from "../../src/execution/issue/deliver.mts";
@@ -33,6 +36,92 @@ const nestedAssertion = [
   '  await t.test("嵌套断言", () => assert.equal(actual, 403));',
   '});',
 ].join("\n");
+
+test("[AC-2] [Issue #513] 真实设备检出后首轮和补丁重试均在 startTask 前复验", async t => {
+  const root = await mkdtemp(join(tmpdir(), "souflow-device-start-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const repository = join(root, "repository");
+  await mkdir(join(repository, "src"), { recursive: true });
+  const path = "src/main.mts", text = "export const value = 1;\n";
+  await writeFile(join(repository, path), text);
+  const git = (...args: string[]) => execFileSync("git", ["-C", repository, "-c", "core.hooksPath=/dev/null", ...args], { encoding: "utf8" }).trim();
+  git("init", "--quiet", "--template=");
+  git("add", "--all");
+  git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false", "commit", "--quiet", "-m", "fixture");
+  const env = { GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: `url.${pathToFileURL(repository).href}.insteadOf`,
+    GIT_CONFIG_VALUE_0: "https://github.com/a/b.git", GIT_ALLOW_PROTOCOL: "file" };
+  const saved = Object.keys(env).map(key => [key, process.env[key]] as const);
+  Object.assign(process.env, env);
+  t.after(() => { for (const [key, value] of saved) { if (value === undefined) delete process.env[key]; else process.env[key] = value; } });
+  for (const deniedRound of [1, 2, 0]) await t.test(deniedRound ? `第 ${deniedRound} 轮证据失效` : "实时 HTTP 410 不得吞掉并继续启动", async () => {
+    const device = { id: id(60), instance: id(61), name: "逐轮设备", repo: "a/b", slots: 1, ready: true, modelStart: true as const };
+    const pool = createCodeWorkerPool(memory(new Map<string, WorkerAttempt>()), new Set([device.id]));
+    const stop = new AbortController();
+    let round = 0, starts = 0;
+    const reserved: string[] = [], confirmed: string[] = [];
+    const guard = { version: contentDigest("evidence"), reserve(request: string) {
+      if (round === deniedRound) throw Error("证据失效");
+      reserved.push(request);
+    }, confirm(request: string) { confirmed.push(request); } };
+    const work = { repo: "a/b", issue: 513, issueRevision: contentDigest("issue"),
+      plan: { flowId: id(62), version: 1, flowDigest: contentDigest("flow"), batchDigest: contentDigest("batch") },
+      revision: git("rev-parse", "HEAD"), upstream: [], files: [{ path, sha256: contentDigest(text) }],
+      instructions: "改动允许文件", context: "{}" };
+    const execution = pool.execute(work, stop.signal, 5000, () => {}, async () => {}, undefined, undefined, false, guard);
+    const interrupted = assert.rejects(execution);
+    try {
+      const delivery = await pool.poll(device, stop.signal);
+      assert.ok(delivery.status === 200 && delivery.offer);
+      const offer = delivery.offer;
+      assert.equal(pool.receipt(device, { id: offer.id, digest: offer.digest, at: 1, phase: "accepted" }), 200);
+      const startTask: typeof startCodexReadOnlyTask = options => {
+        starts++;
+        queueMicrotask(() => options.onThread?.(`thread-${starts}`));
+        return { close() {}, finished: Promise.resolve("completed" as const),
+          output: () => JSON.stringify({ report: "故意触发一次补丁修复", edits: [{ path, before: "missing", after: "value" }] }),
+        } as ReturnType<typeof startCodexReadOnlyTask>;
+      };
+      const server = createServer(async (request, response) => {
+        const chunks: Buffer[] = [];
+        for await (const chunk of request) chunks.push(chunk);
+        const receipt = readCodeReceipt(JSON.parse(Buffer.concat(chunks).toString()));
+        assert.ok(receipt?.phase === "start-request");
+        response.writeHead(await pool.modelStartReceipt(device, receipt));
+        response.end();
+      });
+      let beforeStart: ReturnType<ReturnType<typeof openModelStartJournal>["beforeStart"]>;
+      if (!deniedRound) {
+        server.listen(0, "127.0.0.1");
+        await once(server, "listening");
+        const address = server.address();
+        assert.ok(address && typeof address !== "string");
+        pool.disconnect(device.id);
+        beforeStart = openModelStartJournal(memory(new Map<string, ModelStartReceipt>()), device.id, device.instance,
+          async (job, detail, at) => {
+            const response = await fetch(`http://127.0.0.1:${address.port}/receipt`, { method: "POST",
+              body: JSON.stringify({ ...job, ...detail, at }) });
+            assert.equal(response.status, 410);
+            throw new DeviceJobInterrupted("模型启动复验拒绝");
+          }).beforeStart(offer);
+      }
+      try {
+      await assert.rejects(doWork(offer, root, "unused-image", 5000, stop.signal, async detail => {
+        assert.equal(pool.receipt(device, { id: offer.id, digest: offer.digest, at: Date.now(), ...detail }), 200);
+      }, () => {}, { diagnostics: [], attempt: 1, applying: false }, () => () => {}, startTask, beforeStart ?? (async nextRound => {
+        round = nextRound;
+        const fields = { id: offer.id, digest: offer.digest, process: id(63), version: guard.version, round };
+        const receipt = { ...fields, request: modelStartRequest(device.id, device.instance, fields), at: Date.now(), phase: "start-request" as const };
+        if (await pool.modelStartReceipt(device, receipt) !== 200) throw Error("模型启动复验拒绝");
+        return async thread => { assert.equal(await pool.modelStartReceipt(device, { ...receipt, phase: "start-confirmed", thread }), 200); };
+      })), /模型启动复验拒绝/);
+      } finally { server.close(); }
+      assert.equal(starts, Math.max(0, deniedRound - 1));
+      assert.equal(round, deniedRound);
+      assert.equal(reserved.length, starts);
+      assert.deepEqual(confirmed, reserved);
+    } finally { stop.abort(); pool.close(); await interrupted; }
+  });
+});
 
 type FailureScope = Parameters<ReturnType<typeof createCodeWorkerPool>["failedAttempt"]>[0];
 type FailureFixture = { body: string; testScript?: string; typecheck?: string; lint?: string; unapproved?: string };
