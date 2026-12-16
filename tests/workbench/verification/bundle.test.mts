@@ -9,7 +9,8 @@ import { createGitHubDeliveryReviewer } from "../../../src/workbench/issue/pull-
 import {
   loadTrustedVerifications, readTrustedVerificationConfigs,
 } from "../../../src/workbench/trusted-verification.mts";
-import { sha, scope, fixture, mockReview } from "./fixtures.mts";
+import { sha, scope, fixture, mockReview, replayBundle } from "./fixtures.mts";
+import type { DeliveryReviewPacket } from "../../../src/planning/delivery-review.mts";
 
 test("维护者验收包精确绑定版本、材料、Git 集成祖先与有效期", async t => {
   const f = await fixture(t), config = await f.write();
@@ -41,6 +42,77 @@ test("维护者验收包精确绑定版本、材料、Git 集成祖先与有效�
   const unrelated = f.git("commit-tree", f.git("rev-parse", "HEAD^{tree}"), "-m", "unrelated fixture");
   const unrelatedConfig = await f.write({ ...f.bundle, integration: unrelated });
   assert.throws(() => loadTrustedVerifications(unrelatedConfig, f.root), /第 1 项无效/);
+});
+
+test("[AC-1] [Issue #535] 真机、隔离回放、替身、外部接手与集成后代在两路复核中共享逐项证据", async t => {
+  const f = await fixture(t);
+  const replay = replayBundle(f.bundle);
+  const [first, second] = replay.results;
+  assert.ok(first && second);
+  const command = `touch ${join(f.root, "command-must-not-run")}`;
+  const source = "外部验收成员公开交接记录";
+  const cases = [
+    { bundle: f.bundle, status: "pass" },
+    { bundle: { ...replay, results: [{ ...first, runType: "physical" as const, commands: [] }, second] }, status: "pass" },
+    { bundle: { ...replay, results: [{ ...first, runType: "substitute" as const }, second] }, status: "incomplete" },
+    { bundle: { ...replay, results: [{ ...first, runType: "external-takeover" as const, source }, second] }, status: "pass" },
+    { bundle: { ...replay, results: [{ ...first, testedCommit: f.integration }, second] }, status: "incomplete" },
+  ];
+  const digests = new Set<string>();
+  for (const { bundle, status } of cases) {
+    // 命令字段是展示用文本。拼出会留下标记的命令，观察复核全程是否执行它。
+    const value = bundle.version === 2 ? { ...bundle, results: bundle.results.map(row => row.commands.length
+      ? { ...row, commands: [...row.commands, command] } : row) } : bundle;
+    const config = await f.write(value);
+    digests.add(config.sha256);
+    const packets = new Map<string, DeliveryReviewPacket>();
+    const review = createGitHubDeliveryReviewer(f.root, () => scope, (axis, packet, signal) => {
+      packets.set(axis, packet);
+      return mockReview(axis, packet, signal);
+    }, { repo: "a/b", configs: readTrustedVerificationConfigs(JSON.stringify(config)), now: () => f.now });
+    const receipt = await review(f.claim, f.tracker, f.tracker.delivery, new AbortController().signal);
+    assert.equal(receipt?.status, status);
+    assert.equal(receipt?.key.head, f.head);
+    assert.equal(receipt?.key.verification?.digest, config.sha256);
+    const implementation = packets.get("implementation"), requirements = packets.get("requirements");
+    assert.ok(implementation && requirements);
+    assert.deepEqual(implementation.key, requirements.key);
+    assert.deepEqual(implementation.evidence, requirements.evidence);
+    const proofs = requirements.evidence.filter(item => item.kind === "verification" && item.id.startsWith("verification:run:"));
+    assert.equal(proofs.length, value.results.length);
+    assert.doesNotMatch(JSON.stringify(proofs), /BINARY_IMAGE_FIXTURE|RAW_FILE_FIXTURE|manifest\.json/);
+    for (const [index, row] of value.results.entries()) {
+      const proof = proofs[index];
+      assert.ok(proof?.kind === "verification");
+      assert.equal(proof.id, `verification:run:${config.sha256}:${row.criterion}`);
+      assert.deepEqual(proof.criteria, [row.criterion]);
+      assert.equal(proof.outcome, row.outcome);
+      assert.ok(proof.text.includes(row.facts));
+      for (const path of row.files) {
+        const file = value.files.find(file => file.path === path);
+        assert.ok(file && proof.text.includes(`公开证据：${path}；SHA-256 ${file.sha256}`));
+      }
+      if (value.version === 2) {
+        const run = value.results[index];
+        assert.ok(run);
+        const sameHead = run.testedCommit === f.head;
+        assert.equal(f.git("cat-file", "-t", run.testedCommit), "commit");
+        assert.equal(proof.supportsPass, !sameHead || run.runType === "substitute" ? false : undefined);
+        for (const fact of [run.criterionDigest, run.runType, run.testedCommit, run.environment, run.coverage,
+          run.scope, run.limitations, ...(run.source ? [run.source] : [])]) assert.ok(proof.text.includes(fact));
+        assert.ok(proof.text.includes(sameHead ? "同提交运行" : "仅集成后代运行"));
+        if (run.runType === "substitute") assert.match(proof.text, /模拟范围/);
+        if (run.commands.length) assert.match(proof.text, /脱敏命令：node --test fixture\.test\.mts/);
+        else assert.match(proof.text, /人工操作/);
+      } else {
+        assert.match(proof.text, /集成运行事实/);
+        assert.doesNotMatch(proof.text, /同提交运行/);
+      }
+    }
+  }
+  assert.equal(digests.size, cases.length);
+  const { access } = await import("node:fs/promises");
+  await assert.rejects(access(join(f.root, "command-must-not-run")), { code: "ENOENT" });
 });
 
 test("同一工作台的两份验收包逐单匹配和复核，材料变动只使对应工单失效", async t => {
@@ -78,6 +150,92 @@ test("同一工作台的两份验收包逐单匹配和复核，材料变动只�
   assert.match(both.observe("a/b", a.claim, scope, true)?.version ?? "", /^inactive:/);
   assert.deepEqual(both.observe("a/b", b.claim, scope, true), beforeB);
   assert.throws(() => loadTrustedVerifications([configB, configA], a.root), /第 2 项无效/);
+});
+
+test("[AC-2] [Issue #535] 无效回放配置被拒绝，有效清单与错误认领匹配时不给两路复核送证", async t => {
+  const f = await fixture(t);
+  const replay = replayBundle(f.bundle);
+  const [row] = replay.results;
+  assert.ok(row && f.claim.pull && f.claim.approval);
+  const write = (value: unknown) => f.write(value as Parameters<typeof f.write>[0]);
+  const withRow = (change: object) => ({ ...replay, results: [{ ...row, ...change }] });
+  const { source: _source, ...withoutSource } = row;
+  const { publicSafe: _publicSafe, ...withoutPublicDeclaration } = replay;
+  const tree = f.git("rev-parse", "HEAD^{tree}");
+  const invalid = [
+    { ...replay, version: 3 }, withoutPublicDeclaration, { ...replay, publicSafe: false },
+    { ...replay, results: [row, row] }, withRow({ runType: "unknown" }),
+    { ...replay, results: [{ ...withoutSource, runType: "external-takeover" }] },
+    withRow({ source: " " }), withRow({ source: "x".repeat(1001) }), withRow({ environment: " " }),
+    withRow({ coverage: "unknown" }), withRow({ scope: " " }), withRow({ facts: " " }), withRow({ limitations: "x".repeat(4001) }),
+    withRow({ commands: [" "] }), withRow({ commands: ["x".repeat(1001)] }), withRow({ commands: Array(17).fill("test") }),
+    withRow({ testedCommit: tree }), { ...withRow({ testedCommit: tree }), integration: tree },
+    { ...withRow({ testedCommit: "1".repeat(40) }), integration: "1".repeat(40) },
+    withRow({ files: [] }), withRow({ files: ["evidence/missing.txt"] }), withRow({ files: [row.files[0], row.files[0]] }),
+    { ...replay, files: [{ path: "evidence/original.log", sha256: sha("fixture") }] },
+    { ...replay, files: [{ path: "../fixture.png", sha256: replay.files[0]?.sha256 }] },
+    { ...replay, files: Array.from({ length: 17 }, (_, index) => ({ path: `evidence/${index}.txt`, sha256: sha("fixture") })) },
+    { ...replay, files: replay.files.map(file => ({ ...file, sha256: sha("different material") })) },
+  ];
+  for (const value of invalid) {
+    const config = await write(value);
+    assert.throws(() => loadTrustedVerifications(config, f.root, () => f.now), /第 1 项无效/);
+  }
+  const config = await f.write(replay);
+  assert.throws(() => loadTrustedVerifications({ ...config, sha256: sha("different manifest") }, f.root), /第 1 项无效/);
+  const oversized = Buffer.alloc(8 * 1024 * 1024 + 1);
+  const path = join(f.root, "evidence/observations.txt");
+  await writeFile(path, oversized);
+  const oversizedConfig = await f.write({ ...replay, files: replay.files.map(file => file.path === "evidence/observations.txt"
+    ? { ...file, sha256: sha(oversized) } : file) });
+  assert.throws(() => loadTrustedVerifications(oversizedConfig, f.root, () => f.now), /第 1 项无效/);
+  await writeFile(path, "RAW_FILE_FIXTURE_NEVER_SENT");
+  await f.write(replay);
+
+  let now = f.now;
+  const trusted = loadTrustedVerifications(config, f.root, () => now);
+  const approval = f.claim.approval, pull = f.claim.pull;
+  const withoutApproval = { ...f.claim };
+  delete withoutApproval.approval;
+  const changed = [
+    { ...f.claim, number: f.claim.number + 1 },
+    withoutApproval,
+    { ...f.claim, approval: { ...approval, issueRevision: sha("changed issue") } },
+    { ...f.claim, approval: { ...approval, planId: "different" } },
+    { ...f.claim, approval: { ...approval, version: approval.version + 1 } },
+    { ...f.claim, approval: { ...approval, quality: { ...replay.plan.quality, flowDigest: sha("different quality") } } },
+    { ...f.claim, pull: { ...pull, number: pull.number + 1 } },
+    { ...f.claim, pull: { ...pull, head: f.integration } },
+  ];
+  for (const claim of changed) assert.equal(trusted.observe("a/b", claim, scope)?.evidence, undefined);
+  assert.equal(trusted.observe("wrong/repo", f.claim, scope), undefined);
+  for (const change of [{ criterion: "AC-99" }, { text: "变更正文" }, { procedure: "变更操作" }, { expected: "变更预期" }]) {
+    const criteria: typeof scope.criteria = scope.criteria.map(criterion => criterion.criterion === row.criterion ? { ...criterion, ...change } : criterion);
+    assert.equal(trusted.observe("a/b", f.claim, { ...scope, criteria })?.evidence, undefined);
+  }
+  for (const value of [withRow({ criterionDigest: sha("different criterion") }), withRow({ criterion: "AC-99" })]) {
+    const mismatched = await f.write(value);
+    assert.match(loadTrustedVerifications(mismatched, f.root, () => now).observe("a/b", f.claim, scope)?.version ?? "", /^inactive:/);
+  }
+  await f.write(replay);
+  const observed = () => trusted.observe("a/b", f.claim, scope, true);
+  now = Date.parse(replay.observedAt) - 1;
+  assert.match(observed()?.version ?? "", /^inactive:/);
+  now++;
+  assert.equal(observed()?.evidence?.length, replay.results.length);
+  now = Date.parse(replay.expiresAt);
+  assert.equal(observed()?.evidence, undefined);
+  now = f.now;
+  await writeFile(path, "被替换的材料");
+  let calls = 0;
+  const evaluate = createGitHubDeliveryReviewer(f.root, () => scope, (axis, packet, signal) => {
+    calls++;
+    assert.equal(packet.key.verification, undefined);
+    assert.ok(packet.evidence.every(item => !item.id.startsWith("verification:run:")));
+    return mockReview(axis, packet, signal);
+  }, { repo: "a/b", bundle: trusted });
+  assert.equal((await evaluate(f.claim, f.tracker, f.tracker.delivery, new AbortController().signal))?.status, "block");
+  assert.equal(calls, 2);
 });
 
 test("旧对象和等价数组保持一致，CLI 和自定义启动整组拒绝无效配置", async t => {

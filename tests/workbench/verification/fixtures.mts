@@ -49,13 +49,21 @@ export async function fixture(t: { after: (fn: () => Promise<void>) => void }, n
       { path: "evidence/observations.txt", sha256: sha("RAW_FILE_FIXTURE_NEVER_SENT") }],
     results: scope.criteria.map(criterion => ({ criterion: criterion.criterion, criterionDigest: verificationCriterionDigest(criterion), outcome: "pass",
       facts: `夹具观测 ${number}：${criterion.expected}`, files: ["evidence/fixture.png", "evidence/observations.txt"] })) };
-  const write = async (value = bundle) => {
+  const write = async (value: VerificationBundle = bundle) => {
     const bytes = JSON.stringify(value);
     const config = { path: join(root, "manifest.json"), sha256: sha(bytes) };
     await writeFile(config.path, bytes);
     return config;
   };
   return { root, git, head, integration, claim, tracker, bundle, now, write };
+}
+
+export function replayBundle(bundle: Extract<VerificationBundle, { version: 1 }>): Extract<VerificationBundle, { version: 2 }> {
+  const { environment, ...base } = bundle;
+  return { ...base, version: 2, results: bundle.results.map(result => ({
+    ...result, testedCommit: bundle.head, runType: "isolated-replay", commands: ["node --test fixture.test.mts"],
+    environment, coverage: "complete", scope: "公开夹具覆盖本项操作和预期", limitations: "仅使用隔离夹具数据",
+  })) };
 }
 
 export const mockReview: DeliveryReviewer = async (axis, packet) => axis === "implementation"

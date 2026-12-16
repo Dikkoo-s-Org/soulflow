@@ -14,7 +14,8 @@ export type DeliveryReviewScope = {
   request: string; criteria: readonly DeliveryCriterion[]; files: readonly string[];
 };
 export type DeliveryEvidence = { id: string; text: string } & (
-  { kind: "change" | "rule" } | { kind: "verification"; criteria: readonly string[]; outcome?: "pass" | "partial" | "fail" });
+  { kind: "change" | "rule" } | { kind: "verification"; criteria: readonly string[]; outcome?: "pass" | "partial" | "fail";
+    supportsPass?: false });
 export type DeliveryReviewPacket = {
   key: DeliveryReviewKey;
   request: string;
@@ -129,7 +130,7 @@ function parseRequirements(value: RequirementsReview, packet: DeliveryReviewPack
       || (finding.status === "pass" && packet.evidence.some(evidence => evidence.kind === "verification"
         && evidence.criteria.includes(id) && (evidence.outcome === "partial" || evidence.outcome === "fail")))
       || (finding.status === "pass" && !packet.evidence.some(evidence => evidence.kind === "verification"
-        && (evidence.outcome === undefined || evidence.outcome === "pass") && evidence.criteria.includes(id)
+        && evidence.supportsPass !== false && (evidence.outcome === undefined || evidence.outcome === "pass") && evidence.criteria.includes(id)
         && finding.evidence.some(quote => quote.ref === evidence.id)))) throw Error("需求复核缺少该验收项或实际验证的证据。");
     return { criterion: id, ...finding };
   });

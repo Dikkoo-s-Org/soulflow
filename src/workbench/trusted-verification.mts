@@ -12,13 +12,32 @@ import type { DeliveryCriterion, DeliveryEvidence, DeliveryReviewKey, DeliveryRe
 import type { Claim } from "../delivery/issue/state.mts";
 
 type TrustedVerificationConfig = { path: string; sha256: string };
-export type VerificationBundle = {
-  version: 1; repo: string; issue: number; issueRevision: string; pull: number; head: string;
-  plan: DeliveryReviewKey["plan"]; integration: string; observedAt: string; expiresAt: string;
-  verifiedBy: string; environment: string; publicSafe: true;
-  files: { path: string; sha256: string }[];
-  results: { criterion: string; criterionDigest: string; outcome: "pass" | "partial" | "fail"; facts: string; files: string[] }[];
+type VerificationResult = {
+  criterion: string; criterionDigest: string; outcome: "pass" | "partial" | "fail"; facts: string; files: string[];
 };
+
+const runTypes = ["physical", "isolated-replay", "substitute", "external-takeover"] as const;
+type ReplayResult = VerificationResult & {
+  testedCommit: string;
+  runType: typeof runTypes[number];
+  commands: string[];
+  environment: string;
+  coverage: "complete" | "partial";
+  scope: string;
+  limitations: string;
+  source?: string;
+};
+
+type VerificationBinding = {
+  repo: string; issue: number; issueRevision: string; pull: number; head: string;
+  plan: DeliveryReviewKey["plan"]; integration: string; observedAt: string; expiresAt: string;
+  verifiedBy: string; publicSafe: true;
+  files: { path: string; sha256: string }[];
+};
+
+export type VerificationBundle = VerificationBinding & (
+  { version: 1; environment: string; results: VerificationResult[] }
+  | { version: 2; results: ReplayResult[] });
 const text = (value: unknown, max: number): value is string => typeof value === "string" && !!value.trim() && value.length <= max;
 const positive = (value: unknown) => Number.isSafeInteger(value) && Number(value) > 0;
 const safePath = /^(?:[A-Za-z0-9_-]+\/)*[A-Za-z0-9][A-Za-z0-9_.-]*\.(?:md|txt|json|png|jpg|jpeg|webp)$/;
@@ -62,16 +81,35 @@ function readOrdinaryFile(path: string, bytes: number) {
   return result;
 }
 
+const resultFields = ["criterion", "criterionDigest", "outcome", "facts", "files"];
+
+function validReplay(row: ReplayResult, { head, integration }: VerificationBinding) {
+  const hasSource = Object.hasOwn(row, "source");
+  return exactKeys(row, [...resultFields, "testedCommit", "runType", "commands", "environment", "coverage", "scope", "limitations",
+    ...(hasSource ? ["source"] : [])])
+    && typeof row.criterion === "string" && typeof row.criterionDigest === "string"
+    && (row.testedCommit === head || row.testedCommit === integration)
+    && runTypes.includes(row.runType)
+    && Array.isArray(row.commands) && row.commands.length <= 16 && row.commands.every(command => text(command, 1000))
+    && text(row.environment, 1000) && (row.coverage === "complete" || row.coverage === "partial")
+    && text(row.scope, 4000) && text(row.limitations, 4000)
+    && (hasSource ? text(row.source, 1000) : row.runType !== "external-takeover");
+}
+
 function parseBundle(bytes: Buffer): VerificationBundle {
   try {
     const bundle = JSON.parse(bytes.toString("utf8")) as VerificationBundle;
-    if (!exactKeys(bundle, ["version", "repo", "issue", "issueRevision", "pull", "head", "plan", "integration", "observedAt", "expiresAt",
-      "verifiedBy", "environment", "publicSafe", "files", "results"]) || bundle.version !== 1 || bundle.publicSafe !== true
+    const version = bundle?.version;
+    if ((version !== 1 && version !== 2)
+      || !exactKeys(bundle, ["version", "repo", "issue", "issueRevision", "pull", "head", "plan", "integration", "observedAt", "expiresAt",
+        "verifiedBy", "publicSafe", "files", "results", ...(version === 1 ? ["environment"] : [])]) || bundle.publicSafe !== true
       || !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(bundle.repo) || !positive(bundle.issue) || !positive(bundle.pull)
       || !workerDigest.test(bundle.issueRevision) || !workerCommit.test(bundle.head) || !workerCommit.test(bundle.integration)
       || !exactKeys(bundle.plan, ["id", "version", "quality"]) || !text(bundle.plan.id, 200) || !positive(bundle.plan.version)
       || typeof bundle.repo !== "string"
-      || !qualityBindingCurrent(bundle.plan.quality) || !text(bundle.verifiedBy, 120) || !text(bundle.environment, 1000)
+      || !qualityBindingCurrent(bundle.plan.quality) || !text(bundle.verifiedBy, 120)
+      || (bundle.version === 1 && !text(bundle.environment, 1000))
+      || (bundle.version === 2 && (typeof bundle.head !== "string" || typeof bundle.integration !== "string"))
       || !text(bundle.observedAt, 64) || !text(bundle.expiresAt, 64)
       || !Number.isFinite(Date.parse(bundle.observedAt)) || !(Date.parse(bundle.expiresAt) > Date.parse(bundle.observedAt))
       || !Array.isArray(bundle.files) || !bundle.files.length || bundle.files.length > 16
@@ -79,13 +117,28 @@ function parseBundle(bytes: Buffer): VerificationBundle {
       || bundle.files.some(file => !exactKeys(file, ["path", "sha256"]) || !safePath.test(file.path) || !workerDigest.test(file.sha256))
       || !Array.isArray(bundle.results) || !bundle.results.length || bundle.results.length > 32
       || new Set(bundle.results.map(row => row.criterion)).size !== bundle.results.length
-      || bundle.results.some(row => !exactKeys(row, ["criterion", "criterionDigest", "outcome", "facts", "files"])
+      || (bundle.version === 1 ? bundle.results.some(row => !exactKeys(row, resultFields))
+        : bundle.results.some(row => !validReplay(row, bundle)))
+      || bundle.results.some(row => !row
         || !/^AC-\d+$/.test(row.criterion) || !workerDigest.test(row.criterionDigest)
         || !["pass", "partial", "fail"].includes(row.outcome) || !text(row.facts, 4000)
         || !Array.isArray(row.files) || !row.files.length || new Set(row.files).size !== row.files.length
         || row.files.some(path => !bundle.files.some(file => file.path === path)))) throw invalid();
     return bundle;
   } catch { throw invalid(); }
+}
+
+function replayFacts(row: ReplayResult, head: string) {
+  const relation = row.testedCommit === head ? "同提交运行" : "仅集成后代运行";
+  return [
+    `验收项：${row.criterion}；验收摘要：${row.criterionDigest}；运行结果：${row.outcome}；实际事实：${row.facts}`,
+    `运行方式：${row.runType}；实际受检提交：${row.testedCommit}；提交关系：${relation}`,
+    `环境：${row.environment}`,
+    ...(row.commands.length ? row.commands.map(command => `脱敏命令：${command}`) : ["人工操作，未使用命令。"]),
+    `覆盖程度：${row.coverage}；覆盖范围：${row.scope}；局限：${row.limitations}`,
+    ...(row.source ? [`来源：${row.source}`] : []),
+    ...(row.runType === "substitute" ? ["替身结果只覆盖清单注明的模拟范围。"] : []),
+  ];
 }
 
 // 配置只由启动参数/.env 提供；PR、模型输出和 HTTP 请求均没有写入此入口的能力。
@@ -141,16 +194,25 @@ function loadVerificationBundle(config: unknown, workspace: string, now: () => n
       const version = `${current ? "verified" : "inactive"}:${checked.sha256}`;
       if (!current) return { version };
       const verification = { digest: checked.sha256, integration: bundle.integration, observedAt: bundle.observedAt, expiresAt: bundle.expiresAt };
-      const evidence: DeliveryEvidence[] = bundle.results.map(row => ({ id: `verification:run:${checked.sha256}:${row.criterion}`,
-        kind: "verification", criteria: [row.criterion], outcome: row.outcome,
-        text: scrubAuditText([
-          `维护者核验：${bundle.verifiedBy}；实际运行：${bundle.observedAt}；有效期：${bundle.expiresAt}`,
-          `环境：${bundle.environment}；集成提交：${bundle.integration}（Git 祖先包含业务头 ${bundle.head}）。`,
-          `验收项：${row.criterion}；结论：${row.outcome}；实际事实：${row.facts}`,
-          ...row.files.map(path => `公开证据：${path}；SHA-256 ${bundle.files.find(file => file.path === path)?.sha256}`),
-          "这些是集成运行事实；图片和视频原件未发送给模型，不证明单独业务提交的运行结果。",
-        ].join("\n")),
-      }));
+      const evidence: DeliveryEvidence[] = bundle.results.map(row => {
+        const replay = "testedCommit" in row ? row : undefined;
+        // 受检版本和运行方式限制通过资格，保留原始运行结论供两侧复核。
+        const referenceOnly = replay && (replay.testedCommit !== bundle.head || replay.runType === "substitute");
+        const outcome = replay?.coverage === "partial" && row.outcome === "pass" ? "partial" : row.outcome;
+        return { id: `verification:run:${checked.sha256}:${row.criterion}`,
+          kind: "verification", criteria: [row.criterion], outcome,
+          ...(referenceOnly ? { supportsPass: false as const } : {}),
+          text: scrubAuditText([
+            `维护者核验：${bundle.verifiedBy}；实际运行：${bundle.observedAt}；有效期：${bundle.expiresAt}`,
+            ...(bundle.version === 1 ? [`环境：${bundle.environment}；集成提交：${bundle.integration}（Git 祖先包含业务头 ${bundle.head}）。`,
+              `验收项：${row.criterion}；结论：${row.outcome}；实际事实：${row.facts}`]
+              : [`集成提交：${bundle.integration}；PR 头：${bundle.head}。`]),
+            ...(replay ? replayFacts(replay, bundle.head) : []),
+            ...row.files.map(path => `公开证据：${path}；SHA-256 ${bundle.files.find(file => file.path === path)?.sha256}`),
+            ...(bundle.version === 1 ? ["这些是集成运行事实；图片和视频原件未发送给模型，不证明单独业务提交的运行结果。"] : []),
+          ].join("\n")),
+        };
+      });
       return { version, verification, evidence };
     },
   };

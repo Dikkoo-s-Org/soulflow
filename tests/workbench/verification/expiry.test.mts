@@ -3,12 +3,12 @@ import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import test, { type TestContext } from "node:test";
-import type { DeliveryTracker } from "../../../src/connections/issue-tracker.mts";
+import type { DeliveryTracker, IssuePull } from "../../../src/connections/issue-tracker.mts";
 import type { DeliveryReviewer } from "../../../src/planning/delivery-review.mts";
 import { createGitHubDeliveryReviewer } from "../../../src/workbench/issue/pull-review.mts";
 import { createIssueDispatch } from "../../../src/workbench/issue/dispatch.mts";
 import { loadTrustedVerifications } from "../../../src/workbench/trusted-verification.mts";
-import { scope, fixture, mockReview } from "./fixtures.mts";
+import { scope, fixture, mockReview, replayBundle } from "./fixtures.mts";
 
 test("旧包不阻塞新提交的正常复核，复核中材料变化不能保存旧通过结果", async t => {
   const f = await fixture(t), config = await f.write();
@@ -28,6 +28,37 @@ test("旧包不阻塞新提交的正常复核，复核中材料变化不能保�
     return mockReview(axis, packet, signal);
   }, { repo: "a/b", bundle });
   assert.equal(await duringReview(f.claim, f.tracker, f.tracker.delivery, new AbortController().signal), undefined);
+});
+
+test("[AC-3] [Issue #535] 复核期间材料变化、到期或换头均使已送审的同头回放失效", async t => {
+  const f = await fixture(t);
+  const bundle = replayBundle(f.bundle);
+  const config = await f.write(bundle);
+  const path = join(f.root, "evidence/observations.txt");
+  const original = f.claim.pull;
+  assert.ok(original);
+  for (const scenario of ["materials", "expiry", "head"] as const) {
+    let now = f.now;
+    let pull: IssuePull = original;
+    const axes: string[] = [];
+    await writeFile(path, "RAW_FILE_FIXTURE_NEVER_SENT");
+    const trusted = loadTrustedVerifications(config, f.root, () => now);
+    const review = createGitHubDeliveryReviewer(f.root, () => scope, async (axis, packet, signal) => {
+      axes.push(axis);
+      assert.equal(packet.key.verification?.digest, config.sha256);
+      if (axis === "implementation") {
+        if (scenario === "materials") await writeFile(path, "回放核验后被替换");
+        if (scenario === "expiry") now = Date.parse(bundle.expiresAt);
+        if (scenario === "head") pull = { ...original, head: f.integration };
+      }
+      return mockReview(axis, packet, signal);
+    }, { repo: "a/b", bundle: trusted, now: () => now });
+    const tracker = { ...f.tracker, read: async (number: number) => ({ ...await f.tracker.read(number), pulls: [pull] }) };
+    const remote = { ...tracker.delivery, find: async () => pull };
+    assert.equal(await review(f.claim, tracker, remote, new AbortController().signal), undefined, scenario);
+    assert.deepEqual(axes.sort(), ["implementation", "requirements"], scenario);
+    assert.equal(trusted.observe("a/b", { ...f.claim, pull }, scope, true)?.evidence, undefined, scenario);
+  }
 });
 
 async function checkVerificationExpiry(t: TestContext, source: "configs" | "bundle") {
