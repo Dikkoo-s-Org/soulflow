@@ -111,6 +111,66 @@ const completed = () => ({
   finished: Promise.resolve("completed" as const), close() {}, output: () => "", answerQuestions: () => false,
 });
 
+for (const route of ["full", "simple"] as const) {
+  test(`[AC-2] [Issue #533] 只在包含开发计划的步骤接入规划许可 (${route})`, async t => {
+    const { createConversationFlows } = await import("../../src/planning/conversation/flow.mts");
+    const sent: string[] = [];
+    const phaseUses: string[] = [];
+    let finishedPlan: string | undefined;
+    let finishedReceipt: string | undefined;
+    const inbox = createCodexInbox(process.cwd(), { limit: 1, answerMaxLength: 100,
+      planningContext(flow, scope) {
+        assert.equal(scope.flowId, flow.id);
+        assert.ok(scope.artifactId && scope.artifactVersion > 0);
+        phaseUses.push(scope.phase);
+        return {
+          async load(_base, _signal, send) { assert.equal(send("fixture planning packet"), true); },
+          async finish(plan, receipt) { finishedPlan = plan; finishedReceipt = receipt; },
+        };
+      },
+      startAttempt(options) {
+        const fields = options.outputSchema?.required;
+        assert.ok(Array.isArray(fields));
+        const result = Object.fromEntries(fields.map(field => [field, field === "开发计划" ? "\n\n有效产物 开发计划\n<!-- souflow-evidence:v1\n{}\n-->"
+          : field === "规划判断" ? JSON.stringify({
+          intent: "implementation", risk: "low", permission: "unchanged", dependency: "clear", gap: "none",
+          technology: "settled", basis: "request", issue: null, reason: "文案已确认。",
+        }) : `有效产物 ${field}`]));
+        const finished = Promise.resolve().then(async () => {
+          if (options.lateUntrustedContext) {
+            assert.equal(options.lateContextPurpose, "planning");
+            await options.lateUntrustedContext(undefined, t.signal, packet => {
+              sent.push(packet);
+              result.planningSourceUse = "[]";
+              return true;
+            });
+          }
+          return "completed" as const;
+        });
+        return { ...completed(), finished, output: () => JSON.stringify(result) };
+      },
+    });
+    t.after(() => inbox.close());
+    const manager = createConversationFlows(inbox.runPhase, 1, undefined, async () => ({
+      evidence: { plan: { status: "unconfigured" }, github: { status: "unconfigured" } },
+    }));
+    const flow = manager.begin(route === "full" ? "请深度规划并开发按钮。" : "请开发此按钮。");
+    assert.ok(flow);
+    await manager.settled();
+    assert.equal(flow.status, "ready");
+    assert.equal(flow.planning?.route, route);
+    assert.deepEqual(phaseUses, ["开发文档"]);
+    assert.deepEqual(sent, ["fixture planning packet"]);
+    await new Promise<void>(resolve => setImmediate(resolve));
+    assert.equal(finishedPlan, "有效产物 开发计划");
+    assert.equal(finishedReceipt, "[]");
+    assert.equal(manager.replan(flow, { batchId: "review", findings: "重新核对交付条件" }), 200);
+    await manager.settled();
+    assert.equal(flow.status, "ready");
+    assert.deepEqual(sent, ["fixture planning packet", "fixture planning packet"]);
+  });
+}
+
 test("[AC-1/4] 复核原文只访问命中且允许的地址，重启复用回执，未核实的推断不得当作原文", async t => {
   const url = "https://github.com/nodejs/node/blob/main/README.md";
   const other = "https://example.org/other";

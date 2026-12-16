@@ -1,7 +1,41 @@
 import postgres from "postgres";
 import { rankResearchPaths } from "./retrieval.mts";
 import { isCurrent, nextEntry, projectDraft, type Draft, type Entry, type Snapshot, type Command,
-  type ResearchPath, type ResearchPermission } from "./entries.mts";
+  type ResearchPath, type ResearchPermission, type PlanningCommand, type PlanningPermission,
+  type PlanningUseScope, type PlanningUseEvent } from "./entries.mts";
+
+type KnowledgeSql = ReturnType<typeof postgres> | postgres.TransactionSql;
+
+export function planningPathQuery(sql: KnowledgeSql, repo: string, withResearchHistory: boolean,
+  revision: string | null, id: string | null) {
+  // 只有带对应调研记录的连续版本才能沿用原规划许可。
+  const continuous = withResearchHistory ? sql`(
+    SELECT count(*) FROM public.souflow_experience step
+    LEFT JOIN public.souflow_research_path granted ON granted.repo = step.repo AND granted.id = step.id AND granted.version = step.version
+    LEFT JOIN public.souflow_research_path previous ON previous.repo = step.repo AND previous.id = step.id AND previous.version = step.version - 1
+    WHERE step.repo = anchor.repo AND step.id = anchor.id AND step.version > anchor.version AND step.version <= newest.version
+      AND step.status = 'approved' AND step.author = 'owner'
+      AND step.title = anchor.title AND step.category = anchor.category AND step.body = anchor.body AND step.source = anchor.source
+      AND ((granted.id IS NOT NULL AND step.reason = '本人授权在调研中引用公开源码')
+        OR (granted.id IS NULL AND previous.id IS NOT NULL AND step.reason = '本人撤销调研引用许可'))
+  ) = newest.version - anchor.version` : sql`false`;
+  return sql<(PlanningPermission & { body: string })[]>`WITH latest_permission AS (
+    SELECT DISTINCT ON (id) id, entry_version, generation, action, revision, path, repository_id
+    FROM public.souflow_planning_path WHERE repo = ${repo} AND (${id}::text IS NULL OR id = ${id})
+    ORDER BY id, generation DESC
+  )
+  SELECT permission.id, permission.entry_version AS version, permission.generation, permission.action,
+    permission.revision, permission.path, permission.repository_id AS "repositoryId", anchor.body
+  FROM latest_permission permission
+  JOIN public.souflow_experience anchor ON anchor.repo = ${repo} AND anchor.id = permission.id AND anchor.version = permission.entry_version
+  JOIN LATERAL (
+    SELECT version, status FROM public.souflow_experience WHERE repo = anchor.repo AND id = anchor.id
+    ORDER BY version DESC LIMIT 1
+  ) newest ON true
+  WHERE permission.action = 'authorize' AND anchor.status = 'approved' AND newest.status = 'approved'
+    AND (${revision}::text IS NULL OR permission.revision = ${revision})
+    AND (newest.version = anchor.version OR (${continuous})) ORDER BY permission.id`;
+}
 
 function missingPermissionTable(error: unknown) {
   return !!error && typeof error === "object" && "code" in error && error.code === "42P01";
@@ -41,6 +75,7 @@ export function openKnowledge(database: string, repository: string, candidates: 
   }
 
   async function change(command: Command) {
+    if ("generation" in command) return changePlanning(command);
     const { action, id, version } = command;
     try {
       if (action === "authorize" && !await researchPathAvailable()) return;
@@ -145,15 +180,127 @@ export function openKnowledge(database: string, repository: string, candidates: 
     return researchPaths(revision, rows => rows.map(({ body: _body, ...permission }) => permission));
   }
 
+  async function similarity(query: string, embedding: string) {
+    const [result] = await db<{ similarity: number }[]>`SELECT 1 - (${query}::vector <=> ${embedding}::vector) AS similarity`;
+    return result?.similarity;
+  }
+
   async function recommendResearchPaths(revision: string, question: string, signal: AbortSignal) {
-    return rankResearchPaths(question, signal, () => researchPaths(revision, rows => rows), async (query, embedding) => {
-      const [result] = await db<{ similarity: number }[]>`SELECT 1 - (${query}::vector <=> ${embedding}::vector) AS similarity`;
-      return result?.similarity;
+    return rankResearchPaths(question, signal, () => researchPaths(revision, rows => rows), similarity);
+  }
+
+  async function planningAvailable(sql: KnowledgeSql = db) {
+    const [row] = await sql<{ available: boolean }[]>`SELECT COALESCE(bool_and(COALESCE(
+      has_table_privilege(to_regclass(name), 'SELECT') AND has_table_privilege(to_regclass(name), 'INSERT'), false)), false) AS available
+      FROM (VALUES ('public.souflow_planning_path'), ('public.souflow_planning_use')) tables(name)`;
+    return row?.available === true;
+  }
+
+  async function planningHistory(id: string, sql: KnowledgeSql = db) {
+    return sql<PlanningPermission[]>`SELECT id, entry_version AS version, generation, action, revision, path,
+      repository_id AS "repositoryId" FROM public.souflow_planning_path WHERE repo = ${repo} AND id = ${id}
+      ORDER BY generation DESC`;
+  }
+
+  async function changePlanning(command: PlanningCommand) {
+    const { action, id, version, generation } = command;
+    try {
+      if (!await planningAvailable()) return;
+      const repositoryId = action === "authorize-planning" ? await verifyReference?.(command.reference) : undefined;
+      if (action === "authorize-planning" && !repositoryId) return;
+      return await db.begin(async sql => {
+        await lockPermissions(sql);
+        if (!await planningAvailable(sql)) return;
+        const [current] = await sql<Entry[]>`SELECT id, version, title, category, body, source, status, author, reason, at
+          FROM public.souflow_experience WHERE repo = ${repo} AND id = ${id} ORDER BY version DESC LIMIT 1`;
+        if (!current || current.version !== version) return;
+        const [latest] = await sql<PlanningPermission[]>`SELECT id, entry_version AS version, generation, action, revision, path,
+          repository_id AS "repositoryId" FROM public.souflow_planning_path WHERE repo = ${repo} AND id = ${id}
+          ORDER BY generation DESC LIMIT 1`;
+        if ((latest?.generation ?? 0) !== generation) return;
+        if (action === "authorize-planning" && (current.status !== "approved" || !isCurrent(id, new Set(sources().keys())))) return;
+        if (action === "revoke-planning" && latest?.action !== "authorize") return;
+        const reference = action === "authorize-planning" ? command.reference : latest;
+        const identity = repositoryId ?? latest?.repositoryId;
+        if (!reference || !identity) return;
+        const result = await sql`INSERT INTO public.souflow_planning_path
+          (repo, id, generation, entry_version, action, revision, path, repository_id)
+          VALUES (${repo}, ${id}, ${generation + 1}, ${version}, ${action === "authorize-planning" ? "authorize" : "revoke"},
+            ${reference.revision}, ${reference.path}, ${identity})
+          ON CONFLICT (repo, id, generation) DO NOTHING RETURNING generation`;
+        return result.length ? current : undefined;
+      });
+    } catch (error) {
+      if (missingPermissionTable(error)) return;
+      throw error;
+    }
+  }
+
+  async function planningPaths(revision: string | null, id: string | null, sql: KnowledgeSql = db) {
+    const rows = await planningPathQuery(sql, repo, await researchPathAvailable(sql), revision, id);
+    const valid = new Set(sources().keys());
+    return rows.filter(row => isCurrent(row.id, valid));
+  }
+
+  async function planningPermissions(id: string) {
+    try {
+      if (!await planningAvailable()) return { history: [], active: undefined };
+      const history = await planningHistory(id);
+      const [row] = await planningPaths(null, id);
+      if (!row) return { history, active: undefined };
+      const { body: _body, ...active } = row;
+      return { history, active };
+    } catch (error) {
+      if (missingPermissionTable(error)) return { history: [], active: undefined };
+      throw error;
+    }
+  }
+
+  async function recordPlanningUsage(scope: PlanningUseScope, events: readonly PlanningUseEvent[], sql: KnowledgeSql = db) {
+    if (!events.length) return;
+    await sql`INSERT INTO public.souflow_planning_use
+      (repo, flow_id, attempt_id, phase, artifact_id, artifact_version, state, reason, revision, path, plan_line, source_line, at)
+      SELECT ${repo}, ${scope.flowId}, ${scope.attemptId}, ${scope.phase}, ${scope.artifactId}, ${scope.artifactVersion},
+        event.state, event.reason, event.revision, event.path, event."planLine", event."sourceLine", COALESCE(event.at, clock_timestamp())
+      FROM jsonb_to_recordset(${sql.json(events.map(event => ({ ...event })))}::jsonb) AS event(state text, reason text, revision text, path text,
+        "planLine" integer, "sourceLine" integer, at timestamptz)`;
+  }
+
+  async function planningUsage(flowId: string | null) {
+    try {
+      if (!await planningAvailable()) return [];
+      return await db<(PlanningUseScope & PlanningUseEvent)[]>`SELECT flow_id AS "flowId", attempt_id AS "attemptId", phase,
+        artifact_id AS "artifactId", artifact_version AS "artifactVersion", state, reason, revision, path,
+        plan_line AS "planLine", source_line AS "sourceLine", at FROM public.souflow_planning_use
+        WHERE repo = ${repo} AND (${flowId}::text IS NULL OR flow_id = ${flowId}) ORDER BY event_id DESC LIMIT 200`;
+    } catch (error) {
+      if (missingPermissionTable(error)) return [];
+      throw error;
+    }
+  }
+
+  async function sendPlanning(revision: string, scope: PlanningUseScope,
+    send: (current: () => PlanningPermission[]) => Promise<PlanningUseEvent[]>) {
+    await db.begin(async sql => {
+      await lockPermissions(sql);
+      if (!await planningAvailable(sql)) throw Error("规划引用记录不可用。");
+      const rows = await planningPaths(revision, null, sql);
+      const events = await send(() => {
+        const valid = new Set(sources().keys());
+        return rows.filter(row => isCurrent(row.id, valid)).map(({ body: _body, ...permission }) => permission);
+      });
+      await recordPlanningUsage(scope, events, sql);
     });
   }
 
+  function recommendPlanningPaths(revision: string, question: string, signal: AbortSignal,
+    note: Parameters<typeof rankResearchPaths>[4]) {
+    return rankResearchPaths<PlanningPermission>(question, signal, () => planningPaths(revision, null), similarity, note);
+  }
+
   return { repo, refresh, change, history, list, researchPathAvailable, researchPermissions, currentResearchPaths,
-    recommendResearchPaths, sendCurrent, close: () => db.end() };
+    recommendResearchPaths, sendCurrent, planningAvailable, planningPermissions, planningUsage, recordPlanningUsage,
+    recommendPlanningPaths, sendPlanning, close: () => db.end() };
 }
 
 export type Knowledge = ReturnType<typeof openKnowledge>;

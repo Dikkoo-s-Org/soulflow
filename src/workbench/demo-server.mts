@@ -38,7 +38,7 @@ import { createConversationFlows, type Artifact, type Flow, type StoredFlow } fr
 import { readRelatedIssues, snapshotIssueCandidates } from "../planning/project-context.mts";
 import { createWorkbenchProjectContext } from "./project-sources.mts";
 import { createCodexInbox } from "./decisions/inbox.mts";
-import { freezePlanningSources, publicPlanningFile, researchExperienceInput } from "./frozen-planning-sources.mts";
+import { createPlanningExperience, freezePlanningSources, publicPlanningFile, researchExperienceInput } from "./frozen-planning-sources.mts";
 import { createDecisionDemo, type DecisionCard } from "./decisions/demo.mts";
 import { createAcceptance, maxAcceptanceNote, type StoredAcceptance } from "./acceptance.mts";
 import { createMembers } from "./members.mts";
@@ -202,6 +202,7 @@ function createSingleWorkbenchServer(receiptDelay?: number, live?: LiveOptions, 
         limit: limits.codex, answerMaxLength,
         ...(knowledgeDatabase && personal && repo ? {
           researchContext: (flow, base, signal, send) => knowledge && researchExperienceInput(live[0], knowledge, flow, base, signal, send),
+          planningContext: (flow, scope) => knowledge && createPlanningExperience(live[0], knowledge, flow, scope),
         } : {}),
         startResearchEvaluation: readOnly, researchModel: qualityModel ?? issueDelivery?.planningModel,
         researchTimeoutMs: issueDelivery?.timeoutMs ?? runtimeTimeout("SOULFLOW_QUALITY_REVIEW_TIMEOUT_MS"),
@@ -215,6 +216,7 @@ function createSingleWorkbenchServer(receiptDelay?: number, live?: LiveOptions, 
           const queued = flowId && queueFlows?.managesAdmission(flowId) ? queueFlows : undefined;
           const attemptId = flowId && queued?.claimAdmission(flowId);
           if (queued && !attemptId) throw Error("无法持久化规划领取。");
+          if (attemptId) options.onPlanningAdmission?.(attemptId);
           // 共享执行位分配后才领取，Codex 确认实际启动后再记录开工。
           let confirmed = false;
           const attempt = startQuestion(flowId && queued && attemptId ? { ...options, onThread: thread => {

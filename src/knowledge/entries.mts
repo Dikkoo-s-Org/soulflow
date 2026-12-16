@@ -15,10 +15,28 @@ export type Entry = Content & {
 };
 export type ResearchPath = { revision: string; path: string };
 export type ResearchPermission = ResearchPath & { id: string; version: number; repositoryId: string };
-export type Command = { id: string; version: number } & (
+export type PlanningPermission = ResearchPermission & { generation: number; action: "authorize" | "revoke" };
+export type PlanningCommand = { id: string; version: number; generation: number } & (
+  | { action: "authorize-planning"; reference: ResearchPath }
+  | { action: "revoke-planning" });
+export type PlanningUseScope = { flowId: string; attemptId: string; phase: string; artifactId: string; artifactVersion: number };
+export type PlanningUseEvent = {
+  state: "matched" | "sent" | "skipped" | "adopted" | "discarded" | "unknown";
+  reason?: "no-match" | "lookup-failed" | "encoder-unavailable" | "encoding-failed" | "ranking-failed" | "timeout-or-cancelled"
+    | "project-mismatch" | "public-identity-unverified" | "permission-changed" | "already-frozen" | "duplicate-path"
+    | "source-unavailable" | "source-unrelated" | "budget" | "handoff-unavailable" | "handoff-receipt-failed"
+    | "missing-receipt" | "not-referenced" | "unmatched-receipt" | "invalid-evidence"
+    | "irrelevant" | "conflicting" | "insufficient";
+  revision?: string;
+  path?: string;
+  planLine?: number;
+  sourceLine?: number;
+  at?: string;
+};
+export type Command = PlanningCommand | ({ id: string; version: number } & (
   | { action: "create" | "revise"; content: Content; reason: string }
   | { action: "authorize"; reference: ResearchPath }
-  | { action: "approve" | "reject" | "withdraw" | "revoke" });
+  | { action: "approve" | "reject" | "withdraw" | "revoke" }));
 
 const manualId = (value: string) => uuidPattern.test(value) && value[14] === "4" && /[89ab]/.test(value.charAt(19));
 export const isEntryId = (value: unknown): value is string =>
@@ -32,13 +50,24 @@ export function parseCommand(value: unknown): Command | undefined {
   const { action, id, version } = value;
   const fields = ["action", "id", "version"];
   if (action === "create" ? version !== 0 || !manualId(id) : version < 1) return;
-  if (action === "authorize") {
-    if (!exactKeys(value, [...fields, "revision", "path", "confirmed"])
+  if (action === "revoke-planning") {
+    return exactKeys(value, [...fields, "generation"]) && "generation" in value
+      && typeof value.generation === "number" && Number.isSafeInteger(value.generation) && value.generation > 0
+      ? { action, id, version, generation: value.generation } : undefined;
+  }
+  if (action === "authorize" || action === "authorize-planning") {
+    const keys = [...fields, "revision", "path", "confirmed"];
+    if (action === "authorize-planning") keys.push("generation");
+    if (!exactKeys(value, keys)
       || !("confirmed" in value) || value.confirmed !== true
       || !("revision" in value) || typeof value.revision !== "string" || !gitSha1Pattern.test(value.revision)
       || !("path" in value) || typeof value.path !== "string" || !qualitySourcePath(value.path)
       || !value.path.split("/").every(part => /^[a-zA-Z0-9_-][a-zA-Z0-9._-]*$/.test(part))) return;
-    return { action, id, version, reference: { revision: value.revision, path: value.path } };
+    const reference = { revision: value.revision, path: value.path };
+    if (action === "authorize") return { action, id, version, reference };
+    if (!("generation" in value) || typeof value.generation !== "number"
+      || !Number.isSafeInteger(value.generation) || value.generation < 0) return;
+    return { action, id, version, generation: value.generation, reference };
   }
   if (action === "approve" || action === "withdraw" || action === "reject" || action === "revoke") {
     return exactKeys(value, fields) ? { action, id, version } : undefined;
@@ -67,6 +96,7 @@ export function projectDraft(draft: Draft): Snapshot {
 }
 
 export function nextEntry(command: Command, current?: Entry): Snapshot | undefined {
+  if ("generation" in command) return;
   const { action, id, version } = command;
   if (version !== (current?.version ?? 0)) return;
   if (action === "create" || action === "revise") {
