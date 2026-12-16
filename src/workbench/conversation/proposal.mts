@@ -53,8 +53,20 @@ export function createEvidenceControl({ proposals, save, current, resume, regist
     },
     reserve(batch, number, expected, id) {
       const row = identify(batch, number);
-      if (!row || !sha256HexPattern.test(id) || version(batch, number) !== expected
-        || row.data.starts.some(start => start.id === id)) throw Error("启动版本已失效或已使用。");
+      if (!row || closed() || !sha256HexPattern.test(id)) throw Error("启动版本已失效或已使用。");
+      const previous = row.data.starts.find(start => start.id === id);
+      if (previous) {
+        // WorkerAttempt 保存可能晚于业务占位失败；仅原版本、原请求可补齐第二次写入。
+        if (previous.task !== row.task.task || previous.version !== expected || previous.thread !== undefined
+          || !row.p.approvedAt || !["authorizing", "submitted"].includes(row.p.status)
+          || row.task.status !== "ready" || row.task.approved !== row.task.revision
+          || !row.task.sources.length || evidenceVersion(row.p, row.task) !== expected
+          || row.data.starts.some(start => start.task === row.task.task && start.id !== id && !start.thread)) {
+          throw Error("启动版本已失效或已使用。");
+        }
+        return;
+      }
+      if (version(batch, number) !== expected) throw Error("启动版本已失效或已使用。");
       const start = { id, task: row.task.task, version: expected, reservedAt: Date.now() };
       if (!save({ ...row.p, taskEvidence: { ...row.data, starts: [...row.data.starts, start] } })) {
         throw Error("无法保存启动占位。");
