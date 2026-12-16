@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { createRequire } from "node:module";
 import { createServer } from "node:http";
 import { once } from "node:events";
 import test, { type TestContext } from "node:test";
@@ -124,7 +125,8 @@ test("[AC-2] [Issue #513] 真实设备检出后首轮和补丁重试均在 start
 });
 
 type FailureScope = Parameters<ReturnType<typeof createCodeWorkerPool>["failedAttempt"]>[0];
-type FailureFixture = { body: string; testScript?: string; typecheck?: string; lint?: string; unapproved?: string };
+type FailureFixture = { body: string; testScript?: string; typecheck?: string; lint?: string; unapproved?: string;
+  replacement?: string; qualityExitCode?: 1 | 2 };
 type CheckRun = { step: "install" | "check"; status: number; stdout: string };
 
 // 只替换 Docker 进程边界，质量脚本和诊断 reporter 仍由真实子进程执行。
@@ -239,7 +241,7 @@ async function runDeviceTestFailure(t: TestContext, scope: FailureScope, fixture
       queueMicrotask(() => options.onThread?.(thread));
       return {
         close() {}, finished: Promise.resolve("completed" as const),
-        output: () => JSON.stringify({ report: "测试补丁", edits: [{ path, before, after: "const actual = 200;" }] }),
+        output: () => JSON.stringify({ report: "测试补丁", edits: [{ path, before, after: fixture.replacement ?? "const actual = 200;" }] }),
       } as ReturnType<typeof startCodexReadOnlyTask>;
     };
     const result = await doWork(offer, root, "fixture-image", timeoutMs, signal,
@@ -251,7 +253,7 @@ async function runDeviceTestFailure(t: TestContext, scope: FailureScope, fixture
     assert.deepEqual(stages, ["codex", "patch", "dependencies", "patch", "tests"]);
     assert.equal(result.isolation.step, "quality");
     assert.equal(result.isolation.outcome, "exit");
-    assert.equal(result.isolation.exitCode, 1);
+    assert.equal(result.isolation.exitCode, fixture.qualityExitCode ?? 1);
     assert.doesNotMatch(JSON.stringify(result.isolation), /fixture-private|expected|actual/);
     const receipt = await post(result);
     assert.deepEqual(await execution, receipt);
@@ -278,6 +280,28 @@ async function runDeviceTestFailure(t: TestContext, scope: FailureScope, fixture
 
 const diagnosticScope = { repo: "a/b", issue: 2, issueRevision: contentDigest("诊断测试工单"),
   plan: { flowId: id(1), version: 1, flowDigest: contentDigest("方案"), batchDigest: contentDigest("工单批次") } } satisfies FailureScope;
+
+test("[AC-1] [Issue #531] 实际编译产生的两处 TS2550 以调用列号写入失败回执", async t => {
+  const require = createRequire(import.meta.url);
+  const tsc = require.resolve("typescript/bin/tsc");
+  const types = dirname(dirname(require.resolve("@types/node/package.json")));
+  const calls = ["const actual = Promise.withResolvers<number>();", "const second = Promise.withResolvers<string>();"];
+  const args = [tsc, "--pretty", "false", "--noEmit", "--target", "es2022", "--module", "nodenext", "--skipLibCheck",
+    "--typeRoots", types, "--types", "node", testFiles[0]];
+  const typecheck = `import { spawnSync } from "node:child_process";
+const result = spawnSync(process.execPath, ${JSON.stringify(args)}, { stdio: "inherit" });
+process.exitCode = result.status ?? 1;`;
+  const { attempt, trace, sourceText } = await runDeviceTestFailure(t, diagnosticScope, {
+    body: "", replacement: calls.join("\n"), typecheck, qualityExitCode: 2,
+  });
+  const first = sourceText.split("\n").findIndex(line => line === "const actual = 403;") + 1;
+  assert.ok(first > 0);
+  assert.deepEqual(trace.map(({ step, status }) => [step, status]), [["install", 0], ["check", 2]]);
+  assert.deepEqual(attempt.isolation?.diagnostics, calls.map((call, index) =>
+    `${testFiles[0]}:${first + index}:${call.indexOf("withResolvers") + 1} TS2550`));
+  assert.equal(attempt.isolation?.diagnosticsIncomplete, undefined);
+  assert.match(attempt.candidatePatchDigest ?? "", /^[a-f0-9]{64}$/);
+});
 
 test("AC-1 · 设备只从真实 Node 普通及嵌套断言中回传安全定位", async t => {
   const manifest = JSON.parse(await readFile(new URL("../../package.json", import.meta.url), "utf8"));

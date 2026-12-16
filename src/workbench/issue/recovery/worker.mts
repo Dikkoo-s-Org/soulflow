@@ -1,4 +1,6 @@
+import { createRequire } from "node:module";
 import { isDeepStrictEqual } from "node:util";
+import type { DiagnosticWithLocation, Node } from "typescript";
 import { blockingTestDiagnostic, validIsolationDiagnostics } from "../../../execution/isolation-evidence.mts";
 import { deviceWaitBinding } from "../../../delivery/device-wait.mts";
 import { decideWorkerReceipt, workerRecoveryKind } from "../../../delivery/issue/recovery.mts";
@@ -29,33 +31,103 @@ export function workerRecoveryAttemptId(delivery: WorkerReceiptLookup, scope: Wo
     : delivery.failedWorkerAttempt?.(scope)?.id;
 }
 
-// 设备池已用 git apply 验过补丁。这里只对照新文件的行号，旧的上下文行不能消费修复授权。
+// 片段保留补丁上下文供语法解析，只有新增行可以消费修复授权。
+function consumePromiseCalls(path: string, start: number, lines: readonly string[], added: ReadonlySet<number>,
+  pending: Map<string, Set<number>>) {
+  if (![...added].some(line => pending.has(`${path}:${line}`))) return;
+  try {
+    const ts = createRequire(import.meta.url)("typescript") as typeof import("typescript");
+    const source = ts.createSourceFile(path, lines.join("\n"), ts.ScriptTarget.Latest, true);
+    const syntax = (source as typeof source & { parseDiagnostics?: readonly DiagnosticWithLocation[] }).parseDiagnostics;
+    if (!syntax) return;
+    const matched: { location: string; column: number }[] = [];
+    function visit(node: Node) {
+      if (ts.isCallExpression(node) && !node.questionDotToken && ts.isPropertyAccessExpression(node.expression)) {
+        const { expression: receiver, name, questionDotToken } = node.expression;
+        if (!questionDotToken && ts.isIdentifier(receiver) && receiver.getText(source) === "Promise"
+          && ts.isIdentifier(name) && name.getText(source) === "withResolvers") {
+          const { line, character } = source.getLineAndCharacterOfPosition(name.getStart(source));
+          const number = start + line;
+          const location = `${path}:${number}`;
+          const column = character + 1;
+          if (added.has(number) && pending.get(location)?.has(column)) {
+            let statement: Node = node;
+            while (statement.parent && !ts.isStatement(statement)) statement = statement.parent;
+            // 补丁边界可能截断相邻语句。调用所在语句若有语法错误，解析器补出的节点不作为证据。
+            const statementStart = statement.getStart(source);
+            if (!syntax?.some(error => error.start <= statement.end && error.start + error.length >= statementStart)) {
+              matched.push({ location, column });
+            }
+          }
+        }
+      }
+      ts.forEachChild(node, visit);
+    }
+    visit(source);
+    for (const { location, column } of matched) {
+      const columns = pending.get(location);
+      columns?.delete(column);
+      if (columns?.size === 0) pending.delete(location);
+    }
+  } catch {
+    // 无法解析时保留待核对的诊断，由成员接手。
+  }
+}
+
+// 设备池已用 git apply 验过补丁，诊断位置使用应用后的行号。
 function coversDiagnostics(patch: string, lines: readonly string[]) {
   const required = new Set<string>();
+  const promiseCalls = new Map<string, Set<number>>();
   for (const line of lines) {
-    const match = /^(.+):([1-9]\d*):\d+ (\S+)$/.exec(line);
+    const match = /^(.+):([1-9]\d*):(\d+) (\S+)$/.exec(line);
     if (!match) return false;
-    const code = match[3];
+    const code = match[4];
+    const location = `${match[1]}:${match[2]}`;
+    if (code === "TS2550") {
+      const column = Number(match[3]);
+      if (!Number.isSafeInteger(column) || column < 1) return false;
+      const columns = promiseCalls.get(location) ?? new Set<number>();
+      columns.add(column);
+      promiseCalls.set(location, columns);
+      continue;
+    }
     // 仅处理能局部修复的语法、类型和专项断言问题。模块缺失、环境及未知错误保留给成员核对。
     if (code === "TEST:ERR_ASSERTION" ? !blockingTestDiagnostic(line)
       : !/^TS(?:1005|1109|1128|1136|2322|2339|2345|2352|2551|2554|2741|2769|7006|18048)$/.test(code ?? "")) return false;
-    required.add(`${match[1]}:${match[2]}`);
+    required.add(location);
   }
   let path: string | undefined;
   let next = 0;
+  let start = 0;
+  const hunkLines: string[] = [];
+  const added = new Set<number>();
+  function finishHunk() {
+    if (path && promiseCalls.size) consumePromiseCalls(path, start, hunkLines, added, promiseCalls);
+    hunkLines.length = 0;
+    added.clear();
+  }
   for (const line of patch.split("\n")) {
     if (line.startsWith("diff --git ")) {
+      finishHunk();
       path = undefined;
       next = 0;
     } else if (!next && line.startsWith("+++ b/after/")) path = line.slice("+++ b/after/".length);
     else if (line.startsWith("@@ ")) {
       const hunk = /^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(line);
       if (!path || !hunk) return false;
-      next = Number(hunk[1]);
-    } else if (next && line.startsWith("+")) required.delete(`${path}:${next++}`);
-    else if (next && line.startsWith(" ")) next++;
+      finishHunk();
+      start = next = Number(hunk[1]);
+    } else if (next && (line.startsWith("+") || line.startsWith(" "))) {
+      if (line.startsWith("+")) {
+        required.delete(`${path}:${next}`);
+        if (promiseCalls.size) added.add(next);
+      }
+      if (promiseCalls.size) hunkLines.push(line.slice(1));
+      next++;
+    }
   }
-  return required.size === 0;
+  finishHunk();
+  return required.size === 0 && promiseCalls.size === 0;
 }
 
 // 只采纳设备池已验证并持久化的原补丁。重读协议会复算文件清单和补丁摘要。

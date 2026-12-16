@@ -86,7 +86,26 @@ test("独立工单只凭当前失败回执在原批准提交恢复一次", async
   }
 });
 
+const firstPromiseCall = "const first = Promise.withResolvers<boolean>();";
+const secondPromiseCall = "const second = Promise.withResolvers<string>();";
+const promiseScenarios: Readonly<Record<string, {
+  name: string; second?: string; member?: string; shift?: number; sameLine?: boolean; unchanged?: boolean; code?: string;
+} | undefined>> = {
+  "promise-calls": { name: "两处新增 Promise.withResolvers 调用在原批准提交上只续派一次" },
+  "promise-digest": { name: "回执摘要冲突时两处调用均不能触发续派" },
+  "promise-other-api": { name: "同为 TS2550 的其他 API 不触发续派", second: "const second = Object.fromEntries([]);", member: "fromEntries" },
+  "promise-comment": { name: "注释内的调用文本不触发续派", second: `/* ${secondPromiseCall} */` },
+  "promise-string": { name: "字符串内的调用文本不触发续派", second: `const second = "${secondPromiseCall}";` },
+  "promise-wrong-column": { name: "同一新增行的错列不触发续派", shift: 1 },
+  "promise-same-line": { name: "同一行的正确列不能覆盖另一处非调用诊断", second: `${secondPromiseCall} Promise.withResolvers;`, sameLine: true },
+  "promise-incomplete": { name: "未闭合的调用不触发续派", second: "const second = Promise.withResolvers(" },
+  "promise-unknown": { name: "匹配的调用和未知诊断混合时不触发续派", code: "TS9999" },
+  "promise-old-line": { name: "旧的上下文行上的调用不触发续派", unchanged: true },
+  "promise-no-authorization": { name: "两处调用均匹配但缺少授权时不触发续派" },
+};
+
 async function originalFailure(scenario: string) {
+  const promise = promiseScenarios[scenario];
   const assertion = scenario.startsWith("assertion");
   const typeMismatch = ["typescript", "not-authorized", "old-error"].includes(scenario);
   const oldError = scenario === "old-error" || scenario === "assertion-old-error";
@@ -97,7 +116,8 @@ async function originalFailure(scenario: string) {
   ] : [];
   const sourceLine = assertion ? 'test("ready", () => assert.equal(typeof false, "boolean"));'
     : typeMismatch ? "export const ready: boolean = false;" : fileText.trimEnd();
-  const below = !assertion && oldError ? ["export const previous: number = true;"] : [];
+  const below = promise?.unchanged ? [secondPromiseCall]
+    : !assertion && oldError ? ["export const previous: number = true;"] : [];
   const beforeLines = [...above, sourceLine, ...below];
   const before = [...beforeLines, ""].join("\n");
   const fixture = await queueFixture([1], base, new Map([[1, { path, text: before }]]));
@@ -118,18 +138,26 @@ async function originalFailure(scenario: string) {
     const replacement = scenario === "syntax" ? "" : scenario === "typo" ? "({workable:true}).workabl"
       : (assertion || typeMismatch) && !oldError ? '"true"' : "true";
     const changedLine = sourceLine.replace("false", replacement);
-    const after = [...above, changedLine, ...below, ""].join("\n");
+    const second = promise?.second ?? secondPromiseCall;
+    const additions = promise ? [firstPromiseCall, ...(promise.unchanged ? [] : [second])] : [changedLine];
+    const after = [...above, ...additions, ...below, ""].join("\n");
     const candidateFiles = [{ path, before: contentDigest(before), after: contentDigest(after), mode: 0o100644 }];
     const candidatePatch = [`diff --git a/before/${path} b/after/${path}`, `--- a/before/${path}`, `+++ b/after/${path}`,
-      `@@ -1,${beforeLines.length} +1,${beforeLines.length} @@`,
-      ...above.map(line => ` ${line}`), `-${sourceLine}`, `+${changedLine}`, ...below.map(line => ` ${line}`), ""].join("\n");
+      `@@ -1,${beforeLines.length} +1,${above.length + additions.length + below.length} @@`,
+      ...above.map(line => ` ${line}`), `-${sourceLine}`, ...additions.map(line => `+${line}`),
+      ...below.map(line => ` ${line}`), ""].join("\n");
     const code = assertion ? "TEST:ERR_ASSERTION" : scenario === "environment" ? "TS2307"
       : scenario === "syntax" ? "TS1109" : scenario === "typo" ? "TS2551" : "TS2322";
     const diagnosticLine = oldError ? 2 : above.length + 1;
     const column = assertion ? (beforeLines[diagnosticLine - 1]?.indexOf("assert.equal") ?? -1) + 1 : 14;
     assert.ok(column > 0);
+    const diagnostics = promise ? [
+      `${path}:1:${firstPromiseCall.indexOf("withResolvers") + 1} TS2550`,
+      ...(promise.sameLine ? [`${path}:2:${second.indexOf("withResolvers") + 1} TS2550`] : []),
+      `${path}:2:${second.lastIndexOf(promise.member ?? "withResolvers") + 1 + (promise.shift ?? 0)} ${promise.code ?? "TS2550"}`,
+    ] : [`${path}:${diagnosticLine}:${column} ${code}`];
     const failure = readCodeReceipt({ id: offer.id, digest: offer.digest, phase: "failed", at: 3, failureStage: "tests",
-      isolation: { step: "quality", outcome: "exit", exitCode: 1, diagnostics: [`${path}:${diagnosticLine}:${column} ${code}`],
+      isolation: { step: "quality", outcome: "exit", exitCode: promise ? 2 : 1, diagnostics,
         ...(scenario === "incomplete" ? { diagnosticsIncomplete: true } : {}) },
       candidateFiles, candidateDigest: contentDigest(JSON.stringify(candidateFiles)),
       ...(scenario === "missing-patch" ? {} : { candidatePatch, candidatePatchDigest: contentDigest(candidatePatch) }) });
@@ -139,7 +167,7 @@ async function originalFailure(scenario: string) {
     assert.equal(pool.receipt(device, failure), 200);
     const row = fixture.attempts.get(offer.id);
     assert.ok(row?.receipt);
-    if (scenario === "bad-digest") row.receipt.digest = "b".repeat(64);
+    if (scenario === "bad-digest" || scenario === "promise-digest") row.receipt.digest = "b".repeat(64);
     if (scenario === "conflicting-offer") fixture.attempts.set(id(4), { ...row, id: id(4), state: "cancelled" });
     const delivery = scenario === "upstream" ? { ...original.delivery, dependsOn: [2] } : original.delivery;
     const failed = { ...original, delivery, phase: "deliveryFailed" as const, sessionId, failure: workerDeliveryFailure(failure) };
@@ -163,14 +191,15 @@ test("原卡授权的设备工单自动续派", async t => {
   };
   for (const scenario of ["typescript", "syntax", "typo", "old-error", "assertion", "not-authorized", "assertion-not-authorized",
     "assertion-old-error", "not-started", "missing-patch", "incomplete", "bad-digest", "conflicting-failure", "environment", "conflicting-offer",
-    "explicit-override", "wrong-owner", "upstream", "write-error", "second-failure", "revoked"] as const) {
-    const acceptanceName = acceptanceNames[scenario];
+    "explicit-override", "wrong-owner", "upstream", "write-error", "second-failure", "revoked", ...Object.keys(promiseScenarios)]) {
+    const promise = promiseScenarios[scenario];
+    const acceptanceName = promise ? `[AC-1] [Issue #531] ${promise.name}` : acceptanceNames[scenario];
     await t.test(acceptanceName ?? `[AC-2] [Issue #471] 原提交上的一次设备续派 ${scenario}`, async () => {
       const { fixture, oldOffer, device, work, failed } = await originalFailure(scenario);
       assert.ok(failed.approval);
       const explicit = { issue: 1, requestId: failed.requestId, version: failed.approval.version,
         issueRevision: failed.approval.issueRevision, revision: base, attemptId: id(3) };
-      let authorized = scenario !== "not-authorized" && scenario !== "assertion-not-authorized";
+      let authorized = !["not-authorized", "assertion-not-authorized", "promise-no-authorization"].includes(scenario);
       let pool: ReturnType<typeof createCodeWorkerPool>;
       const options = { delivery: {
         reviewScopeCurrent: () => true,
@@ -190,7 +219,7 @@ test("原卡授权的设备工单自动续派", async t => {
         pool = session.workers;
         return session;
       };
-      const expectedOffer = ["typescript", "syntax", "typo", "assertion", "second-failure"].includes(scenario);
+      const expectedOffer = ["typescript", "syntax", "typo", "assertion", "second-failure", "promise-calls"].includes(scenario);
       const originalAttempts = structuredClone(fixture.attempts);
       let interrupted: ReturnType<typeof fixture.claims.get>;
       const persist = fixture.claims.set.bind(fixture.claims);
