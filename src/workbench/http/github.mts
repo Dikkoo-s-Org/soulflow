@@ -5,6 +5,21 @@ import { readJson, type WorkbenchRequest } from "./request.mts";
 
 export async function routeGitHubPost({ request, path, githubActor, allowed, send }: WorkbenchRequest,
   github: WorkbenchHttpOptions["github"], canClaim: boolean, githubRepo?: string, requireClaimRepo = false) {
+  if (github && (path === "/api/github/issues/takeover" || path.startsWith("/api/github/issues/takeover?"))) {
+    if (!allowed("implementer", "github.claim")) return true;
+    const body = await readJson(request);
+    if ("status" in body) return send(body.status, { error: body.error });
+    const params = new URLSearchParams(path.slice(path.indexOf("?") + 1));
+    if (path.includes("?") && (params.size !== 1 || params.get("repo") !== (body.value as { repo?: unknown } | null)?.repo)) {
+      return send(422, { error: "接手登记的仓库参数不一致。" });
+    }
+    try {
+      return send(200, await github.recordTakeover(body.value, githubActor));
+    } catch (error) {
+      return error instanceof IssueActionError ? send(error.status, { error: error.message })
+        : send(503, { error: "暂时无法核实接手登记。" });
+    }
+  }
   if (github && (path === "/api/github/issues/refresh" || path === "/api/github/issues/claim")) {
     const claim = path.endsWith("/claim");
     if (claim && !allowed("implementer", "github.claim")) return true;

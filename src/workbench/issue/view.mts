@@ -1,4 +1,9 @@
 import { isDeepStrictEqual } from "node:util";
+import { gitSha1Pattern } from "../../connections/git/object-id.mts";
+import { samePullRevision } from "../../connections/issue-tracker.mts";
+import type { TakeoverRecord } from "../../delivery/issue/repair.mts";
+import { projectExperienceDraft, type DeliveryReviewReceipt } from "../../planning/delivery-review.mts";
+import { repairAcceptanceTarget, sameAcceptedPull } from "./repair/lifecycle.mts";
 import { type Claim, issuePhases, type RemoteIssueState } from "../../delivery/issue/state.mts";
 import { describeIsolationEvidence } from "../../execution/isolation-evidence.mts";
 import { describeLegacyFileSize, describePatchDiagnostics } from "../../execution/patch-diagnostics.mts";
@@ -54,8 +59,34 @@ function waitingDependencyDetails(claims: ReadonlyMap<number, Claim>, number: nu
   };
 }
 
+export function resolutionEvidence(repo: string, claim: Claim, takeovers: readonly TakeoverRecord[], receipt?: DeliveryReviewReceipt) {
+  const pull = claim.pull;
+  const head = pull?.head;
+  if (!pull || !head || !gitSha1Pattern.test(head) || !claim.target
+    || (claim.observedIssueRevision !== undefined && claim.observedIssueRevision !== claim.approval?.issueRevision)
+    || (pull.state !== "OPEN" && pull.state !== "MERGED")) return;
+  const observed = claim.pulls.find(item => item.number === pull.number);
+  if (!observed || !samePullRevision(pull, observed) || observed.mergeCommit !== pull.mergeCommit
+    || observed.ci !== pull.ci || claim.observedReviewLink === false) return;
+  const verifiedEnds = takeovers.flatMap(row => row.pull === pull.number && row.ended?.verification.head === "verified"
+    ? [row.ended] : []);
+  const latestEnd = verifiedEnds.reduce<TakeoverRecord["ended"]>((latest, ended) =>
+    !latest || ended.at >= latest.at ? ended : latest, undefined);
+  if (latestEnd && latestEnd.head !== head && claim.syncedAt <= latestEnd.at) return;
+  const accepted = claim.repairAcceptance;
+  const current = repairAcceptanceTarget(claim, receipt);
+  const reviewed = projectExperienceDraft({ repo, issue: claim.number, pull: pull.number, head }, receipt);
+  const acceptanceMatches = reviewed && accepted && current && current.packetId === accepted.packetId && sameAcceptedPull(accepted, pull);
+  return { pull: pull.number, head,
+    ...(pull.ci === "SUCCESS" ? { ciPassed: true } : {}),
+    ...(reviewed ? { reviewPassed: true } : {}),
+    ...(acceptanceMatches ? { acceptedAt: accepted.at } : {}),
+  };
+}
+
 export function issueDispatchSnapshot(repo: string, claims: ReadonlyMap<number, Claim>, candidates: readonly RemoteIssueState[],
-  canClaim: boolean, delivery?: Pick<IssueDeliveryOptions, "conversation">, actor?: string, usage?: IssueUsage) {
+  canClaim: boolean, delivery?: Pick<IssueDeliveryOptions, "conversation">, actor?: string, usage?: IssueUsage,
+  recoveryHistory?: (number: number) => object | undefined) {
   return { repo, canClaim: canClaim && !delivery?.conversation, ...(delivery ? { deliveryEnabled: true, conversationEnabled: delivery.conversation === true } : {}), items: [
     ...[...claims.values()].reverse().map(({ requestId, account: _account, phase, delivery, pull, approval, failure,
       checked: _checked, deliveryReviews: _reviews, reviewRepairs: _repairs, repairAcceptance: _repairAcceptance,
@@ -65,9 +96,13 @@ export function issueDispatchSnapshot(repo: string, claims: ReadonlyMap<number, 
       recoveredWorkerAttempts: _recoveredWorkerAttempts,
       interruptedDevelopment: _interruptedDevelopment, prepared: _prepared, attemptedCheckedRecovery: _attemptedCheckedRecovery,
       localCandidateRecovery, issueCandidates: _issueCandidates,
-      reviewTestFiles: _reviewTestFiles,
+      reviewTestFiles: _reviewTestFiles, takeovers: _takeovers, reviewFix,
       deviceWait: _deviceWait,
       ...item }) => ({ ...item,
+      ...(reviewFix ? { reviewFix: { from: reviewFix.from, state: reviewFix.state, pendingHead: reviewFix.pendingHead,
+        base: reviewFix.base, repairId: reviewFix.repairId, testFiles: reviewFix.testFiles,
+        retriedTests: reviewFix.retriedTests, testCheckFailed: reviewFix.testCheckFailed } } : {}),
+      ...(actor && actor === item.claimedBy && recoveryHistory ? { recoveryHistory: recoveryHistory(item.number) } : {}),
       ...(delivery ? { dependsOn: delivery.dependsOn, mode: "delivery" } : {}),
       ...(actor && actor === item.claimedBy && usage ? { tokenUsage: usage.project({
         number: item.number, requestId, ...(approval ? { flowId: approval.flowId } : {}),
@@ -87,9 +122,9 @@ export function issueDispatchSnapshot(repo: string, claims: ReadonlyMap<number, 
         ...failureEvidence(failure) } : {}),
       pulls: pull ? [...item.pulls.filter(other => other.number !== pull.number), pull] : item.pulls,
       progress: item.state === "CLOSED" ? "已关闭"
-        : item.reviewFix?.state === "running" ? "Codex 正在续修 PR"
-        : item.reviewFix?.state === "publishing" ? "正在核对续修发布"
-        : item.reviewFix?.state === "failed" ? "PR 续修失败"
+        : reviewFix?.state === "running" ? "Codex 正在续修 PR"
+        : reviewFix?.state === "publishing" ? "正在核对续修发布"
+        : reviewFix?.state === "failed" ? "PR 续修失败"
         : phase === "developing" && localCandidateRecovery ? "正在复验本机候选"
         : phase === "deliveryFailed" && failure?.reason === "receipt-too-large" ? "回执超限，交付未完成"
         : phase === "waiting" && item.retryCount ? "等待自动重试" : issuePhases[phase] })),

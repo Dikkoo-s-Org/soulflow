@@ -170,7 +170,7 @@ export function createIssueReviewRepairs({ delivery, claims, jobs, maxActive, si
     const integrationRevision = automatic?.integration?.revision ?? integration?.revision;
     if (!remote?.checkoutPublished || !remote.updatePublished || integrationRevision && !remote.currentRevision) return;
     const update = remote.updatePublished;
-    const state = { from: fix.head, state: "running" as const, ...(repair ? { repairId: repair.id } : {}),
+    const state = { roundId: randomUUID(), from: fix.head, state: "running" as const, ...(repair ? { repairId: repair.id } : {}),
       ...(fix.testFiles ? { testFiles: fix.testFiles } : {}),
       ...(autoCorrection && c.failure?.isolation
         ? { retriedTests: true, testFailureNote: describeIsolationEvidence(c.failure.isolation) } : {}),
@@ -271,7 +271,7 @@ export function createIssueReviewRepairs({ delivery, claims, jobs, maxActive, si
             planId: approval.planId, planVersion: approval.version, flowId: approval.flowId,
             approvalDigest: sha256Hex(JSON.stringify(approval)), deliveryDigest: sha256Hex(JSON.stringify(approved)),
             pull: fix.pull, branch: target.branch, from: fix.head, base, files,
-            roundDigest: sha256Hex(JSON.stringify([randomUUID(), fix, state.replayedCandidate, integration, integrationRevision])),
+            roundDigest: sha256Hex(JSON.stringify([state.roundId, fix, state.replayedCandidate, integration, integrationRevision])),
             ...(fix.testFiles ? { testFiles: fix.testFiles } : {}),
             ...(round?.issue ? { repair: { id: round.id, issue: round.issue, digest: reviewRepairDigest(round) } } : {}) },
           ...(baseRevision ? { baseRevision } : {}),
@@ -327,7 +327,7 @@ export function createIssueReviewRepairs({ delivery, claims, jobs, maxActive, si
         // 开始推送后只回读 GitHub，避免因响应丢失重复推送。
         if (latest.reviewFix?.state === "running") {
           const failure = error instanceof IssueDeliveryFailed ? error.failure : undefined;
-          save({ ...latest, reviewFix: { ...state, state: "failed",
+          save({ ...latest, reviewFix: { ...state, state: "failed", failureKnown: failure !== undefined,
             testCheckFailed: failure?.stage === "tests" && failure.reason === "check-failed" },
             ...(failure ? { failure } : {}) }, "review-fix-failed");
           if (failure?.stage === "tests" && failure.reason === "check-failed" && failure.candidatePatch

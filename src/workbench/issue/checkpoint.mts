@@ -1,5 +1,6 @@
-import { isListOf, isPositiveInteger, isRecord, isText } from "../../audit/checkpoint-validation.mts";
+import { isListOf, isPositiveInteger, isRecord, isText, uuidPattern } from "../../audit/checkpoint-validation.mts";
 import type { CheckpointRow } from "../../audit/contracts.mts";
+import { isStoredTakeover } from "../../delivery/issue/repair.mts";
 import { issuePhases } from "../../delivery/issue/state.mts";
 import { workerCommit, workerDigest } from "../../execution/code-worker/protocol.mts";
 
@@ -71,6 +72,16 @@ export function storedClaimField(value: unknown, { id }: CheckpointRow): string 
   }
   if (value.sourceHandoff !== undefined && !isStoredSourceHandoff(value.sourceHandoff)) return "sourceHandoff";
   if (value.repairContinuation !== undefined && !isStoredRepairContinuation(value.repairContinuation)) return "repairContinuation";
+  const roundId = isRecord(value.reviewFix) ? value.reviewFix.roundId : undefined;
+  if (roundId !== undefined && (!isText(roundId) || !uuidPattern.test(roundId))) return "reviewFix.roundId";
+  if (value.takeovers !== undefined) {
+    if (!Array.isArray(value.takeovers)) return "takeovers";
+    const ids = new Set<string>();
+    for (const row of value.takeovers) {
+      if (!isStoredTakeover(row) || ids.has(row.id)) return "takeovers";
+      ids.add(row.id);
+    }
+  }
   const release = value.handoffRelease;
   if (release !== undefined && (!isRecord(release) || !isText(release.id) || !release.id
     || typeof release.releasedAt !== "number" || !Number.isFinite(release.releasedAt)

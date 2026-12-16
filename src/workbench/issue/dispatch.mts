@@ -1,7 +1,10 @@
 import { isDeepStrictEqual } from "node:util";
 import type { Checkpoint } from "../../audit/contracts.mts";
 import type { GitHubIssueEvent } from "../../delivery/issue/events.mts";
-import type { IssueDetail, IssueTracker } from "../../connections/issue-tracker.mts";
+import { issuePublisher, issueRevision, samePullRevision, type IssueDetail, type IssuePull, type IssueTracker } from "../../connections/issue-tracker.mts";
+import { gitSha1Pattern } from "../../connections/git/object-id.mts";
+import { sha256Hex } from "../../integrity/sha256.mts";
+import type { TakeoverRecord, TakeoverVerification } from "../../delivery/issue/repair.mts";
 import { IssueDeliverySourcesChanged, type ModelStartGuard, type TaskEvidenceControl } from "../../delivery/execution-contracts.mts";
 import type { DeliveryFailure, VerifyIssue } from "../../delivery/execution-contracts.mts";
 import { restoreIssueClaim } from "../../delivery/issue/recovery.mts";
@@ -12,11 +15,11 @@ import { activePrePrAmendment } from "./amendment/record.mts";
 import { createIssueClaims, stillAssignee } from "./claims.mts";
 import { createIssueDevelopment } from "./development.mts";
 import type { ClaimedIssueNumbers } from "./discovery.mts";
-import { IssueActionError, type IssueDeliveryOptions } from "./contracts.mts";
+import { IssueActionError, readTakeoverRequest, type IssueDeliveryOptions } from "./contracts.mts";
 import { storedClaimField } from "./checkpoint.mts";
 import { createIssueDeliveryPoll } from "./poll.mts";
 import { createIssueReadyQueue } from "./ready-queue.mts";
-import { issueDispatchSnapshot } from "./view.mts";
+import { issueDispatchSnapshot, resolutionEvidence } from "./view.mts";
 import type { IssueUsage } from "./usage.mts";
 import { createIssueReviewRepairs } from "./repair/dispatch.mts";
 import { issuePublicationKeys } from "./publication.mts";
@@ -59,19 +62,34 @@ export function createIssueDispatch(tracker: IssueTracker, store: Checkpoint<Sto
   const allowedIssues = delivery && new Set(delivery.specs.keys());
   const connectionFor = (actor: string) => memberTrackers.get(actor) ?? tracker;
   const subject = (number: number) => `${tracker.repo}#${number}`;
-  function save(c: StoredClaim, event?: string, patchCheck?: PatchIssue) {
+  function save(c: StoredClaim, event?: string, patchCheck?: PatchIssue, takeover?: TakeoverRecord) {
+    const existing = claims.get(c.number);
+    // 异步交付可能持有旧快照，登记事务独立更新同一认领的接手历史。
+    if (!takeover && existing?.requestId === c.requestId && existing.takeovers && c.takeovers !== existing.takeovers) {
+      c = { ...c, takeovers: existing.takeovers };
+    }
     let failure: Omit<DeliveryFailure, "candidatePatch"> | undefined;
-    if (c.failure) {
+    if (c.failure && !takeover) {
       const { candidatePatch: _candidatePatch, ...safeFailure } = c.failure;
       failure = safeFailure;
     }
+    // 原交付目标用于恢复，换头后的轮询和复核事件应记录当次实际观察到的提交。
+    const observedHead = event === "pull-sync" || event?.startsWith("delivery-review-");
+    const eventHead = takeover
+      ? takeover.ended ? takeover.ended.verification.head === "verified" && takeover.ended.head
+        : takeover.started.verification.from === "verified" && takeover.from
+      : observedHead ? c.pull?.head : c.target?.head;
     if (!store.save(String(c.number), c, event ? { kind: "github.issue", subject: subject(c.number),
       ...(c.approval ? { flowId: c.approval.flowId } : {}), details: {
-      action: event, ...c.approval, ...(c.target ? { branch: c.target.branch, head: c.target.head } : {}),
+      action: event, requestId: c.requestId, ...c.approval,
+      ...(c.reviewFix?.roundId && (event.startsWith("review-fix-")
+        || (c.reviewFix.state === "running" && (event === "patch-repair" || event === "account-assigned")))
+        ? { roundId: c.reviewFix.roundId } : {}),
+      ...(c.target ? { branch: c.target.branch } : {}), ...(eventHead ? { head: eventHead } : {}),
       ...(failure ? { failure } : {}), ...(c.retryCount ? { retryCount: c.retryCount } : {}),
       ...(patchCheck ? { patchCheck } : {}),
-      ...(c.reviewFix ? { reviewFix: c.reviewFix } : {}),
-      ...(c.repairContinuation ? { repairContinuation: c.repairContinuation } : {}),
+      ...(!takeover && c.reviewFix ? { reviewFix: c.reviewFix } : {}),
+      ...(!takeover && c.repairContinuation ? { repairContinuation: c.repairContinuation } : {}),
       ...(c.deviceWait ? { deviceWait: c.deviceWait } : {}),
       ...(event?.startsWith("review-repair-") ? { repair: c.reviewRepairs?.at(-1) } : {}),
       ...(event?.startsWith("repair-acceptance-") ? { acceptance: c.repairAcceptance } : {}),
@@ -98,7 +116,8 @@ export function createIssueDispatch(tracker: IssueTracker, store: Checkpoint<Sto
     } catch {
       // 重试入队也可能写失败。只替换本次补偿前的记录或刚保存的停止记录。
       const latest = claims.get(owner.number);
-      if (latest === previous || latest === stopped) claims.set(owner.number, { ...stopped, phase: "uncertain" });
+      if (latest === previous || latest === stopped) claims.set(owner.number, { ...stopped, phase: "uncertain",
+        ...(latest?.takeovers ? { takeovers: latest.takeovers } : {}) });
       return false;
     }
   }
@@ -159,6 +178,155 @@ export function createIssueDispatch(tracker: IssueTracker, store: Checkpoint<Sto
   const autoMerge = mergeOptions && delivery
     && createIssueAutoMerge(mergeOptions, tracker.repo, claims, reviews.currentDeliveryReview, abort.signal, log);
   const { activeReviewScope, currentRepair, queueReview, markRepairClosed } = reviews;
+  type TakeoverInput = ReturnType<typeof readTakeoverRequest>;
+  const takeoverWrites = new Map<number, { key: string; pending: Promise<TakeoverRecord> }>();
+
+  function takeoverBinding(claim: Claim) {
+    if (!delivery?.conversation || !claim.approval || !claim.delivery || !permits(claim.claimedBy)
+      || claim.assignees.length !== 1 || claim.assignees[0]?.toLowerCase() !== claim.account.toLowerCase()
+      || !qualityBindingCurrent(claim.approval.quality) || delivery.reviewScopeCurrent?.(claim) !== true) return;
+    return sha256Hex(JSON.stringify([tracker.repo.toLowerCase(), claim.number, claim.requestId, claim.claimedBy,
+      claim.account.toLowerCase(), claim.approval, claim.delivery]));
+  }
+
+  function recoveryHistory(number: number) {
+    const claim = claims.get(number);
+    if (claim?.assignees.length !== 1 || claim.assignees[0]?.toLowerCase() !== claim.account.toLowerCase()) return;
+    const binding = takeoverBinding(claim);
+    const takeovers = (claim.takeovers ?? []).filter(row => row.binding === binding && row.actor === claim.claimedBy
+      && row.account.toLowerCase() === claim.account.toLowerCase());
+    const evidence = binding ? resolutionEvidence(tracker.repo, claim, takeovers, reviews.currentDeliveryReview(claim)) : undefined;
+    const history = delivery?.issueRecoveryEvents?.(subject(number), claim)
+      ?? { events: [], reviewFixCount: 0, legacyRoundsUnknown: !!claim.reviewFix };
+    return { ...history, ...(binding ? { binding } : {}), takeovers, ...(evidence ? { evidence } : {}) };
+  }
+
+  function registeredTakeover(claim: Claim, input: TakeoverInput) {
+    const previous = claim.takeovers?.find(row => row.id === input.id);
+    if (previous && (previous.binding !== input.binding || previous.kind !== input.kind || previous.pull !== input.pull
+      || previous.from !== input.from || previous.actor !== claim.claimedBy || previous.account.toLowerCase() !== claim.account.toLowerCase())) {
+      throw new IssueActionError(409, "接手标识已绑定另一份登记。");
+    }
+    if (input.action === "end" && (!previous || (previous.ended
+      && (previous.ended.outcome !== input.outcome || (input.head !== undefined && previous.ended.head !== input.head))))) {
+      throw new IssueActionError(409, "接手结束与原登记不一致。");
+    }
+    return previous;
+  }
+
+  function takeoverTarget(claim: Claim, pull: number | undefined) {
+    const branch = claim.target?.branch;
+    const base = claim.pull?.baseName ?? claim.target?.base;
+    if (pull !== undefined && claim.pull && claim.pull.number !== pull) throw new IssueActionError(409, "接手 PR 与交付回执不一致。");
+    if (pull !== undefined && claim.pull?.number === pull && branch && base) return { pull, branch, base };
+  }
+
+  async function verifyTakeover(claim: Claim, input: TakeoverInput, target: ReturnType<typeof takeoverTarget>, previous?: TakeoverRecord) {
+    const verification: TakeoverVerification = { account: "unknown", approval: "unknown", pull: "unknown",
+      from: previous?.started.verification.from ?? "unknown", head: "unknown", scope: "unknown" };
+    const connection = connectionFor(claim.claimedBy);
+    const publisher = issuePublisher(connection);
+    let head = input.action === "start" ? input.from : input.head;
+    let files: string[] | undefined;
+    if (input.action === "start" && head && target && head !== claim.pull?.head) {
+      throw new IssueActionError(409, "起始提交与交付回执不一致。");
+    }
+    const validPull = (row: IssuePull) => row.number === target?.pull && row.baseName === target?.base
+      && (!head || row.head === head) && (row.state === "OPEN" || (input.action === "end" && row.state === "MERGED"));
+    async function readFacts() {
+      abort.signal.throwIfAborted();
+      const lookup = head ?? claim.target?.head;
+      const [account, issue, observed] = await Promise.all([
+        connection.account().catch(() => undefined), connection.read(claim.number).catch(() => undefined),
+        target && lookup ? publisher?.find(target.branch, lookup, target.pull).catch(() => undefined) : undefined,
+      ]);
+      if (account !== undefined && account.toLowerCase() !== claim.account.toLowerCase()) throw new IssueActionError(409, "GitHub 执行账号已变化。");
+      const linked = issue?.pulls.find(row => row.number === target?.pull);
+      // 合并可同时关闭原单。只允许结束已登记的接手，不改变普通认领规则。
+      const closing = input.action === "end" && issue?.state === "CLOSED" && previous !== undefined
+        && (!previous.pull || (observed?.state === "MERGED" && linked?.state === "MERGED")) && issue.assignees.length === 1
+        && issue.assignees[0]?.toLowerCase() === claim.account.toLowerCase();
+      if (issue && (issue.number !== claim.number || (!closing && !stillAssignee(claim, issue))
+        || issueRevision(issue) !== claim.approval?.issueRevision)) {
+        throw new IssueActionError(409, "GitHub 认领或审批对应的原工单已变化。");
+      }
+      if ((observed && !validPull(observed)) || (linked && !validPull(linked))
+        || (observed && linked && (!samePullRevision(observed, linked) || observed.mergeCommit !== linked.mergeCommit))) {
+        throw new IssueActionError(409, "GitHub PR 的提交、目标分支或状态已变化。");
+      }
+      // 接手时还不知道终点。仅从两份一致的远端记录固定结束提交，再按该提交复查。
+      if (input.action === "end" && !head && observed && linked && observed.head && gitSha1Pattern.test(observed.head)
+        && observed.head !== input.from) head = observed.head;
+      return { account: account !== undefined && issue !== undefined, approval: issue !== undefined, pull: !!(observed && linked) };
+    }
+    let facts = await readFacts();
+    if (input.action === "end" && facts.pull && verification.from === "verified" && target && input.from && head
+      && publisher?.takeoverPaths) {
+      const paths = await publisher.takeoverPaths({ ...target, from: input.from, head }, abort.signal).catch(() => undefined);
+      const approved = new Set([...(claim.delivery?.files ?? []), ...(claim.delivery?.createFiles ?? [])]);
+      if (paths === null || paths?.some(path => !approved.has(path))) throw new IssueActionError(409, "接手提交区间已变化或涉及未批准文件。");
+      facts = await readFacts();
+      if (paths?.length && head !== input.from && facts.account && facts.approval && facts.pull) {
+        verification.scope = "verified";
+        files = [...new Set(paths)].sort();
+      }
+    }
+    if (facts.account) verification.account = "verified";
+    if (facts.approval) verification.approval = "verified";
+    if (facts.pull) {
+      verification.pull = "verified";
+      if (head) verification[input.action === "start" ? "from" : "head"] = "verified";
+    }
+    return { verification, head, files };
+  }
+
+  function recordTakeover(raw: unknown, actor: string): Promise<TakeoverRecord> {
+    const input = readTakeoverRequest(raw, tracker.repo);
+    const claim = claims.get(input.issue);
+    if (!claim || claim.claimedBy !== actor || !permits(actor)) throw new IssueActionError(403, "只有当前认领人可登记接手。");
+    if (input.binding !== takeoverBinding(claim) || abort.signal.aborted) throw new IssueActionError(409, "原认领或审批绑定已变化。");
+    const previous = registeredTakeover(claim, input);
+    if (previous && (input.action === "start" || previous.ended)) return Promise.resolve(previous);
+    const target = takeoverTarget(claim, input.pull);
+    // 起始时没有 PR 的接手按原声明收尾，不能把后来出现的 PR 归到该会话。
+    const beforePull = !input.pull && !input.from && (previous !== undefined || (!claim.pull && !claim.pulls.length));
+    if (!beforePull && (!target || !input.from)) throw new IssueActionError(409, "接手须绑定原交付 PR 和起始提交。");
+    if (input.action === "start" && (!claim.failure && claim.reviewFix?.state !== "failed"
+      && reviews.currentDeliveryReview(claim)?.status !== "block")) {
+      throw new IssueActionError(409, "原工单没有可接手的失败或复核拦截。");
+    }
+    if (previous?.branch && (target?.branch !== previous.branch || target.base !== previous.base)) {
+      throw new IssueActionError(409, "接手 PR 的分支绑定已变化。");
+    }
+    const key = JSON.stringify(input);
+    const running = takeoverWrites.get(claim.number);
+    if (running) {
+      if (running.key === key) return running.pending;
+      throw new IssueActionError(409, "原工单已有接手登记正在核对。");
+    }
+    const pending = verifyTakeover(claim, input, target, previous).then(({ verification, head, files }) => {
+      const current = claims.get(claim.number);
+      if (!current || abort.signal.aborted || input.binding !== takeoverBinding(current)
+        || current.state !== claim.state || !isDeepStrictEqual(current.target, claim.target)
+        || !isDeepStrictEqual(current.pull, claim.pull) || !isDeepStrictEqual(current.assignees, claim.assignees)
+        || registeredTakeover(current, input) !== previous) {
+        throw new IssueActionError(409, "核实期间原认领、审批或 PR 绑定已变化。");
+      }
+      const at = Math.max(Date.now(), previous?.started.at ?? 0);
+      const row: TakeoverRecord = previous && input.action === "end"
+        ? { ...previous, ended: { at, outcome: input.outcome, verification, ...(head ? { head } : {}), ...(files ? { files } : {}) } }
+        : { id: input.id, kind: input.kind, binding: input.binding, actor, account: current.account,
+          ...(input.pull === undefined ? {} : { pull: input.pull }), ...(input.from ? { from: input.from } : {}),
+          ...(target ? { branch: target.branch, base: target.base } : {}), started: { at, verification } };
+      const rows = current.takeovers ?? [];
+      save({ ...current, takeovers: previous ? rows.map(item => item.id === row.id ? row : item) : [...rows, row] },
+        input.action === "start" ? "takeover-started" : "takeover-ended", undefined, row);
+      return row;
+    }).finally(() => { takeoverWrites.delete(claim.number); });
+    takeoverWrites.set(claim.number, { key, pending });
+    return pending;
+  }
+
   const { dispatchReviewFix, confirmReviewFix } = createIssueReviewRepairs({
     delivery, claims, jobs, maxActive, signal: abort.signal, repo: tracker.repo, connectionFor,
     save, subject, permits, stillAssignee, activeReviewScope, currentRepair,
@@ -282,7 +450,9 @@ export function createIssueDispatch(tracker: IssueTracker, store: Checkpoint<Sto
       reconcileStarts();
       return reconcileStarts;
     },
-    snapshot: (canClaim: boolean, actor?: string) => issueDispatchSnapshot(tracker.repo, claims, candidates, canClaim, delivery, actor, usage),
+    snapshot: (canClaim: boolean, actor?: string) =>
+      issueDispatchSnapshot(tracker.repo, claims, candidates, canClaim, delivery, actor, usage, recoveryHistory),
+    recordTakeover,
     enableCandidatePlanning(plan: NonNullable<typeof planCandidates>) { planCandidates = plan; },
     permits,
     deviceRepair: delivery?.executionMode === "device" && !!delivery.automaticWorkerRepair,
@@ -348,7 +518,7 @@ export function createIssueDispatch(tracker: IssueTracker, store: Checkpoint<Sto
       abort.abort();
       clearInterval(timer);
       await Promise.allSettled([claiming.current(), refreshing, polling.current(), autoMerge?.current(), scanning, reconciling,
-        autoScanning, ...jobs, ...reviews.pending(), amendments.close()]);
+        autoScanning, ...jobs, ...reviews.pending(), ...[...takeoverWrites.values()].map(write => write.pending), amendments.close()]);
     },
   };
 }

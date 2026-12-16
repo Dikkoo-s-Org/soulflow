@@ -1,11 +1,14 @@
 import assert from "node:assert/strict";
+import { execFileSync, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { once } from "node:events";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { openActivityStore } from "../../../src/audit/store.mts";
+import { createGitHubDelivery } from "../../../src/connections/github/delivery.mts";
 import { issueRevision, type DeliveryTracker, type IssueDetail, } from "../../../src/connections/issue-tracker.mts";
 import { currentDevelopmentPlan, type StoredFlow } from "../../../src/planning/conversation/flow.mts";
 import { createWorkbenchServer } from "../../../src/workbench/demo-server.mts";
@@ -171,4 +174,201 @@ test("工单快照仅向认领成员展示同批上游的指定 PR，并保留�
     await closed;
   }
   assert.deepEqual(executionCalls, []);
+});
+
+test("[AC-1] [Issue #526] HTTP 与 Codex CLI 登记接手并按归属和精确提交显示证据", async t => {
+  const workspace = await mkdtemp(join(tmpdir(), "souflow-takeover-http-"));
+  t.after(() => rm(workspace, { recursive: true, force: true }));
+  const database = join(workspace, "audit.sqlite");
+  const repo = "example/repo";
+  const from = "a".repeat(40);
+  const head = "b".repeat(40);
+  const baseRevision = "c".repeat(40);
+  const path = "src/allowed.mts";
+  const branch = "feat/1-0123456789ab";
+  const pull = { number: 22, state: "OPEN", url: `https://github.com/${repo}/pull/22`, head: from, baseName: "main", baseRevision, ci: "SUCCESS" };
+  const issue = { ...candidateIssue(1), assignees: ["fixture"], pulls: [pull] };
+  const claim: Claim = { ...issue, requestId: randomUUID(), account: "fixture", claimedBy: "implementer", phase: "uncertain", syncedAt: 0,
+    pull: { ...pull }, target: { branch, head: from, base: "main" },
+    reviewFix: { state: "failed", from },
+    approval: { flowId: randomUUID(), planId: randomUUID(), version: 1, issueRevision: issueRevision(issue),
+      quality: { policy: 1, flowDigest: "a".repeat(64), batchDigest: "b".repeat(64) } },
+    delivery: { instructions: "原审批范围", files: [path], dependsOn: [], baseRevision } };
+  const store = openActivityStore(database);
+  try { assert.ok(store.checkpoint<Claim>(`github-issues:${repo}`).save(String(issue.number), claim)); }
+  finally { store.close(); }
+
+  let paths = [path, path];
+  let scopeCurrent = true;
+  let changeApprovalDuringRead = false;
+  const tracker: DeliveryTracker = {
+    repo, async read() { return structuredClone(issue); }, async candidates() { return []; },
+    async account() { return "fixture"; }, async assign() { assert.fail("登记触发认领"); },
+    delivery: {
+      async checkout() { return assert.fail("登记触发开发"); },
+      async publish() { return assert.fail("登记触发发布"); },
+      async find() { return { ...pull }; },
+      async takeoverPaths(target) {
+        assert.deepEqual(target, { pull: pull.number, branch, base: "main", from, head });
+        if (changeApprovalDuringRead) scopeCurrent = false;
+        return paths;
+      },
+    },
+  };
+  const keys = { implementer: "i".repeat(32), reviewer: "r".repeat(32), second: "s".repeat(32) };
+  const server = createWorkbenchServer(0, [workspace], database, { issueTracker: tracker,
+    members: { implementer: keys.implementer, reviewer: keys.reviewer, additionalImplementers: { second: keys.second } },
+    issueDelivery: { specs: new Map(), image: "node:22", pollMs: 60_000, timeoutMs: 1_000, conversation: true,
+      reviewScopeCurrent: () => scopeCurrent },
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  try {
+    const address = server.address();
+    assert.ok(address && typeof address !== "string");
+    const origin = `http://127.0.0.1:${address.port}`;
+    const memberHeader = (member: keyof typeof keys) => ["Basic", Buffer.from(`${member}:${keys[member]}`).toString("base64")].join(" ");
+    async function snapshot(member: keyof typeof keys) {
+      const response = await fetch(`${origin}/api/github/issues`, { headers: [["Authorization", memberHeader(member)]] });
+      assert.equal(response.status, 200);
+      const page = await response.json() as { items: { recoveryHistory?: {
+        binding?: string; takeovers: NonNullable<Claim["takeovers"]>; reviewFixCount: number;
+        evidence?: { pull: number; head: string; ciPassed?: boolean; reviewPassed?: boolean };
+      } }[] };
+      return page.items[0]?.recoveryHistory;
+    }
+    const initial = await snapshot("implementer");
+    const binding = initial?.binding;
+    assert.ok(binding);
+    assert.deepEqual(initial?.evidence, { pull: pull.number, head: from, ciPassed: true });
+    const manual = { repo, issue: issue.number, binding, kind: "manual", pull: pull.number, from };
+    const post = (body: object, member: keyof typeof keys = "implementer") => fetch(`${origin}/api/github/issues/takeover`, {
+      method: "POST", headers: [["Content-Type", "application/json"], ["Origin", origin], ["Authorization", memberHeader(member)]],
+      body: JSON.stringify(body),
+    });
+    const cliPath = fileURLToPath(new URL("../../../src/workbench/demo-server.mts", import.meta.url));
+    async function stream(events: readonly object[], authorization = true, changeHead?: string) {
+      const env = { ...process.env };
+      if (authorization) env.SOULFLOW_TAKEOVER_AUTHORIZATION = memberHeader("implementer");
+      else delete env.SOULFLOW_TAKEOVER_AUTHORIZATION;
+      const child = spawn(process.execPath, ["--experimental-strip-types", cliPath, "--record-codex-takeover",
+        repo, String(issue.number), origin, binding as string, String(pull.number), from, "-"], {
+        env, stdio: ["pipe", "ignore", "ignore"],
+      });
+      child.stdin.on("error", () => {});
+      const closed = once(child, "close");
+      if (changeHead) {
+        child.stdin.write(events.slice(0, 2).map(event => JSON.stringify(event)).join("\n") + "\n");
+        for (let i = 0; i < 200; i++) {
+          if ((await snapshot("implementer"))?.takeovers.some(row => row.id === changeHead)) break;
+          await new Promise(resolve => setTimeout(resolve, 10));
+        }
+        pull.head = head;
+      }
+      child.stdin.end(events.slice(changeHead ? 2 : 0).map(event => JSON.stringify(event)).join("\n"));
+      const [code] = await closed;
+      return code;
+    }
+    for (const outcome of ["completed", "failed", "interrupted"] as const) {
+      const id = randomUUID();
+      assert.equal(await stream([{ type: "thread.started", thread_id: id }, { type: "turn.started" },
+        { type: "item.completed", item: { id: "item_0", type: "agent_message", text: "仅用于事件流" } },
+        { type: `turn.${outcome}` }]), 0);
+      const record = (await snapshot("implementer"))?.takeovers.find(row => row.id === id);
+      assert.equal(record?.started.verification.from, "verified");
+      assert.equal(record?.ended?.outcome, outcome);
+      assert.equal(record?.ended?.verification.head, "unknown");
+    }
+    const unfinishedId = randomUUID();
+    assert.equal(await stream([{ type: "thread.started", thread_id: unfinishedId }, { type: "turn.started" }]), 1);
+    const unfinished = (await snapshot("implementer"))?.takeovers.find(row => row.id === unfinishedId);
+    assert.ok(unfinished);
+    assert.equal(unfinished.ended, undefined);
+    const count = (await snapshot("implementer"))?.takeovers.length;
+    for (const events of [[{ type: "turn.started" }], [{ type: "thread.started" }],
+      [{ type: "thread.started", thread_id: randomUUID() }, { type: "turn.completed" }],
+      [{ type: "thread.started", thread_id: randomUUID() }, { type: "unrelated" }]]) {
+      assert.equal(await stream(events), 1);
+    }
+    assert.equal(await stream([{ type: "thread.started", thread_id: randomUUID() }, { type: "turn.started" },
+      { type: "turn.completed" }], false), 1);
+    assert.equal((await snapshot("implementer"))?.takeovers.length, count);
+    const wrongThread = randomUUID();
+    assert.equal(await stream([{ type: "thread.started", thread_id: wrongThread }, { type: "turn.started" },
+      { type: "turn.completed", thread_id: randomUUID() }]), 1);
+    assert.equal((await snapshot("implementer"))?.takeovers.find(row => row.id === wrongThread)?.ended, undefined);
+    const changing = randomUUID();
+    assert.equal(await stream([{ type: "thread.started", thread_id: changing }, { type: "turn.started" },
+      { type: "turn.completed" }], true, changing), 0);
+    const received = (await snapshot("implementer"))?.takeovers.find(row => row.id === changing);
+    assert.equal(received?.ended?.head, head);
+    assert.deepEqual(received?.ended?.files, [path]);
+    assert.equal(received?.ended?.verification.scope, "verified");
+    pull.head = from;
+    const id = randomUUID();
+    assert.equal((await post({ ...manual, id, action: "start" }, "second")).status, 403);
+    assert.equal((await post({ ...manual, id, action: "start", from: head })).status, 409);
+    assert.equal((await post({ ...manual, id, action: "start" })).status, 200);
+    const end = { ...manual, id, action: "end", head, outcome: "completed" };
+    assert.equal((await post(end)).status, 409);
+    pull.head = head;
+    paths = [path, "src/outside.mts"];
+    assert.equal((await post(end)).status, 409);
+    paths = [path, path];
+    changeApprovalDuringRead = true;
+    assert.equal((await post(end)).status, 409);
+    assert.equal((await snapshot("implementer"))?.takeovers.find(row => row.id === id)?.ended, undefined);
+    scopeCurrent = true;
+    changeApprovalDuringRead = false;
+    pull.state = "MERGED";
+    issue.state = "CLOSED";
+    const accepted = await post(end);
+    assert.equal(accepted.status, 200);
+    const receipt = await accepted.json();
+    assert.equal(receipt.ended.verification.scope, "verified");
+    const final = await snapshot("implementer");
+    assert.equal(final?.reviewFixCount, 0);
+    assert.equal(final?.evidence, undefined);
+    assert.equal(JSON.stringify(final).includes("仅用于事件流"), false);
+    assert.equal(await snapshot("second"), undefined);
+    assert.equal(await snapshot("reviewer"), undefined);
+  } finally {
+    const closed = once(server, "workbenchClosed");
+    server.close();
+    server.closeAllConnections();
+    await closed;
+  }
+});
+
+test("[AC-1] [Issue #526] 真实 Git 逐提交检查接手范围，不能漏掉中途改动后还原的文件", async t => {
+  const root = await mkdtemp(join(tmpdir(), "souflow-takeover-git-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const git = (...args: string[]) => execFileSync("git", ["-C", root, "-c", "user.name=Test",
+    "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false", ...args], { encoding: "utf8" }).trim();
+  const repo = "fixture/takeover";
+  const branch = "feat/1-0123456789ab";
+  git("init", "-q", "--initial-branch=main");
+  git("commit", "--allow-empty", "-qm", "base");
+  const from = git("rev-parse", "HEAD");
+  git("switch", "-qc", branch);
+  await writeFile(join(root, "out.txt"), "out");
+  await writeFile(join(root, "ok.txt"), "one");
+  git("add", ".");
+  git("commit", "-qm", "change");
+  git("rm", "-q", "out.txt");
+  await writeFile(join(root, "ok.txt"), "two");
+  git("commit", "-qam", "restore");
+  const head = git("rev-parse", "HEAD");
+  git("update-ref", "refs/pull/22/head", head);
+  const publisher = createGitHubDelivery(repo, async () => JSON.stringify({ data: { repository: { pullRequests: { nodes: [{
+    number: 22, state: "OPEN", isDraft: true, headRefOid: head, baseRefName: "main", headRepository: { nameWithOwner: repo },
+    mergeCommit: null, commits: { nodes: [] },
+  }] } } } }), async () => ({ ...process.env, GIT_CONFIG_COUNT: "2",
+    GIT_CONFIG_KEY_0: `url.${pathToFileURL(root)}.insteadOf`, GIT_CONFIG_VALUE_0: `https://github.com/${repo}.git`,
+    GIT_CONFIG_KEY_1: "protocol.file.allow", GIT_CONFIG_VALUE_1: "always" }));
+  assert.ok(publisher.takeoverPaths);
+  const target = { pull: 22, branch, base: "main", from, head };
+  const signal = new AbortController().signal;
+  assert.deepEqual(await publisher.takeoverPaths(target, signal), ["ok.txt", "out.txt"]);
+  assert.equal(await publisher.takeoverPaths({ ...target, head: from }, signal), null);
 });
