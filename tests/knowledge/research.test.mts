@@ -44,6 +44,7 @@ test("[AC-2] [AC-3] [Issue #497] 发送前核对仓库、冻结提交和撤销�
   const permission = { id: "entry", version: 3, path, revision, repositoryId: "17" };
   let active = true;
   let switched = false;
+  let switchedWhileWaiting = false;
   let revoke = false;
   let identity = 17;
   const requests: string[] = [];
@@ -59,7 +60,10 @@ test("[AC-2] [AC-3] [Issue #497] 发送前核对仓库、冻结提交和撤销�
   });
   const store: Parameters<typeof researchExperienceInput>[1] = {
     repo, recommendResearchPaths: async () => [permission],
-    async sendCurrent(_, send) { send(active ? [permission] : []); },
+    async sendCurrent(_, send) {
+      if (switchedWhileWaiting) git("remote", "set-url", "origin", "https://github.com/fixture/other.git");
+      await send(() => active ? [permission] : []);
+    },
   };
   async function collect(repository = repo, commit = revision) {
     const packets: string[] = [];
@@ -82,6 +86,10 @@ test("[AC-2] [AC-3] [Issue #497] 发送前核对仓库、冻结提交和撤销�
   assert.equal(active, false);
   active = true;
   revoke = false;
+  switchedWhileWaiting = true;
+  assert.deepEqual(await collect(), []);
+  git("remote", "set-url", "origin", `https://github.com/${repo}.git`);
+  switchedWhileWaiting = false;
   switched = true;
   assert.deepEqual(await collect(), []);
 });

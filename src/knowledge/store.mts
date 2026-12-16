@@ -89,7 +89,7 @@ export function openKnowledge(database: string, repository: string, candidates: 
     });
   }
 
-  // 仅在最终读取与同步提交消息时持锁。远端核验和向量计算不阻塞用户撤销。
+  // 锁内只做最终读取、本机仓库核对与同步发送。远端核验和向量计算不阻塞用户撤销。
   async function lockPermissions(sql: postgres.TransactionSql) {
     await sql`SELECT pg_advisory_xact_lock(hashtextextended(${repo}, 0))`;
   }
@@ -130,10 +130,14 @@ export function openKnowledge(database: string, repository: string, candidates: 
     }
   }
 
-  async function sendCurrent(revision: string, send: (permissions: ResearchPermission[]) => void) {
+  async function sendCurrent(revision: string, send: (current: () => ResearchPermission[]) => Promise<void>) {
     await db.begin(async sql => {
       await lockPermissions(sql);
-      await researchPaths(revision, rows => send(rows.map(({ body: _body, ...permission }) => permission)), sql);
+      await researchPaths(revision, rows => send(() => {
+        // 等待本地 Git 返回时，来源回执也可能发生变化。
+        const valid = new Set(sources().keys());
+        return rows.filter(row => isCurrent(row.id, valid)).map(({ body: _body, ...permission }) => permission);
+      }), sql);
     });
   }
 

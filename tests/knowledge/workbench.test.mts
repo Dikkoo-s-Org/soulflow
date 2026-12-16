@@ -6,6 +6,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import postgres from "postgres";
 import { createWorkbenchServer } from "../../src/workbench/demo-server.mts";
 import type { WorkbenchOptions } from "../../src/workbench/server-options.mts";
 import { openKnowledge } from "../../src/knowledge/store.mts";
@@ -64,11 +65,17 @@ test("[AC-1] [Issue #497] HTTP 独立授权、并发撤销和重启只读取确�
     assert.deepEqual(granted.map(response => response.status).sort(), [200, 409]);
     assert.deepEqual((await read()).permissions, [{ id, version: 3, revision, path, repositoryId: "497" }]);
     const readStore = openKnowledge(database, repo, () => []);
+    const probe = postgres(database, { max: 1 });
     try {
       assert.equal((await readStore.currentResearchPaths(revision))[0]?.version, 3);
       const observe = async () => {
         const versions: number[][] = [];
-        await readStore.sendCurrent(revision, rows => versions.push(rows.map(row => row.version)));
+        await readStore.sendCurrent(revision, async current => {
+          // 用独立连接在模拟的仓库核对期间探测撤销所需的锁，不靠延时猜测并发顺序。
+          const [row] = await probe`SELECT pg_try_advisory_xact_lock(hashtextextended(${repo}, 0)) AS acquired`;
+          assert.equal(row?.acquired, false);
+          versions.push(current().map(row => row.version));
+        });
         return versions;
       };
       assert.deepEqual(await observe(), [[3]]);
@@ -86,7 +93,7 @@ test("[AC-1] [Issue #497] HTTP 独立授权、并发撤销和重启只读取确�
       assert.equal((await app.post({ action: "withdraw", id, version: 8 })).status, 200);
       assert.deepEqual(await readStore.currentResearchPaths(revision), []);
     } finally {
-      await readStore.close();
+      await Promise.all([readStore.close(), probe.end()]);
     }
   } finally { await app.close(); }
   const restarted = await start(options);

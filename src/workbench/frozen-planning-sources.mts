@@ -299,9 +299,10 @@ export async function researchExperienceInput(workspace: string,
     if (!selected.size) return;
     const repositoryId = await publicRepositoryId(workspace, store.repo, revision, signal);
     if (!repositoryId) return;
-    if (!await matchesGitHubOrigin(workspace, store.repo)) return;
-    await store.sendCurrent(revision, rows => {
-      const current = new Map(rows.map(row => [row.id, row]));
+    await store.sendCurrent(revision, async readCurrent => {
+      check();
+      if (!await matchesGitHubOrigin(workspace, store.repo, signal)) return;
+      const current = new Map(readCurrent().map(row => [row.id, row]));
       check();
       if (flow.project?.repository?.revision !== revision || flow.project.github.repo?.toLowerCase() !== store.repo) return;
       const verified = Object.fromEntries([...selected].flatMap(([path, { permission, source }]) => {
