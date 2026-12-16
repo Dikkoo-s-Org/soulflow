@@ -2,7 +2,7 @@ import { deliveryPath } from "../connections/git/ticket-files.mts";
 
 export { deliveryPath };
 
-export const deliveryPlanMaxFiles = 16;
+export const deliveryPlanMaxFiles = 32;
 
 // 仅检查仓库相对文件路径的结构，具体路径的授权由调用方提供。
 const exactCreatePath = /^(?:[a-z\d_-]+\/)*[a-z\d_-]+(?:\.[a-z\d_-]+)+$/i;

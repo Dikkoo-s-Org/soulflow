@@ -8,11 +8,38 @@ import test from "node:test";
 import { readCodeWorkerConfig } from "../../src/config/runtime.mts";
 import { createCodeWorkerPool, } from "../../src/execution/code-worker/pool.mts";
 import { probeCodeDeviceLogin } from "../../src/execution/code-worker/login.mts";
-import { contentDigest, readCodeOffer, workerProtocolVersion, type CodeOffer, } from "../../src/execution/code-worker/protocol.mts";
+import { contentDigest, readCodeOffer, validCodeWork, workerProtocolVersion, type CodeOffer, } from "../../src/execution/code-worker/protocol.mts";
 import { IssueVerificationUncertain } from "../../src/execution/issue/verify.mts";
 import { createRemoteHandoff, type RemoteDevice, type RemoteJob } from "../../src/execution/remote/handoff.mts";
 import { handleCodeWorkerRequest } from "../../src/workbench/device/http.mts";
 import { repo, first, revalidate, work, database } from "./fixtures.mts";
+
+test("[AC-3] [Issue #517] explicit device and review limits expand while defaults and lower budgets remain effective", async () => {
+  const { codeEditFileBytes, qualitySourceMaxFiles, qualitySourceInputBytes, qualitySourceFileBytes } =
+    await import("../../src/config/runtime.mts");
+  const defaults = readCodeWorkerConfig({});
+  assert.equal(defaults.maxFiles, 16);
+  assert.equal(qualitySourceMaxFiles({}), 20);
+  assert.equal(qualitySourceInputBytes({}), 327680);
+  assert.equal(qualitySourceFileBytes({}), 131072);
+  assert.equal(codeEditFileBytes({ SOULFLOW_CODE_EDIT_FILE_MAX_BYTES: "1048576" }), 1048576);
+  const expanded = readCodeWorkerConfig({ SOULFLOW_CODE_WORKER_MAX_FILES: "32" });
+  assert.equal(expanded.maxFiles, 32);
+  for (const count of [16, 17, 32, 33]) {
+    const files = Array.from({ length: count }, (_, index) => ({ path: `src/file-${index}.mts`, sha256: contentDigest("original") }));
+    assert.equal(validCodeWork({ ...work, files }, defaults), count <= 16);
+    assert.equal(validCodeWork({ ...work, files }, expanded), count <= 32);
+  }
+  assert.throws(() => readCodeWorkerConfig({ SOULFLOW_CODE_WORKER_MAX_FILES: "33" }));
+  assert.equal(qualitySourceMaxFiles({ SOULFLOW_QUALITY_SOURCE_MAX_FILES: "64" }), 64);
+  assert.throws(() => qualitySourceMaxFiles({ SOULFLOW_QUALITY_SOURCE_MAX_FILES: "65" }));
+  assert.equal(readCodeWorkerConfig({ SOULFLOW_CODE_WORKER_MAX_FILES: "4" }).maxFiles, 4);
+  assert.equal(qualitySourceMaxFiles({ SOULFLOW_QUALITY_SOURCE_MAX_FILES: "1" }), 1);
+  assert.equal(qualitySourceInputBytes({ SOULFLOW_QUALITY_SOURCE_INPUT_MAX_BYTES: "1048576" }), 1048576);
+  assert.equal(qualitySourceFileBytes({ SOULFLOW_QUALITY_SOURCE_FILE_MAX_BYTES: "1048576" }), 1048576);
+  assert.equal(qualitySourceInputBytes({ SOULFLOW_QUALITY_SOURCE_INPUT_MAX_BYTES: "1" }), 1);
+  assert.equal(qualitySourceFileBytes({ SOULFLOW_QUALITY_SOURCE_FILE_MAX_BYTES: "1" }), 1);
+});
 
 test("设备受理前回读工单归属，改派或读取失败时不保存受理", async t => {
   const devices = new Map<string, RemoteDevice>();

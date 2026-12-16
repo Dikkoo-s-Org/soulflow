@@ -138,7 +138,7 @@ async function createDraftFixture() {
   assert.ok(one && two);
   const editPath = "src/device.mts";
   const sourcePath = "docs/device.md";
-  const files = Array.from({ length: 17 }, (_, index) => `src/device-${index}.mts`);
+  const files = Array.from({ length: 33 }, (_, index) => `src/device-${index}.mts`);
   const editable = new Set([editPath, ...files]);
   const evidence = new Set([...editable, sourcePath]);
   const first = { ...one, editPaths: [editPath], sources: [sourcePath] };
@@ -273,7 +273,7 @@ test("AC-4 旧草稿允许编辑文件同时作为资料，新建清单不能替
   assert.deepEqual(legacy.sources, [editPath]);
   assert.doesNotThrow(() => read([{ ...shared, createFiles: [markdownPath] }, second], true, createPolicy));
   const other = { ...second, editPaths: [editPath] };
-  for (const [github, limit] of [[true, 16], [false, 4]] as const) {
+  for (const [github, limit] of [[true, 32], [false, 4]] as const) {
     const schema = ticketSchema("code", false, true, github, createPolicy).properties.tickets.items.properties;
     assert.equal(schema.editPaths?.minItems, 1);
     assert.equal(schema.editPaths?.maxItems, limit);

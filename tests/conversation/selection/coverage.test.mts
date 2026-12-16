@@ -12,6 +12,55 @@ import { createConversationDelivery, type IssueProposal } from "../../../src/wor
 import { readyQualityFlow, validation } from "../../fixtures/planning-quality.mts";
 import { makeIssue, available, route, readable, up, down } from "../fixtures/batch.mts";
 
+test("[AC-1] [Issue #517] existing selection accepts 32 editable and 12 read-only paths without granting edit authority", async () => {
+  const edits = Array.from({ length: 33 }, (_, index) => `src/edit-${index}.mts`);
+  const sources = Array.from({ length: 13 }, (_, index) => `src/read-${index}.mts`);
+  const editable = new Set(edits);
+  const readablePaths = new Set([...edits, ...sources]);
+  const issue = makeIssue(1);
+  const read = (files: string[], sourcePaths: string[]) => readGitHubSelection(JSON.stringify({ issues: [
+    { ...up, files, sourcePaths },
+  ] }), [issue], editable, ["AC-1"], readablePaths);
+  for (const count of [16, 17, 32]) {
+    const files = edits.slice(0, count);
+    const selected = read(files, sources.slice(0, 12));
+    assert.deepEqual(selected[0]?.files, files);
+    assert.deepEqual(selected[0]?.sourcePaths, sources.slice(0, 12));
+  }
+  for (const [files, sourcePaths] of [
+    [edits, []], [edits.slice(0, 32), sources], [[], []],
+    [[edits[0], edits[0]], []], [["../outside.mts"], []], [[sources[0]], []], [edits.slice(0, 1), edits.slice(0, 1)],
+  ]) assert.throws(() => read(files as string[], sourcePaths as string[]));
+  assert.throws(() => readGitHubSelection(JSON.stringify({ issues: [
+    { ...up, files: edits.slice(0, 32), sourcePaths: [] },
+    { ...down, files: [edits[0]], sourcePaths: [] },
+  ] }), [issue, makeIssue(2)], editable, ["AC-1"], readablePaths));
+
+  const flow = await readyQualityFlow();
+  flow.project = { repository: { revision: "a".repeat(40), commits: [] }, plan: { status: "read" }, github: { status: "read" } };
+  let calls = 0;
+  const select = createGitHubSelector("fixture", { timeoutMs: 2000 }, async () =>
+    [...readablePaths].map(path => ({ path, size: 1 })), async request => {
+      calls++;
+      const schema = request.outputSchema as {
+        properties: { issues: { items: { properties: {
+          files: { minItems: number; maxItems: number }; sourcePaths: { maxItems: number };
+        } } } };
+      };
+      assert.equal(schema.properties.issues.items.properties.files.minItems, 1);
+      assert.equal(schema.properties.issues.items.properties.files.maxItems, 32);
+      assert.equal(schema.properties.issues.items.properties.sourcePaths.maxItems, 12);
+      assert.match(request.prompt, /选择 1 到 32 个可编辑文件/);
+      assert.match(request.prompt, /最多 12 个直接相关的文件/);
+      return JSON.stringify({ issues: [{ ...up, files: edits.slice(0, 32), sourcePaths: sources.slice(0, 12) }] });
+    });
+  const selected = await select(flow, "冻结计划", [issue], new AbortController().signal);
+  assert.ok(Array.isArray(selected));
+  assert.equal(selected[0]?.files.length, 32);
+  assert.equal(selected[0]?.sourcePaths?.length, 12);
+  assert.equal(calls, 1);
+});
+
 test("只选择真实候选及冻结路径，保留 Issue 声明的前置", () => {
   const issues = [makeIssue(1), makeIssue(2, "依赖 https://github.com/a/b/issues/1 合并。")];
   const read = (value: unknown[]) => readGitHubSelection(JSON.stringify({ issues: value }), issues, available, ["AC-1"], readable);

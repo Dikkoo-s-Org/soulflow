@@ -12,6 +12,59 @@ import {
 } from "../../../src/execution/local-code-changes.mts";
 import { path, sources, valid, reply, patchWorkspace } from "./fixtures.mts";
 
+test("[AC-2] [Issue #517] replacement and file budgets independently accept 128 replacements and 32 files", async t => {
+  const target = await patchWorkspace(t);
+  const { applyLocalCodeChanges } = await import("../../../src/execution/local-code-changes.mts");
+  assert.equal(maxEdits, 128);
+  const text = Array.from({ length: 129 }, (_, index) => `const value${index} = 0;`).join("\n") + "\n";
+  const editable = new Map([[path, { content: text, mode: 0o644 }]]);
+  const edits = Array.from({ length: 129 }, (_, index) => ({ path,
+    before: `const value${index} = 0;`, after: `const value${index} = 1;` }));
+  const expected = edits.slice(0, 128).reduce((content, edit) => content.replace(edit.before, edit.after), text);
+  const accepted = await prepareCodeProposal(target, editable, async () => reply(edits.slice(0, 128)));
+  assert.equal(accepted.proposed.get(path), expected);
+  for (const repaired of [true, false]) {
+    let generated = 0;
+    const notices: PatchIssue[] = [];
+    const proposal = prepareCodeProposal(target, editable, async issue => {
+      generated++;
+      return reply(issue && repaired ? edits.slice(0, 128) : edits);
+    }, issue => notices.push(issue));
+    if (repaired) assert.equal((await proposal).proposed.get(path), expected);
+    else await assert.rejects(proposal, error => error instanceof PatchRejection && error.issue.count === 129);
+    assert.equal(generated, 2);
+    assert.deepEqual(notices, [{ code: "edit-count", count: 129 }]);
+    assert.deepEqual(await readdir(target), []);
+  }
+  const workspace = join(target, "source");
+  await mkdir(join(workspace, dirname(path)), { recursive: true });
+  await writeFile(join(workspace, path), text);
+  const localSources = await readEditableFiles(workspace, [path]);
+  const local = await applyLocalCodeChanges(target, workspace, localSources, edits.slice(0, 128));
+  assert.deepEqual(local.files, [path]);
+  assert.equal(await readFile(join(workspace, path), "utf8"), expected);
+  const rejectedTarget = await patchWorkspace(t);
+  const rejectedWorkspace = join(rejectedTarget, "source");
+  await mkdir(join(rejectedWorkspace, dirname(path)), { recursive: true });
+  await writeFile(join(rejectedWorkspace, path), text);
+  await assert.rejects(applyLocalCodeChanges(rejectedTarget, rejectedWorkspace, editable, edits),
+    error => error instanceof PatchRejection && error.issue.count === 129);
+  assert.equal(await readFile(join(rejectedWorkspace, path), "utf8"), text);
+  assert.deepEqual(await readdir(rejectedTarget), ["source"]);
+
+  const paths = Array.from({ length: 33 }, (_, index) => `src/file-${index}.mts`);
+  const files = new Map(paths.map(path => [path, { content: "export const value = 0;\n", mode: 0o644 }]));
+  const changes = paths.map(path => ({ path, before: "value = 0", after: "value = 1" }));
+  const full = await prepareCodeProposal(target, files, async () => reply(changes.slice(0, 32)));
+  assert.equal(full.files.length, 32);
+  let generated = 0;
+  await assert.rejects(prepareCodeProposal(target, files, async () => {
+    generated++;
+    return reply(changes);
+  }), error => error instanceof PatchRejection && error.issue.count === 33);
+  assert.equal(generated, 2);
+});
+
 test("代码回复超过 16 KiB 时完整接收，超出独立容量时保留安全诊断", async t => {
   const fixture = fileURLToPath(new URL("../../fixtures/codex/app-server.mjs", import.meta.url));
   const run = (outputMaxBytes?: number) => {
@@ -118,12 +171,12 @@ test("预先核对真实归档补丁的总量，超限后可以合并或缩小�
   assert.deepEqual(await readdir(target), []);
 });
 
-test("共享代码回复结构声明编辑数量边界和单项字段", () => {
+test("[AC-2] [Issue #517] 共享代码回复结构声明 128 次替换边界和单项字段", () => {
   const { edits } = codeResultSchema.properties;
   assert.equal(edits.type, "array");
   assert.equal(edits.minItems, 1);
   assert.equal(edits.maxItems, maxEdits);
-  assert.equal(maxEdits, 16);
+  assert.equal(maxEdits, 128);
   assert.deepEqual(edits.items, {
     type: "object", additionalProperties: false, required: ["path", "before", "after"], properties: {
       path: { type: "string" }, before: { type: "string" }, after: { type: "string" },
@@ -131,11 +184,11 @@ test("共享代码回复结构声明编辑数量边界和单项字段", () => {
   });
 });
 
-test("AC-2 Ajv 在实际提案上分别验证两条替换数量约束", () => {
+test("[AC-2] [Issue #517] Ajv 接受 17 和 128 次替换并分别拒绝零项和 129 项", () => {
   const require = createRequire(import.meta.url);
   const Ajv = require("ajv") as typeof import("ajv").default;
   const ajv = new Ajv();
-  const counts = [0, 1, 16, 17];
+  const counts = [0, 1, 16, 17, 128, 129];
   const proposal = (size: number) => ({ report: "边界验证", edits: Array.from({ length: size }, (_, index) =>
     ({ path, before: `const row${index} = 0;`, after: `const row${index} = 1;` })) });
   const withoutBounds = (bounds: ("minItems" | "maxItems")[]) => {
@@ -146,13 +199,12 @@ test("AC-2 Ajv 在实际提案上分别验证两条替换数量约束", () => {
   const legacy = withoutBounds(["minItems", "maxItems"]);
   assert.ok(counts.every(count => legacy(proposal(count))));
   const validate = ajv.compile(codeResultSchema);
-  for (const [count, bound] of [[0, "minItems"], [17, "maxItems"]] as const) {
+  for (const [count, bound] of [[0, "minItems"], [129, "maxItems"]] as const) {
     assert.equal(validate(proposal(count)), false);
     assert.deepEqual(validate.errors?.map(error => [error.instancePath, error.keyword]), [["/edits", bound]]);
     assert.equal(withoutBounds([bound])(proposal(count)), true);
   }
-  assert.ok(validate(proposal(1)));
-  assert.ok(validate(proposal(16)));
+  for (const count of [1, 16, 17, 128]) assert.ok(validate(proposal(count)), `${count} 次替换`);
 });
 
 test("AC-5 提案传输与补丁归档分别接受边界字节并拒绝多一字节", async t => {
@@ -179,7 +231,7 @@ async function editCountWorkspace(t: TestContext) {
   const workspace = join(directory, "source");
   const target = join(directory, "archive");
   const file = join(workspace, path);
-  const originalLines = Array.from({ length: 17 }, (_, index) => `const entry${index} = "原值";`);
+  const originalLines = Array.from({ length: 129 }, (_, index) => `const entry${index} = "原值";`);
   const edits = originalLines.map((before, index) => ({ path, before, after: `const entry${index} = "新值";` }));
   await mkdir(dirname(file), { recursive: true });
   await mkdir(target);
@@ -189,8 +241,8 @@ async function editCountWorkspace(t: TestContext) {
   return { workspace, target, file, initial, sources, edits };
 }
 
-for (const count of [1, 16]) {
-  test(`${count} 项有效编辑首次生成完整候选`, async t => {
+for (const count of [1, 16, 17, 128]) {
+  test(`[AC-2] [Issue #517] ${count} 项有效编辑首次生成完整候选`, async t => {
     const { target, sources, edits } = await editCountWorkspace(t);
     const generated: (PatchIssue | undefined)[] = [];
     const repaired: PatchIssue[] = [];
@@ -209,8 +261,8 @@ for (const count of [1, 16]) {
   });
 }
 
-for (const count of [0, 17]) {
-  test(`${count} 项编辑纠正一次后仍被拒绝，源码和归档无写入`, async t => {
+for (const count of [0, 129]) {
+  test(`[AC-2] [Issue #517] ${count} 项编辑纠正一次后仍被拒绝，源码和归档无写入`, async t => {
     const { workspace, target, file, initial, sources, edits } = await editCountWorkspace(t);
     const initialSourceEntries = await readdir(workspace, { recursive: true });
     const initialArchive = await readdir(target);

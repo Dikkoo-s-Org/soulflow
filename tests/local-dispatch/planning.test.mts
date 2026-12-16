@@ -176,7 +176,7 @@ test("固定提交上的工单编辑范围", async t => {
   const git = async (...args: string[]) => (await exec("git", ["-C", repo, ...args])).stdout.trim();
   const commit = (message: string) => git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "--no-gpg-sign", "-qm", message);
   const firstPath = "src/feature.mts";
-  const editPaths = [firstPath, ...Array.from({ length: 16 }, (_, index) => `src/feature-${index + 2}.mts`)];
+  const editPaths = [firstPath, ...Array.from({ length: 32 }, (_, index) => `src/feature-${index + 2}.mts`)];
   const sourcePaths = [guide, ...Array.from({ length: 4 }, (_, index) => `docs/support-${index + 1}.md`)];
   const linked = "src/linked.mts";
   const later = "src/later.mts";
@@ -232,25 +232,25 @@ test("固定提交上的工单编辑范围", async t => {
     const { dispatch, calls, effects } = controlledDispatch(context, [ticket(paths)]);
     const batch = await dispatch.planGitHub(await frozenFlow(), "five-edit-paths");
     assert.equal(calls.length, 1);
-    assertEditRange(calls[0], /从 availableEditPaths 选择 1 到 16 个路径/, 16);
+    assertEditRange(calls[0], /从 availableEditPaths 选择 1 到 32 个路径/, 32);
     assert.deepEqual(batch.tickets.map(({ id, dependsOn, paths }) => ({ id, dependsOn, paths })),
       [{ id: "T1", dependsOn: [], paths }]);
     assert.equal(network.mock.callCount(), 0);
     assert.deepEqual(effects, { executions: 0, auditWrites: 0 });
   });
 
-  await t.test("AC-2 GitHub 准备入口与交付解析器接受 1 和 16 个文件并拒绝 0 和 17 个", async context => {
+  await t.test("[AC-1] [Issue #517] GitHub 草稿与交付解析均接受 1 至 32 个文件并拒绝 0 和 33 个", async context => {
     const flow = await frozenFlow();
-    for (const count of [1, 16, 17, 0]) {
+    for (const count of [0, 1, 16, 17, 32, 33]) {
       const files = editPaths.slice(0, count);
       const input = JSON.stringify({ 1: { instructions: "验证文件数", files, dependsOn: [] } });
       const { dispatch, calls } = controlledDispatch(context, [ticket(files)]);
       const planned = dispatch.planGitHub(flow, `edit-count-${count}`);
-      if (count === 1 || count === 16) {
+      if (count >= 1 && count <= 32) {
         assert.deepEqual((await planned).tickets.map(item => item.paths), [files]);
         assert.deepEqual(parseDeliveryPlan(input).get(1)?.files, files);
       } else {
-        await assert.rejects(planned, /1 到 16 个编辑文件/);
+        await assert.rejects(planned, /1 到 32 个编辑文件/);
         assert.throws(() => parseDeliveryPlan(input), /工单计划需指定/);
       }
       assert.equal(calls.length, 1, `${count} 个编辑文件`);

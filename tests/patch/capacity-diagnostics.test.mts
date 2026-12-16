@@ -15,6 +15,8 @@ import { maxCodeProposalBytes, PatchRejection, prepareCodeProposal, readEditable
 import { describePatchDiagnostics, patchFailureDiagnostic, type PatchDiagnostic } from "../../src/execution/patch-diagnostics.mts";
 import { createIssueDispatch, type Claim } from "../../src/workbench/issue/dispatch.mts";
 import { path, sources, valid } from "./fixtures.mts";
+import { readCandidateSnapshot, verifyCandidateSnapshot } from "../../src/execution/candidate/snapshot.mts";
+import { readApprovedReviewFix, readReviewIntegrationRetry } from "../../src/workbench/issue/repair/approval.mts";
 
 const fixtureRepo = "owner/repo";
 
@@ -29,6 +31,52 @@ async function diagnosticDirectory(t: TestContext) {
   t.after(() => rm(directory, { recursive: true, force: true }));
   return directory;
 }
+
+test("[AC-2] [Issue #517] 续修和集成重试按文件总数校验，保留授权路径限制", () => {
+  const paths = Array.from({ length: 33 }, (_, index) => `tests/change-${index}.test.mts`);
+  const head = "a".repeat(40);
+  const retry = (testFiles: string[]) => readReviewIntegrationRetry(JSON.stringify({
+    issue: 1, repairId: contentDigest("repair"), revision: head, note: "复核测试", testFiles,
+  }));
+  const fix = (files: string[], testFiles?: string[]) => readApprovedReviewFix(JSON.stringify({
+    issue: 1, pull: 2, head, base: "main", files, instructions: "核对回归", testFiles,
+  }));
+  for (const count of [16, 17, 32]) {
+    const tests = paths.slice(0, count);
+    assert.deepEqual(retry(tests).testFiles, tests);
+    assert.deepEqual(fix(tests).files, tests);
+    assert.deepEqual(fix(["src/main.mts"], tests.slice(1)).testFiles, tests.slice(1));
+  }
+  assert.throws(() => retry(paths));
+  assert.throws(() => retry(["src/main.mts"]));
+  assert.throws(() => fix(paths));
+  assert.throws(() => fix(["src/main.mts"], paths.slice(0, 32)));
+  assert.throws(() => fix(paths.slice(0, 1), paths.slice(0, 2)));
+});
+
+test("[AC-2] [Issue #517] 32 文件候选按原授权恢复，拒绝缺少授权和第 33 个文件", async t => {
+  const root = await diagnosticDirectory(t);
+  const workspace = join(root, "issue-1-capacity", "source");
+  await mkdir(join(workspace, "src"), { recursive: true });
+  const paths = Array.from({ length: 33 }, (_, index) => `src/change-${index}.mts`);
+  const git = (...args: string[]) => execFileSync("git", ["-c", "core.hooksPath=/dev/null", ...args],
+    { cwd: workspace, encoding: "utf8" }).trim();
+  git("init", "-q");
+  await Promise.all(paths.map(file => writeFile(join(workspace, file), "export const value = 0;\n")));
+  git("add", "src");
+  git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "--no-gpg-sign", "-qm", "freeze");
+  const head = git("rev-parse", "HEAD");
+  const approved = paths.slice(0, 32);
+  const signal = new AbortController().signal;
+  const change = (file: string) => writeFile(join(workspace, file), "export const value = 1;\n");
+  await Promise.all(approved.map(change));
+  const snapshot = await readCandidateSnapshot(workspace, head, approved, signal);
+  assert.equal(snapshot.files.length, 32);
+  await verifyCandidateSnapshot(root, 1, snapshot, head, approved, signal);
+  await assert.rejects(verifyCandidateSnapshot(root, 1, snapshot, head, approved.slice(1), signal), /绑定无效/);
+  await change("src/change-32.mts");
+  await assert.rejects(readCandidateSnapshot(workspace, head, paths, signal), /清单无效/);
+});
 
 function configureFileLimit(t: TestContext) {
   const prior = process.env.SOULFLOW_CODE_EDIT_FILE_MAX_BYTES;

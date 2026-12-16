@@ -11,10 +11,12 @@ import { assertNewFileAvailable, newFileMode, writeNewFile } from "./create-file
 import type { PatchIssue } from "../delivery/candidate-evidence.mts";
 
 export type { PatchIssue } from "../delivery/candidate-evidence.mts";
+import { deliveryPlanMaxFiles } from "../delivery/plan.mts";
 export { deliveryPath } from "../delivery/plan.mts";
 
 const exec = promisify(execFile);
-export const maxEdits = 16;
+// 替换次数与最终涉及的文件数分别计量，避免把多处修改误当成文件授权。
+export const maxEdits = 128;
 const maxPatchBytes = 160_000;
 // JSON 同时携带替换前后文本和转义，按独立的传输体积限制接收。
 export const maxCodeProposalBytes = 320_000;
@@ -154,6 +156,9 @@ function checkEdits(sources: EditableSources, edits: unknown, strict = false, cr
     throw new PatchRejection("format", { code: "edit-fields" }, "补丁缺少已批准的新建文件。");
   }
   if (!proposed.size) throw new PatchRejection("empty", { code: "no-change" }, "未收到实际代码差异。");
+  if (proposed.size > deliveryPlanMaxFiles) {
+    throw new PatchRejection("size", { code: "edit-count", count: proposed.size }, "改动涉及的文件超过容量。");
+  }
   return proposed;
 }
 
@@ -171,7 +176,7 @@ export async function prepareCodeProposal(target: string, sources: EditableSourc
       if (content !== baseline.get(path)?.content) combined.set(path, content);
     }
     if (!combined.size) throw new PatchRejection("empty", { code: "no-change" }, "续修没有留下实际差异。");
-    if (combined.size > maxEdits) throw new PatchRejection("size", { code: "edit-count" }, "续修合并后的文件过多。");
+    if (combined.size > deliveryPlanMaxFiles) throw new PatchRejection("size", { code: "edit-count", count: combined.size }, "续修合并后的文件过多。");
     return buildCodePatch(target, baseline, combined);
   };
   try { return await check(); }

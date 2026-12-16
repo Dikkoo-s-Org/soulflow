@@ -7,6 +7,126 @@ import { codeEditFileHardLimit, legacyCodeEditFileBytes, } from "../../src/confi
 import { applyLocalCodeChanges, readEditableFile, replayLocalCodePatch } from "../../src/execution/local-code-changes.mts";
 import { exec, guide } from "./fixtures.mts";
 
+test("[AC-3] [Issue #517] qualitySources reads every explicitly budgeted frozen file and exposes missing or lower-budget results", async t => {
+  const { qualitySources } = await import("../../src/connections/git/sources.mts");
+  const dir = await mkdtemp(join(tmpdir(), "souflow-517-frozen-sources-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const prior = process.env.SOULFLOW_QUALITY_SOURCE_MAX_FILES;
+  process.env.SOULFLOW_QUALITY_SOURCE_MAX_FILES = "64";
+  t.after(() => {
+    if (prior === undefined) delete process.env.SOULFLOW_QUALITY_SOURCE_MAX_FILES;
+    else process.env.SOULFLOW_QUALITY_SOURCE_MAX_FILES = prior;
+  });
+  const paths = Array.from({ length: 44 }, (_, index) => `src/source-${index}.mts`);
+  const expected = Object.fromEntries(paths.map((path, index) => [path, `export const frozen = ${index};\n`]));
+  await mkdir(join(dir, "src"));
+  await Promise.all(paths.map(path => writeFile(join(dir, path), expected[path] as string)));
+  const git = (...args: string[]) => exec("git", ["-C", dir, "-c", "core.hooksPath=/dev/null", ...args]);
+  await git("init", "-q");
+  await git("add", "src");
+  await git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "--no-gpg-sign", "-qm", "freeze");
+  const revision = (await git("rev-parse", "HEAD")).stdout.trim();
+  await Promise.all(paths.map(path => writeFile(join(dir, path), "export const workspaceOnly = true;\n")));
+  const signal = new AbortController().signal;
+  const read = (requested: string[], budget = 1048576) => qualitySources(dir, revision, requested, signal, budget, 1048576);
+  const complete = await read(paths);
+  assert.equal(paths.length, 44);
+  assert.equal(Object.keys(complete).length, 44);
+  assert.deepEqual(complete, expected);
+  const missing = "src/missing.mts";
+  const incomplete = await read([...paths.slice(0, -1), missing]);
+  assert.equal(Object.keys(incomplete).length, 43);
+  assert.equal(Object.hasOwn(incomplete, missing), false);
+  const bytes = Object.values(expected).reduce((sum, content) => sum + Buffer.byteLength(content), 0);
+  assert.deepEqual(await read(paths, bytes), expected);
+  assert.ok(Object.keys(await read(paths, bytes - 1)).length < 44);
+  process.env.SOULFLOW_QUALITY_SOURCE_MAX_FILES = "20";
+  assert.equal(Object.keys(await read(paths)).length, 20);
+});
+
+test("[AC-3] [Issue #517] 合成固定版本的 32 加 12 文件经交付入口完整读取，缺失或低预算阻止复核", async t => {
+  const { qualitySources } = await import("../../src/connections/git/sources.mts");
+  const { planConversationDelivery, MissingBatchSources } = await import("../../src/planning/conversation/delivery-loop.mts");
+  const { currentDevelopmentPlan } = await import("../../src/planning/conversation/flow.mts");
+  const { readGitHubSelection } = await import("../../src/planning/github-selection.mts");
+  const { readyQualityFlow, passingQualityReview } = await import("../fixtures/planning-quality.mts");
+  const { makeIssue, up } = await import("../conversation/fixtures/batch.mts");
+  const dir = await mkdtemp(join(tmpdir(), "souflow-517-delivery-sources-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const prior = process.env.SOULFLOW_QUALITY_SOURCE_MAX_FILES;
+  process.env.SOULFLOW_QUALITY_SOURCE_MAX_FILES = "64";
+  t.after(() => {
+    if (prior === undefined) delete process.env.SOULFLOW_QUALITY_SOURCE_MAX_FILES;
+    else process.env.SOULFLOW_QUALITY_SOURCE_MAX_FILES = prior;
+  });
+  const edits = Array.from({ length: 32 }, (_, index) => `src/edit-${index}.mts`);
+  const sources = Array.from({ length: 12 }, (_, index) => `src/read-${index}.mts`);
+  const requested = [...edits, ...sources];
+  const expected = Object.fromEntries(requested.map((path, index) => [path, `export const frozen = ${index};\n`]));
+  await mkdir(join(dir, "src"));
+  await Promise.all(requested.map(path => writeFile(join(dir, path), expected[path] as string)));
+  const git = (...args: string[]) => exec("git", ["-C", dir, "-c", "core.hooksPath=/dev/null", ...args]);
+  await git("init", "-q");
+  await git("add", "src");
+  await git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "--no-gpg-sign", "-qm", "freeze");
+  const revision = (await git("rev-parse", "HEAD")).stdout.trim();
+  await Promise.all(requested.map(path => writeFile(join(dir, path), "export const workspaceOnly = true;\n")));
+  const flow = await readyQualityFlow();
+  flow.project = { repository: { revision, commits: [] }, plan: { status: "read" }, github: { status: "read" } };
+  const plan = currentDevelopmentPlan(flow);
+  assert.ok(plan);
+  const issue = makeIssue(1);
+  const selection = readGitHubSelection(JSON.stringify({ issues: [{ ...up, files: edits, sourcePaths: sources }] }),
+    [issue], new Set(edits), ["AC-1"], new Set(requested));
+  const totalBytes = Object.values(expected).reduce((sum, text) => sum + Buffer.byteLength(text), 0);
+  const signal = new AbortController().signal;
+  for (const scenario of ["complete", "missing", "bytes", "files"] as const) {
+    const saved: { status: string }[] = [];
+    let reviews = 0;
+    let reads = 0;
+    let received: Record<string, string> = {};
+    process.env.SOULFLOW_QUALITY_SOURCE_MAX_FILES = scenario === "files" ? "20" : "64";
+    const proposal = { id: `capacity-517-${scenario}`, flowId: flow.id, actor: "member", planId: plan.id,
+      version: plan.version, base: revision, items: [], status: "selecting" as const, createdAt: 1 };
+    const execution = planConversationDelivery({
+      proposal, flow, snapshot: structuredClone(flow), planText: "冻结计划", reuse: false,
+      suggest: async () => [issue], select: async () => selection,
+      review: async packet => {
+        reviews++;
+        assert.equal(scenario, "complete");
+        assert.deepEqual(received, expected);
+        return passingQualityReview(packet, signal);
+      },
+      readSources: async (base, paths, cancellation) => {
+        reads++;
+        assert.equal(base, revision);
+        assert.equal(cancellation, signal);
+        assert.deepEqual(paths, requested);
+        const actualPaths = scenario === "missing" ? [...paths.slice(0, -1), "src/missing.mts"] : paths;
+        received = await qualitySources(dir, base, actualPaths, cancellation,
+          scenario === "bytes" ? totalBytes - 1 : totalBytes, 1048576);
+        return received;
+      },
+      planned: undefined, signal,
+      publicationValidator: () => () => assert.fail("现有选单不应发布新工单"),
+      save: value => { saved.push({ status: value.status }); return true; }, track() {},
+    });
+    if (scenario === "complete") {
+      await execution;
+      assert.equal(Object.keys(received).length, 44);
+      assert.deepEqual(received, expected);
+      assert.equal(reviews, 1);
+      assert.equal(saved.at(-1)?.status, "pending");
+    } else {
+      await assert.rejects(execution, MissingBatchSources);
+      assert.ok(requested.some(path => !Object.hasOwn(received, path)));
+      assert.equal(reviews, 0);
+      assert.ok(saved.every(value => value.status !== "pending" && value.status !== "submitted"));
+    }
+    assert.equal(reads, 1);
+  }
+});
+
 test("the process reads local .env and inherited settings take precedence", async t => {
   const dir = await mkdtemp(join(tmpdir(), "souflow-dispatch-env-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
