@@ -98,6 +98,7 @@ const promiseScenarios: Readonly<Record<string, {
 } | undefined>> = {
   "promise-calls": { name: "两处新增 Promise.withResolvers 调用在原批准提交上只续派一次" },
   "git-multi": { name: "从固定提交还原两个局部片段并只续派一次" },
+  "git-separator": { name: "TypeScript 额外换行使旧调用行号与新增 Git 行重叠时不续派" },
   "git-missing": { name: "当前仓库缺少固定对象时不消费续派机会" },
   "git-wrong": { name: "固定对象与原件摘要不同不续派" },
   "promise-digest": { name: "回执摘要冲突时两处调用均不能触发续派" },
@@ -127,13 +128,18 @@ function gitSample(t: TestContext, scenario: string, path: string) {
   git("init", "-q");
   mkdirSync("src");
   const lines = Array.from({ length: 22 }, (_, index) => `// line ${index + 1}`);
+  const shifted = scenario === "git-separator";
+  if (shifted) {
+    lines[0] = "// first\u2028// continued";
+    lines[3] = firstPromiseCall;
+  }
   const before = lines.join("\n") + "\n";
   writeFileSync(path, before);
   git("add", path);
   const commit = () => git("-c", "user.name=Fixture", "-c", "user.email=test@example.invalid", "commit", "-qm", "fixture");
   commit();
-  lines[4] = firstPromiseCall;
-  lines[16] = secondPromiseCall;
+  lines[4] = shifted ? "// safe edit" : firstPromiseCall;
+  lines[16] = shifted ? "// second edit" : secondPromiseCall;
   const after = lines.join("\n") + "\n";
   writeFileSync(path, after);
   const patch = git("diff", "--src-prefix=a/before/", "--dst-prefix=b/after/", "--unified=3", "--", path);
@@ -143,7 +149,8 @@ function gitSample(t: TestContext, scenario: string, path: string) {
   if (scenario === "git-wrong") { git("add", path); commit(); }
   const revision = git("rev-parse", "HEAD").trim();
   if (scenario === "git-missing") process.chdir(cwd);
-  return { revision, before, after, patch, diagnostics: [firstPromiseCall, secondPromiseCall].map((call, i) =>
+  const calls = shifted ? [firstPromiseCall] : [firstPromiseCall, secondPromiseCall];
+  return { revision, before, after, patch, diagnostics: calls.map((call, i) =>
     `${path}:${i ? 17 : 5}:${call.indexOf("withResolvers") + 1} TS2550`) };
 }
 

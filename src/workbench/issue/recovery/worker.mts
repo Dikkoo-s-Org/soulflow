@@ -78,7 +78,8 @@ function consumePromiseCalls(revision: string, file: CandidateFile, hunks: reado
     const ts = createRequire(import.meta.url)("typescript") as typeof import("typescript");
     const source = ts.createSourceFile(file.path, text, ts.ScriptTarget.Latest, true);
     const syntax = (source as typeof source & { parseDiagnostics?: readonly DiagnosticWithLocation[] }).parseDiagnostics;
-    if (syntax?.length !== 0) return false;
+    // Git 只按 LF 计行。若编译器还按单独的 CR、行分隔符或段落分隔符断行，不能用诊断行号认定新增行。
+    if (syntax?.length !== 0 || source.getLineStarts().some(start => start > 0 && text[start - 1] !== "\n")) return false;
     function visit(node: Node) {
       if (ts.isCallExpression(node) && !node.questionDotToken && ts.isPropertyAccessExpression(node.expression)) {
         const { expression: receiver, name, questionDotToken } = node.expression;
