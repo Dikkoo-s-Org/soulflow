@@ -94,8 +94,8 @@ async function isolatedCheckOutput(workspace: string, image: string, timeoutMs: 
 }
 
 export async function isolatedIssueCheck(workspace: string, image: string, timeoutMs: number, signal: AbortSignal,
-  install: boolean, hardcoding = false, assertions?: AssertionCheck) {
-  const output = await isolatedCheckOutput(workspace, image, timeoutMs, signal, install, hardcoding, assertions);
+  install: boolean, hardcoding = false, assertions?: AssertionCheck, approvedFiles = assertions?.approvedFiles) {
+  const output = await isolatedCheckOutput(workspace, image, timeoutMs, signal, install, hardcoding, assertions, approvedFiles);
   return install ? [] : passingAcceptanceTests(output);
 }
 

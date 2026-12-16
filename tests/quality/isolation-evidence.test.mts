@@ -139,6 +139,28 @@ test("[AC-2] [Issue #453] 本机重试入口允许获批修改和新建文件的
   assert.deepEqual(events, ["begin", "checkout", "failed"]);
 });
 
+test("[AC-2] [Issue #523] 混合越界、显式不完整和仅退出码回执逐例保留可证明的诊断", () => {
+  const path = "tests/worker.test.mts";
+  const approved = `${path}(2,14): error TS2322: SENSITIVE_DETAIL`;
+  const outside = "tests/unapproved.test.mts(3,4): error TS2322: SENSITIVE_DETAIL";
+  const signal = new AbortController().signal;
+  const exit = { step: "quality", outcome: "exit", exitCode: 2 } as const;
+  const incomplete = { ...exit, diagnosticsIncomplete: true } as const;
+  const located = { ...incomplete, diagnostics: [`${path}:2:14 TS2322`] };
+  for (const [name, stdout, expected] of [
+    ["混合越界", `${outside}\n${approved}`, located],
+    ["全部越界", outside, incomplete],
+    ["显式不完整", `${approved}\nSOUFLOW_DIAGNOSTICS_INCOMPLETE`, located],
+    ["仅退出码", "", exit],
+  ] as const) {
+    const failure = issueCheckFailure({ code: 2, stdout }, false, signal, [path]).failure;
+    assert.deepEqual(failure, { stage: "tests", reason: "check-failed", isolation: expected }, name);
+    const saved = JSON.stringify(failure);
+    assert.doesNotMatch(saved, /unapproved\.test\.mts|SENSITIVE_DETAIL/, name);
+    assert.deepEqual(readIsolationEvidence(JSON.parse(saved).isolation), expected, name);
+  }
+});
+
 test("[AC-2] [Issue #453] 无名单回读兼容旧数据并独立解析跨路径 TS2322", () => {
   const evidence = diagnoseIsolationFailure({ code: 2,
     stdout: "src/example.mts(3,4): error TS2322: private detail" }, false, new AbortController().signal, 512);

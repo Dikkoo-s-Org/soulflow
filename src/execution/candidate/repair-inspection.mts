@@ -29,7 +29,7 @@ export function createRepairCandidateInspector(options: { root: string; image: s
     await restoreFailedReviewDraft(root, target, workspace, input.issue, input.head, candidate, input.files, timeoutMs, signal, candidate);
     await check(workspace, image, timeoutMs, signal, true);
     let isolation: IsolationEvidence | undefined;
-    try { await check(workspace, image, timeoutMs, signal, false); }
+    try { await check(workspace, image, timeoutMs, signal, false, false, undefined, input.files); }
     catch (error) {
       if (!(error instanceof IssueDeliveryFailed) || error.failure.stage !== "tests" || error.failure.reason !== "check-failed") throw error;
       isolation = readIsolationEvidence(error.failure.isolation);

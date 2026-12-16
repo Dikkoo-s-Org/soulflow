@@ -1,5 +1,11 @@
 import assert from "node:assert/strict";
-import test from "node:test";
+import { execFileSync } from "node:child_process";
+import { EventEmitter, once } from "node:events";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { delimiter, dirname, join } from "node:path";
+import test, { type TestContext } from "node:test";
+import { fileURLToPath } from "node:url";
 import { setImmediate } from "node:timers/promises";
 import { openActivityStore } from "../../src/audit/store.mts";
 import { createDeliveryRecoveryHistory } from "../../src/delivery/recovery-history.mts";
@@ -9,8 +15,12 @@ import { issueReviewRun } from "../../src/workbench/issue/pull-review.mts";
 import { repairContinuationLimit } from "../../src/config/runtime.mts";
 import { issueRevision, type DeliveryTracker, type IssueDetail, type IssuePull } from "../../src/connections/issue-tracker.mts";
 import { contentDigest } from "../../src/execution/code-worker/protocol.mts";
-import type { CandidateSnapshot } from "../../src/execution/candidate/snapshot.mts";
+import { createRepairCandidateInspector } from "../../src/execution/candidate/repair-inspection.mts";
+import { readCandidateSnapshot, type CandidateSnapshot } from "../../src/execution/candidate/snapshot.mts";
+import { isolatedIssueCheck } from "../../src/execution/issue/isolation.mts";
+import { applyLocalCodeChanges, readEditableFile } from "../../src/execution/local-code-changes.mts";
 import { IssueDeliveryFailed } from "../../src/execution/issue/deliver.mts";
+import { blockingTestDiagnostic, diagnoseIsolationFailure, readIsolationEvidence, type IsolationEvidence } from "../../src/execution/isolation-evidence.mts";
 import { createIssueDispatch, type Claim } from "../../src/workbench/issue/dispatch.mts";
 import { repairFromReceipt } from "../../src/workbench/issue/repair/proposal.mts";
 import { createPlannedIssuePublication } from "../../src/workbench/issue/publication.mts";
@@ -24,6 +34,91 @@ const snapshot = (round: number): CandidateSnapshot => {
   return { version: 1, head, artifact: `issue-7-candidate${round}`, sha256: contentDigest(`diff-${round}`), files,
     digest: contentDigest(JSON.stringify(files)) };
 };
+
+async function realTypeFailureFixture(t: TestContext) {
+  const root = await mkdtemp(join(tmpdir(), "souflow-continuation-typecheck-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const artifact = join(root, "issue-7-actual");
+  const source = join(artifact, "source");
+  const bin = join(root, "bin");
+  await mkdir(join(source, "src"), { recursive: true });
+  await mkdir(join(source, "tests"));
+  await mkdir(bin);
+  const testFile = "tests/main.test.mts";
+  const original = "export const value = 1;\n";
+  for (const path of paths) await writeFile(join(source, path), original);
+  const git = (dir: string, ...args: string[]) => execFileSync("git", ["-C", dir, "-c", "user.name=Fixture",
+    "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null", ...args],
+    { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+  git(source, "init", "-q", "--initial-branch=main");
+  git(source, "add", ".");
+  git(source, "commit", "-qm", "fixture");
+  const revision = git(source, "rev-parse", "HEAD");
+  await applyLocalCodeChanges(artifact, source, new Map([[testFile, await readEditableFile(source, testFile)]]), [{
+    path: testFile, before: original, after: `${original}export const typed: "SOUFLOW_PRIVATE_FIXTURE" = value;\n`,
+  }]);
+
+  // 只替换 Docker 命令，检查入口仍从真实编译器的退出码和输出生成隔离回执。
+  const tsc = fileURLToPath(new URL("../../node_modules/typescript/bin/tsc", import.meta.url));
+  await writeFile(join(bin, "docker"), `#!/usr/bin/env node
+const { spawnSync } = require("node:child_process");
+const [command, ...args] = process.argv.slice(2);
+if (command === "rm") process.exit(0);
+if (command !== "run") process.exit(125);
+const prefix = "type=bind,source=";
+const bind = args.find(arg => arg.startsWith(prefix) && arg.includes(",target=/workspace"));
+if (!bind) process.exit(125);
+const [workspace, mount] = bind.slice(prefix.length).split(",target=/workspace");
+if (mount === "" && args.slice(-3).join(" ") === "npm ci --ignore-scripts") process.exit(0);
+if (mount !== ",readonly" || !args.includes("/souflow-issue-check.sh")) process.exit(125);
+const result = spawnSync(process.execPath, [${JSON.stringify(tsc)}, "--noEmit", "--pretty", "false", ${JSON.stringify(testFile)}],
+  { cwd: workspace, stdio: "inherit" });
+process.exit(result.status ?? 125);
+`, { mode: 0o700 });
+  const previousPath = process.env.PATH;
+  process.env.PATH = [bin, dirname(process.execPath), previousPath].filter(Boolean).join(delimiter);
+  t.after(() => {
+    if (previousPath === undefined) delete process.env.PATH;
+    else process.env.PATH = previousPath;
+  });
+  const image = "fixture";
+  const timeoutMs = 30_000;
+  const signal = new AbortController().signal;
+  async function checkFailure(files: readonly string[]) {
+    let failure: DeliveryFailure | undefined;
+    await assert.rejects(isolatedIssueCheck(source, image, timeoutMs, signal, false, false, undefined, files), error => {
+      assert.ok(error instanceof IssueDeliveryFailed);
+      failure = error.failure;
+      return true;
+    });
+    assert.ok(failure);
+    return failure;
+  }
+  const exit = { step: "quality", outcome: "exit", exitCode: 2 } as const;
+  const failure = await checkFailure(paths);
+  assert.deepEqual(failure, { stage: "tests", reason: "check-failed", isolation: {
+    ...exit, diagnostics: [`${testFile}:2:14 TS2322`],
+  } });
+  const hidden = await checkFailure(paths.filter(path => path !== testFile));
+  assert.deepEqual(hidden, { stage: "tests", reason: "check-failed", isolation: { ...exit, diagnosticsIncomplete: true } });
+  const candidate = await readCandidateSnapshot(source, revision, paths, signal);
+  assert.equal(candidate.version, 1);
+  assert.equal(candidate.head, revision);
+  assert.deepEqual(candidate.files.map(file => file.path), [testFile]);
+  assert.equal(candidate.digest, contentDigest(JSON.stringify(candidate.files)));
+  return {
+    candidate, failure: { ...failure, candidateSnapshot: candidate }, timeoutMs,
+    inspect: createRepairCandidateInspector({ root, image, timeoutMs }),
+    async checkout(workspace: string) {
+      git(root, "clone", "-q", "--", source, workspace);
+      return { base: "main", author: "Fixture", email: "fixture@example.invalid" };
+    },
+    async checkoutPublished(workspace: string, target: { head: string }) {
+      assert.equal(target.head, revision);
+      git(workspace, "checkout", "-q", "--detach", target.head);
+    },
+  };
+}
 
 test("固定集成续修只有停在模型启动之前才可使用新版本恢复", () => {
   const audit = openActivityStore();
@@ -86,18 +181,64 @@ test("正常派发入口从原批准修复单自动检查候选，有限修正�
   const oldLimit = process.env.SOULFLOW_GITHUB_REPAIR_MAX_ROUNDS;
   t.after(() => { if (oldLimit === undefined) delete process.env.SOULFLOW_GITHUB_REPAIR_MAX_ROUNDS;
     else process.env.SOULFLOW_GITHUB_REPAIR_MAX_ROUNDS = oldLimit; });
+  const rawTypeError = (path: string, line = 2) => `${path}(${line},14): error TS2322: SOUFLOW_PRIVATE_FIXTURE`;
+  const allowed = rawTypeError("tests/main.test.mts");
+  const outside = rawTypeError("tests/unapproved.test.mts");
+  const parseTypeFailure = (lines: string[], files: readonly string[] = paths, byteLimit?: number) =>
+    diagnoseIsolationFailure({ code: 2, stdout: lines.join("\n") }, false, new AbortController().signal, byteLimit, files);
+  const typeEvidence = parseTypeFailure([allowed]);
+  const rejectedEvidence = new Map<string, IsolationEvidence | undefined>([
+    ["越界位置", parseTypeFailure([outside])],
+    ["混合越界", parseTypeFailure([outside, allowed])],
+    ["空名单", parseTypeFailure([allowed], [])],
+    ["缺失隔离回执", undefined],
+    ["不完整回执", { ...typeEvidence, diagnosticsIncomplete: true }],
+    ["截断报告", parseTypeFailure([allowed, "SOUFLOW_DIAGNOSTICS_INCOMPLETE"])],
+    ["超过十六条", parseTypeFailure(Array.from({ length: 17 }, (_, index) => rawTypeError("tests/main.test.mts", index + 1)))],
+    ["超字节预算", parseTypeFailure([allowed, rawTypeError("tests/main.test.mts", 3)], paths, 48)],
+    ["仅退出码", parseTypeFailure([])],
+    ["获批源码位置", parseTypeFailure([rawTypeError("src/main.mts")])],
+    ["非阻断诊断", { ...typeEvidence, diagnostics: ["tests/main.test.mts:2:1 BIOME:info:lint/style/useTemplate"] }],
+  ]);
+  const typeExit = { step: "quality", outcome: "exit", exitCode: 2 } as const;
+  const incomplete = { ...typeExit, diagnosticsIncomplete: true } as const;
+  const partial = { ...incomplete, diagnostics: ["tests/main.test.mts:2:14 TS2322"] };
+  const expectedRejectedEvidence = new Map<string, IsolationEvidence>([
+    ["越界位置", incomplete],
+    ["混合越界", partial],
+    ["空名单", incomplete],
+    ["不完整回执", partial],
+    ["截断报告", partial],
+    ["仅退出码", typeExit],
+  ]);
+  const names = new Map([
+    ["ts-location", "[AC-1] [Issue #523] 真实隔离检查的 TS2322 定位随同一候选回读并进入获准续修"],
+    ["ts-repeat", "[AC-2] [Issue #523] 重启后同路径同错误码仅行列变化仍视为重复"],
+    ["ts-budget", "[AC-2] [Issue #523] 不同类型诊断耗尽轮次后重启不会恢复预算"],
+    ["integrated-assertion-type-error", "[AC-2] [Issue #523] 固定集成类型错误不能启动断言续修"],
+    ["integrated-assertion-candidate-mismatch", "[AC-2] [Issue #523] 固定集成候选头不匹配时拒绝续修"],
+    ["integrated-assertion-pr-mismatch", "[AC-2] [Issue #523] 固定集成原 PR 头不匹配时拒绝续修"],
+  ]);
   for (const scenario of ["different", "repeat", "prior-repeat", "budget", "configured-budget", "transient", "revoked", "changed-link", "changed-head", "outside", "info", "incomplete",
     "managed-root", "managed-reused", "managed-changed-comment",
     "restart-started", "restart-preflight", "concurrent", "save-failed", "integrated", "integrated-base-moved", "integrated-bad-repair",
     "integrated-restart", "integrated-checkout-interrupted", "integrated-early", "integrated-early-model-ready", "integrated-early-outside",
     "integrated-assertion", "integrated-assertion-again", "integrated-assertion-base-moved", "integrated-assertion-outside",
     "integrated-assertion-candidate-mismatch", "integrated-assertion-pr-mismatch", "integrated-assertion-save-failed",
-    "integrated-assertion-interrupted", "integrated-assertion-base-moved-before-push", "integrated-assertion-revoked-before-push"] as const) await t.test(scenario, async subtest => {
+    "integrated-assertion-interrupted", "integrated-assertion-base-moved-before-push", "integrated-assertion-revoked-before-push",
+    "integrated-assertion-type-error", "ts-location", "ts-repeat", "ts-budget", ...rejectedEvidence.keys()]) {
+    const rejection = rejectedEvidence.has(scenario);
+    const name = names.get(scenario) ?? (rejection ? `[AC-2] [Issue #523] ${scenario}经重启回读仍不会启动续修` : scenario);
+    await t.test(name, async subtest => {
+    const real = scenario === "ts-location" ? await realTypeFailureFixture(subtest) : undefined;
+    const realRepair = real && new EventEmitter();
+    const initialCandidate = real?.candidate ?? snapshot(0);
+    const head = initialCandidate.head;
     const integrated = scenario.startsWith("integrated");
     const integratedAssertion = scenario.startsWith("integrated-assertion");
     const early = scenario.startsWith("integrated-early");
     const baseRevision = "d".repeat(40);
-    process.env.SOULFLOW_GITHUB_REPAIR_MAX_ROUNDS = scenario === "configured-budget" ? "2" : "3";
+    process.env.SOULFLOW_GITHUB_REPAIR_MAX_ROUNDS = scenario === "configured-budget" || scenario === "ts-budget" ? "2" : "3";
     const quality = { policy: 1, flowDigest: hash, batchDigest: hash };
     const traced = scenario === "integrated-assertion" || scenario === "different";
     const pull: IssuePull = { number: 8, url: "https://github.com/a/b/pull/8", state: "OPEN", head, baseName: "main", ...(traced ? { baseRevision } : {}) };
@@ -140,6 +281,7 @@ test("正常派发入口从原批准修复单自动检查候选，有限修正�
       return { ...prepared, executionRevision, checked: { ...checked, reviewRunReceipt } };
     };
     let integrationFailure: DeliveryFailure | undefined;
+    let inspectedCandidate: CandidateSnapshot | undefined;
     let release = () => {};
     const held = new Promise<void>(resolve => { release = resolve; });
     const events: object[] = [];
@@ -152,7 +294,8 @@ test("正常派发入口从原批准修复单自动检查候选，有限修正�
         currentRevision: async () => scenario === "integrated-base-moved"
           || (scenario === "integrated-assertion-base-moved" && starts > 0)
           || (scenario === "integrated-assertion-base-moved-before-push" && starts > 1) ? next : baseRevision,
-        checkout: async () => assert.fail(), checkoutPublished: async () => {}, publish: async () => assert.fail(),
+        checkout: real?.checkout ?? (async () => assert.fail()),
+        checkoutPublished: real?.checkoutPublished ?? (async () => {}), publish: async () => assert.fail(),
         updatePublished: async input => { assert.equal(input.pull, 8); assert.equal(input.from, head);
           assert.equal(input.integrationRevision, integrated ? baseRevision : undefined);
           assert.equal(input.base, "main");
@@ -197,8 +340,16 @@ test("正常派发入口从原批准修复单自动检查候选，有限修正�
     stored.reviewFix = { from: head, repairId: repair.id, state: "failed", testCheckFailed: true, retriedTests: true,
       replayedDraft: { artifact: "issue-7-old", sha256: hash },
       ...(scenario === "prior-repeat" ? { testFailureNote: "隔离质量检查 · 命令失败 · 退出码 2 · tests/main.test.mts:1:1 TS1345" } : {}) };
-    stored.failure = { stage: "tests", reason: "check-failed", candidateSnapshot: snapshot(0), candidatePatch: "PRIVATE PATCH", isolation: {
+    stored.failure = real?.failure ?? { stage: "tests", reason: "check-failed", candidateSnapshot: initialCandidate, candidatePatch: "PRIVATE PATCH", isolation: {
       step: "quality", outcome: "exit", exitCode: 1 } };
+    const typeRepair = scenario.startsWith("ts-");
+    if (typeRepair && !real) stored.failure.isolation = typeEvidence;
+    if (rejection) {
+      const isolation = rejectedEvidence.get(scenario);
+      if (isolation) stored.failure.isolation = isolation;
+      else delete stored.failure.isolation;
+    }
+    const initialFingerprint = contentDigest(JSON.stringify(stored.failure));
     let checkoutBasis: Claim["failure"];
     if (integrated) {
       const candidate = snapshot(0);
@@ -218,11 +369,19 @@ test("正常派发入口从原批准修复单自动检查候选，有限修正�
       }
     }
     for (let restart = 0; restart < 3; restart++) {
+      if (typeRepair || rejection) stored = JSON.parse(JSON.stringify(stored)) as Claim;
+      const previousStarts = starts;
       const dispatch = createIssueDispatch(tracker, { load: () => [stored], save(_key, value, event) {
-        if ((event?.details as { action?: string } | undefined)?.action === "review-fix-draft-replay-started" && rejectSave) {
+        const action = (event?.details as { action?: string } | undefined)?.action;
+        if (action === "review-fix-draft-replay-started" && rejectSave) {
           rejectSave = false; rejectedSaves++; return false;
         }
-        if (event) events.push(event); stored = structuredClone(value); return true;
+        if (event) events.push(event);
+        stored = structuredClone(value);
+        if (action === "review-fix-published" || action === "review-fix-failed" || action === "review-continuation-stopped") {
+          realRepair?.emit("settled", action);
+        }
+        return true;
       } }, async () => assert.fail(), () => true, 2, new Map(), { specs: new Map(), conversation: true, pollMs: 60_000,
         reviewScopeCurrent: () => scopeCurrent, publishRepair: async () => assert.fail("只能回读原修复单"),
         ...(integrated ? { reviewIntegrationRetry: { issue: 7, repairId: scenario === "integrated-bad-repair" ? hash : repair.id,
@@ -231,7 +390,7 @@ test("正常派发入口从原批准修复单自动检查候选，有限修正�
           } : {}) } } : {}),
         integrationStoppedBeforeSession: () => early && scenario !== "integrated-early-model-ready",
         integrationCheckoutFailureSource: () => checkoutBasis,
-        inspectRepairCandidate: async input => {
+        inspectRepairCandidate: async (input, signal) => {
           assert.equal(integrated, false, "集成续修不能重复调用诊断续修");
           inspections++;
           if (scenario === "transient" && inspections === 1) throw Error("短暂环境故障");
@@ -243,6 +402,29 @@ test("正常派发入口从原批准修复单自动检查候选，有限修正�
               : `tests/main.test.mts:${starts + 2}:1 ${rule}`;
           assert.equal(input.head, head); assert.deepEqual(input.files, paths);
           assert.ok(input.failure.candidateSnapshot);
+          if (real) {
+            assert.notEqual(input.failure, real.failure);
+            assert.deepEqual(input.failure, real.failure);
+            const result = await real.inspect(input, signal).catch((error: unknown) => {
+              realRepair?.emit("error", error);
+              throw error;
+            });
+            const { artifact: _reconstructed, ...rechecked } = result.candidate;
+            const { artifact: _original, ...recorded } = initialCandidate;
+            assert.deepEqual(rechecked, recorded);
+            assert.deepEqual(result.isolation, readIsolationEvidence(input.failure.isolation));
+            inspectedCandidate = result.candidate;
+            return result;
+          }
+          if (rejection) {
+            const isolation = input.failure.isolation;
+            return { candidate: input.failure.candidateSnapshot, ...(isolation ? { isolation } : {}) };
+          }
+          if (typeRepair) {
+            if (!starts) assert.deepEqual(readIsolationEvidence(input.failure.isolation), typeEvidence);
+            const line = `tests/main.test.mts:${starts + 2}:14 ${scenario === "ts-budget" && starts ? "TS2345" : "TS2322"}`;
+            return { candidate: input.failure.candidateSnapshot, isolation: { ...typeEvidence, diagnostics: [line] } };
+          }
           return { candidate: input.failure.candidateSnapshot, isolation: { step: "quality", outcome: "exit", exitCode: 1,
             diagnostics: [diagnostic], ...(scenario === "incomplete" ? { diagnosticsIncomplete: true as const } : {}) } };
         },
@@ -263,8 +445,9 @@ test("正常派发入口从原批准修复单自动检查候选，有限修正�
                 candidate.files = candidate.files.filter(file => file.path === "tests/main.test.mts");
                 candidate.digest = contentDigest(JSON.stringify(candidate.files));
                 integrationFailure = { stage: "tests", reason: "check-failed", candidateSnapshot: candidate, isolation: {
-                  step: "quality", outcome: "exit", exitCode: 1,
+                  step: "quality", outcome: "exit", exitCode: scenario === "integrated-assertion-type-error" ? 2 : 1,
                   diagnostics: [scenario === "integrated-assertion-outside" ? "tests/unapproved.test.mts:3:1 TEST:ERR_ASSERTION"
+                    : scenario === "integrated-assertion-type-error" ? "tests/main.test.mts:2:14 TS2322"
                     : "tests/main.test.mts:3:1 TEST:ERR_ASSERTION"],
                   reviewCheckout: { head: scenario === "integrated-assertion-pr-mismatch" ? next : head,
                     base: "main", tree: integrationTree, integrationRevision: baseRevision,
@@ -305,8 +488,27 @@ test("正常派发入口从原批准修复单自动检查候选，有限修正�
             return prepareSuccess(input);
           }
           assert.deepEqual(input.failedReviewDraft?.testFiles, ["tests/main.test.mts"]);
-          assert.equal(input.failedReviewDraft?.evidence?.digest, snapshot(starts - 1).digest);
+          const expectedCandidate = starts === 1 ? initialCandidate : snapshot(starts - 1);
+          assert.equal(input.failedReviewDraft?.evidence?.digest, expectedCandidate.digest);
           assert.equal(stored.repairContinuation?.rounds.length, starts);
+          if (typeRepair) {
+            const line = `tests/main.test.mts:${starts + 1}:14 ${starts === 1 ? "TS2322" : "TS2345"}`;
+            assert.ok(input.spec.instructions.includes(line));
+            assert.doesNotMatch(input.spec.instructions, /SOUFLOW_PRIVATE_FIXTURE|error TS2322:/);
+            assert.equal(input.spec.baseRevision, head);
+            assert.equal(input.reviewTarget?.head, head);
+            if (real) {
+              assert.ok(inspectedCandidate);
+              assert.deepEqual(input.failedReviewDraft, { artifact: inspectedCandidate.artifact,
+                sha256: initialCandidate.sha256, evidence: inspectedCandidate, testFiles: ["tests/main.test.mts"] });
+              assert.deepEqual(stored.failure, real.failure);
+            } else assert.deepEqual(input.failedReviewDraft?.evidence, expectedCandidate);
+            assert.equal(stored.reviewFix?.testFailureNote, line);
+            if (scenario !== "ts-location") {
+              throw new IssueDeliveryFailed({ stage: "tests", reason: "check-failed", candidateSnapshot: snapshot(starts),
+                isolation: { ...typeEvidence, diagnostics: [line] } });
+            }
+          }
           if (scenario === "restart-started") throw Error("开工后中断，没有新失败证据");
           if (["repeat", "budget", "configured-budget"].includes(scenario) || scenario === "different" && starts === 1) {
             throw new IssueDeliveryFailed({ stage: "tests", reason: "check-failed", candidateSnapshot: snapshot(starts), candidatePatch: "PRIVATE PATCH",
@@ -315,8 +517,18 @@ test("正常派发入口从原批准修复单自动检查候选，有限修正�
           return prepareSuccess(input);
         } });
       try {
+        if (real && realRepair && restart === 0) {
+          // 真实复验需要等待 Git 和编译器子进程完成，再按发布回执结束本轮。
+          const [[action]] = await Promise.all([
+            once(realRepair, "settled", { signal: AbortSignal.timeout(real.timeoutMs) }),
+            dispatch.refresh(),
+          ]);
+          assert.equal(action, "review-fix-published");
+        }
         for (let poll = 0; poll < 8; poll++) {
           await dispatch.refresh(); await setImmediate();
+          if ((scenario === "ts-repeat" || scenario === "ts-budget") && starts > previousStarts
+            && stored.reviewFix?.state === "failed") break;
           if (["restart-preflight", "concurrent"].includes(scenario) && restart === 0 && poll === 0) {
             await Promise.all([dispatch.refresh(), dispatch.refresh()]); await setImmediate();
             assert.equal(inspections, 1); assert.equal(starts, 0);
@@ -326,16 +538,53 @@ test("正常派发入口从原批准修复单自动检查候选，有限修正�
           }
         }
       } finally { await dispatch.close(); }
+      if (scenario === "ts-repeat") assert.equal(starts, 1);
+      if (scenario === "ts-budget") assert.equal(starts, Math.min(restart + 1, 2));
     }
-    const expected = ["different", "configured-budget", "integrated-assertion", "integrated-assertion-again",
+    const expected = ["different", "configured-budget", "ts-budget", "integrated-assertion", "integrated-assertion-again",
       "integrated-assertion-save-failed", "integrated-assertion-interrupted",
       "integrated-assertion-base-moved-before-push", "integrated-assertion-revoked-before-push"].includes(scenario) ? 2 : scenario === "budget" ? 3
-      : ["repeat", "transient", "restart-started", "restart-preflight", "concurrent", "save-failed", "managed-root", "managed-reused", "integrated", "integrated-restart",
+      : ["repeat", "ts-location", "ts-repeat", "integrated-assertion-type-error", "transient", "restart-started", "restart-preflight", "concurrent", "save-failed", "managed-root", "managed-reused", "integrated", "integrated-restart",
         "integrated-checkout-interrupted", "integrated-early", "integrated-assertion-base-moved", "integrated-assertion-outside",
         "integrated-assertion-candidate-mismatch", "integrated-assertion-pr-mismatch"].includes(scenario) ? 1 : 0;
     assert.equal(starts, expected, JSON.stringify(events.map(event => (event as { details?: { action?: string } }).details?.action)));
-    assert.equal(pushes, ["different", "transient", "restart-preflight", "concurrent", "save-failed", "managed-root", "managed-reused", "integrated",
+    assert.equal(pushes, ["different", "ts-location", "transient", "restart-preflight", "concurrent", "save-failed", "managed-root", "managed-reused", "integrated",
       "integrated-checkout-interrupted", "integrated-early", "integrated-assertion", "integrated-assertion-save-failed"].includes(scenario) ? 1 : 0);
+    if (rejection) {
+      assert.equal(inspections, 1);
+      assert.equal(stored.reviewFix?.state, "failed");
+      assert.deepEqual(stored.repairContinuation?.rounds, []);
+      assert.ok(stored.repairContinuation?.stopped);
+      assert.equal(contentDigest(JSON.stringify(stored.failure)), initialFingerprint);
+      const expectedIsolation = expectedRejectedEvidence.get(scenario);
+      if (expectedIsolation) {
+        assert.deepEqual(readIsolationEvidence(stored.failure?.isolation), expectedIsolation);
+        assert.doesNotMatch(JSON.stringify(stored.failure), /unapproved\.test\.mts|SOUFLOW_PRIVATE_FIXTURE|error TS2322:/);
+      }
+    }
+    if (typeRepair) {
+      const key = blockingTestDiagnostic("tests/main.test.mts:2:14 TS2322")?.key;
+      assert.ok(key);
+      assert.deepEqual(stored.repairContinuation?.rounds[0],
+        { failure: initialFingerprint, diagnostics: [key], candidate: initialCandidate.digest });
+      if (real) {
+        assert.equal(inspections, 1);
+        const started = events.find(event => (event as { details?: { action?: string } }).details?.action === "review-fix-draft-replay-started") as
+          { details: { failure: DeliveryFailure } } | undefined;
+        assert.deepEqual(started?.details.failure, real.failure);
+      }
+      assert.equal(stored.repairContinuation?.rounds.length, expected);
+      if (scenario === "ts-repeat" || scenario === "ts-budget") {
+        assert.equal(stored.reviewFix?.state, "failed");
+        assert.ok(stored.repairContinuation?.stopped);
+        assert.ok(stored.repairContinuation?.rounds.every(round => round.failure !== contentDigest(JSON.stringify(stored.failure))));
+      }
+      assert.doesNotMatch(JSON.stringify(events), /SOUFLOW_PRIVATE_FIXTURE|error TS2322:/);
+    }
+    if (scenario === "integrated-assertion-type-error") {
+      assert.equal(stored.reviewFix?.state, "failed");
+      assert.deepEqual(readIsolationEvidence(stored.failure?.isolation)?.diagnostics, typeEvidence.diagnostics);
+    }
     if (integratedAssertion) {
       assert.equal(inspections, 0, "集成候选使用固定失败证据，不退回普通 PR 诊断");
       assert.equal(events.filter(event => (event as { details?: { action?: string } }).details?.action === "review-fix-model-ready").length, expected);
@@ -370,5 +619,6 @@ test("正常派发入口从原批准修复单自动检查候选，有限修正�
     if (["repeat", "prior-repeat", "budget", "configured-budget", "restart-started", "outside", "info", "incomplete", "changed-link", "managed-changed-comment", "revoked"].includes(scenario)) {
       assert.ok(stored.repairContinuation?.stopped);
     }
-  });
+    });
+  }
 });
