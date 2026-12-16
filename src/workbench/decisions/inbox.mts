@@ -34,6 +34,7 @@ export function createCodexInbox(workspace: string, options: {
   startResearchEvaluation?: typeof startCodexReadOnlyTask;
   researchModel?: string | undefined;
   researchTimeoutMs?: number;
+  researchContext?: (flow: Flow, base: string | undefined, signal: AbortSignal, send: (extra: string) => void) => Promise<void> | undefined;
   record?: RecordEvents<CodexInboxEvent>;
   monitor?: DispatchMonitor;
   store?: Checkpoint<DecisionCard, CodexInboxEvent>;
@@ -207,7 +208,9 @@ export function createCodexInbox(workspace: string, options: {
       const fields = step?.phase.fields;
       const query = step?.phase.title === "调研" && !step.flow.discoveredIssue && !step.flow.replan
         ? publicResearchQuery(step.flow.prompt) : undefined;
+      const researchContext = step?.phase.title === "调研" && options.researchContext;
       attempt = startAttempt({ workspace, prompt, onEvent, answerMaxLength, admissionGroup: flowId,
+        ...(step && researchContext ? { lateUntrustedContext: (base, signal, send) => researchContext(step.flow, base, signal, send) } : {}),
         ...(flowId ? { issueUsage: { stage: "planning", flowId } } : {}),
         ...(query && scrubAuditText(query) === query ? { research: { query, receipt(value) { researchReceipt = value; } } } : {}),
         // 项目资料只进入禁搜的规划会话。

@@ -1,4 +1,6 @@
 import { exactKeys } from "../integrity/fields.mts";
+import { gitSha1Pattern } from "../connections/git/object-id.mts";
+import { qualitySourcePath } from "../connections/git/sources.mts";
 import { sha256HexPattern } from "../integrity/sha256.mts";
 import { uuidPattern } from "../audit/checkpoint-validation.mts";
 
@@ -11,9 +13,12 @@ export type Entry = Content & {
   id: string; version: number; source: string; status: "pending" | "approved" | "rejected" | "withdrawn";
   author: "owner" | "souflow"; reason: string; at: Date;
 };
+export type ResearchPath = { revision: string; path: string };
+export type ResearchPermission = ResearchPath & { id: string; version: number; repositoryId: string };
 export type Command = { id: string; version: number } & (
   | { action: "create" | "revise"; content: Content; reason: string }
-  | { action: "approve" | "reject" | "withdraw" });
+  | { action: "authorize"; reference: ResearchPath }
+  | { action: "approve" | "reject" | "withdraw" | "revoke" });
 
 const manualId = (value: string) => uuidPattern.test(value) && value[14] === "4" && /[89ab]/.test(value.charAt(19));
 export const isEntryId = (value: unknown): value is string =>
@@ -27,7 +32,15 @@ export function parseCommand(value: unknown): Command | undefined {
   const { action, id, version } = value;
   const fields = ["action", "id", "version"];
   if (action === "create" ? version !== 0 || !manualId(id) : version < 1) return;
-  if (action === "approve" || action === "withdraw" || action === "reject") {
+  if (action === "authorize") {
+    if (!exactKeys(value, [...fields, "revision", "path", "confirmed"])
+      || !("confirmed" in value) || value.confirmed !== true
+      || !("revision" in value) || typeof value.revision !== "string" || !gitSha1Pattern.test(value.revision)
+      || !("path" in value) || typeof value.path !== "string" || !qualitySourcePath(value.path)
+      || !value.path.split("/").every(part => /^[a-zA-Z0-9_-][a-zA-Z0-9._-]*$/.test(part))) return;
+    return { action, id, version, reference: { revision: value.revision, path: value.path } };
+  }
+  if (action === "approve" || action === "withdraw" || action === "reject" || action === "revoke") {
     return exactKeys(value, fields) ? { action, id, version } : undefined;
   }
   if ((action !== "create" && action !== "revise") || !exactKeys(value, [...fields, "content", "reason"])
@@ -59,8 +72,11 @@ export function nextEntry(command: Command, current?: Entry): Snapshot | undefin
   if (action === "create" || action === "revise") {
     return { id, ...command.content, source: current?.source ?? command.reason, reason: command.reason, status: "pending", author: "owner" };
   }
-  if (!current || (action === "withdraw" ? current.status !== "approved" : current.status !== "pending")) return;
+  const requiredStatus = action === "withdraw" || action === "authorize" || action === "revoke" ? "approved" : "pending";
+  if (!current || current.status !== requiredStatus) return;
   const decision = {
+    authorize: { status: "approved", reason: "本人授权在调研中引用公开源码" },
+    revoke: { status: "approved", reason: "本人撤销调研引用许可" },
     approve: { status: "approved", reason: "本人批准" },
     reject: { status: "rejected", reason: "本人退回" },
     withdraw: { status: "withdrawn", reason: "本人撤回" },

@@ -93,3 +93,21 @@ SOULFLOW_CODEX_PLANNING_MODEL=gpt-6.3-astra \
 终端打印本次独立目录。先核对 `retrieval.json` 的基线、模型和检索结果。只向评分人提供上述标准和 `blind.json`。锁定评分后，用 `key.json` 的 code 关联答案，按题和组别统计。可按 id 在本次 `study.sqlite` 的 `activity_events` 表核对 flow_id、attempt_id、model.started、attempt.started 和 attempt.finished。答复指纹为工作台调研产物 sections 原序列经 JSON.stringify 编码的 SHA-256 前 12 位。原始答复与本机数据库留在受控目录。
 
 模型返回有随机性，不能把这次结果写成每次必须命中的断言。模型、源码或审核状态不符时停止比较，核对后重新开独立试验。容器使用临时存储，正常结束后自动停止。代码不启用正式工作台的自动召回，回退时撤销本次脚本与文档变更即可。
+
+## 单独授权后的真实调研
+
+2026-12-16 在 macOS 隔离工作台验证 #497。以上试验是历史基线，本次按[单独授权说明](../project-knowledge.md#单独允许调研引用公开源码)接入临时 PostgreSQL、pgvector、本机 BGE 和真实 Codex App Server。工作台基于 722a6404 加本次改动，页面脚本 SHA-256 前 12 位为 `a4cdda806ad1`。Chrome 159 桌面 1440 × 960，窄屏 390 × 844。
+
+- AC-1 [默认未勾选](project-knowledge/k4-authorize.png)，修改输入后需再次勾选。[授权后的 v3](project-knowledge/k4-granted.png) 和[窄屏操作](project-knowledge/k4-mobile.png)展示用途、仓库、提交及路径。[独立撤销后的历史](project-knowledge/k4-revoked.png)可见 v2 批准、v3 授权和仍生效的 v4。
+- AC-2、AC-3 固定公开提交 `44a4c806e18ffcca992640eb41667b41a120c10b`。按上文题 A 新建四个只调研会话，问题不提供路径。用样本经验逐步更改权限，在授权后重启。检查原冻结清单和实际发给模型的 `turn/start` 文本及附加资料，分别记录摘要与命中标记。以下为 gpt-6.3-astra 从请求到结果可用的单次耗时。
+
+| 条件 | 补入目标源码 | 交付资格 / 生成待审经验 | 秒 | 输入摘要前 12 位 |
+| --- | --- | --- | ---: | --- |
+| 仅批准 | 否 | 均无法确认 | 32.087 | 57cd2d3ee45c |
+| 另授权，重启后 | 是 | 通过 / 不生成 | 21.053 | cc42c4d8f09c |
+| 撤销路径许可 | 否 | 均无法确认 | 27.069 | 023cfa748633 |
+| 仅无关文件获授权 | 否 | 均无法确认 | 31.092 | 1dc66594b4f5 |
+
+原冻结清单均未含关键文件。授权组的调研正文引用 `src/planning/delivery-review.mts`，正确区分交付资格与草稿提炼的截止时间判断。附加资料从 38,150 增至 52,591 字节。四组未观察到误用，均未检出样本私有标记、经验原文、连续向量特征或干扰路径。此检查仅覆盖本题和指定标记，不能证明普遍提速或所有内容都不会外发。
+
+另按项目经验说明运行真实 HTTP 和数据库测试，并运行 `tests/knowledge/research.test.mts`、`tests/codex/attempt.test.mts`。核对换仓、提交变化、并发撤销、修订、重启、模型不可用及无命中。临时库撤去许可表 INSERT 后不再引用，仍可撤销，恢复权限后旧许可未复活。对仓库、编号和版本等值查询执行 EXPLAIN ANALYZE，命中许可表主键索引，小样本耗时 0.006 毫秒。

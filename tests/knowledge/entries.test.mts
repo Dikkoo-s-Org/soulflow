@@ -6,6 +6,27 @@ import { nextEntry, parseCommand, projectDraft, isCurrent, type Entry } from "..
 const id = randomUUID();
 const content = { title: "提交核对", category: "交付", body: "提交变化后重新复核。" };
 
+test("[AC-1] [Issue #497] 调研引用需要明确同意，并与已批准的确切版本绑定", () => {
+  const reference = { revision: "b".repeat(40), path: "src/knowledge/entries.mts" };
+  const input = { action: "authorize", id, version: 2, confirmed: true, ...reference };
+  const command = parseCommand(input);
+  assert.deepEqual(command, { action: "authorize", id, version: 2, reference });
+  for (const invalid of [{ confirmed: false }, { confirmed: undefined }, { path: "src/../private.mts" },
+    { path: "/src/knowledge/entries.mts" }, { revision: "main" }, { repositoryId: "claimed-id" }]) {
+    assert.equal(parseCommand({ ...input, ...invalid }), undefined);
+  }
+  assert.ok(command);
+  const pending: Entry = { id, ...content, author: "owner", status: "pending", source: "试用", reason: "试用", version: 2, at: new Date() };
+  assert.equal(nextEntry(command, pending), undefined);
+  assert.equal(nextEntry(command, { ...pending, status: "approved", version: 3 }), undefined);
+  const approved: Entry = { ...pending, status: "approved" };
+  assert.equal(nextEntry(command, approved)?.status, "approved");
+  const revoke = parseCommand({ action: "revoke", id, version: 2 });
+  assert.ok(revoke);
+  assert.equal(nextEntry(revoke, approved)?.status, "approved");
+  assert.equal(nextEntry(revoke, pending), undefined);
+});
+
 test("[AC-1] [Issue #490] 自动整理保留来源与摘要，仅为待审，失效回执不能复用", () => {
   const source = { repo: "sample/app", issue: 5, pull: 6, head: "b".repeat(40), packetId: "e".repeat(64),
     summary: "验证复核范围", criteria: [{ criterion: "AC-1", summary: "核对当前头" }] };

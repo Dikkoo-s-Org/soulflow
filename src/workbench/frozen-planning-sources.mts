@@ -1,4 +1,9 @@
 import { gitObjectIdPattern } from "../connections/git/object-id.mts";
+import { publicRepositoryId } from "../connections/github/public-source.mts";
+import { matchesGitHubOrigin } from "../connections/github/tracker.mts";
+import type { ResearchPath, ResearchPermission } from "../knowledge/entries.mts";
+import type { Knowledge } from "../knowledge/store.mts";
+import type { Flow } from "../planning/conversation/flow.mts";
 import { sha256Hex } from "../integrity/sha256.mts";
 import { execFile } from "node:child_process";
 import { basename, posix } from "node:path";
@@ -243,6 +248,72 @@ export async function freezePlanningSources(workspace: string, revision: string,
   if (!files.some(file => file.status === "read" && planningTestPath.test(file.path))) gaps.push({ reason: "未取得测试依据" });
   if (!files.some(file => file.status === "read" && file.path.startsWith("src/"))) gaps.push({ reason: "未取得实现依据" });
   return { files, omitted: queue.size, ...(gaps.length ? { gaps } : {}) };
+}
+
+export async function publicPlanningFile(workspace: string, repo: string, { revision, path }: ResearchPath) {
+  const { signal, check } = sourceBudget();
+  try {
+    const repositoryId = await publicRepositoryId(workspace, repo, revision, signal);
+    if (!repositoryId) return;
+    const contents = await qualitySources(workspace, revision, [path], signal);
+    check();
+    if (Object.hasOwn(contents, path)) return repositoryId;
+  } catch {
+    return undefined;
+  }
+}
+
+export async function researchExperienceInput(workspace: string,
+  store: Pick<Knowledge, "repo" | "recommendResearchPaths" | "sendCurrent">, flow: Pick<Flow, "project" | "prompt">,
+  base: string | undefined, cancel: AbortSignal, send: (extra: string) => void) {
+  const project = flow.project;
+  const revision = project?.repository?.revision;
+  if (!revision || project.github.repo?.toLowerCase() !== store.repo) return;
+  const frozen = new Set(project.planningSources?.files.filter(file => file.status === "read").map(file => file.path));
+  const maxFiles = qualitySourceMaxFiles() - frozen.size;
+  const remaining = qualitySourceInputBytes() - (base ? Buffer.byteLength(base) + 1 : 0);
+  const pack = (files: Record<string, string>) => JSON.stringify({ kind: "authorized-research-sources", revision, files });
+  if (maxFiles <= 0 || remaining <= Buffer.byteLength(pack({}))) return;
+  const { signal, check } = sourceBudget(cancel);
+  const question = flow.prompt;
+  try {
+    const ranked = await store.recommendResearchPaths(revision, question, signal);
+    if (!ranked.length) return;
+    const score = queryScores(question, ranked.map(row => row.path));
+    const selected = new Map<string, { permission: ResearchPermission; source: string }>();
+    const files: Record<string, string> = Object.create(null);
+    for (const permission of ranked) {
+      check();
+      const { path } = permission;
+      if (permission.revision !== revision || frozen.has(path) || selected.has(path)) continue;
+      const source = (await qualitySources(workspace, revision, [path], signal))[path];
+      if (!source || (!question.includes(path) && score(path) === 0 && score(source) < 2)) continue;
+      files[path] = source;
+      if (Buffer.byteLength(pack(files)) > remaining) {
+        delete files[path];
+        continue;
+      }
+      selected.set(path, { permission, source });
+      if (selected.size === maxFiles) break;
+    }
+    if (!selected.size) return;
+    const repositoryId = await publicRepositoryId(workspace, store.repo, revision, signal);
+    if (!repositoryId) return;
+    if (!await matchesGitHubOrigin(workspace, store.repo)) return;
+    await store.sendCurrent(revision, rows => {
+      const current = new Map(rows.map(row => [row.id, row]));
+      check();
+      if (flow.project?.repository?.revision !== revision || flow.project.github.repo?.toLowerCase() !== store.repo) return;
+      const verified = Object.fromEntries([...selected].flatMap(([path, { permission, source }]) => {
+        const latest = current.get(permission.id);
+        return latest && latest.version === permission.version && latest.path === path && latest.revision === revision
+          && latest.repositoryId === repositoryId && latest.repositoryId === permission.repositoryId ? [[path, source]] : [];
+      }));
+      if (Object.keys(verified).length) send(pack(verified));
+    });
+  } catch {
+    return undefined;
+  }
 }
 
 type PlanningCompiler = typeof import("typescript");

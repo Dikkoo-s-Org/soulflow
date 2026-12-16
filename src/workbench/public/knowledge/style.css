@@ -30,6 +30,13 @@
   margin: 6px 0 14px; background: white; font-size: 15px; font-weight: 400;
 }
 #knowledge #knowledge-filter { margin-top: 16px; }
+#knowledge input[type="checkbox"] { width: auto; margin: 0 8px 0 0; vertical-align: middle; }
+@media (max-width: 680px) {
+  #knowledge .knowledge-layout { grid-template-columns: 1fr; grid-template-rows: minmax(120px, 32%) 1fr; height: 70dvh; }
+  #knowledge header, #knowledge footer, #knowledge section { padding: 12px; }
+  #knowledge header, #knowledge footer { flex-wrap: wrap; }
+  #knowledge .knowledge-modes { flex-wrap: wrap; }
+}
 #knowledge textarea { resize: vertical; min-height: 115px; line-height: 1.5; }
 #knowledge .knowledge-controls { flex-wrap: wrap; padding: 20px 0; }
 #knowledge-detail p { white-space: pre-wrap; line-height: 1.75; }

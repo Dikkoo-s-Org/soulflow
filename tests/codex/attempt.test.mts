@@ -204,6 +204,62 @@ test("[AC-4] 禁搜、受管域名或机构策略不可确认时均不启动公�
   }
 });
 
+const researchTurnServer = scriptedServer(`
+  if (method === "config/read") send({ id, result: { config: {} } });
+  if (method === "thread/start") globalThis.threadConfig = params.config;
+  if (method === "turn/start") {
+    send({ id, result: { turn: { id: "fixture-turn" } } });
+    send({ method: "item/completed", params: {
+      threadId: "fixture-thread", turnId: "fixture-turn",
+      item: { type: "agentMessage", text: JSON.stringify({ context: params.additionalContext, config: globalThis.threadConfig }) },
+    } });
+    send({ method: "turn/completed", params: {
+      threadId: "fixture-thread", turn: { id: "fixture-turn", status: "completed" },
+    } });
+  }
+`);
+
+for (const mode of ["available", "unavailable", "closed"] as const) {
+  test(`[AC-2] [Issue #497] 实际发送前读取临时调研资料 (${mode})`, { timeout: 5_000 }, async t => {
+    const base = JSON.stringify({ kind: "frozen-planning-sources", files: { "src/base.mts": "base" } });
+    const supplement = JSON.stringify({ kind: "authorized-research-sources", files: { "src/public.mts": "public source" } });
+    const gate = new EventEmitter();
+    const ready = once(gate, "ready", { signal: t.signal });
+    const attempt = startCodexQuestionAttempt({
+      workspace: await workspace(t), prompt: "调研固定源码", model: scriptedModel, command: researchTurnServer,
+      untrustedContext: base, outputSchema: { type: "object" }, onEvent() {},
+      async lateUntrustedContext(original, signal, send) {
+        assert.equal(original, base);
+        const released = once(gate, "release", { signal: t.signal });
+        gate.emit("ready", signal);
+        await released;
+        if (mode === "unavailable") throw Error("资料已失效");
+        send(supplement);
+      },
+    });
+    t.after(attempt.close);
+    const [signal] = await ready;
+    assert.equal(signal.aborted, false);
+    assert.equal(attempt.output(), undefined);
+    if (mode === "closed") {
+      attempt.close();
+      assert.equal(signal.aborted, true);
+      gate.emit("release");
+      assert.equal(await attempt.finished, "failed");
+      assert.equal(attempt.output(), undefined);
+      return;
+    }
+    gate.emit("release");
+    assert.equal(await attempt.finished, "completed");
+    const { context, config } = JSON.parse(attempt.output() ?? "null") as {
+      context: Record<string, { kind: string; value: string }>; config: { features: { untrusted_as_tool_output: boolean } };
+    };
+    assert.equal(config.features.untrusted_as_tool_output, true);
+    assert.ok(Object.values(context).every(part => part.kind === "untrusted"));
+    assert.equal(Object.values(context).map(part => part.value).join(""), mode === "available" ? `${base}\n${supplement}` : base);
+  });
+}
+
 for (const requestedSearch of [undefined, false] as const) {
   test(`[AC-4] [Issue #499] question sessions disable inherited live search (${requestedSearch === undefined ? "default" : "explicit false"})`, { timeout: 5_000 }, async t => {
     const command = scriptedServer(`
