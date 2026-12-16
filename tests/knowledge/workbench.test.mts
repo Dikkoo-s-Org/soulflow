@@ -197,14 +197,17 @@ test("[AC-1] [Issue #533] HTTP 独立追加规划许可，连续调研版本可�
       SELECT repo, id, 9, title, category, body, source, status, author, reason FROM public.souflow_experience
       WHERE repo = ${repo} AND id = ${id} AND version = 7`;
     assert.equal((await read()).planning.active, undefined);
+    // 以断档后的当前版本重新授权，独立确认重审本身使许可失效。
+    assert.equal((await app.post({ ...grant, version: 9, generation: 3 })).status, 200);
+    assert.equal((await read()).planning.active.generation, 4);
     assert.equal((await app.post({ action: "revise", id, version: 9, content, reason: "复核" })).status, 200);
     assert.equal((await app.post({ action: "approve", id, version: 10 })).status, 200);
     assert.equal((await read()).planning.active, undefined);
-    assert.equal((await app.post({ ...grant, version: 11, generation: 3 })).status, 200);
+    assert.equal((await app.post({ ...grant, version: 11, generation: 4 })).status, 200);
     const restarted = await start(options);
     try {
-      assert.equal((await read(restarted)).planning.active.generation, 4);
-      assert.deepEqual((await read(restarted)).planning.history.map((row: { generation: number }) => row.generation), [4, 3, 2, 1]);
+      assert.equal((await read(restarted)).planning.active.generation, 5);
+      assert.deepEqual((await read(restarted)).planning.history.map((row: { generation: number }) => row.generation), [5, 4, 3, 2, 1]);
       assert.equal((await restarted.post({ action: "withdraw", id, version: 11 })).status, 200);
       assert.equal((await read(restarted)).planning.active, undefined);
     } finally { await restarted.close(); }

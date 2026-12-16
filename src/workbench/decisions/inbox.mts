@@ -47,6 +47,7 @@ export function createCodexInbox(workspace: string, options: {
   const routes = new Map<string, (answers: Answers) => boolean>();
   const unsavedTerminals = new Map<DecisionCard, { card: DecisionCard; event: CodexInboxEvent }>();
   const active = new Set<Attempt>();
+  const settlements = new Set<Promise<void>>();
   const evaluations = new Set<ReturnType<typeof startCodexReadOnlyTask>>();
   const parkedAttempts = new Set<Attempt>();
   let sequence = 0;
@@ -256,7 +257,7 @@ export function createCodexInbox(workspace: string, options: {
     else recordStart();
     active.add(attempt);
     lastMessage = "";
-    void attempt.finished.then(async outcome => {
+    const settlement = attempt.finished.then(async outcome => {
       active.delete(attempt);
       attempt.slot?.cancelResume();
       setParked(false);
@@ -304,6 +305,9 @@ export function createCodexInbox(workspace: string, options: {
       } else if (outcome !== "completed") lastMessage = `${session} 已结束，状态需核对。`;
       else if (!asked) lastMessage = `${session} 本轮未发出结构化提问。`;
     });
+    settlements.add(settlement);
+    const settled = () => { settlements.delete(settlement); };
+    void settlement.then(settled, settled);
     return 200;
   }
 
@@ -388,7 +392,7 @@ export function createCodexInbox(workspace: string, options: {
       closed = true;
       const attempts = [...active, ...evaluations];
       for (const attempt of attempts) attempt.close();
-      return Promise.allSettled(attempts.map(attempt => attempt.finished)).then(retryTerminals);
+      return Promise.allSettled([...settlements, ...attempts.map(attempt => attempt.finished)]).then(retryTerminals);
     },
   };
 }

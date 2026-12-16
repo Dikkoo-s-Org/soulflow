@@ -456,14 +456,15 @@ function createSingleWorkbenchServer(receiptDelay?: number, live?: LiveOptions, 
       const attempts = inbox.close();
       localCodex.close();
       // 结束尝试时仍会产生最终状态，先让编排写完这些事件再关闭存储。
-      void Promise.allSettled([attempts, flows.settled(), dispatch?.close(), issuePlanning?.close(), github?.close(), knowledge?.close()]).then(() => {
-        try {
-          issueUsage?.close();
-        } finally {
-          closeStore();
-        }
-        server.emit("workbenchClosed");
-      });
+      void Promise.allSettled([attempts, flows.settled(), dispatch?.close(), issuePlanning?.close(), github?.close()])
+        .then(() => Promise.allSettled([knowledge?.close()])).then(() => {
+          try {
+            issueUsage?.close();
+          } finally {
+            closeStore();
+          }
+          server.emit("workbenchClosed");
+        });
     });
     return server;
   });

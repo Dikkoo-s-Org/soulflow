@@ -164,10 +164,13 @@ for (const route of ["full", "simple"] as const) {
     await new Promise<void>(resolve => setImmediate(resolve));
     assert.equal(finishedPlan, "有效产物 开发计划");
     assert.equal(finishedReceipt, "[]");
+    finishedPlan = undefined;
     assert.equal(manager.replan(flow, { batchId: "review", findings: "重新核对交付条件" }), 200);
     await manager.settled();
     assert.equal(flow.status, "ready");
     assert.deepEqual(sent, ["fixture planning packet", "fixture planning packet"]);
+    await inbox.close();
+    assert.equal(finishedPlan, "有效产物 开发计划");
   });
 }
 
