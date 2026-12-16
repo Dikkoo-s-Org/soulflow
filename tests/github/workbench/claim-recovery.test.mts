@@ -268,7 +268,7 @@ test("[AC-2] [Issue #526] 并发接手登记和 SQLite 重开保留唯一回执�
   } finally { await second.service.close(); second.audit.close(); }
 });
 
-test("[AC-1] [Issue #526] 建 PR 前的失败允许登记，但不能证明接手人提交了修复", async () => {
+async function finishBeforePull(merged: boolean) {
   const f = fixture();
   f.item.assignees = ["developer"];
   f.records.set("4", { ...f.item, requestId: randomUUID(), account: "developer", claimedBy: "member",
@@ -288,13 +288,17 @@ test("[AC-1] [Issue #526] 建 PR 前的失败允许登记，但不能证明接�
     const input = { repo: "a/b", issue: 4, binding, id: randomUUID(), kind: "codex" };
     const start = await service.recordTakeover({ ...input, action: "start" }, "member");
     assert.equal(start.started.verification.from, "unknown");
-    f.item.pulls = [{ number: 91, state: "OPEN", head, baseName: "main", url: "https://github.com/a/b/pull/91" }];
+    f.item.pulls = [{ number: 91, state: merged ? "MERGED" : "OPEN", head, baseName: "main", url: "https://github.com/a/b/pull/91" }];
+    if (merged) f.item.state = "CLOSED";
     await service.refresh();
     await service.close();
     service = open();
     assert.equal(service.amendmentClaim(4)?.pulls[0]?.number, 91);
     const finish = { ...input, action: "end", outcome: "completed" };
     assert.throws(() => service.recordTakeover({ ...finish, pull: 91, from: head }, "member"), /另一份登记/);
+    f.item.assignees = ["other"];
+    await assert.rejects(service.recordTakeover(finish, "member"), /认领或审批/);
+    f.item.assignees = ["developer"];
     const end = await service.recordTakeover(finish, "member");
     assert.deepEqual(await service.recordTakeover(finish, "member"), end);
     assert.equal(end.ended?.verification.account, "verified");
@@ -302,7 +306,10 @@ test("[AC-1] [Issue #526] 建 PR 前的失败允许登记，但不能证明接�
     assert.equal(end.ended?.head, undefined);
     assert.equal(end.ended?.files, undefined);
   } finally { await service.close(); }
-});
+}
+
+test("[AC-1] [Issue #526] 建 PR 前的接手在创建 PR 后仍能结束，提交归属未知", () => finishBeforePull(false));
+test("[AC-1] [Issue #526] 建 PR 前的接手在合并关单后仍能结束，提交归属未知", () => finishBeforePull(true));
 
 test("[AC-2] [Issue #526] 续修启动保存失败时不调用执行器，发布回执丢失后重开沿用已保存轮次", async t => {
   const { claim, connection } = submittedFixture();

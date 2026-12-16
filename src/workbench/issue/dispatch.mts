@@ -243,8 +243,8 @@ export function createIssueDispatch(tracker: IssueTracker, store: Checkpoint<Sto
       if (account !== undefined && account.toLowerCase() !== claim.account.toLowerCase()) throw new IssueActionError(409, "GitHub 执行账号已变化。");
       const linked = issue?.pulls.find(row => row.number === target?.pull);
       // 合并可同时关闭原单。只允许结束已登记的接手，不改变普通认领规则。
-      const closing = input.action === "end" && issue?.state === "CLOSED" && observed?.state === "MERGED"
-        && linked?.state === "MERGED" && issue.assignees.length === 1
+      const closing = input.action === "end" && issue?.state === "CLOSED" && previous !== undefined
+        && (!previous.pull || (observed?.state === "MERGED" && linked?.state === "MERGED")) && issue.assignees.length === 1
         && issue.assignees[0]?.toLowerCase() === claim.account.toLowerCase();
       if (issue && (issue.number !== claim.number || (!closing && !stillAssignee(claim, issue))
         || issueRevision(issue) !== claim.approval?.issueRevision)) {
