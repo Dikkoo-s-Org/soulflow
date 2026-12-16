@@ -13,7 +13,7 @@ import { createRepairCandidateInspector } from "../../src/execution/candidate/re
 import { focusedIssueCheckFailure, issueCheckFailure } from "../../src/execution/issue/isolation.mts";
 import { readIsolationEvidence } from "../../src/execution/isolation-evidence.mts";
 
-test("[AC-1] [Issue #523] 固定头重建候选后，全检与专项按各自范围保留真实 TS2322 定位", async t => {
+test("[AC-1] [Issue #523] 固定头重建候选并核对真实 TS2322 的诊断范围与候选摘要", async t => {
   const root = await mkdtemp(join(tmpdir(), "souflow-candidate-snapshot-"));
   t.after(() => rm(root, { recursive: true, force: true }));
   const parent = join(root, "issue-1-parent"), first = join(parent, "source");
@@ -95,5 +95,7 @@ test("[AC-1] [Issue #523] 固定头重建候选后，全检与专项按各自范
   const restored = JSON.parse(record);
   assert.deepEqual(readIsolationEvidence(restored.isolation), located);
   assert.deepEqual(restored.candidateSnapshot, result.candidate);
+  assert.equal(restored.candidateSnapshot.version, 1);
+  assert.equal(restored.candidateSnapshot.digest, contentDigest(JSON.stringify(restored.candidateSnapshot.files)));
   assert.equal(installs, 1); assert.equal(checks, 1);
 });

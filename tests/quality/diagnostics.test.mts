@@ -461,6 +461,19 @@ async function assertRetryDiagnostics(previousFailure: IssueDeliveryFailed["fail
   assert.deepEqual(JSON.parse(retryContext), { previousFailureDiagnostics: diagnostics });
 }
 
+test("[AC-1] [Issue #523] 获批 TS2322 通过回执回读后以脱敏定位进入重试上下文", async () => {
+  const path = "tests/selected.test.mts";
+  const isolation = diagnoseIsolationFailure({ code: 2,
+    stdout: `${path}(2,14): error TS2322: SENSITIVE_ACTUAL is not assignable to SENSITIVE_EXPECTED` },
+  false, new AbortController().signal, 512, [path]);
+  const diagnostics = [`${path}:2:14 TS2322`];
+  const stored = JSON.stringify(isolation);
+  assert.doesNotMatch(stored, /SENSITIVE|is not assignable/);
+  const restored = readIsolationEvidence(JSON.parse(stored));
+  assert.deepEqual(restored, { step: "quality", outcome: "exit", exitCode: 2, diagnostics });
+  await assertRetryDiagnostics({ stage: "tests", reason: "check-failed", isolation: restored }, diagnostics);
+});
+
 test("[AC-3] [Issue #451] 重试输入保留获批的重复代码范围，舍弃另一端的路径和原始检查输出", async () => {
   const stdout = 'private source\nSOUFLOW_JSCPD [["src/b.mts:2-8","src/private.mts:10-16"]]';
   const isolation = diagnoseIsolationFailure({ code: 1, stdout }, false, new AbortController().signal, 512, ["src/b.mts"]);
