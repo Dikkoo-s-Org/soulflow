@@ -1,9 +1,14 @@
+import { execFileSync } from "node:child_process";
+import { createRequire } from "node:module";
 import { isDeepStrictEqual } from "node:util";
+import type { DiagnosticWithLocation, Node } from "typescript";
+import { codeEditFileBytes, localGitTimeoutMs } from "../../../config/runtime.mts";
+import { gitSha1Pattern } from "../../../connections/git/object-id.mts";
 import { blockingTestDiagnostic, validIsolationDiagnostics } from "../../../execution/isolation-evidence.mts";
 import { deviceWaitBinding } from "../../../delivery/device-wait.mts";
 import { decideWorkerReceipt, workerRecoveryKind } from "../../../delivery/issue/recovery.mts";
 import { workerDeliveryFailure, type WorkerAttempt, type WorkerFailureScope } from "../../../execution/code-worker/attempt.mts";
-import { contentDigest, readCodeReceipt } from "../../../execution/code-worker/protocol.mts";
+import { contentDigest, readCodeReceipt, type CandidateFile } from "../../../execution/code-worker/protocol.mts";
 import type { DeliveryFailure } from "../../../delivery/execution-contracts.mts";
 import type { Claim } from "../../../delivery/issue/state.mts";
 import type { IssueDeliveryOptions, WorkerRecoveryCapabilities } from "../contracts.mts";
@@ -29,33 +34,140 @@ export function workerRecoveryAttemptId(delivery: WorkerReceiptLookup, scope: Wo
     : delivery.failedWorkerAttempt?.(scope)?.id;
 }
 
-// 设备池已用 git apply 验过补丁。这里只对照新文件的行号，旧的上下文行不能消费修复授权。
-function coversDiagnostics(patch: string, lines: readonly string[]) {
+type Hunk = { from: number; removed: number; to: number; count: number; original: string[]; lines: string[] };
+
+// 片段外可能有多行注释、模板或 new。只有还原出与受检摘要完全一致的全文，才能判断调用语法。
+function candidateSource(revision: string, file: CandidateFile, hunks: readonly Hunk[]) {
+  // Git 的末行换行标记不属于文件内容，由回执摘要确定末行是否带换行。
+  function verified(lines: string[], digest: string) {
+    const text = lines.join("\n");
+    if (contentDigest(text) === digest) return text;
+    if (contentDigest(text + "\n") === digest) return text + "\n";
+  }
+  // git apply 可以按上下文纠正偏移。逐段核对增删后的实际起点，避免按偏移的片段头认领旧行。
+  let delta = 0;
+  for (const { from, removed, to, count, lines, original } of hunks) {
+    if (from < 0 || to !== from + delta || count !== lines.length || removed !== original.length) return;
+    delta += lines.length - removed;
+  }
+  const only = hunks.length === 1 && hunks[0];
+  if (only && only.from === 0 && verified(only.original, file.before) !== undefined) {
+    const complete = verified(only.lines, file.after);
+    if (complete !== undefined) return complete;
+  }
+  if (!gitSha1Pattern.test(revision)) return;
+  // 运行目录没有原提交时保留人工核对。绝不读取当前工作树或为恢复主动下载对象。
+  const before = execFileSync("git", ["cat-file", "blob", `${revision}:${file.path}`], {
+    env: { ...process.env, GIT_NO_REPLACE_OBJECTS: "1", GIT_NO_LAZY_FETCH: "1" },
+    timeout: localGitTimeoutMs(), maxBuffer: codeEditFileBytes(), encoding: "utf8", stdio: ["ignore", "pipe", "ignore"],
+  });
+  if (contentDigest(before) !== file.before) return;
+  const original = before.split("\n");
+  if (original.at(-1) === "") original.pop();
+  let cursor = 0;
+  const parts: string[][] = [];
+  for (const { from, removed, lines, original: context } of hunks) {
+    // 重复代码可让两侧同时偏移后仍得到相同结果，原位置的上下文与删除行也必须吻合。
+    if (from < cursor || from + removed > original.length || context.some((line, i) => line !== original[from + i])) return;
+    parts.push(original.slice(cursor, from), lines);
+    cursor = from + removed;
+  }
+  parts.push(original.slice(cursor));
+  return verified(parts.flat(), file.after);
+}
+
+function consumePromiseCalls(revision: string, file: CandidateFile, hunks: readonly Hunk[], added: ReadonlySet<number>,
+  pending: Map<string, Set<number>>) {
+  if (![...added].some(line => pending.has(`${file.path}:${line}`))) return true;
+  try {
+    const text = candidateSource(revision, file, hunks);
+    if (!text) return false;
+    const ts = createRequire(import.meta.url)("typescript") as typeof import("typescript");
+    const source = ts.createSourceFile(file.path, text, ts.ScriptTarget.Latest, true);
+    const syntax = (source as typeof source & { parseDiagnostics?: readonly DiagnosticWithLocation[] }).parseDiagnostics;
+    // Git 只按 LF 计行。若编译器还按单独的 CR、行分隔符或段落分隔符断行，不能用诊断行号认定新增行。
+    if (syntax?.length !== 0 || source.getLineStarts().some(start => start > 0 && text[start - 1] !== "\n")) return false;
+    function visit(node: Node) {
+      if (ts.isCallExpression(node) && !node.questionDotToken && ts.isPropertyAccessExpression(node.expression)) {
+        const { expression: receiver, name, questionDotToken } = node.expression;
+        if (!questionDotToken && ts.isIdentifier(receiver) && receiver.getText(source) === "Promise"
+          && ts.isIdentifier(name) && name.getText(source) === "withResolvers") {
+          const { line, character } = source.getLineAndCharacterOfPosition(name.getStart(source));
+          const location = `${file.path}:${line + 1}`;
+          const columns = pending.get(location);
+          if (added.has(line + 1) && columns?.delete(character + 1) && !columns.size) pending.delete(location);
+        }
+      }
+      ts.forEachChild(node, visit);
+    }
+    visit(source);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// 设备池已用 git apply 验过补丁，诊断位置使用应用后的行号。
+function coversDiagnostics(patch: string, lines: readonly string[], revision: string, files: readonly CandidateFile[]) {
   const required = new Set<string>();
+  const promiseCalls = new Map<string, Set<number>>();
   for (const line of lines) {
-    const match = /^(.+):([1-9]\d*):\d+ (\S+)$/.exec(line);
+    const match = /^(.+):([1-9]\d*):(\d+) (\S+)$/.exec(line);
     if (!match) return false;
-    const code = match[3];
+    const code = match[4];
+    const location = `${match[1]}:${match[2]}`;
+    if (code === "TS2550") {
+      const column = Number(match[3]);
+      if (!Number.isSafeInteger(column) || column < 1) return false;
+      const columns = promiseCalls.get(location) ?? new Set<number>();
+      columns.add(column);
+      promiseCalls.set(location, columns);
+      continue;
+    }
     // 仅处理能局部修复的语法、类型和专项断言问题。模块缺失、环境及未知错误保留给成员核对。
     if (code === "TEST:ERR_ASSERTION" ? !blockingTestDiagnostic(line)
       : !/^TS(?:1005|1109|1128|1136|2322|2339|2345|2352|2551|2554|2741|2769|7006|18048)$/.test(code ?? "")) return false;
-    required.add(`${match[1]}:${match[2]}`);
+    required.add(location);
   }
+  // 普通诊断只按补丁行号归属。不能据此放宽原先必须人工核对的混合失败。
+  if (promiseCalls.size && required.size) return false;
   let path: string | undefined;
   let next = 0;
+  const hunks: Hunk[] = [];
+  const added = new Set<number>();
+  function finishFile() {
+    const file = path && promiseCalls.size && files.find(item => item.path === path);
+    if (file && !consumePromiseCalls(revision, file, hunks, added, promiseCalls)) return false;
+    hunks.length = 0;
+    added.clear();
+    return true;
+  }
   for (const line of patch.split("\n")) {
     if (line.startsWith("diff --git ")) {
+      if (!finishFile()) return false;
       path = undefined;
       next = 0;
     } else if (!next && line.startsWith("+++ b/after/")) path = line.slice("+++ b/after/".length);
     else if (line.startsWith("@@ ")) {
-      const hunk = /^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(line);
+      const hunk = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/.exec(line);
       if (!path || !hunk) return false;
-      next = Number(hunk[1]);
-    } else if (next && line.startsWith("+")) required.delete(`${path}:${next++}`);
-    else if (next && line.startsWith(" ")) next++;
+      next = Number(hunk[3]);
+      const removed = Number(hunk[2] ?? 1);
+      const count = Number(hunk[4] ?? 1);
+      if (promiseCalls.size) hunks.push({ from: Number(hunk[1]) - (removed ? 1 : 0), removed,
+        to: next - (count ? 1 : 0), count, lines: [], original: [] });
+    } else if (promiseCalls.size && line.startsWith("-")) {
+      hunks.at(-1)?.original.push(line.slice(1));
+    } else if (next && (line.startsWith("+") || line.startsWith(" "))) {
+      if (line.startsWith("+")) {
+        required.delete(`${path}:${next}`);
+        if (promiseCalls.size) added.add(next);
+      } else if (promiseCalls.size) hunks.at(-1)?.original.push(line.slice(1));
+      if (promiseCalls.size) hunks.at(-1)?.lines.push(line.slice(1));
+      next++;
+    }
   }
-  return required.size === 0;
+  return finishFile() && required.size === 0 && promiseCalls.size === 0;
 }
 
 // 只采纳设备池已验证并持久化的原补丁。重读协议会复算文件清单和补丁摘要。
@@ -72,7 +184,7 @@ function attributedCheckFailure(row: WorkerAttempt, c: Claim, files: readonly st
   const check = receipt.isolation;
   return check?.step === "quality" && check.outcome === "exit" && (check.exitCode === 1 || check.exitCode === 2)
     && !check.diagnosticsIncomplete && !check.reviewCheckout && !!check.diagnostics?.length
-    && validIsolationDiagnostics(check, changed) && coversDiagnostics(receipt.candidatePatch, check.diagnostics);
+    && validIsolationDiagnostics(check, changed) && coversDiagnostics(receipt.candidatePatch, check.diagnostics, row.revision, receipt.candidateFiles);
 }
 
 function automaticRecovery(repo: string, c: Claim, delivery: IssueDeliveryOptions | undefined): IssueDeliveryOptions | undefined {
