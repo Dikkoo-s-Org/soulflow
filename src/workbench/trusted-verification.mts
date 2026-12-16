@@ -8,10 +8,16 @@ import { evidenceGitTimeoutMs } from "../config/runtime.mts";
 import { scrubAuditText } from "../audit/redaction.mts";
 import { contentDigest, workerCommit, workerDigest } from "../execution/code-worker/protocol.mts";
 import { qualityBindingCurrent } from "../planning/tickets/quality/policy.mts";
-import type { DeliveryCriterion, DeliveryEvidence, DeliveryReviewKey, DeliveryReviewScope } from "../planning/delivery-review.mts";
+import { proofTime, type DeliveryCriterion, type DeliveryEvidence, type DeliveryReviewKey, type DeliveryReviewScope } from "../planning/delivery-review.mts";
 import type { Claim } from "../delivery/issue/state.mts";
 
 type TrustedVerificationConfig = { path: string; sha256: string };
+type VerificationObservation = {
+  version: string;
+  verification?: DeliveryReviewKey["verification"];
+  evidence?: DeliveryEvidence[];
+  replay?: true;
+};
 type VerificationResult = {
   criterion: string; criterionDigest: string; outcome: "pass" | "partial" | "fail"; facts: string; files: string[];
 };
@@ -100,6 +106,7 @@ function parseBundle(bytes: Buffer): VerificationBundle {
   try {
     const bundle = JSON.parse(bytes.toString("utf8")) as VerificationBundle;
     const version = bundle?.version;
+    const instant = version === 2 ? proofTime : Date.parse;
     if ((version !== 1 && version !== 2)
       || !exactKeys(bundle, ["version", "repo", "issue", "issueRevision", "pull", "head", "plan", "integration", "observedAt", "expiresAt",
         "verifiedBy", "publicSafe", "files", "results", ...(version === 1 ? ["environment"] : [])]) || bundle.publicSafe !== true
@@ -111,7 +118,7 @@ function parseBundle(bytes: Buffer): VerificationBundle {
       || (bundle.version === 1 && !text(bundle.environment, 1000))
       || (bundle.version === 2 && (typeof bundle.head !== "string" || typeof bundle.integration !== "string"))
       || !text(bundle.observedAt, 64) || !text(bundle.expiresAt, 64)
-      || !Number.isFinite(Date.parse(bundle.observedAt)) || !(Date.parse(bundle.expiresAt) > Date.parse(bundle.observedAt))
+      || !(instant(bundle.expiresAt) > instant(bundle.observedAt))
       || !Array.isArray(bundle.files) || !bundle.files.length || bundle.files.length > 16
       || new Set(bundle.files.map(file => file.path)).size !== bundle.files.length
       || bundle.files.some(file => !exactKeys(file, ["path", "sha256"]) || !safePath.test(file.path) || !workerDigest.test(file.sha256))
@@ -134,7 +141,7 @@ function replayFacts(row: ReplayResult, head: string) {
     `验收项：${row.criterion}；验收摘要：${row.criterionDigest}；运行结果：${row.outcome}；实际事实：${row.facts}`,
     `运行方式：${row.runType}；实际受检提交：${row.testedCommit}；提交关系：${relation}`,
     `环境：${row.environment}`,
-    ...(row.commands.length ? row.commands.map(command => `脱敏命令：${command}`) : ["人工操作，未使用命令。"]),
+    ...(row.commands.length ? row.commands.map(command => `脱敏命令：${command}`) : ["无命令记录。"]),
     `覆盖程度：${row.coverage}；覆盖范围：${row.scope}；局限：${row.limitations}`,
     ...(row.source ? [`来源：${row.source}`] : []),
     ...(row.runType === "substitute" ? ["替身结果只覆盖清单注明的模拟范围。"] : []),
@@ -182,15 +189,18 @@ function loadVerificationBundle(config: unknown, workspace: string, now: () => n
   };
   if (!materialsCurrent(true)) throw invalid();
   const observer = {
-    observe(repo: string, claim: Claim, scope: DeliveryReviewScope | undefined, force = false) {
+    observe(repo: string, claim: Claim, scope: DeliveryReviewScope | undefined, force = false): VerificationObservation | undefined {
       if (bundle.repo.toLowerCase() !== repo.toLowerCase() || bundle.issue !== claim.number) return;
       const approval = claim.approval;
-      const current = scope && approval && bundle.pull === claim.pull?.number && bundle.head === claim.pull.head
+      const matches = scope && approval && bundle.pull === claim.pull?.number && bundle.head === claim.pull.head
         && bundle.issueRevision === approval.issueRevision && isDeepStrictEqual(bundle.plan,
           { id: approval.planId, version: approval.version, quality: approval.quality })
-        && now() >= Date.parse(bundle.observedAt) && now() < Date.parse(bundle.expiresAt) && materialsCurrent(force)
+        && materialsCurrent(force)
         && bundle.results.every(row => scope.criteria.some(criterion => criterion.criterion === row.criterion
           && verificationCriterionDigest(criterion) === row.criterionDigest));
+      // 材料核验可能耗时，完成后再以同一个时间点确定有效期。
+      const at = now();
+      const current = matches && at >= Date.parse(bundle.observedAt) && at < Date.parse(bundle.expiresAt);
       const version = `${current ? "verified" : "inactive"}:${checked.sha256}`;
       if (!current) return { version };
       const verification = { digest: checked.sha256, integration: bundle.integration, observedAt: bundle.observedAt, expiresAt: bundle.expiresAt };
@@ -213,7 +223,7 @@ function loadVerificationBundle(config: unknown, workspace: string, now: () => n
           ].join("\n")),
         };
       });
-      return { version, verification, evidence };
+      return { version, verification, evidence, ...(bundle.version === 2 ? { replay: true } : {}) };
     },
   };
   return { repo: bundle.repo, issue: bundle.issue, observer };

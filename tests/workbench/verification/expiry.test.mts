@@ -56,8 +56,43 @@ test("[AC-3] [Issue #535] 复核期间材料变化、到期或换头均使已送
     const tracker = { ...f.tracker, read: async (number: number) => ({ ...await f.tracker.read(number), pulls: [pull] }) };
     const remote = { ...tracker.delivery, find: async () => pull };
     assert.equal(await review(f.claim, tracker, remote, new AbortController().signal), undefined, scenario);
-    assert.deepEqual(axes.sort(), ["implementation", "requirements"], scenario);
+    assert.ok(axes.includes("implementation"));
+    if (scenario === "expiry") assert.deepEqual(axes, ["implementation"]);
     assert.equal(trusted.observe("a/b", { ...f.claim, pull }, scope, true)?.evidence, undefined, scenario);
+  }
+});
+
+test("[AC-3] [Issue #535] 差异读取期间换头不送审，重试或纠正前失效不再发送", async t => {
+  const f = await fixture(t);
+  const bundle = replayBundle(f.bundle);
+  const config = await f.write(bundle);
+  const original = f.claim.pull;
+  assert.ok(original);
+  for (const scenario of ["head", "retry", "correction"] as const) {
+    let now = f.now;
+    let pull: IssuePull = original;
+    const remote = { ...f.tracker.delivery, find: async () => pull,
+      reviewChanges: async () => {
+        if (scenario === "head") pull = { ...original, head: f.integration };
+        return { mergeBase: f.head, files: [{ path: "src/device.mts", diff: "+guarded" }] };
+      } };
+    const calls = new Set<string>();
+    const review = createGitHubDeliveryReviewer(f.root, () => scope, async (axis, packet, signal) => {
+      if (calls.has(axis)) calls.add("重复发送");
+      calls.add(axis);
+      const raw = await mockReview(axis, packet, signal);
+      if (scenario === "retry" && axis === "implementation") {
+        now = Date.parse(bundle.expiresAt);
+        return "{";
+      }
+      if (scenario === "correction" && axis === "requirements") {
+        await writeFile(join(f.root, "evidence/observations.txt"), "已更换");
+        return raw?.replace("夹具观测", "不存在的引文");
+      }
+      return raw;
+    }, { repo: "a/b", configs: config, now: () => now });
+    assert.equal(await review(f.claim, f.tracker, remote, new AbortController().signal), undefined);
+    assert.equal(calls.size, scenario === "head" ? 0 : 2);
   }
 });
 
