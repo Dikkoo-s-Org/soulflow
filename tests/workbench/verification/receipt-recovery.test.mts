@@ -4,7 +4,7 @@ import test from "node:test";
 import type { DeliveryTracker } from "../../../src/connections/issue-tracker.mts";
 import { createGitHubDeliveryReviewer } from "../../../src/workbench/issue/pull-review.mts";
 import { createIssueDispatch, type Claim } from "../../../src/workbench/issue/dispatch.mts";
-import { scope, fixture, mockReview } from "./fixtures.mts";
+import { scope, fixture, mockReview, replayBundle } from "./fixtures.mts";
 import { createIssueDeliveryReviews } from "../../../src/workbench/issue/reviews.mts";
 
 test("[AC-3] [Issue #436] 旧通过只留历史，开放任务补审一次，已合并任务和旧阻塞不重跑", async t => {
@@ -67,6 +67,55 @@ test("[AC-3] [Issue #436] 旧通过只留历史，开放任务补审一次，已
   await poll(rechecked);
   assert.equal(calls, 6);
   assert.equal(open().reviewStatus("flow", "member", true)[0]?.acceptRepairs?.head, f.head);
+});
+
+test("[AC-3] [Issue #535] 同头补证重启复核，两份新结论和旧缺证回执可回读", async t => {
+  const f = await fixture(t);
+  const config = await f.write(replayBundle(f.bundle));
+  let stored = f.claim;
+  const calls: { axis: string; digest: string | undefined; facts: string[] }[] = [];
+  const open = (withProof: boolean) => {
+    const review = createGitHubDeliveryReviewer(f.root, () => scope, (axis, packet, signal) => {
+      calls.push({ axis, digest: packet.key.verification?.digest, facts: packet.evidence
+        .filter(item => item.id.startsWith("verification:run:")).map(item => item.text) });
+      return mockReview(axis, packet, signal);
+    }, withProof ? { repo: f.tracker.repo, configs: [config], now: () => f.now } : undefined);
+    return createIssueDispatch(f.tracker, {
+      load: () => [structuredClone(stored)], save(_id, value) { stored = structuredClone(value); return true; },
+    }, async () => assert.fail(), () => true, 1, new Map(), { specs: new Map(), conversation: true, pollMs: 60_000,
+      prepare: async () => assert.fail(), review, reviewScopeCurrent: () => true });
+  };
+  const poll = async (withProof: boolean, length: number) => {
+    const dispatch = open(withProof);
+    try {
+      await dispatch.refresh();
+      for (let n = 0; n < 100 && stored.deliveryReviews?.length !== length; n++) await delay(10);
+      const reviews = dispatch.reviewStatus("flow", "member")[0]?.reviews;
+      assert.equal(reviews?.length, length);
+      return reviews;
+    } finally { await dispatch.close(); }
+  };
+  const [blocked] = await poll(false, 1);
+  assert.ok(blocked?.current && blocked.status === "block");
+  assert.equal(blocked.key.verification, undefined);
+  const [old, current] = await poll(true, 2);
+  assert.ok(old && current);
+  assert.deepEqual(old, { ...blocked, current: false });
+  assert.ok(current.current && current.status === "pass");
+  assert.equal(current.key.head, blocked.key.head);
+  assert.equal(current.key.verification?.digest, config.sha256);
+  assert.notEqual(current.packetId, old.packetId);
+  assert.equal(current.implementation?.status, "pass");
+  assert.deepEqual(current.requirements?.criteria.map(row => row.status), ["pass", "pass"]);
+  assert.equal(calls.length, 4);
+  const without = calls.filter(call => call.digest === undefined);
+  const withProof = calls.filter(call => call.digest === config.sha256);
+  assert.deepEqual(without.map(call => call.facts), [[], []]);
+  assert.deepEqual(withProof.map(call => call.axis).sort(), ["implementation", "requirements"]);
+  assert.equal(withProof[0]?.facts.length, 2);
+  assert.deepEqual(withProof[0]?.facts, withProof[1]?.facts);
+  assert.deepEqual(await poll(true, 2), [old, current]);
+  assert.equal(calls.length, 4);
 });
 
 test("[AC-2] [Issue #383] 双包摘要随回执保存恢复，重启或调换顺序不重跑，换版只重跑对应工单", async t => {

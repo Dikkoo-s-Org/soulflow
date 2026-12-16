@@ -250,7 +250,7 @@ function summarizeEvidence(scope: DeliveryReviewScope, runs: readonly Validation
       }
     }
     const outcomes = trustedEvidence.flatMap(item => item.kind === "verification" && item.criteria.includes(criterion)
-      ? [item.outcome] : []);
+      && (item.outcome !== "pass" || item.supportsPass !== false) ? [item.outcome] : []);
     const outcome = identifiable && outcomes.length === 1 ? outcomes[0] : undefined;
     return {
       criterion: identifiable ? criterion : "编号待核对",
@@ -358,7 +358,7 @@ export function createGitHubDeliveryReviewer(workspace: string, getScope: (claim
     const tests = deliveryValidationEvidence(checked, head, testScope, changedFiles, claim.number);
     const trustedEvidence = external?.verification ? external.evidence ?? [] : [];
     const covers = (items: readonly DeliveryEvidence[], criterion: string) => items.some(item =>
-      item.kind === "verification" && item.criteria.includes(criterion));
+      item.kind === "verification" && item.criteria.includes(criterion) && (item.outcome !== "pass" || item.supportsPass !== false));
     const available = recheck?.status(claim, upstream);
     const uncovered = scope.criteria.some(({ criterion }) => tests.identifiableIds.has(criterion)
       && !covers(tests.evidence, criterion) && !covers(trustedEvidence, criterion));
@@ -458,9 +458,22 @@ export function createGitHubDeliveryReviewer(workspace: string, getScope: (claim
     };
     const ready = scope.criteria.length > 0 && scope.criteria.every(({ criterion }) =>
       tests.identifiableIds.has(criterion) && covers(evidence, criterion));
+    // 双审共享首次回读。补发或纠正引文前重新回读，一旦发现失效就废弃整轮。
+    if (external?.replay && !await readCurrent()) return;
+    let invalidated = false;
+    const sent = new Set<Parameters<DeliveryReviewer>[0]>();
+    const guarded: DeliveryReviewer = async (axis, ...args) => {
+      if (invalidated) return;
+      if (sent.has(axis) && !await readCurrent().catch(() => false)) invalidated = true;
+      if (!evidenceCurrent()) invalidated = true;
+      if (invalidated) return;
+      sent.add(axis);
+      return reviewer(axis, ...args);
+    };
+    if (!evidenceCurrent()) return;
     // 材料不足也可能发现真实缺陷，保留独立复核的阻塞意见。
-    const receipt = await reviewDelivery(packet, reviewer, signal, approval.flowId);
-    if (!await readCurrent()) return;
+    const receipt = await reviewDelivery(packet, external?.replay ? guarded : reviewer, signal, approval.flowId);
+    if (invalidated || !await readCurrent()) return;
     if (authorized) await verifyCurrent();
     if (!evidenceCurrent() || (receipt.status === "pass" && ((needsRecheck && !rechecked)
       || (expectedBase && !issue.pulls.some(row => row.number === pull.number && row.baseRevision === expectedBase))))) return;

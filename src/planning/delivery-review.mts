@@ -14,7 +14,8 @@ export type DeliveryReviewScope = {
   request: string; criteria: readonly DeliveryCriterion[]; files: readonly string[];
 };
 export type DeliveryEvidence = { id: string; text: string } & (
-  { kind: "change" | "rule" } | { kind: "verification"; criteria: readonly string[]; outcome?: "pass" | "partial" | "fail" });
+  { kind: "change" | "rule" } | { kind: "verification"; criteria: readonly string[]; outcome?: "pass" | "partial" | "fail";
+    supportsPass?: false });
 export type DeliveryReviewPacket = {
   key: DeliveryReviewKey;
   request: string;
@@ -129,7 +130,7 @@ function parseRequirements(value: RequirementsReview, packet: DeliveryReviewPack
       || (finding.status === "pass" && packet.evidence.some(evidence => evidence.kind === "verification"
         && evidence.criteria.includes(id) && (evidence.outcome === "partial" || evidence.outcome === "fail")))
       || (finding.status === "pass" && !packet.evidence.some(evidence => evidence.kind === "verification"
-        && (evidence.outcome === undefined || evidence.outcome === "pass") && evidence.criteria.includes(id)
+        && evidence.supportsPass !== false && (evidence.outcome === undefined || evidence.outcome === "pass") && evidence.criteria.includes(id)
         && finding.evidence.some(quote => quote.ref === evidence.id)))) throw Error("需求复核缺少该验收项或实际验证的证据。");
     return { criterion: id, ...finding };
   });
@@ -189,7 +190,7 @@ function hasNonblankText(value: unknown) {
   return typeof value === "string" && value.trim().length > 0;
 }
 
-function proofTime(value: unknown) {
+export function proofTime(value: unknown) {
   // 证明与工作台时钟共用毫秒精度，不允许解析时截断更小的时间单位。
   const instant = /^\d{4}-\d{2}-\d{2}T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d{1,3})?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/;
   if (typeof value !== "string" || !instant.test(value)) return NaN;
