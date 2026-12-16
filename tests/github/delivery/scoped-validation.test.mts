@@ -381,7 +381,8 @@ test("复核只引用同一个 PR 头的授权改动测试，命令统计不能�
   } };
   const changed = new Set([selected, foreign]);
   const evidence = deliveryValidationEvidence(checked, head, scope, changed, 3).evidence;
-  assert.deepEqual(evidence.map(record => record.kind === "verification" ? record.criteria : undefined), [["AC-1"], []]);
+  assert.deepEqual(evidence.map(record => record.kind === "verification" ? record.criteria : undefined), [[], []]);
+  assert.match(evidence[0]?.text ?? "", /相关用例/);
   assert.match(evidence[1]?.text ?? "", /npm run check:hardcoding，退出码 0/);
   assert.match(evidence[1]?.text ?? "", /设备未连接/);
   assert.doesNotMatch(JSON.stringify(evidence), /无关回执|未改文件|他单用例/);
@@ -501,6 +502,8 @@ async function publishedFixture(t: TestContext) {
     { step: "check", exitCode: 0 }], testFiles: [path], skipped: [], passed: [
       { path, name: "[AC-1] [Issue #466] 设备上线" }, { path, name: "[AC-2] [Issue #465] 其他工单" },
     ] };
+  validation.focusedRun = { counts: { passed: 2, failed: 0, skipped: 0, todo: 0, suites: 0 },
+    events: validation.passed.map((test, index) => ({ ...test, kind: "leaf", status: "passed", line: index + 1, column: 1 })) };
   const remote = tracker.delivery;
   const control = { allowed: true, approved: true, runs: 0, checkouts: 0, during: () => {}, reviewing: () => {} };
   remote.reviewChanges = async () => ({ mergeBase: head, files: scope.files.map(path => ({ path, diff: "+guarded" })) });
@@ -588,7 +591,9 @@ test("[AC-1] [Issue #466] 未执行和明确获准的换头各补验一次，双
 test("[AC-1] [Issue #466] 复用当前漏传和零计数证据，外部受控证明不触发隔离检查", async t => {
   const { open, claim, validation, control, tracker, now, write, head, claims } = await publishedFixture(t);
   for (const passed of [validation.passed, []]) {
-    claims.set(466, { ...claim, checked: { head, passingTests: [], validation: { ...validation, passed } } });
+    const { focusedRun, ...summary } = validation;
+    claims.set(466, { ...claim, checked: { head, passingTests: [], validation: { ...summary, passed,
+      ...(passed.length && focusedRun ? { focusedRun } : {}) } } });
     const row = await open().finish();
     assert.equal(row?.evidenceSummary?.criteria[0]?.passedTests, passed.length ? 1 : 0);
   }
@@ -708,6 +713,56 @@ test("[AC-2] [Issue #466] 目标推进后正常轮询可复核新目标，不继
   claim.pull.baseRevision = "9".repeat(40);
   assert.ok((await service.finish())?.current);
   assert.equal(calls, 2);
+});
+
+test("[AC-1] [Issue #494] 换头仅有一项外证时按当版许可补验一次，同版记录迟到后重启不重复运行", async t => {
+  const { open, tracker, now, write, bundle, control, claim, claims, head, validation, integration, records, packets } = await publishedFixture(t);
+  assert.ok(claim.target);
+  claim.target.head = integration;
+  const configs = await write({ ...bundle, results: bundle.results.slice(1) });
+  const trusted = { repo: tracker.repo, configs, now: () => now };
+  const first = await open(undefined, trusted).finish();
+  const result = records.at(-1);
+  assert.ok(first?.current && result?.state === "complete");
+  assert.ok("recheckDigest" in first && first.recheckDigest === result.digest);
+  assert.equal(first.evidenceSummary?.criteria[0]?.passedTests, 1);
+  assert.equal(first.evidenceSummary?.criteria[1]?.outcome, "pass");
+  assert.equal(packets.size, 2);
+  const saved = claims.get(466);
+  assert.ok(saved);
+  claims.set(466, { ...saved, checked: { head, passingTests: [], validation } });
+  const late = await open(undefined, trusted).finish();
+  assert.ok(late?.current);
+  assert.ok("recheckDigest" in late && late.recheckDigest === result.digest);
+  const count = claims.get(466)?.deliveryReviews?.length;
+  packets.clear();
+  for (let i = 0; i < 3; i++) assert.ok((await open(undefined, trusted).finish())?.current);
+  assert.equal(packets.size, 0);
+  assert.equal(claims.get(466)?.deliveryReviews?.length, count);
+  // 同头损坏凭据不能借用补验取得通过，也不应让相同拦截在每次轮询后失效。
+  const damaged = JSON.parse(JSON.stringify({ ...claims.get(466), checked: { head, passingTests: [], deviceRunReceipt: {} } }));
+  claims.set(466, damaged);
+  for (const results of [bundle.results.slice(1), bundle.results, bundle.results.map(row => ({ ...row, outcome: "fail" as const }))]) {
+    const proof = { ...trusted, configs: await write({ ...bundle, results }) };
+    const blocked = await open(undefined, proof).finish();
+    assert.ok(blocked?.current);
+    assert.notEqual(blocked.status, "pass");
+    packets.clear();
+    for (let i = 0; i < 3; i++) assert.ok((await open(undefined, proof).finish())?.current);
+    assert.equal(packets.size, 0);
+  }
+  assert.equal(control.runs, 1);
+  assert.equal(control.checkouts, 1);
+});
+
+test("[AC-2] [Issue #494] 只含旧通过名单的补验不能提供当前通过资格", async t => {
+  const { open, validation, control } = await publishedFixture(t);
+  delete validation.focusedRun;
+  const result = await open().finish();
+  assert.ok(result?.current);
+  assert.equal(result.evidenceSummary?.criteria[0]?.passedTests, 0);
+  assert.notEqual(result.status, "pass");
+  assert.equal(control.runs, 1);
 });
 
 test("[AC-2] [Issue #466] 仅第一项有受控证明时，第二项仍显示缺运行证据", async t => {

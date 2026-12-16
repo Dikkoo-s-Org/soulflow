@@ -1,4 +1,5 @@
 import { isDeepStrictEqual } from "node:util";
+import { sha256Hex } from "../../integrity/sha256.mts";
 import type { GitHubIssueEvent } from "../../delivery/issue/events.mts";
 import { issuePublisher, issueRevision, type IssueTracker } from "../../connections/issue-tracker.mts";
 import type { Claim } from "../../delivery/issue/state.mts";
@@ -10,9 +11,9 @@ import { acceptRepairDelivery, canManageRepairIssues, repairPublication,
 
 const evidencePolicy = "issue-leaf-v1";
 
-// 旧摘要已按双编号计数，但复核曾仅按 AC 放行。保留原观察身份，避免中断既有阻塞及修复链。
-function requiresAttributionReview(row: NonNullable<Claim["deliveryReviews"]>[number]) {
-  return row.receipt.status === "pass" && row.evidencePolicy !== evidencePolicy;
+// 旧回执仍用于追溯既有阻塞及修复链，通过资格由新的证据观察键决定。
+function requiresAttributionReview(row: NonNullable<Claim["deliveryReviews"]>[number], observed: string) {
+  return row.receipt.status === "pass" && (row.evidencePolicy !== evidencePolicy || row.observed !== observed);
 }
 
 export function createIssueDeliveryReviews({ claims, delivery, repo, signal, maxActive, connectionFor, save, log, permits, syncDelivery }: {
@@ -50,28 +51,40 @@ export function createIssueDeliveryReviews({ claims, delivery, repo, signal, max
     const previous = JSON.stringify([c.pull?.number, c.pull?.head, c.pull?.baseName, c.approval, c.observedIssueRevision,
       c.observedReviewLink, c.checked?.head === c.pull?.head ? c.checked : undefined,
       ...(verification ? [verification] : []), ...(cacheRun ? [cacheRun] : []), ...(deviceRun ? [deviceRun.digest] : [])]);
-    const binding = JSON.stringify([previous, c.pull?.state, c.pull?.baseRevision]);
+    const legacyBinding = JSON.stringify([previous, c.pull?.state, c.pull?.baseRevision]);
+    const identity = [previous, repo.toLowerCase(), c.number, c.requestId, c.claimedBy, c.account, c.target,
+      c.delivery, upstream, reviewer?.scopeVersion?.(c)];
+    const binding = JSON.stringify([identity, c.state, c.assignees, c.pull?.state, c.pull?.baseRevision]);
     const recheck = reviewer?.recheckVersion?.(c, upstream);
-    const observed = recheck === undefined ? previous : JSON.stringify([binding, recheck]);
-    // 已保存回执兼容旧观察键，临时失败只阻挡相同的 PR 和目标版本。
-    const failureKey = recheck === undefined ? binding : observed;
-    return { observed, binding, failureKey, verification, upstream, recheck,
+    const observed = `issue-leaf-v2:${sha256Hex(JSON.stringify([identity, recheck]))}`;
+    const legacyRecheck = recheck && c.checked?.head === c.pull?.head ? { ...recheck, digest: undefined } : recheck;
+    const legacyObserved = legacyRecheck === undefined ? previous : JSON.stringify([legacyBinding, legacyRecheck]);
+    const failureKey = JSON.stringify([binding, recheck]);
+    return { observed, legacyObserved, binding, failureKey, verification, upstream, recheck,
+      rejectedRun: c.checked?.head === c.pull?.head && (localRun?.valid === false || !!deviceRun && !deviceRun.receipt),
       legacyDevice: !!deviceRun && !Object.hasOwn(c.checked ?? {}, "deviceRunReceipt"),
       runRepo: localRun?.repo ?? (deviceRun ? deviceRepo : undefined) };
   };
-  const lastReview = (c: Claim, observed: string) => [...(c.deliveryReviews ?? [])].reverse().find(row => row.observed === observed);
+  const lastReview = (c: Claim, { observed, legacyObserved }: ReturnType<typeof reviewObservation>) => {
+    const rows = [...(c.deliveryReviews ?? [])].reverse();
+    return rows.find(row => row.observed === observed) ?? rows.find(row => row.observed === legacyObserved);
+  };
   const activeReviewScope = (c: Claim) => c.observedIssueRevision === c.approval?.issueRevision && c.observedReviewLink === true
     && (delivery?.reviewScopeCurrent?.(c) ?? true);
-  function currentReview(c: Claim, { observed, verification, recheck, failureKey } = reviewObservation(c)) {
+  function currentReview(c: Claim, observation = reviewObservation(c)) {
+    const { observed, verification, recheck, failureKey } = observation;
     if (!activeReviewScope(c) || reviewUnavailable.get(c.number) === failureKey) return;
-    const row = lastReview(c, observed);
-    if (!row || requiresAttributionReview(row)) return;
+    const row = lastReview(c, observation);
+    if (!row || requiresAttributionReview(row, observed)) return;
     if (c.pull?.state === "OPEN" && ("reviewedBaseRevision" in row.receipt
       ? row.receipt.reviewedBaseRevision !== c.pull.baseRevision
       : row.receipt.status === "pass" && !!c.pull.baseRevision)) return;
     if (recheck !== undefined && !permits(c.claimedBy)) return;
     const digest = "recheckDigest" in row.receipt ? row.receipt.recheckDigest : undefined;
-    if (digest !== recheck?.digest) return;
+    // 损坏的当版凭据不使用已存补验。观察键仍绑定补验摘要，只可复用没有通过资格的结果。
+    const rejected = observation.rejectedRun && row.observed === observed && row.receipt.status !== "pass"
+      && "recheck" in row.receipt && row.receipt.recheck === "unavailable" && digest === undefined;
+    if (digest !== recheck?.digest && !rejected) return;
     const { key } = row.receipt;
     if (key.repo.toLowerCase() !== repo.toLowerCase() || key.issue !== c.number
       || key.pull !== c.pull?.number || key.head !== c.pull?.head || key.issueRevision !== c.approval?.issueRevision
@@ -123,21 +136,21 @@ export function createIssueDeliveryReviews({ claims, delivery, repo, signal, max
   function queueReview(c: Claim, connection: IssueTracker, remote: NonNullable<ReturnType<typeof issuePublisher>>, retry: boolean) {
     const review = delivery?.review;
     if (!review || !remote.reviewChanges || !c.approval?.quality || !c.pull?.head) return true;
-    if (!activeReviewScope(c)) return true;
+    if (!activeReviewScope(c) || connection.repo.toLowerCase() !== repo.toLowerCase()) return true;
     const observation = reviewObservation(c);
     if (observation.runRepo !== undefined && observation.runRepo !== connection.repo) return true;
     const { observed, failureKey } = observation;
-    const previous = lastReview(c, observed);
+    const previous = lastReview(c, observation);
     // 旧设备回执只能展示历史。升级后轮询已关闭工单时，避免重新调用模型。
     if (observation.legacyDevice && !retry && !previous && (c.state !== "OPEN" || c.pull.state !== "OPEN")
       && c.deliveryReviews?.some(({ receipt }) => receipt.key.pull === c.pull?.number && receipt.key.head === c.pull?.head)) return true;
-    if (previous && requiresAttributionReview(previous) && (c.state !== "OPEN" || c.pull.state !== "OPEN")) {
+    if (previous && requiresAttributionReview(previous, observed) && (c.state !== "OPEN" || c.pull.state !== "OPEN")) {
       // 已合并的受管续修可能还在等成员验收。旧回执只用于识别待办，验收必须等新复核。
       if (!retry || c.repairAcceptance || !canManageRepairIssues(c, connection)
         || !repairAcceptanceTarget(c, previous.receipt)) return true;
     }
     const prior = currentReview(c, observation)?.receipt;
-    if (prior && (!retry || prior.implementation && prior.requirements)) return true;
+    if (prior && (!retry || prior.implementation && prior.requirements || Object.hasOwn(prior, "waitingForEvidence"))) return true;
     if (reviewUnavailable.get(c.number) === failureKey && !retry) return true;
     if (reviewJobs.size >= maxActive || reviewJobs.has(c.number)) return false;
     const latestInScope = () => {
@@ -157,15 +170,19 @@ export function createIssueDeliveryReviews({ claims, delivery, repo, signal, max
       } });
     };
     const mayRecheck = () => {
-      const latest = latestInScope();
-      if (!latest || !permits(latest.claimedBy) || !delivery.reviewScopeCurrent?.(latest)
-        || latest.reviewFix?.state === "running" || latest.reviewFix?.state === "publishing") return false;
+      const latest = claims.get(c.number);
+      const original = observation.recheck;
+      if (!latest || !original || signal.aborted || !activeReviewScope(latest) || !permits(latest.claimedBy)
+        || !delivery.reviewScopeCurrent?.(latest) || latest.reviewFix?.state === "running" || latest.reviewFix?.state === "publishing") return false;
+      // 证明更新会废弃复核输入，已预留的补验仍需按自己的授权完成核对。
       const current = reviewObservation(latest);
-      return current.recheck !== undefined && isDeepStrictEqual(current.upstream, observation.upstream)
+      return current.recheck?.id === original.id && current.recheck.binding === original.binding
+        && isDeepStrictEqual(current.upstream, observation.upstream)
         && latest.claimedBy === c.claimedBy && latest.account === c.account && latest.requestId === c.requestId
         && isDeepStrictEqual(latest.delivery, c.delivery) && isDeepStrictEqual(latest.target, c.target);
     };
-    const job = Promise.resolve().then(() => review(c, connection, remote, signal, observation.upstream, mayRecheck)).then(receipt => {
+    const job = Promise.resolve().then(() =>
+      review(c, connection, remote, signal, observation.upstream, mayRecheck, () => !!latestInScope())).then(receipt => {
       const latest = latestInScope();
       if (!latest) return;
       if (!receipt) { unavailable(); return; }

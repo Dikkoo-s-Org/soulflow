@@ -1,12 +1,14 @@
 import { scrubAuditText } from "../../audit/redaction.mts";
-import { readFocusedCounts, type DeliveryValidation } from "../../delivery/validation.mts";
+import { readFocusedCounts, readFocusedRun, type DeliveryValidation } from "../../delivery/validation.mts";
 
-export function readFocusedTests(output: string, testFiles: readonly string[]): Pick<DeliveryValidation, "passed" | "nodeVersion" | "focusedCounts"> {
+export function readFocusedTests(output: string, testFiles: readonly string[]):
+  Pick<DeliveryValidation, "passed" | "nodeVersion" | "focusedCounts" | "focusedRun"> {
   let report: {
     nodeVersion?: unknown;
     passed?: unknown;
     success?: unknown;
-    counts?: { tests?: unknown; cancelled?: unknown };
+    events?: unknown;
+    counts?: { tests?: unknown; cancelled?: unknown; suites?: unknown };
   } | null;
   try { report = JSON.parse(output); } catch { return { passed: [] }; }
   const rows = report?.passed;
@@ -28,11 +30,16 @@ export function readFocusedTests(output: string, testFiles: readonly string[]): 
   if (keys.length === 2) return { passed, nodeVersion };
   const counts = report.counts;
   const focusedCounts = readFocusedCounts(counts, rows.length);
-  if (keys.length !== 4 || report.success !== true || !counts || counts.cancelled !== 0 || !focusedCounts
-    || counts.tests !== focusedCounts.passed + focusedCounts.failed + focusedCounts.skipped + focusedCounts.todo + counts.cancelled) {
+  const hasEvents = Object.hasOwn(report, "events");
+  if (keys.length !== (hasEvents ? 5 : 4) || report.success !== true || !counts || counts.cancelled !== 0 || !focusedCounts
+    || counts.tests !== focusedCounts.passed + focusedCounts.failed + focusedCounts.skipped + focusedCounts.todo) {
     return { passed: [] };
   }
-  return { passed, nodeVersion, focusedCounts };
+  if (!hasEvents) return { passed, nodeVersion, focusedCounts };
+  const focusedRun = readFocusedRun({ counts, events: report.events });
+  if (!focusedRun || focusedRun.events.some(event => !testFiles.includes(event.path))) return { passed: [] };
+  for (const event of focusedRun.events) event.name = scrubAuditText(event.name);
+  return { passed, nodeVersion, focusedCounts, focusedRun };
 }
 
 export function readSkippedTests(output: string): Pick<DeliveryValidation, "skipped" | "skippedTotal"> {

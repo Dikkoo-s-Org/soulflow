@@ -50,8 +50,10 @@ export type ApprovedSourceRefresh = { issue: number; requestId: string; version:
   requireAmendment?: true };
 
 export type ReviewIssueDelivery = ((claim: Claim, connection: IssueTracker, remote: IssuePublisher,
-  signal: AbortSignal, upstream?: readonly string[], stillCurrent?: () => boolean) => Promise<DeliveryReviewReceipt | undefined>) & {
+  signal: AbortSignal, upstream?: readonly string[], stillCurrent?: () => boolean,
+  observationCurrent?: () => boolean) => Promise<DeliveryReviewReceipt | undefined>) & {
   version?: (claim: Claim) => string | undefined;
+  scopeVersion?: (claim: Claim) => string | undefined;
 };
 
 export type SaveIssueClaim = (claim: Claim, event?: string, patchCheck?: PatchIssue) => void;
