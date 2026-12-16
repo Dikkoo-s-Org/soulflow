@@ -1,5 +1,6 @@
 import type { Artifact, Flow, Phase, PhaseTarget, StoredFlow, ReplanFeedback, WorkflowAdmission, DiscoveredIssue } from "./state.mts";
 export type { Artifact, ArtifactVersion, ClarificationOrigin, DiscoveredIssue, Flow, Phase, PhaseTarget, StoredFlow } from "./state.mts";
+import { sha256HexPattern } from "../../integrity/sha256.mts";
 import { createHash, randomUUID } from "node:crypto";
 import type { Checkpoint, RecordEvents } from "../../audit/contracts.mts";
 import type { ConversationEvent, PhaseFailureReason } from "./events.mts";
@@ -7,8 +8,9 @@ import { scrubAuditText } from "../../audit/redaction.mts";
 import type { ProjectContext } from "../project-context.mts";
 import { storedFlowField } from "./checkpoint.mts";
 import { buildPhaseOutput, checkDocumentAcceptance, nextTargets, readDocumentEvidence, selectPlanningRound, stripDocumentEvidence } from "./phase-output.mts";
-import { evaluateResearchReport } from "./research-evaluation.mts";
-import type { ResearchEvaluator } from "./state.mts";
+import { evaluateResearchReport, isStoredResearchEvaluation, researchReport } from "./research-evaluation.mts";
+import type { ResearchEvaluator, TaskConclusionReference, TaskEvidenceBinding, TaskEvidenceObservation,
+  TaskEvidenceScope, TaskEvidenceState, TaskEvidenceWait } from "./state.mts";
 import { definitions, maxArtifactTextLength, phaseAt } from "./phases.mts";
 import { createConversationQueue } from "./queue.mts";
 import { validatePhaseValues } from "./phase-io.mts";
@@ -44,6 +46,130 @@ export function readPlanRevision(input: unknown) {
   const prdVersion = "prdVersion" in input ? input.prdVersion : undefined;
   if (prdVersion !== undefined && (typeof prdVersion !== "number" || !Number.isSafeInteger(prdVersion) || prdVersion < 1)) return;
   return { version, text: text.trim(), prdVersion };
+}
+
+// 此结果只描述证据依赖，不能充当认领、批准或模型启动许可。
+export function inspectTaskEvidence(flow: Flow, scope: readonly TaskEvidenceScope[], input: unknown):
+  { bindings: readonly TaskEvidenceBinding[]; tasks: readonly TaskEvidenceState[] } {
+  const object = (value: unknown): value is Record<string, unknown> =>
+    !!value && typeof value === "object" && !Array.isArray(value);
+  const text = (value: unknown): value is string => typeof value === "string" && !!value.trim();
+  const exact = (value: Record<string, unknown>, keys: readonly string[]) =>
+    Object.keys(value).length === keys.length && keys.every(key => Object.hasOwn(value, key));
+  function fail(message: string): never {
+    throw Error(`任务证据绑定无效：${message}`);
+  }
+  const expected = new Map(scope.map(task => [task.task, task]));
+  if (!scope.length || expected.size !== scope.length || scope.some(task => !text(task.task)
+    || !Array.isArray(task.dependsOn) || new Set(task.dependsOn).size !== task.dependsOn.length
+    || task.dependsOn.some(parent => !text(parent) || !expected.has(parent) || parent === task.task))) {
+    fail("原批次任务或依赖不可核对。");
+  }
+  if (!Array.isArray(input) || input.length !== scope.length) fail("必须提交完整任务集合。");
+  const entries = input as unknown[];
+  const supplied = new Map<string, TaskEvidenceBinding>();
+  const reports = flow.outputs.flatMap(output => output.artifacts).filter(artifact => artifact.kind === "research");
+  const byReport = new Map(reports.map(report => [report.id, report]));
+  if (byReport.size !== reports.length) fail("当前调研报告不唯一。");
+  for (const value of entries) {
+    if (!object(value) || !exact(value, ["task", "dependsOn", "conclusions"]) || !text(value.task)
+      || !expected.has(value.task) || supplied.has(value.task)
+      || !Array.isArray(value.dependsOn) || !Array.isArray(value.conclusions)) {
+      fail("存在漏项、重复任务、未知任务或缺少显式依赖。");
+    }
+    const entry = value as Record<string, unknown> & { task: string; dependsOn: unknown[]; conclusions: unknown[] };
+    const task = expected.get(entry.task);
+    if (!task || entry.dependsOn.length !== task.dependsOn.length
+      || new Set(entry.dependsOn).size !== entry.dependsOn.length
+      || entry.dependsOn.some(parent => !text(parent) || !task.dependsOn.includes(parent))) {
+      fail("依赖必须完整匹配原批次；无依赖也须显式提交空数组。");
+    }
+    const references: TaskConclusionReference[] = [];
+    const seen = new Set<string>();
+    for (const candidate of entry.conclusions) {
+      if (!object(candidate) || !exact(candidate, ["reportId", "reportVersion", "reportSha256", "conclusionId"])
+        || !text(candidate.reportId) || typeof candidate.reportVersion !== "number"
+        || !Number.isSafeInteger(candidate.reportVersion) || candidate.reportVersion < 1
+        || typeof candidate.reportSha256 !== "string" || !sha256HexPattern.test(candidate.reportSha256)
+        || candidate.conclusionId !== null && !text(candidate.conclusionId)) {
+        fail("结论引用必须明确包含报告、版本、摘要和结论标识。");
+      }
+      const reference = candidate as unknown as TaskConclusionReference;
+      const artifact = byReport.get(reference.reportId);
+      if (!artifact || artifact.version !== reference.reportVersion
+        || researchReport(artifact).sha256 !== reference.reportSha256) fail("报告不存在或版本不符。");
+      const evaluation = artifact.researchEvaluation;
+      const conclusion = evaluation?.conclusions.find(item => item.id === reference.conclusionId);
+      if (reference.conclusionId === null ? !!evaluation?.conclusions.length : !conclusion) {
+        fail("结论不存在；只有报告尚无结论时才能显式引用空结论。");
+      }
+      const key = JSON.stringify([reference.reportId, reference.reportVersion, reference.reportSha256, reference.conclusionId]);
+      if (seen.has(key)) fail("同一任务重复引用结论。");
+      seen.add(key);
+      references.push({ reportId: reference.reportId, reportVersion: reference.reportVersion,
+        reportSha256: reference.reportSha256, conclusionId: reference.conclusionId });
+    }
+    supplied.set(entry.task, { task: entry.task, dependsOn: [...task.dependsOn], conclusions: references });
+  }
+  const visiting = new Set<string>();
+  const visited = new Set<string>();
+  function checkCycle(id: string) {
+    if (visiting.has(id)) fail("依赖形成循环。");
+    if (visited.has(id)) return;
+    visiting.add(id);
+    for (const parent of expected.get(id)?.dependsOn ?? []) checkCycle(parent);
+    visiting.delete(id);
+    visited.add(id);
+  }
+  for (const task of scope) checkCycle(task.task);
+  const bindings = scope.map(task => {
+    const binding = supplied.get(task.task);
+    if (!binding) return fail("必须提交完整任务集合。");
+    return binding;
+  });
+  const states = new Map<string, TaskEvidenceState>();
+  function inspect(id: string): TaskEvidenceState {
+    const cached = states.get(id);
+    if (cached) return cached;
+    const binding = supplied.get(id);
+    if (!binding) return fail("依赖任务不存在。");
+    const conclusions: TaskEvidenceObservation[] = [];
+    const waits: TaskEvidenceWait[] = [];
+    for (const reference of binding.conclusions) {
+      const artifact = byReport.get(reference.reportId);
+      if (!artifact) return fail("报告不存在。");
+      const evaluation = artifact.researchEvaluation;
+      const valid = evaluation && isStoredResearchEvaluation(evaluation, artifact, flow);
+      const evaluationState = !evaluation ? "missing" as const : !valid ? "invalid" as const : evaluation.state;
+      const conclusion = valid ? evaluation.conclusions.find(item => item.id === reference.conclusionId) : undefined;
+      conclusions.push({ ...reference, evaluationState,
+        ...(conclusion ? { nature: conclusion.nature, judgment: conclusion.judgment } : {}) });
+      const missingComparison = evaluation?.questionType === "selection" && conclusion?.checks
+        ? Object.values(conclusion.checks).some(check => check.judgment === "missing") : false;
+      // 报告汇总可能包含其他结论缺失的来源，只沿本条引用判断。
+      const comparable = evaluationState === "evaluated" || evaluationState === "missing-sources"
+        && conclusion?.evidence.every(evidence => evidence.status === "read");
+      if (!comparable || !conclusion || conclusion.judgment !== "supported" || missingComparison) {
+        const reason = !comparable ? `报告评价状态为 ${evaluationState}。`
+          : !conclusion ? "没有可核对的结论。"
+            : missingComparison ? "选型结论仍有未完成的比较检查。" : `结论评价为 ${conclusion.judgment}。`;
+        waits.push({ task: id, via: [id], reference: { ...reference }, reason,
+          followUp: conclusion?.followUp ?? "补充可核对来源并完成服务端独立评价；之后重新复核和批准受影响任务。" });
+      }
+    }
+    for (const parent of binding.dependsOn) {
+      for (const wait of inspect(parent).waits) {
+        if (!waits.some(item => item.task === wait.task && item.reference === wait.reference)) {
+          waits.push({ ...wait, via: [id, ...wait.via] });
+        }
+      }
+    }
+    const state: TaskEvidenceState = { task: id, dependsOn: [...binding.dependsOn],
+      status: waits.length ? "waiting" : "ready", conclusions, waits };
+    states.set(id, state);
+    return state;
+  }
+  return { bindings, tasks: scope.map(task => inspect(task.task)) };
 }
 
 export function createConversationFlows(runPhase: RunPhase, limit: number, record?: RecordEvents<ConversationEvent>,
@@ -234,6 +360,10 @@ export function createConversationFlows(runPhase: RunPhase, limit: number, recor
 
   return {
     list: () => flows,
+    async evaluateSupplement(flow: Flow, artifact: Artifact) {
+      if (!researchEvaluator || !flows.includes(flow) || flow.status !== "ready") return;
+      return evaluateResearchReport(flow, artifact, researchEvaluator);
+    },
     managesAdmission: queue.managesAdmission,
     claimAdmission,
     confirmAdmissionStart,

@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { issuePublisher, issueRevision, type IssueDetail, type IssueTracker } from "../../connections/issue-tracker.mts";
 import { canWaitForDevice, deviceWaitBinding } from "../../delivery/device-wait.mts";
-import { IssueDeliveryFailed, IssueDeliverySourcesChanged, IssueDeviceUnavailable, IssueVerificationUncertain } from "../../delivery/execution-contracts.mts";
+import { type ModelStartGuard, IssueDeliveryFailed, IssueDeliverySourcesChanged, IssueDeviceUnavailable, IssueVerificationUncertain } from "../../delivery/execution-contracts.mts";
 import type { Claim } from "../../delivery/issue/state.mts";
 import type { DeliverySpec } from "../../delivery/plan.mts";
 import type { LocalCandidate } from "../../execution/candidate/local-recovery.mts";
@@ -25,13 +25,18 @@ type IssueDevelopmentOptions = {
   permits: (actor: string) => boolean;
   stillAssignee: (claim: Claim, issue: IssueDetail) => boolean;
   saveStoppedAndRetry: (owner: Claim, stopped: Claim, event: string) => void;
+  refusedBeforeStart?: (claim: Claim, expected: string) => boolean;
+  guard?: (claim: Claim) => ModelStartGuard | undefined;
+  version?: (claim: Claim) => string | false | undefined;
   recordDeferredCleanup: (claim: Claim, artifact: string) => void;
 };
 
 export function createIssueDevelopment({ delivery, claims, abortSignal, connectionFor, save, permits, stillAssignee, saveStoppedAndRetry,
-  recordDeferredCleanup }: IssueDevelopmentOptions) {
+  recordDeferredCleanup, guard, version, refusedBeforeStart }: IssueDevelopmentOptions) {
   return async function develop(c: Claim, spec: DeliverySpec, upstream: string[], recoverCheckedHead?: string, deferIfNoDevice = false,
     localCandidate?: LocalCandidate) {
+    const startGuard = guard?.(c);
+    const changed = () => startGuard && startGuard.version !== version?.(c);
     const connection = connectionFor(c.claimedBy);
     const remote = issuePublisher(connection);
     const current = () => claims.get(c.number) ?? c;
@@ -114,7 +119,8 @@ export function createIssueDevelopment({ delivery, claims, abortSignal, connecti
       const reuseApprovedRevision = c.pendingWorkerAttempt && c.recoveryDispatchAttempt === c.pendingWorkerAttempt && c.sourceRefresh
         && amendmentRecoveryBound(c, c.pendingWorkerAttempt, c.sourceRefresh.revision);
       let reviewedHandoff = reuseApprovedRevision ? c.sourceHandoff : undefined;
-      const prepared = c.prepared ?? await delivery.prepare({ number: c.number, spec, branch, publisher: remote, upstream,
+      if (changed()) throw new IssueDeliverySourcesChanged();
+      const prepared = c.prepared ?? await delivery.prepare({ ...(startGuard ? { startGuard } : {}), number: c.number, spec, branch, publisher: remote, upstream,
         ...(c.deviceWait || c.pendingWorkerAttempt ? { requireDevice: true as const } : {}),
         ...(deferIfNoDevice ? { deferIfNoDevice: true as const } : {}),
         ...(recoverCheckedHead ? { recoverCheckedHead } : {}),
@@ -248,7 +254,7 @@ export function createIssueDevelopment({ delivery, claims, abortSignal, connecti
         accountAssignment => save({ ...current(), accountAssignment }, "account-assigned"));
       if (!c.prepared) {
         abortSignal.throwIfAborted();
-        if (current().phase !== "developing") throw new IssueDeliverySourcesChanged();
+        if (changed() || current().phase !== "developing") throw new IssueDeliverySourcesChanged();
         save({ ...current(), prepared, phase: "readyToPublish" }, "local-check-complete");
       }
       const verified = Object.hasOwn(prepared.checked ?? {}, "runReceipt") ? current() : undefined;
@@ -313,7 +319,7 @@ export function createIssueDevelopment({ delivery, claims, abortSignal, connecti
       const latest = current();
       checkRetry();
       if (latest.phase !== "readyToPublish" || !isDeepStrictEqual(latest.sourceHandoff, handoff)
-        || !permits(c.claimedBy) || (c.approval && delivery.reviewScopeCurrent && !delivery.reviewScopeCurrent(latest))) {
+        || changed() || !permits(c.claimedBy) || (c.approval && delivery.reviewScopeCurrent && !delivery.reviewScopeCurrent(latest))) {
         throw new IssueDeliverySourcesChanged();
       }
       const profile = delivery.repositoryJest;
@@ -345,6 +351,13 @@ export function createIssueDevelopment({ delivery, claims, abortSignal, connecti
       save({ ...current(), pull, phase: "submitted" }, "published");
     } catch (error) {
       const last = current();
+      if (startGuard && changed() && !last.sessionId && !last.prepared && !last.target && !last.pendingWorkerAttempt
+        && refusedBeforeStart?.(last, startGuard.version) && !last.issueCandidates?.length && !last.sourceRefresh && !abortSignal.aborted) {
+        // 启动前失效时仍是原任务。已签发但未确认的占位继续由队列门禁拦截。
+        const { deviceWait: _oldOffer, ...waiting } = last;
+        save({ ...waiting, phase: "waiting" }, "evidence-waiting");
+        return;
+      }
       if (error instanceof IssueDeviceUnavailable) {
         if (error.retainedArtifact) recordDeferredCleanup(c, error.retainedArtifact);
         if (deferIfNoDevice && !abortSignal.aborted && last.phase === "waitingDevice"

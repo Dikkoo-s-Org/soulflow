@@ -4,7 +4,7 @@ import test, { type TestContext } from "node:test";
 import type { Checkpoint } from "../../src/audit/contracts.mts";
 import { createAppServerDecisions } from "../../src/execution/codex/app-server/decisions.mts";
 import type { ConversationEvent, PhaseFailureReason } from "../../src/planning/conversation/events.mts";
-import type { ArtifactVersion } from "../../src/planning/conversation/state.mts";
+import type { ArtifactVersion, TaskConclusionReference } from "../../src/planning/conversation/state.mts";
 import {
   createConversationFlows, makePhasePrompt, maxArtifactTextLength, phases, readPhaseOutput, type StoredFlow,
 } from "../../src/planning/conversation/flow.mts";
@@ -58,6 +58,130 @@ function planningFixture(t: TestContext, decision: () => string,
   t.after(() => inbox.close());
   return { calls, runPhase: inbox.runPhase };
 }
+
+test("任务证据引用校验与传递影响草案", async t => {
+  const { inspectTaskEvidence } = await import("../../src/planning/conversation/flow.mts");
+  const { evaluateResearchReport, researchReport } = await import("../../src/planning/conversation/research-evaluation.mts");
+  const { createHash } = await import("node:crypto");
+  const sha256 = (text: string) => createHash("sha256").update(text).digest("hex");
+  const scope = [{ task: "A", dependsOn: [] }, { task: "B", dependsOn: [] }, { task: "C", dependsOn: ["B"] }];
+  const variants = ["supported", "refuted", "conflicting", "insufficient", "empty", "missing", "failed", "invalid", "missing-sources"] as const;
+  for (const variant of variants) await t.test(`[AC-1] [Issue #513] 真实结论评价 ${variant} 只影响直接及传递依赖任务`, async () => {
+    const manager = createConversationFlows(async (_flow, phase) => phase.fields.map(() => "固定报告结论。"), 1);
+    const flow = manager.begin("开发已有功能并核对来源。", "owner");
+    assert.ok(flow);
+    await manager.settled();
+    const artifact = flow.outputs.flatMap(output => output.artifacts).find(item => item.kind === "research");
+    assert.ok(artifact);
+    const revision = "a".repeat(40);
+    const texts = { "docs/one.md": "固定来源之一。", "docs/two.md": "固定来源之二。" };
+    flow.project = { plan: { status: "unconfigured" }, github: { status: "read", repo: "owner/project" },
+      repository: { revision, commits: [] }, planningSources: { omitted: 0, files: Object.entries(texts).map(([path, text]) =>
+        ({ path, status: "read" as const, bytes: Buffer.byteLength(text), sha256: sha256(text) })) } };
+    artifact.repositorySource = { repo: "owner/project", revision };
+    if (variant !== "missing") artifact.researchEvaluation = await evaluateResearchReport(flow, artifact, {
+      async readSources() { return variant === "missing-sources" ? { "docs/two.md": texts["docs/two.md"] } : texts; },
+      async evaluate(input) {
+        const run = { kind: "controlled" as const, model: null, budget: null,
+          elapsedMs: null, timeoutMs: null, usage: null, cost: null };
+        if (variant === "failed") return { receipt: {}, run, failed: true };
+        if (variant === "invalid") return { receipt: {}, run };
+        const section = input.report.sections[0];
+        assert.ok(section);
+        const judgment = variant === "missing-sources" ? "insufficient" : variant;
+        const sources = judgment === "conflicting" ? input.sources : input.sources.slice(0, 1);
+        const conclusions = [{ id: `${input.report.id}@${input.report.version}:c1`, questionId: input.question.id,
+          locator: { section: 0, start: 0, end: section.text.length, quote: section.text },
+          nature: "inference", judgment, reason: "受控逐项评价。", followUp: "核对适用范围并补充独立材料。", checks: null,
+          evidence: sources.map((source, index) => ({ sourceId: source.id, revision: source.revision, sha256: source.sha256,
+            status: source.status, quote: source.text ?? null,
+            relation: source.status !== "read" ? "context" : judgment === "refuted" || judgment === "conflicting" && index === 1
+              ? "refutes" : "supports" })) }];
+        const other = input.sources[1];
+        if (variant === "missing-sources" && other && input.report.sections[1]) {
+          const quote = input.report.sections[1].text;
+          conclusions.push({ id: `${input.report.id}@${input.report.version}:c2`, questionId: input.question.id,
+            locator: { section: 1, start: 0, end: quote.length, quote }, nature: "fact", judgment: "supported",
+            reason: "第二条资料完整。", followUp: "保留原有来源。", checks: null,
+            evidence: [{ sourceId: other.id, revision: other.revision, sha256: other.sha256,
+              status: other.status, quote: other.text ?? null, relation: "supports" }] });
+        }
+        return { run, receipt: { report: { id: input.report.id, version: input.report.version, sha256: input.report.sha256 },
+          questionId: input.question.id, questionType: "answer", conclusions } };
+      },
+    });
+    if (variant !== "missing") assert.equal(artifact.researchEvaluation?.state,
+      variant === "failed" || variant === "invalid" || variant === "missing-sources" ? variant : "evaluated");
+    const report = researchReport(artifact);
+    const reference: TaskConclusionReference = { reportId: report.id, reportVersion: report.version,
+      reportSha256: report.sha256, conclusionId: artifact.researchEvaluation?.conclusions[0]?.id ?? null };
+    const other = artifact.researchEvaluation?.conclusions[1];
+    if (variant === "missing-sources") assert.ok(other);
+    const bindings = scope.map(task => ({ ...task, conclusions: task.task === "B" ? [reference]
+      : task.task === "A" && other ? [{ ...reference, conclusionId: other.id }] : [] }));
+    const before = structuredClone(flow);
+    const result = inspectTaskEvidence(flow, scope, bindings);
+    assert.deepEqual(result.bindings, bindings);
+    assert.deepEqual(result.tasks.map(task => [task.task, task.dependsOn, task.status]), [
+      ["A", [], "ready"], ["B", [], variant === "supported" ? "ready" : "waiting"],
+      ["C", ["B"], variant === "supported" ? "ready" : "waiting"],
+    ]);
+    const direct = result.tasks.find(task => task.task === "B");
+    const transitive = result.tasks.find(task => task.task === "C");
+    assert.ok(direct && transitive);
+    assert.equal(direct.conclusions[0]?.reportVersion, artifact.version);
+    if (variant === "supported") {
+      assert.equal(direct.conclusions[0]?.nature, "inference");
+      assert.equal(direct.conclusions[0]?.judgment, "supported");
+      assert.deepEqual(direct.waits, []);
+      assert.deepEqual(transitive.waits, []);
+    } else {
+      assert.deepEqual(direct.waits[0]?.via, ["B"]);
+      assert.deepEqual(transitive.waits[0]?.via, ["C", "B"]);
+      assert.equal(transitive.waits[0]?.task, "B");
+      assert.deepEqual(transitive.waits[0]?.reference, reference);
+      assert.ok(transitive.waits[0]?.reason);
+      assert.ok(transitive.waits[0]?.followUp);
+    }
+    assert.deepEqual(flow, before);
+    assert.equal(Object.hasOwn(result, "authorization"), false);
+    assert.equal(Object.hasOwn(result, "startPermit"), false);
+    // 仅改变真实引用，问题报告保持原样；无引用的任务不受报告总状态影响。
+    const detached = inspectTaskEvidence(flow, scope, bindings.map(task => ({ ...task, conclusions: [] })));
+    assert.ok(detached.tasks.every(task => task.status === "ready"));
+    assert.deepEqual(flow, before);
+  });
+  await t.test("[AC-1] [Issue #513] 拒绝漏项、未知引用、缺省依赖、循环和报告版本不符", async () => {
+    const manager = createConversationFlows(async (_flow, phase) => phase.fields.map(() => "待核对报告。"), 1);
+    const flow = manager.begin("核对引用及任务范围。", "owner");
+    assert.ok(flow);
+    await manager.settled();
+    const artifact = flow.outputs.flatMap(output => output.artifacts).find(item => item.kind === "research");
+    assert.ok(artifact);
+    const report = researchReport(artifact);
+    const reference = { reportId: report.id, reportVersion: report.version, reportSha256: report.sha256, conclusionId: null };
+    const bindings = scope.map(task => ({ ...task, conclusions: task.task === "B" ? [reference] : [] }));
+    const invalid: unknown[] = [
+      bindings.slice(0, 2), [...bindings, bindings[0]],
+      bindings.map(task => task.task === "A" ? { ...task, task: "unknown" } : task),
+      bindings.map(task => task.task === "A" ? { task: task.task, conclusions: [] } : task),
+      bindings.map(task => task.task === "C" ? { ...task, dependsOn: [] } : task),
+      bindings.map(task => task.task === "B" ? { ...task, conclusions: [{ ...reference, reportId: "unknown" }] } : task),
+      bindings.map(task => task.task === "B" ? { ...task, conclusions: [{ ...reference, conclusionId: "unknown" }] } : task),
+      bindings.map(task => task.task === "B" ? { ...task, conclusions: [{ ...reference, reportVersion: 2 }] } : task),
+      bindings.map(task => task.task === "B" ? { ...task, conclusions: [{ ...reference, reportSha256: "0".repeat(64) }] } : task),
+      bindings.map(task => task.task === "B" ? { ...task, conclusions: [reference, reference] } : task),
+    ];
+    const before = structuredClone(flow);
+    for (const input of invalid) assert.throws(() => inspectTaskEvidence(flow, scope, input), /任务证据绑定无效/);
+    const cyclic = [{ task: "B", dependsOn: ["C"] }, { task: "C", dependsOn: ["B"] }];
+    assert.throws(() => inspectTaskEvidence(flow, cyclic, cyclic.map(task => ({ ...task, conclusions: [] }))), /循环/);
+    const unknownDependency = [{ task: "B", dependsOn: ["unknown"] }];
+    assert.throws(() => inspectTaskEvidence(flow, unknownDependency,
+      unknownDependency.map(task => ({ ...task, conclusions: [] }))), /依赖不可核对/);
+    assert.deepEqual(flow, before);
+  });
+});
 
 test("开发说明中的名称与多项示例不改变开发意图", async t => {
   const prompts = [

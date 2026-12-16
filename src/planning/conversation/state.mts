@@ -101,6 +101,57 @@ export type ResearchHumanJudgment = {
 export type ReplanFeedback = { batchId: string; findings: string; sourcePaths?: readonly string[] };
 export type DiscoveredIssue = Readonly<{ repo: string; number: number }>;
 
+export type TaskConclusionReference = Readonly<{
+  reportId: string;
+  reportVersion: number;
+  reportSha256: string;
+  conclusionId: string | null;
+}>;
+export type TaskEvidenceBinding = Readonly<{
+  task: string;
+  dependsOn: readonly string[];
+  conclusions: readonly TaskConclusionReference[];
+}>;
+export type TaskEvidenceScope = Readonly<{ task: string; dependsOn: readonly string[] }>;
+export type TaskEvidenceObservation = TaskConclusionReference & Readonly<{
+  evaluationState: ResearchEvaluation["state"] | "missing";
+  nature?: ResearchConclusion["nature"];
+  judgment?: ResearchJudgment;
+}>;
+export type TaskEvidenceWait = Readonly<{
+  task: string;
+  via: readonly string[];
+  reference: TaskConclusionReference;
+  reason: string;
+  followUp: string;
+}>;
+export type TaskEvidenceState = Readonly<{
+  task: string;
+  dependsOn: readonly string[];
+  status: "ready" | "waiting";
+  conclusions: readonly TaskEvidenceObservation[];
+  waits: readonly TaskEvidenceWait[];
+}>;
+
+export type EvidenceTask = TaskEvidenceState & {
+  criteria: readonly string[];
+  revision: number;
+  approved?: number;
+  // 沿依赖继承原始引用，补证后仍用原始定位关联同一结论的不同版本。
+  sources: readonly TaskConclusionReference[];
+};
+export type BatchEvidence = {
+  bindings: readonly TaskEvidenceBinding[];
+  history: readonly {
+    revision: number;
+    at: number;
+    operation: "bind" | "supplement" | "approve";
+    tasks: readonly EvidenceTask[];
+    supplement?: { reference: TaskConclusionReference; artifact: Artifact };
+  }[];
+  starts: readonly { task: string; version: string; id: string; reservedAt: number; thread?: string; confirmedAt?: number }[];
+};
+
 export type Phase = (typeof phases)[number];
 export type PlanningRound = {
   route: PlanningRoute;

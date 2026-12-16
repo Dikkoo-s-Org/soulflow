@@ -11,14 +11,14 @@ import { acceptanceCriteria, qualityBatchCurrent, qualityCurrent, qualityPacket,
 import { creationProofCurrent, draftUsageKey, MissingBatchSources, planConversationDelivery, reviewError, reviewedSelection, ticketPaths,
   type ConversationDeliveryPlanner } from "../../planning/conversation/delivery-loop.mts";
 import { IssueCoverageGap, type SelectGitHubIssues } from "../../planning/github-selection.mts";
-import { createConversationPublication, creationPermitted, draftPreviewText, publicationBatch, publicationCheckMessage, publicationQuestion,
+import { createConversationPublication, creationPermitted, evidenceQuestions, draftPreviewText, publicationBatch, publicationCheckMessage, publicationQuestion,
   sourceProducers, type PlannedPublication } from "./publication.mts";
 import type { DecisionCard } from "../decisions/demo.mts";
 import { GitHubCandidateReadError, type Claim, type createIssueDispatch } from "../issue/dispatch.mts";
 import { preparePlannedIssues } from "../issue/publication.mts";
 import { activePrePrAmendment, amendedScope, amendmentRecoveryBound } from "../issue/amendment/record.mts";
 
-import { type IssueProposal, storedProposalField } from "./proposal.mts";
+import { createEvidenceControl, type IssueProposal, proposalCheckpoint, storedProposalField } from "./proposal.mts";
 
 export type { IssueProposal } from "./proposal.mts";
 
@@ -35,6 +35,7 @@ const validated = (p: IssueProposal, flow: Flow | undefined) => valid(p, flow) &
     && JSON.stringify(finding.paths) === JSON.stringify(ticketPaths(ticket)))));
 
 export function createConversationDelivery(github: Pick<ReturnType<typeof createIssueDispatch>, "permits" | "suggest" | "claimApproved">
+  & Partial<Pick<ReturnType<typeof createIssueDispatch>, "registerTaskEvidence">>
   & { deviceRepair?: boolean }, store: Checkpoint<IssueProposal, ConversationDeliveryEvent>,
   select: SelectGitHubIssues, review: QualityReviewer,
   readSources: (revision: string, paths: string[], signal: AbortSignal) => Promise<Record<string, string>>,
@@ -43,7 +44,7 @@ export function createConversationDelivery(github: Pick<ReturnType<typeof create
   const abort = new AbortController();
   const active = new Set<Promise<unknown>>();
   function save(p: IssueProposal, actor = p.actor) {
-    if (!store.save(p.id, p, { kind: "github.selection", flowId: p.flowId, subject: p.id, details: {
+    if (!store.save(p.id, proposalCheckpoint(p), { kind: "github.selection", flowId: p.flowId, subject: p.id, details: {
       actor, status: p.status, approvedAt: p.approvedAt, planId: p.planId, version: p.version, base: p.base,
       quality: p.quality, reason: p.error,
       ...(p.repairAuthorization ? { repairAuthorization: p.repairAuthorization } : {}),
@@ -60,7 +61,7 @@ export function createConversationDelivery(github: Pick<ReturnType<typeof create
     return true;
   }
   function holdPublication(p: IssueProposal, actor: string) {
-    const held: IssueProposal = { ...p, status: "uncertain", error: publicationCheckMessage(p) };
+    const held: IssueProposal = { ...(proposals.get(p.id) ?? p), status: "uncertain", error: publicationCheckMessage(p) };
     // 原批准已落库。补偿写入失败时保留本机的续办入口，续办仍需先保存 authorizing。
     if (!save(held, actor)) proposals.set(p.id, held);
   }
@@ -174,7 +175,13 @@ export function createConversationDelivery(github: Pick<ReturnType<typeof create
   const acceptanceText = (item: BatchAcceptance) =>
     `${item.criterion} · ${item.owner === "batch" ? "整批验收" : `关联 Issue #${item.issue}`} · ${item.procedure} → ${item.expected}`;
 
+  const publication = createConversationPublication({ proposals, github, boundProposal, planned, valid, validated, save, holdPublication, signal: abort.signal, active });
+  const taskEvidence = createEvidenceControl({ proposals, save, resume: publication.resumeEvidence,
+    closed: () => abort.signal.aborted,
+    current: (p, flow) => !!validated(p, flow) && github.permits(p.actor) && !abort.signal.aborted,
+    register: github.registerTaskEvidence });
   return {
+    taskEvidence,
     begin: Object.assign(begin, { handlesTickets }),
     cards(flows: Flow[], actor: string): DecisionCard[] {
       return [...proposals.values()].filter(p => p.actor === actor && p.status === "pending"
@@ -190,14 +197,16 @@ export function createConversationDelivery(github: Pick<ReturnType<typeof create
           ...item.validation.map(({ criterion, procedure, expected }) => `${criterion}：${procedure} → ${expected}`),
         ].join("\n")).join("\n\n"),
         questions: [publicationQuestion(p, flows.find(flow => flow.id === p.flowId)?.project?.github.repo,
-          planned?.createFilesAllowed, github.deviceRepair)],
-        timeline: [{ label: "待确认交付范围", at: new Date(p.createdAt).toISOString() }],
+          planned?.createFilesAllowed, github.deviceRepair), ...evidenceQuestions(p, flows.find(flow => flow.id === p.flowId))],
+        timeline: [{ label: "待确认交付范围", at: new Date(p.createdAt).toISOString() },
+          ...(p.taskEvidence?.history.map(frame => ({ label: "已绑定任务依赖", at: new Date(frame.at).toISOString() })) ?? [])],
       }));
     },
     statuses(flows: Flow[], actor: string) {
       const latest = new Map([...proposals.values()].filter(p => p.actor === actor && valid(p, flows.find(flow => flow.id === p.flowId)))
         .map(p => [p.flowId, p]));
-      return [...latest.values()].map(({ flowId, status, items, approvedAt, error, quality, drafts, published, batchAcceptance, sourceFindings, sourceError }) => ({
+      return [...latest.values()].map(({ flowId, status, items, approvedAt, error, quality, drafts, published, batchAcceptance, sourceFindings, sourceError, taskEvidence, id, version }) => ({
+        ...(taskEvidence ? { batchId: id, version, taskEvidence } : {}),
         flowId, status, approved: approvedAt !== undefined, issues: published ?? items.map(item => item.number), error, quality,
         ...(drafts ? { createsIssues: true } : {}),
         ...(batchAcceptance?.length ? { batchAcceptance } : {}),
@@ -276,7 +285,7 @@ export function createConversationDelivery(github: Pick<ReturnType<typeof create
     },
     locks(flowId: string) { return [...proposals.values()].some(p => p.flowId === flowId
       && p.approvedAt !== undefined); },
-    ...createConversationPublication({ proposals, github, boundProposal, planned, valid, validated, save, holdPublication, signal: abort.signal, active }),
+    ...publication,
     async close() { abort.abort(); await Promise.allSettled(active); },
   };
 }

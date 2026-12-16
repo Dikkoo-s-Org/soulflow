@@ -78,7 +78,7 @@ export function createIssueDeveloper(monitor: DispatchMonitor, options: {
     removeDeferredWorkspace = path => rm(path, { recursive: true, force: true }) } = options;
   return async ({ number, flowId, planVersion, spec, branch, upstream, publisher, previousFailure, previousCandidate,
     reviewTarget, beforeIntegratedModel, repairing, workerProof, candidateCheckpoint, requireDevice, deferIfNoDevice, revalidateWorker, workerOffered, sourceHandoff,
-    recoverCheckedHead, failedReviewDraft, localCandidate }, connected, signal, assigned) => {
+    recoverCheckedHead, failedReviewDraft, localCandidate, startGuard }, connected, signal, assigned) => {
     const runOnDevice = !!(workers && workerProof && !reviewTarget && !localCandidate);
     const resume = candidateCheckpoint?.resume;
     if (resume || !localCandidate && previousFailure?.issueCandidateDigest !== undefined) {
@@ -314,7 +314,7 @@ export function createIssueDeveloper(monitor: DispatchMonitor, options: {
           verifyReceipt: receipt =>
             !!receipt.candidatePatch && !!receipt.candidateFiles
               && verifyCandidatePatch(editable, receipt.candidateFiles, receipt.candidatePatch),
-          workerOffered, deferIfNoDevice, target, removeDeferredWorkspace,
+          workerOffered, deferIfNoDevice, startGuard, target, removeDeferredWorkspace,
         });
         stage = "patch";
         if (!deviceScope) throw new IssueDeliverySourcesChanged();
@@ -336,10 +336,11 @@ export function createIssueDeveloper(monitor: DispatchMonitor, options: {
         instructions: spec.instructions, acceptanceTestInstruction, retryInstruction, diagnostic, untrustedContext,
         previousCandidate, previousFailure, reviewFix: !!reviewTarget, hasFailedReviewDraft: !!failedReviewDraft,
         createFiles, resumedCandidate: !!resume,
-        ensureCurrent: handoff || creation.size || resume ? async currentSignal => {
+        startGuard,
+        ensureCurrent: async currentSignal => {
           await ensureCurrent(currentSignal);
           await verifyCreation();
-        } : undefined,
+        },
         onStarting() {
           modelStarting?.();
           modelStarting = undefined;

@@ -5,9 +5,9 @@ import { isDeepStrictEqual } from "node:util";
 import type { Checkpoint, RecordEvents } from "../../audit/contracts.mts";
 import type { RemoteCodeEvent } from "../remote/events.mts";
 import { legacyCodeEditFileBytes, readCodeWorkerConfig } from "../../config/runtime.mts";
-import { IssueDeviceUnavailable, IssueVerificationUncertain } from "../../delivery/execution-contracts.mts";
+import { IssueDeviceUnavailable, IssueVerificationUncertain, type ModelStartGuard } from "../../delivery/execution-contracts.mts";
 import { contentDigest, type CodeOffer, type CodeReceipt, type CodeWork, type CodeWorkerDevice, type CodexInterval, type CodexTiming,
-  readCodexInterval, readCodexTiming, validCodeWork, workerProtocolVersion } from "./protocol.mts";
+  readCodexInterval, readCodexTiming, validCodeWork, workerProtocolVersion, workerDigest, modelStartRequest, type ModelStartReceipt } from "./protocol.mts";
 import { describePatchDiagnostics } from "../patch-diagnostics.mts";
 import { validIsolationDiagnostics } from "../isolation-evidence.mts";
 import { projectCodeWorkerSnapshot } from "./snapshot.mts";
@@ -16,6 +16,7 @@ type Ready = { device: CodeWorkerDevice; send: (offer?: CodeOffer) => void };
 type WorkTarget = Pick<CodeWork, "repo" | "issue"> & { plan: Pick<CodeWork["plan"], "flowId"> };
 type Running = { offer: CodeOffer; settled: (receipt: CodeReceipt) => void; started: (thread: string) => void; startedReceipt?: string; interrupt: () => void;
   revalidate: () => Promise<void>;
+  startGuard?: ModelStartGuard;
   verifyCandidate?: (receipt: Extract<CodeReceipt, { phase: "failed" }>) => boolean };
 const largestFileBytes = (work: CodeWork) => Math.max(0, ...work.files.map(file => file.bytes ?? 0));
 const supportsFileBytes = (device: CodeWorkerDevice, bytes: number) => bytes <= (device.editFileBytes ?? legacyCodeEditFileBytes);
@@ -30,6 +31,7 @@ export function createCodeWorkerPool(store: Checkpoint<WorkerAttempt, RemoteCode
   const revalidatingDevices = new Set<string>();
   const online = new Map<string, { device: CodeWorkerDevice; at: number }>();
   const running = new Map<string, Running>();
+  const requesting = new Map<string, Promise<number>>();
   const wakeups = new Set<() => void>();
   let closed = false;
   const changed = () => { for (const wake of wakeups) wake(); };
@@ -49,8 +51,21 @@ export function createCodeWorkerPool(store: Checkpoint<WorkerAttempt, RemoteCode
     return true;
   }
 
+  function disconnectAttempt(entry: WorkerAttempt) {
+    const previous = entry.state;
+    return save({ ...entry, state: "interrupted", updatedAt: now(),
+      ...(previous === "accepted" || previous === "started" ? { awaitingOutcome: previous } : {}) });
+  }
   for (const entry of attempts.values()) {
-    if (isUnfinishedWorkerAttempt(entry.state) && !save({ ...entry, state: "interrupted", updatedAt: now() })) {
+    // 旧版断线只保存传输状态。从原回执摘要区分设备明确中断与主机单方面断线。
+    if (entry.state === "interrupted" && entry.receipt && !entry.awaitingOutcome && !entry.lateOutcome) {
+      const identity = { id: entry.id, digest: entry.digest, at: entry.receipt.at };
+      const known = (["accepted", "started"] as const).find(phase => entry.receipt?.digest === contentDigest(JSON.stringify({
+        ...identity, phase, ...(phase === "started" ? { thread: entry.receipt?.thread } : {}),
+      })));
+      if (known) attempts.set(entry.id, { ...entry, awaitingOutcome: known });
+    }
+    if (isUnfinishedWorkerAttempt(entry.state) && !disconnectAttempt(entry)) {
       throw Error("无法恢复双机代码派发记录。");
     }
   }
@@ -60,11 +75,11 @@ export function createCodeWorkerPool(store: Checkpoint<WorkerAttempt, RemoteCode
     return { load: assigned.reduce((sum, row) => sum + row.weight, 0), count: assigned.length };
   }
 
-  function availableTargets(work: WorkTarget, requiredFileBytes: number) {
+  function availableTargets(work: WorkTarget, requiredFileBytes: number, guarded = false) {
     const repo = work.repo.toLowerCase();
     return [...waiters.values()]
       .filter(({ device }) => allowed.has(device.id) && device.ready && device.repo === repo
-        && supportsFileBytes(device, requiredFileBytes) && permitsWork(device.id, work))
+        && (!guarded || device.modelStart === true) && supportsFileBytes(device, requiredFileBytes) && permitsWork(device.id, work))
       .map(entry => ({ ...entry, ...capacity(entry.device) }))
       .filter(entry => entry.count < entry.device.slots);
   }
@@ -90,8 +105,54 @@ export function createCodeWorkerPool(store: Checkpoint<WorkerAttempt, RemoteCode
       && latest.plan.flowDigest === scope.plan.flowDigest && latest.plan.batchDigest === scope.plan.batchDigest) return latest;
   }
 
+  async function modelStartReceipt(device: { id: string; instance: string }, receipt: ModelStartReceipt,
+    connected: () => boolean = () => true): Promise<number> {
+    const attempt = attempts.get(receipt.id);
+    if (!allowed.has(device.id) || !attempt || attempt.device !== device.id || attempt.instance !== device.instance
+      || attempt.digest !== receipt.digest || attempt.startVersion !== receipt.version
+      || receipt.round > 2 || (attempt.startProcess && attempt.startProcess !== receipt.process)
+      || modelStartRequest(device.id, device.instance, receipt) !== receipt.request) return 409;
+    const previous = attempt.modelStarts?.find(start => start.id === receipt.request);
+    const active = running.get(attempt.id);
+    if (receipt.phase === "start-confirmed") {
+      if (!previous || previous.version !== receipt.version || (previous.thread && previous.thread !== receipt.thread)) return 409;
+      if (previous.thread) return 200;
+      // 恢复后仍接收原设备的确证；没有运行闭包时由上层按这些持久化事实对账。
+      try { active?.startGuard?.confirm(receipt.request, receipt.thread); } catch { return 503; }
+      return save({ ...attempt, modelStarts: (attempt.modelStarts ?? []).map(start => start.id === receipt.request
+        ? { ...start, thread: receipt.thread } : start), updatedAt: now() }, true) ? 200 : 503;
+    }
+    // 已落库的许可仅能由原运行闭包重取。重启、断线、超时均不能复活未知启动。
+    if (!active?.startGuard || !["accepted", "started"].includes(attempt.state)) return 410;
+    const guard = active.startGuard;
+    if (previous) return previous.thread ? 409 : 200;
+    if (attempt.modelStarts?.some(start => !start.thread)
+      || receipt.round !== (attempt.modelStarts?.length ?? 0) + 1) return 409;
+    const key = `${attempt.id}:${receipt.request}`;
+    const pending = requesting.get(key);
+    if (pending) return pending;
+    const request = (async () => {
+      try {
+        await active.revalidate();
+        const current = attempts.get(attempt.id);
+        if (!current || running.get(attempt.id) !== active || !allowed.has(device.id)
+          || !permitsWork(device.id, current) || !["accepted", "started"].includes(current.state)) return 410;
+        if (!connected()) return 403;
+        if (current.modelStarts?.some(start => !start.thread)
+          || receipt.round !== (current.modelStarts?.length ?? 0) + 1) return 409;
+        try { guard.reserve(receipt.request); } catch { return 403; }
+        // 占位与本地记录之间失败时保留业务占位，绝不凭超时解锁。
+        return save({ ...current, startProcess: receipt.process, updatedAt: now(), modelStarts: [...(current.modelStarts ?? []),
+          { id: receipt.request, version: receipt.version }] }, true) ? 200 : 503;
+      } catch (error) { return error instanceof IssueVerificationUncertain ? 403 : 503; }
+    })();
+    requesting.set(key, request);
+    try { return await request; } finally { requesting.delete(key); }
+  }
+
   return {
     config,
+    modelStartReceipt,
     permits: (id: string) => allowed.has(id),
     hasAvailableDevice: (repo: string, issue: number, flowId: string, requiredFileBytes = 0) =>
       !closed && availableTargets({ repo, issue, plan: { flowId } }, requiredFileBytes).length > 0,
@@ -138,6 +199,7 @@ export function createCodeWorkerPool(store: Checkpoint<WorkerAttempt, RemoteCode
         && row.repo === device.repo && row.state === "offered");
       const replay = offered && running.get(offered.id);
       if (offered && replay && device.ready && supportsFileBytes(device, largestFileBytes(replay.offer.work))
+        && (!replay.offer.startVersion || device.modelStart === true)
         && permitsWork(device.id, replay.offer.work)) {
         // 重发会返回完整工单，先回读 GitHub 归属。复核失败时沿用普通长轮询。
         revalidatingDevices.add(device.id);
@@ -168,17 +230,30 @@ export function createCodeWorkerPool(store: Checkpoint<WorkerAttempt, RemoteCode
       return { status: 200, offer: offer ?? null } as const;
     },
     receipt(device: { id: string; instance: string }, receipt: CodeReceipt) {
+      if (receipt.phase === "start-request" || receipt.phase === "start-confirmed") return 422;
       const attempt = attempts.get(receipt.id);
       if (!allowed.has(device.id) || !attempt || attempt.device !== device.id ||
           attempt.instance !== device.instance || attempt.digest !== receipt.digest) return 409;
       const { tokenTurns, ...receiptWithoutUsage } = receipt as CodeReceipt & Pick<NonNullable<WorkerAttempt["receipt"]>, "tokenTurns">;
       if (attempt.state === "interrupted") {
         const prior = attempt.receipt;
-        // 原设备可补齐已中断派发的用量。交付状态、补丁、时间和回执摘要继续使用原记录。
-        if (prior && tokenTurns && receipt.at >= prior.at) {
-          if (prior.tokenTurns && !isDeepStrictEqual(prior.tokenTurns, tokenTurns)) return 409;
-          if (!prior.tokenTurns) {
-            const reconciled = { ...attempt, receipt: { ...prior, tokenTurns } };
+        // 迟到结果只对账原尝试，不采纳补丁，不唤醒执行器，也不替代缺失的启动确证。
+        if (prior && receipt.at >= prior.at) {
+          if (tokenTurns && prior.tokenTurns && !isDeepStrictEqual(prior.tokenTurns, tokenTurns)) return 409;
+          let reconciled = attempt;
+          if (receipt.phase === "tested" || receipt.phase === "failed" || receipt.phase === "interrupted" || receipt.phase === "declined") {
+            const digest = contentDigest(JSON.stringify(receiptWithoutUsage));
+            if (attempt.lateOutcome && attempt.lateOutcome.digest !== digest) {
+              // 设备丢失首次响应后会在重启时用新的时间清账，保留原终态。
+              return receipt.phase === "interrupted" ? 410 : 409;
+            }
+            if (attempt.awaitingOutcome) {
+              const { awaitingOutcome: _pending, ...previous } = attempt;
+              reconciled = { ...previous, lateOutcome: { at: receipt.at, phase: receipt.phase, digest } };
+            }
+          }
+          if (tokenTurns && !prior.tokenTurns) reconciled = { ...reconciled, receipt: { ...prior, tokenTurns } };
+          if (reconciled !== attempt) {
             if (!store.save(attempt.id, reconciled)) return 503;
             attempts.set(attempt.id, reconciled);
           }
@@ -207,6 +282,8 @@ export function createCodeWorkerPool(store: Checkpoint<WorkerAttempt, RemoteCode
       }
       const digest = contentDigest(JSON.stringify(receiptIdentity));
       const active = running.get(attempt.id);
+      if (attempt.startVersion && receipt.phase === "started"
+        && !attempt.modelStarts?.some(start => start.thread === receipt.thread)) return 409;
       const notifyStarted = () => {
         if (receipt.phase !== "started" || !active || active.startedReceipt === digest) return;
         // 业务回调可能写库失败；成功返回后才确认，重放仍可补齐尚未成功的开工通知。
@@ -263,12 +340,15 @@ export function createCodeWorkerPool(store: Checkpoint<WorkerAttempt, RemoteCode
     async execute(work: CodeWork, signal: AbortSignal, timeoutMs: number, started: (thread: string) => void,
       revalidate: (signal: AbortSignal) => Promise<void>,
       verifyCandidate?: (receipt: Extract<CodeReceipt, { phase: "failed" }>) => boolean,
-      offered?: (attemptId: string) => void, deferIfNoDevice = false) {
+      offered?: (attemptId: string) => void, deferIfNoDevice = false, startGuard?: ModelStartGuard) {
       if (!validCodeWork(work, config)) throw Error("已批准的远端工单上下文无效。");
+      if (startGuard && !workerDigest.test(startGuard.version)) throw Error("模型启动证据版本无效。");
+      if ([...attempts.values()].some(row => row.repo.toLowerCase() === work.repo.toLowerCase() && row.issue === work.issue
+        && (row.awaitingOutcome || row.modelStarts?.some(start => !start.thread)))) throw new IssueVerificationUncertain("needs-reconciliation");
       const availabilityDeadline = AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]);
       const weight = work.files.length;
       const requiredFileBytes = largestFileBytes(work);
-      const pickTarget = () => availableTargets(work, requiredFileBytes)
+      const pickTarget = () => availableTargets(work, requiredFileBytes, !!startGuard)
         .sort((a, b) => (a.load + weight) / a.device.slots - (b.load + weight) / b.device.slots
           || a.count - b.count || a.device.id.localeCompare(b.device.id))[0];
       // 等待设备可能跨过 Issue 改派或正文修改。只在准备发出时回读，再用最新连接分配。
@@ -290,13 +370,15 @@ export function createCodeWorkerPool(store: Checkpoint<WorkerAttempt, RemoteCode
         const executionDeadline = AbortSignal.any([signal, AbortSignal.timeout(timeoutMs + config.receiptGraceMs)]);
         const id = randomUUID();
         const digest = contentDigest(JSON.stringify(work));
-        const offer = { id, digest, version: workerProtocolVersion, work };
+        const offer = { id, digest, version: workerProtocolVersion, work,
+          ...(startGuard ? { startVersion: startGuard.version } : {}) };
         if (Buffer.byteLength(JSON.stringify({ offer })) > config.messageBytes) throw Error("工单上下文超过设备接收上限。");
         const assignedAt = now();
         const attempt: WorkerAttempt = { id, device: device.id, name: device.name, instance: device.instance, repo: work.repo, issue: work.issue,
           revision: work.revision, digest, issueRevision: work.issueRevision,
           flowId: work.plan.flowId, state: "offered", assignedAt, updatedAt: assignedAt,
-          plan: work.plan, slots: device.slots, assignedLoad: target.load, weight, files: work.files };
+          plan: work.plan, slots: device.slots, assignedLoad: target.load, weight, files: work.files,
+          ...(startGuard ? { startVersion: startGuard.version } : {}) };
         if (!save(attempt)) throw Error("无法保存设备派发记录。");
         try { offered?.(id); }
         catch (error) {
@@ -317,10 +399,11 @@ export function createCodeWorkerPool(store: Checkpoint<WorkerAttempt, RemoteCode
           };
           const interrupted = () => {
             const current = attempts.get(id);
-            if (current && isUnfinishedWorkerAttempt(current.state)) save({ ...current, state: "interrupted", updatedAt: now() });
+            if (current && isUnfinishedWorkerAttempt(current.state)) disconnectAttempt(current);
             settle();
           };
           running.set(id, { offer, settled: settle, started, interrupt: interrupted,
+            ...(startGuard ? { startGuard } : {}),
             revalidate: () => revalidate(executionDeadline),
             ...(verifyCandidate ? { verifyCandidate } : {}) });
           executionDeadline.addEventListener("abort", interrupted, { once: true });

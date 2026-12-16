@@ -6,6 +6,40 @@ import type { Artifact, Flow, PlanningRound } from "./state.mts";
 import { definitions, isPlanningRoute, phaseAt, planningPath } from "./phases.mts";
 import { isStoredResearchEvaluation } from "./research-evaluation.mts";
 
+// 独立状态缺失代表旧批次；已有记录必须完整，不能把残缺的等待或占位当作未设置。
+export function storedBatchEvidence(value: unknown) {
+  if (!isRecord(value) || !Array.isArray(value.bindings) || !value.bindings.length
+    || !Array.isArray(value.history) || !value.history.length || !Array.isArray(value.starts)) return false;
+  const tasks = new Set<string>();
+  for (const row of value.bindings) {
+    if (!isRecord(row) || !isText(row.task) || tasks.has(row.task) || !isListOf(row.dependsOn, isText)
+      || !isListOf(row.conclusions, isRecord)) return false;
+    tasks.add(row.task);
+  }
+  for (const [index, frame] of value.history.entries()) {
+    if (!isRecord(frame) || frame.revision !== index + 1 || !isPositiveInteger(frame.at)
+      || (index === 0 ? frame.operation !== "bind" : frame.operation !== "approve" && frame.operation !== "supplement")
+      || !Array.isArray(frame.tasks) || frame.tasks.length !== tasks.size) return false;
+    const remaining = new Set(tasks);
+    for (const task of frame.tasks) {
+      if (!isRecord(task) || !isText(task.task) || !remaining.delete(task.task) || !isPositiveInteger(task.revision)
+        || !isListOf(task.criteria, isText) || !isListOf(task.dependsOn, isText)
+        || !isListOf(task.sources, isRecord) || !isListOf(task.conclusions, isRecord) || !Array.isArray(task.waits)
+        || task.status !== (task.waits.length ? "waiting" : "ready")
+        || (task.approved !== undefined && (task.approved !== task.revision || task.waits.length))) return false;
+    }
+  }
+  const ids = new Set<string>();
+  for (const start of value.starts) {
+    if (!isRecord(start) || !isText(start.task) || !tasks.has(start.task) || !isPositiveInteger(start.reservedAt)
+      || !isText(start.version) || !sha256HexPattern.test(start.version) || !isText(start.id) || !sha256HexPattern.test(start.id)
+      || ids.has(start.id) || (start.thread === undefined ? start.confirmedAt !== undefined
+        : !isText(start.thread) || !start.thread || !isPositiveInteger(start.confirmedAt))) return false;
+    ids.add(start.id);
+  }
+  return true;
+}
+
 function isPlanningRound(value: unknown): value is PlanningRound {
   if (!isRecord(value) || !isPlanningRoute(value.route) || !isPositiveInteger(value.researchVersion)
     || !isText(value.reason) || !value.reason.trim() || !isPositiveInteger(value.completed)

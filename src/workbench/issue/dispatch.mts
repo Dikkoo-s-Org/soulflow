@@ -2,6 +2,7 @@ import { isDeepStrictEqual } from "node:util";
 import type { Checkpoint } from "../../audit/contracts.mts";
 import type { GitHubIssueEvent } from "../../delivery/issue/events.mts";
 import type { IssueDetail, IssueTracker } from "../../connections/issue-tracker.mts";
+import { IssueDeliverySourcesChanged, type ModelStartGuard, type TaskEvidenceControl } from "../../delivery/execution-contracts.mts";
 import type { DeliveryFailure, VerifyIssue } from "../../delivery/execution-contracts.mts";
 import { restoreIssueClaim } from "../../delivery/issue/recovery.mts";
 import { observeRemoteIssue, type Claim, type RemoteIssueState, type StoredClaim } from "../../delivery/issue/state.mts";
@@ -101,6 +102,58 @@ export function createIssueDispatch(tracker: IssueTracker, store: Checkpoint<Sto
       return false;
     }
   }
+  let evidence: TaskEvidenceControl | undefined;
+  const version = (claim: Claim) => evidence?.version(claim.requestId, claim.number);
+  function guard(owner: Claim): ModelStartGuard | undefined {
+    const control = evidence;
+    const expected = version(owner);
+    if (expected === false) throw new IssueDeliverySourcesChanged();
+    if (!control || !expected) return;
+    const { number, requestId } = owner;
+    return {
+      version: expected,
+      reserve(id) {
+        const claim = claims.get(number);
+        if (!claim || claim.requestId !== requestId || !permits(claim.claimedBy)
+          || !isDeepStrictEqual(claim.approval, owner.approval) || !isDeepStrictEqual(claim.delivery, owner.delivery)
+          || delivery?.reviewScopeCurrent?.(claim) === false || abort.signal.aborted) throw new IssueDeliverySourcesChanged();
+        control.reserve(requestId, number, expected, id);
+      },
+      confirm(id, thread) {
+        if (!control.confirm(requestId, number, expected, id, thread)) throw new IssueDeliverySourcesChanged();
+      },
+    };
+  }
+  function reconcileStarts() {
+    const workers = delivery?.automaticWorkerRepair;
+    if (!workers || !evidence) return;
+    for (const claim of claims.values()) {
+      for (const attempt of workers.attemptsForIssue(tracker.repo, claim.number)) {
+        for (const start of attempt.modelStarts ?? []) {
+          if (start.thread) evidence.confirm(claim.requestId, claim.number, start.version, start.id, start.thread);
+        }
+      }
+    }
+  }
+  // PR 续修直接调用 prepare，也要从原认领绑定逐轮许可。
+  if (delivery?.conversation) {
+    const { prepare, reviewScopeCurrent } = delivery;
+    const repairs = new WeakMap<object, string>();
+    delivery = { ...delivery,
+      ...(reviewScopeCurrent ? { reviewScopeCurrent(claim: Claim) {
+        const expected = claim.reviewFix && repairs.get(claim.reviewFix);
+        return (!expected || expected === version(claim)) && reviewScopeCurrent(claim);
+      } } : {}),
+      async prepare(input, ...rest) {
+        const claim = claims.get(input.number);
+        const startGuard = input.startGuard ?? (claim && guard(claim));
+        if (input.reviewTarget && claim?.reviewFix && startGuard) repairs.set(claim.reviewFix, startGuard.version);
+        const prepared = await prepare(startGuard ? { ...input, startGuard } : input, ...rest);
+        if (claim && startGuard && version(claim) !== startGuard.version) throw new IssueDeliverySourcesChanged();
+        return prepared;
+      },
+    };
+  }
   const reviews = createIssueDeliveryReviews({ claims, delivery, repo: tracker.repo, signal: abort.signal, maxActive,
     connectionFor, save, log, permits, syncDelivery: () => syncDelivery() });
   const autoMerge = mergeOptions && delivery
@@ -163,8 +216,15 @@ export function createIssueDispatch(tracker: IssueTracker, store: Checkpoint<Sto
     if (abort.signal.aborted) return;
     candidates = available.map(item => observeRemoteIssue({ ...item, pulls: [] }));
   }
-  const issueDevelopment = (options = delivery) => createIssueDevelopment({ delivery: options, claims, abortSignal: abort.signal, connectionFor,
+  const issueDevelopment = (options = delivery) => createIssueDevelopment({ delivery: options, claims, guard, version, abortSignal: abort.signal, connectionFor,
     save, permits, stillAssignee,
+    refusedBeforeStart(claim, expected) {
+      const id = claim.deviceWait?.offered;
+      if (!id) return true;
+      const attempt = delivery?.automaticWorkerRepair?.attemptsForIssue(tracker.repo, claim.number).find(row => row.id === id);
+      return attempt?.state === "failed" && attempt.startVersion === expected && !attempt.modelStarts?.length
+        && attempt.receipt?.failureFrom === "accepted" && attempt.receipt.failureStage === "codex";
+    },
     saveStoppedAndRetry: (owner, stopped, event) => saveStopped(owner, stopped, event, true),
     recordDeferredCleanup(c, artifact) {
       const issue = subject(c.number);
@@ -176,9 +236,13 @@ export function createIssueDispatch(tracker: IssueTracker, store: Checkpoint<Sto
   });
   const develop = issueDevelopment();
   const claiming = createIssueClaims({ claims, jobs, maxActive, delivery, allowedIssues, signal: abort.signal,
+    evidenceVersion: (id, number) => evidence?.version(id, number),
     connectionFor, permits, save, saveStopped, log, verify, dispatchReady: () => dispatchReady() });
   const dispatchReady = createIssueReadyQueue({
     tracker, delivery, claims, signal: abort.signal, maxActive, jobs, deliveries, pendingRequest: claiming.pendingRequest,
+    evidenceReady: claim => version(claim) !== false
+      && (!claim.prepared && !claim.issueCandidates?.length && !claim.localCandidateRecovery
+        || evidence?.hasCurrentStart(claim.requestId, claim.number) !== false),
     dispatchReviewFix, queueWorkerRetry, connectionFor, save, permits, hasAvailableDevice,
     develop: automatic => automatic ? issueDevelopment(automatic) : develop,
   });
@@ -212,6 +276,12 @@ export function createIssueDispatch(tracker: IssueTracker, store: Checkpoint<Sto
     connection: connectionFor, delivery, permits, busy: number => deliveries.has(number), dispatch: dispatchReady,
     latestFailure(c) { const scope = workerScope(tracker.repo, c); return scope && delivery?.failedWorkerAttempt?.(scope); } });
   return {
+    registerTaskEvidence(control: TaskEvidenceControl) {
+      if (evidence && !evidence.closed()) throw Error("本仓已注册任务证据协调器。");
+      evidence = control;
+      reconcileStarts();
+      return reconcileStarts;
+    },
     snapshot: (canClaim: boolean, actor?: string) => issueDispatchSnapshot(tracker.repo, claims, candidates, canClaim, delivery, actor, usage),
     enableCandidatePlanning(plan: NonNullable<typeof planCandidates>) { planCandidates = plan; },
     permits,

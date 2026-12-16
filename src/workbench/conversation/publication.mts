@@ -3,7 +3,7 @@ import { issueRevision } from "../../connections/issue-tracker.mts";
 import type { Claim } from "../../delivery/issue/state.mts";
 import { validateCreateFiles, type DeliverySpec } from "../../delivery/plan.mts";
 import { sha256Hex } from "../../integrity/sha256.mts";
-import { creationProofCurrent } from "../../planning/conversation/delivery-loop.mts";
+import { approveEvidence, bindEvidence, creationProofCurrent, evidenceScope, taskForIssue } from "../../planning/conversation/delivery-loop.mts";
 import type { Flow } from "../../planning/conversation/flow.mts";
 import type { QualityTicket } from "../../planning/tickets/quality.mts";
 import { ticketDeliveryLines } from "../../planning/tickets/delivery.mts";
@@ -35,6 +35,52 @@ export function creationPermitted(p: IssueProposal, allowed?: readonly string[])
       maxFiles: allowed.length, isAllowed: path => allowed.includes(path) });
     return true;
   } catch { return false; }
+}
+
+// 授权卡和 HTTP 显式绑定共用同一组原始结论，序号只在本批次内显示。
+function evidenceChoices(flow: Flow) {
+  return flow.outputs.flatMap(output => output.artifacts.flatMap(report => {
+    const evaluation = report.researchEvaluation;
+    if (report.kind !== "research" || !evaluation) return [];
+    const rows = evaluation.conclusions.length ? evaluation.conclusions : [undefined];
+    return rows.map(row => ({
+      reference: { reportId: report.id, reportVersion: report.version,
+        reportSha256: evaluation.report.sha256, conclusionId: row?.id ?? null },
+      label: row?.locator.quote ?? "本次调研没有可核对的结论",
+    }));
+  }));
+}
+
+export function evidenceQuestions(p: IssueProposal, flow: Flow | undefined) {
+  const current = p.taskEvidence?.history.at(-1);
+  if (current) return [{ id: "evidenceRevision", title: "核对证据版本",
+    prompt: current.tasks.map(t => `${t.task} · ${t.waits[0]?.reason ?? "可以继续"}`).join("\n"),
+    options: [{ label: String(current.revision), description: "仅授权当前版本中可继续的任务" }], allowCustom: false }];
+  const choices = flow && evidenceChoices(flow);
+  if (!choices?.length) return [];
+  const tasks = evidenceScope(p).map(item => item.task);
+  return [{ id: "taskReferences", title: "各任务直接依赖哪些调研结论？", allowCustom: true,
+    prompt: [`按任务 ${tasks.join("、")} 的顺序填写结论序号。用 / 分隔任务，用逗号分隔同一任务的多个序号，无直接依赖填 0。间接依赖自动计算。`,
+      ...choices.map((item, i) => `${i + 1}. ${item.label}`)].join("\n"),
+    options: [{ label: "均无直接依赖", description: "独立于本报告的结论" },
+      { label: "均依赖全部结论", description: "任何一条未通过就等待补证" }] }];
+}
+
+function bindAnswers(p: IssueProposal, flow: Flow, answer: unknown) {
+  if (typeof answer !== "string") return;
+  const choices = evidenceChoices(flow);
+  if (!choices.length) return;
+  const scope = evidenceScope(p);
+  const rows = answer === "均无直接依赖" ? scope.map(() => "0")
+    : answer === "均依赖全部结论" ? scope.map(() => choices.map((_, i) => i + 1).join(","))
+    : answer.trim().split(/\r?\n|\//);
+  if (rows.length !== scope.length) return;
+  const bindings = scope.map(({ task, dependsOn }, i) => {
+    const row = rows[i]?.trim();
+    return { task, dependsOn, conclusions: row === "0" ? [] : row?.split(/[,，]/).map(index =>
+      /^[1-9]\d*$/.test(index.trim()) ? choices[Number(index) - 1]?.reference : undefined) };
+  });
+  return bindEvidence(p, flow, bindings);
 }
 
 export function publicationQuestion(p: IssueProposal, repo?: string, allowed?: readonly string[], deviceRepair = false) {
@@ -101,6 +147,7 @@ type PublicationOptions = {
 
 export function createConversationPublication({ proposals, github, boundProposal, planned, valid, validated, save, holdPublication, signal, active }: PublicationOptions) {
   const canPublish = (p: IssueProposal) => creationPermitted(p, planned?.createFilesAllowed);
+  const latest = (p: IssueProposal) => proposals.get(p.id) ?? p;
   async function deliver(p: IssueProposal, flow: Flow | undefined, actor: string, resumeClaims: boolean) {
     const quality = p.quality;
     if (!quality || !validated(p, flow) || !canPublish(p)) return 409;
@@ -130,10 +177,18 @@ export function createConversationPublication({ proposals, github, boundProposal
             criteria: [...draft.criteria], validation: [...draft.validation], issueText: issue.body,
             ...(draft.sources ? { sourcePaths: [...draft.sources] } : {}) };
         });
-        publication = { ...p, published: items.map(item => item.number) };
+        publication = { ...latest(p), published: items.map(item => item.number) };
         if (!save(publication, actor)) throw Error("无法保存本轮创建的 Issue。");
       }
-      const specs = new Map(items.map(({ number, instructions, files, dependsOn, revision, validation, sourcePaths }): [number, DeliverySpec & { issueRevision: string }] => {
+      const now = latest(publication);
+      const allowed = items.filter(item => {
+        if (!now.taskEvidence) return true;
+        const id = taskForIssue(now, item.number);
+        if (now.resumingTask && now.resumingTask !== id) return false;
+        const task = now.taskEvidence.history.at(-1)?.tasks.find(t => t.task === id);
+        return task?.status === "ready" && task.approved === task.revision;
+      });
+      const specs = new Map(allowed.map(({ number, instructions, files, dependsOn, revision, validation, sourcePaths }): [number, DeliverySpec & { issueRevision: string }] => {
         const sourceFrom = handoffs.get(number);
         const createFiles = creation.get(number);
         return [number, { instructions: [instructions, ...verificationText(validation)].join("\n"),
@@ -143,9 +198,10 @@ export function createConversationPublication({ proposals, github, boundProposal
           ...(sourcePaths?.length ? { sourcePaths } : {}), issueRevision: revision }];
       }));
       signal.throwIfAborted();
-      await github.claimApproved(p.id, actor, specs, { flowId: p.flowId, planId: p.planId, version: p.version,
+      if (specs.size) await github.claimApproved(p.id, actor, specs, { flowId: p.flowId, planId: p.planId, version: p.version,
         quality: { policy: quality.policy, flowDigest: quality.flowDigest, batchDigest: quality.batchDigest } }, resumeClaims);
-      if (save({ ...publication, status: "submitted", error: "" }, actor)) return 200;
+      const { resumingTask: _resumed, ...finished } = latest(publication);
+      if (save({ ...finished, status: "submitted", error: "" }, actor)) return 200;
       holdPublication(publication, actor);
       return 503;
     } catch {
@@ -162,6 +218,14 @@ export function createConversationPublication({ proposals, github, boundProposal
   }
 
   return {
+    async resumeEvidence(p: IssueProposal, flow: Flow, actor: string,
+      approved: NonNullable<IssueProposal["taskEvidence"]>, task: string) {
+      if (!p.taskEvidence || p.status !== "submitted" || !github.permits(actor)
+        || !validated(p, flow) || p.actor !== actor || latest(p) !== p) return 409;
+      const resumed = { ...p, taskEvidence: approved, resumingTask: task, status: "authorizing" as const };
+      if (!save(resumed, actor)) return 503;
+      return finishPublication(resumed, flow, actor, true);
+    },
     publicationNeedsCheck(id: string, actor: string) {
       const p = proposals.get(id);
       return p?.actor === actor && approvedAndUncertain(p);
@@ -198,7 +262,7 @@ export function createConversationPublication({ proposals, github, boundProposal
       const flow = flows.find(flow => flow.id === p.flowId);
       if (p.repairAuthorization !== undefined || !p.quality || p.status !== "pending" || !validated(p, flow)) return 409;
       if (!input || typeof input !== "object" || !Object.hasOwn(input, "authorization")
-        || Object.keys(input).some(key => key !== "authorization" && key !== "allowSameScopeRepair")) return 422;
+        || Object.keys(input).some(key => key !== "authorization" && key !== "allowSameScopeRepair" && key !== "evidenceRevision" && key !== "taskReferences")) return 422;
       const { authorization: value, allowSameScopeRepair } = input as { authorization: unknown; allowSameScopeRepair?: unknown };
       if ((value !== (p.drafts ? approveCreation : approve) && value !== decline)
         || (Object.hasOwn(input, "allowSameScopeRepair") && typeof allowSameScopeRepair !== "boolean")) return 422;
@@ -207,7 +271,20 @@ export function createConversationPublication({ proposals, github, boundProposal
       const optIn = Object.hasOwn(input, "allowSameScopeRepair") && allowSameScopeRepair === true;
       if (optIn && (github.deviceRepair !== true || !hasIndependentIssue(p)
         || flow?.requestedBy !== actor || flow.project?.repository?.revision !== p.base)) return 409;
-      const authorized = { ...p, status: "authorizing" as const, approvedAt: Date.now() };
+      const { evidenceRevision, taskReferences } = input as { evidenceRevision?: unknown; taskReferences?: unknown };
+      const expected = p.taskEvidence?.history.at(-1)?.revision;
+      if (evidenceRevision !== expected && (expected === undefined || evidenceRevision !== String(expected))) return 409;
+      let bound = p.taskEvidence;
+      if (taskReferences !== undefined) {
+        if (bound || !flow) return 409;
+        try { bound = bindAnswers(p, flow, taskReferences); } catch { return 422; }
+        if (!bound) return 422;
+      }
+      if (!bound && flow?.outputs.some(o => o.artifacts.some(a => a.researchEvaluation))) return 409;
+      const evidence = bound && approveEvidence(bound);
+      if (bound && !evidence) return 409;
+      const authorized = { ...p, ...(evidence ? { taskEvidence: evidence } : {}),
+        status: "authorizing" as const, approvedAt: Date.now() };
       const approval = optIn ? { ...authorized, repairAuthorization: repairAuthorization(authorized) } : authorized;
       if (!save(approval, actor)) return 503;
       return finishPublication(approval, flow, actor, !!p.drafts);
