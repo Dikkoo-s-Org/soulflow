@@ -61,6 +61,7 @@ export function createIssueDeliveryReviews({ claims, delivery, repo, signal, max
     const legacyObserved = legacyRecheck === undefined ? previous : JSON.stringify([legacyBinding, legacyRecheck]);
     const failureKey = JSON.stringify([binding, recheck]);
     return { observed, legacyObserved, binding, failureKey, verification, upstream, recheck,
+      rejectedRun: c.checked?.head === c.pull?.head && (localRun?.valid === false || !!deviceRun && !deviceRun.receipt),
       legacyDevice: !!deviceRun && !Object.hasOwn(c.checked ?? {}, "deviceRunReceipt"),
       runRepo: localRun?.repo ?? (deviceRun ? deviceRepo : undefined) };
   };
@@ -80,7 +81,10 @@ export function createIssueDeliveryReviews({ claims, delivery, repo, signal, max
       : row.receipt.status === "pass" && !!c.pull.baseRevision)) return;
     if (recheck !== undefined && !permits(c.claimedBy)) return;
     const digest = "recheckDigest" in row.receipt ? row.receipt.recheckDigest : undefined;
-    if (digest !== recheck?.digest) return;
+    // 损坏的当版凭据不使用已存补验。观察键仍绑定补验摘要，只可复用没有通过资格的结果。
+    const rejected = observation.rejectedRun && row.observed === observed && row.receipt.status !== "pass"
+      && "recheck" in row.receipt && row.receipt.recheck === "unavailable" && digest === undefined;
+    if (digest !== recheck?.digest && !rejected) return;
     const { key } = row.receipt;
     if (key.repo.toLowerCase() !== repo.toLowerCase() || key.issue !== c.number
       || key.pull !== c.pull?.number || key.head !== c.pull?.head || key.issueRevision !== c.approval?.issueRevision

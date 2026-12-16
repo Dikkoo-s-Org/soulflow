@@ -739,6 +739,15 @@ test("[AC-1] [Issue #494] 换头仅有一项外证时按当版许可补验一次
   for (let i = 0; i < 3; i++) assert.ok((await open(undefined, trusted).finish())?.current);
   assert.equal(packets.size, 0);
   assert.equal(claims.get(466)?.deliveryReviews?.length, count);
+  // 同头损坏凭据不能借用补验取得通过，也不应让相同拦截在每次轮询后失效。
+  const damaged = JSON.parse(JSON.stringify({ ...claims.get(466), checked: { head, passingTests: [], deviceRunReceipt: {} } }));
+  claims.set(466, damaged);
+  const blocked = await open(undefined, trusted).finish();
+  assert.ok(blocked?.current);
+  assert.notEqual(blocked.status, "pass");
+  packets.clear();
+  for (let i = 0; i < 3; i++) assert.ok((await open(undefined, trusted).finish())?.current);
+  assert.equal(packets.size, 0);
   assert.equal(control.runs, 1);
   assert.equal(control.checkouts, 1);
 });
