@@ -99,6 +99,7 @@ const promiseScenarios: Readonly<Record<string, {
   "promise-calls": { name: "两处新增 Promise.withResolvers 调用在原批准提交上只续派一次" },
   "git-multi": { name: "从固定提交还原有增删的两个局部片段并只续派一次" },
   "git-offset": { name: "Git 按上下文纠正偏移后不能按片段头将旧调用认成新增行" },
+  "git-both": { name: "两侧坐标同时偏移且结果摘要仍吻合时核对被替换的原行" },
   "git-separator": { name: "TypeScript 额外换行使旧调用行号与新增 Git 行重叠时不续派" },
   "git-missing": { name: "当前仓库缺少固定对象时不消费续派机会" },
   "git-wrong": { name: "固定对象与原件摘要不同不续派" },
@@ -129,6 +130,10 @@ function gitSample(t: TestContext, scenario: string, path: string) {
   git("init", "-q");
   mkdirSync("src");
   const lines = Array.from({ length: 22 }, (_, index) => `// line ${index + 1}`);
+  const both = scenario === "git-both";
+  const repeated = "Promise.withResolvers();";
+  if (both) lines.splice(1, 12, ...Array.from({ length: 4 }, (_, index) =>
+    ["// open", index === 2 ? "// replace" : repeated, "// close"]).flat());
   const offset = scenario === "git-offset";
   if (offset) lines[5] = firstPromiseCall;
   const shifted = scenario === "git-separator";
@@ -142,23 +147,26 @@ function gitSample(t: TestContext, scenario: string, path: string) {
   const commit = () => git("-c", "user.name=Fixture", "-c", "user.email=test@example.invalid", "commit", "-qm", "fixture");
   commit();
   const oldCall = shifted || offset;
-  lines[4] = oldCall ? "// safe edit" : firstPromiseCall;
-  lines[16] = oldCall ? "// second edit" : secondPromiseCall;
-  if (!oldCall) {
+  if (both) lines[8] = repeated;
+  else lines[4] = oldCall ? "// safe edit" : firstPromiseCall;
+  lines[16] = oldCall || both ? "// second edit" : secondPromiseCall;
+  if (!oldCall && !both) {
     lines.splice(17, 1);
     lines.splice(5, 0, "// extra line");
   }
   const after = lines.join("\n") + "\n";
   writeFileSync(path, after);
   const diff = git("diff", "--src-prefix=a/before/", "--dst-prefix=b/after/", "--unified=3", "--", path);
-  const patch = offset ? diff.replace("@@ -2,7 +2,7 @@", "@@ -2,7 +3,7 @@") : diff;
-  if (offset) assert.notEqual(patch, diff);
+  const patch = both ? diff.replace("@@ -6,7 +6,7 @@", "@@ -3,7 +3,7 @@")
+    : offset ? diff.replace("@@ -2,7 +2,7 @@", "@@ -2,7 +3,7 @@") : diff;
+  if (offset || both) assert.notEqual(patch, diff);
   assert.equal(patch.match(/^@@ /gm)?.length, 2);
   // 检出目录故意与基线和候选均不同，恢复只能根据固定 Git 对象还原。
   writeFileSync(path, "// unrelated\n");
   if (scenario === "git-wrong") { git("add", path); commit(); }
   const revision = git("rev-parse", "HEAD").trim();
   if (scenario === "git-missing") process.chdir(cwd);
+  if (both) return { revision, before, after, patch, diagnostics: [`${path}:6:9 TS2550`] };
   const calls = oldCall ? [firstPromiseCall] : [firstPromiseCall, secondPromiseCall];
   return { revision, before, after, patch, diagnostics: calls.map((call, i) =>
     `${path}:${i ? 18 : offset ? 6 : 5}:${call.indexOf("withResolvers") + 1} TS2550`) };

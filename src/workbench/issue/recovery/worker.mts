@@ -34,25 +34,25 @@ export function workerRecoveryAttemptId(delivery: WorkerReceiptLookup, scope: Wo
     : delivery.failedWorkerAttempt?.(scope)?.id;
 }
 
-type Hunk = { from: number; removed: number; to: number; count: number; lines: string[] };
+type Hunk = { from: number; removed: number; to: number; count: number; original: string[]; lines: string[] };
 
 // 片段外可能有多行注释、模板或 new。只有还原出与受检摘要完全一致的全文，才能判断调用语法。
 function candidateSource(revision: string, file: CandidateFile, hunks: readonly Hunk[]) {
   // Git 的末行换行标记不属于文件内容，由回执摘要确定末行是否带换行。
-  function verified(lines: string[]) {
+  function verified(lines: string[], digest: string) {
     const text = lines.join("\n");
-    if (contentDigest(text) === file.after) return text;
-    if (contentDigest(text + "\n") === file.after) return text + "\n";
+    if (contentDigest(text) === digest) return text;
+    if (contentDigest(text + "\n") === digest) return text + "\n";
   }
   // git apply 可以按上下文纠正偏移。逐段核对增删后的实际起点，避免按偏移的片段头认领旧行。
   let delta = 0;
-  for (const { from, removed, to, count, lines } of hunks) {
-    if (from < 0 || to !== from + delta || count !== lines.length) return;
+  for (const { from, removed, to, count, lines, original } of hunks) {
+    if (from < 0 || to !== from + delta || count !== lines.length || removed !== original.length) return;
     delta += lines.length - removed;
   }
   const only = hunks.length === 1 && hunks[0];
-  if (only && only.from === 0) {
-    const complete = verified(only.lines);
+  if (only && only.from === 0 && verified(only.original, file.before) !== undefined) {
+    const complete = verified(only.lines, file.after);
     if (complete !== undefined) return complete;
   }
   if (!gitSha1Pattern.test(revision)) return;
@@ -66,13 +66,14 @@ function candidateSource(revision: string, file: CandidateFile, hunks: readonly 
   if (original.at(-1) === "") original.pop();
   let cursor = 0;
   const parts: string[][] = [];
-  for (const { from, removed, lines } of hunks) {
-    if (from < cursor || from + removed > original.length) return;
+  for (const { from, removed, lines, original: context } of hunks) {
+    // 重复代码可让两侧同时偏移后仍得到相同结果，原位置的上下文与删除行也必须吻合。
+    if (from < cursor || from + removed > original.length || context.some((line, i) => line !== original[from + i])) return;
     parts.push(original.slice(cursor, from), lines);
     cursor = from + removed;
   }
   parts.push(original.slice(cursor));
-  return verified(parts.flat());
+  return verified(parts.flat(), file.after);
 }
 
 function consumePromiseCalls(revision: string, file: CandidateFile, hunks: readonly Hunk[], added: ReadonlySet<number>,
@@ -152,12 +153,14 @@ function coversDiagnostics(patch: string, lines: readonly string[], revision: st
       const removed = Number(hunk[2] ?? 1);
       const count = Number(hunk[4] ?? 1);
       if (promiseCalls.size) hunks.push({ from: Number(hunk[1]) - (removed ? 1 : 0), removed,
-        to: next - (count ? 1 : 0), count, lines: [] });
+        to: next - (count ? 1 : 0), count, lines: [], original: [] });
+    } else if (promiseCalls.size && line.startsWith("-")) {
+      hunks.at(-1)?.original.push(line.slice(1));
     } else if (next && (line.startsWith("+") || line.startsWith(" "))) {
       if (line.startsWith("+")) {
         required.delete(`${path}:${next}`);
         if (promiseCalls.size) added.add(next);
-      }
+      } else if (promiseCalls.size) hunks.at(-1)?.original.push(line.slice(1));
       if (promiseCalls.size) hunks.at(-1)?.lines.push(line.slice(1));
       next++;
     }
