@@ -1,5 +1,9 @@
 import assert from "node:assert/strict";
-import test from "node:test";
+import { execFileSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test, { type TestContext } from "node:test";
 import { setImmediate } from "node:timers/promises";
 import { deviceWaitBinding } from "../../src/delivery/device-wait.mts";
 import { verifyCandidatePatch } from "../../src/execution/candidate/patch.mts";
@@ -93,6 +97,9 @@ const promiseScenarios: Readonly<Record<string, {
   prefix?: string; syntaxError?: boolean;
 } | undefined>> = {
   "promise-calls": { name: "两处新增 Promise.withResolvers 调用在原批准提交上只续派一次" },
+  "git-multi": { name: "从固定提交还原两个局部片段并只续派一次" },
+  "git-missing": { name: "当前仓库缺少固定对象时不消费续派机会" },
+  "git-wrong": { name: "固定对象与原件摘要不同不续派" },
   "promise-digest": { name: "回执摘要冲突时两处调用均不能触发续派" },
   "promise-other-api": { name: "同为 TS2550 的其他 API 不触发续派", second: "const second = Object.fromEntries([]);", member: "fromEntries" },
   "promise-comment": { name: "注释内的调用文本不触发续派", second: `/* ${secondPromiseCall} */` },
@@ -111,7 +118,36 @@ const promiseScenarios: Readonly<Record<string, {
   "promise-no-authorization": { name: "两处调用均匹配但缺少授权时不触发续派" },
 };
 
-async function originalFailure(scenario: string) {
+function gitSample(t: TestContext, scenario: string, path: string) {
+  const cwd = process.cwd();
+  const root = mkdtempSync(join(tmpdir(), "souflow-recovery-"));
+  t.after(() => { process.chdir(cwd); rmSync(root, { recursive: true, force: true }); });
+  process.chdir(root);
+  const git = (...args: string[]) => execFileSync("git", args, { encoding: "utf8" });
+  git("init", "-q");
+  mkdirSync("src");
+  const lines = Array.from({ length: 22 }, (_, index) => `// line ${index + 1}`);
+  const before = lines.join("\n") + "\n";
+  writeFileSync(path, before);
+  git("add", path);
+  const commit = () => git("-c", "user.name=Fixture", "-c", "user.email=test@example.invalid", "commit", "-qm", "fixture");
+  commit();
+  lines[4] = firstPromiseCall;
+  lines[16] = secondPromiseCall;
+  const after = lines.join("\n") + "\n";
+  writeFileSync(path, after);
+  const patch = git("diff", "--src-prefix=a/before/", "--dst-prefix=b/after/", "--unified=3", "--", path);
+  assert.equal(patch.match(/^@@ /gm)?.length, 2);
+  // 检出目录故意与基线和候选均不同，恢复只能根据固定 Git 对象还原。
+  writeFileSync(path, "// unrelated\n");
+  if (scenario === "git-wrong") { git("add", path); commit(); }
+  const revision = git("rev-parse", "HEAD").trim();
+  if (scenario === "git-missing") process.chdir(cwd);
+  return { revision, before, after, patch, diagnostics: [firstPromiseCall, secondPromiseCall].map((call, i) =>
+    `${path}:${i ? 17 : 5}:${call.indexOf("withResolvers") + 1} TS2550`) };
+}
+
+async function originalFailure(scenario: string, t: TestContext) {
   const promise = promiseScenarios[scenario];
   const assertion = scenario.startsWith("assertion");
   const typeMismatch = ["typescript", "not-authorized", "old-error"].includes(scenario);
@@ -127,8 +163,9 @@ async function originalFailure(scenario: string) {
     : !assertion && oldError ? ["export const previous: number = true;"] : [];
   const prefix = promise?.prefix ? [promise.prefix, "// one", "// two", "// three"] : [];
   const beforeLines = [...prefix, ...above, sourceLine, ...below];
-  const before = [...beforeLines, ""].join("\n");
-  const fixture = await queueFixture([1], base, new Map([[1, { path, text: before }]]));
+  const sample = scenario.startsWith("git-") ? gitSample(t, scenario, path) : undefined;
+  const before = sample?.before ?? [...beforeLines, ""].join("\n");
+  const fixture = await queueFixture([1], sample?.revision ?? base, new Map([[1, { path, text: before }]]));
   const original = fixture.claims.get("1");
   assert.ok(original?.approval && original.delivery);
   const device = queueDevice("a");
@@ -150,9 +187,9 @@ async function originalFailure(scenario: string) {
     const additions = promise?.prefix ? [second] : promise
       ? [firstPromiseCall, ...(promise.unchanged ? [] : [second]), ...(promise.syntaxError ? ["", "const y = 2;"] : [])]
       : [changedLine];
-    const after = [...prefix, ...above, ...additions, ...below, ""].join("\n");
+    const after = sample?.after ?? [...prefix, ...above, ...additions, ...below, ""].join("\n");
     const candidateFiles = [{ path, before: contentDigest(before), after: contentDigest(after), mode: 0o100644 }];
-    const candidatePatch = [`diff --git a/before/${path} b/after/${path}`, `--- a/before/${path}`, `+++ b/after/${path}`,
+    const candidatePatch = sample?.patch ?? [`diff --git a/before/${path} b/after/${path}`, `--- a/before/${path}`, `+++ b/after/${path}`,
       ...(prefix.length ? ["@@ -2,4 +2,4 @@", ...prefix.slice(1).map(line => ` ${line}`)]
         : [`@@ -1,${beforeLines.length} +1,${above.length + additions.length + below.length} @@`]),
       ...above.map(line => ` ${line}`), `-${sourceLine}`, ...additions.map(line => `+${line}`),
@@ -162,7 +199,7 @@ async function originalFailure(scenario: string) {
     const diagnosticLine = oldError ? 2 : above.length + 1;
     const column = assertion ? (beforeLines[diagnosticLine - 1]?.indexOf("assert.equal") ?? -1) + 1 : 14;
     assert.ok(column > 0);
-    const diagnostics = prefix.length ? [`${path}:5:9 TS2550`] : promise ? [
+    const diagnostics = sample ? sample.diagnostics : prefix.length ? [`${path}:5:9 TS2550`] : promise ? [
       `${path}:1:${firstPromiseCall.indexOf("withResolvers") + 1} TS2550`,
       ...(promise.sameLine ? [`${path}:2:${second.indexOf("withResolvers") + 1} TS2550`] : []),
       `${path}:2:${second.lastIndexOf(promise.member ?? "withResolvers") + 1 + (promise.shift ?? 0)} ${promise.code ?? "TS2550"}`,
@@ -206,8 +243,8 @@ test("原卡授权的设备工单自动续派", async t => {
     "explicit-override", "wrong-owner", "upstream", "write-error", "second-failure", "revoked", ...Object.keys(promiseScenarios)]) {
     const promise = promiseScenarios[scenario];
     const acceptanceName = promise ? `[AC-1] [Issue #531] ${promise.name}` : acceptanceNames[scenario];
-    await t.test(acceptanceName ?? `[AC-2] [Issue #471] 原提交上的一次设备续派 ${scenario}`, async () => {
-      const { fixture, oldOffer, device, work, failed } = await originalFailure(scenario);
+    await t.test(acceptanceName ?? `[AC-2] [Issue #471] 原提交上的一次设备续派 ${scenario}`, async child => {
+      const { fixture, oldOffer, device, work, failed } = await originalFailure(scenario, child);
       assert.ok(failed.approval);
       const explicit = { issue: 1, requestId: failed.requestId, version: failed.approval.version,
         issueRevision: failed.approval.issueRevision, revision: base, attemptId: id(3) };
@@ -224,14 +261,14 @@ test("原卡授权的设备工单自动续派", async t => {
         assert.equal(request.requireDevice, true);
         assert.equal(request.sourceHandoff, undefined);
         if (scenario === "revoked") authorized = false;
-        return base;
+        return work.revision;
       } };
       const open = () => {
         const session = fixture.open(options);
         pool = session.workers;
         return session;
       };
-      const expectedOffer = ["typescript", "syntax", "typo", "assertion", "second-failure", "promise-calls"].includes(scenario);
+      const expectedOffer = ["typescript", "syntax", "typo", "assertion", "second-failure", "promise-calls", "git-multi"].includes(scenario);
       const originalAttempts = structuredClone(fixture.attempts);
       let interrupted: ReturnType<typeof fixture.claims.get>;
       const persist = fixture.claims.set.bind(fixture.claims);
@@ -253,7 +290,7 @@ test("原卡授权的设备工单自动续派", async t => {
           const offer = await nextOffer(poll);
           assert.notEqual(offer.id, oldOffer);
           assert.deepEqual(offer.work, work);
-          assert.equal(offer.work.revision, base);
+          assert.equal(offer.work.revision, failed.delivery.baseRevision);
           assert.equal(offer.digest, contentDigest(JSON.stringify(offer.work)));
           assert.deepEqual([...fixture.attempts.keys()], [...originalAttempts.keys(), offer.id]);
           assert.equal(fixture.attempts.get(offer.id)?.state, "offered");
