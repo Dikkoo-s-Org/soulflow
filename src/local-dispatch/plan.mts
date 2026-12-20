@@ -141,6 +141,7 @@ export function createLocalDispatchPlanner({ workspace, split, routing, monitor,
       const [document] = context.plan.sections;
       if (context.plan.sections.length !== 1 || !document) return;
       const { outcome } = ticket.delivery;
+      if (/[\r\n\u2028\u2029]/u.test(outcome)) return;
       const paths = [...(ticket.editPaths ?? []), ...(ticket.createFiles ?? [])];
       const heading = ticket.title.endsWith(`: ${outcome}`) ? ticket.title : `${ticket.title}\n${outcome}`;
       const projection = [heading, ticket.instructions, paths.join("、"), ...checks].join("\n");

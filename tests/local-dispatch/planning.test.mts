@@ -348,8 +348,14 @@ test("固定提交上的工单编辑范围", async t => {
     });
 
     await suite.test("[AC-2] [Issue #558] 目标缺失、重复、多行或验收无法精确对应时使用模拟拆单", async context => {
+      const combined = [outcome, second.delivery.outcome].join("\n");
+      const prompt = request({ ...candidate, delivery: { ...candidate.delivery, outcome: combined } });
+      const original = flowFor(prompt, [combined]);
+      const section = currentDevelopmentPlan(original)?.sections[0];
+      assert.ok(section);
+      section.text = prompt;
       const flows = [flowFor(request(), []), flowFor(request(), [outcome, second.delivery.outcome]),
-        flowFor(request(), [`${outcome}\n${second.delivery.outcome}`]),
+        flowFor(request(), [combined]), flowFor(prompt, [combined]), original,
         flowFor(request(), [outcome], ["登录后打开待办列表", "刷新待办列表"]),
         flowFor(request(), [outcome], [...acceptance].reverse())];
       for (const flow of flows) {
