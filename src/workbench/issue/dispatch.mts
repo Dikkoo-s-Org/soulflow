@@ -6,7 +6,7 @@ import { gitSha1Pattern } from "../../connections/git/object-id.mts";
 import { sha256Hex } from "../../integrity/sha256.mts";
 import type { TakeoverRecord, TakeoverVerification } from "../../delivery/issue/repair.mts";
 import { IssueDeliverySourcesChanged, type ModelStartGuard, type TaskEvidenceControl } from "../../delivery/execution-contracts.mts";
-import type { DeliveryFailure, VerifyIssue } from "../../delivery/execution-contracts.mts";
+import type { DeliveryFailure, VerifyIssue, WorkerProof } from "../../delivery/execution-contracts.mts";
 import { restoreIssueClaim } from "../../delivery/issue/recovery.mts";
 import { observeRemoteIssue, type Claim, type RemoteIssueState, type StoredClaim } from "../../delivery/issue/state.mts";
 import type { PatchIssue } from "../../execution/local-code-changes.mts";
@@ -493,6 +493,13 @@ export function createIssueDispatch(tracker: IssueTracker, store: Checkpoint<Sto
     answerRepair: (id: string, actor: string, value: unknown) => confirmations.has(id)
       ? confirmations.answer(id, actor, value) : reviews.answerRepair(id, actor, value),
     acceptRepairs: reviews.acceptRepairs, reviewStatus: reviews.reviewStatus,
+    developmentPrecedents(issue: number, proof: WorkerProof) {
+      const claim = claims.get(issue);
+      if (claim?.claimedBy !== "personal" || (claim.phase !== "developing" && claim.phase !== "waitingDevice")
+        || !isDeepStrictEqual(workerScope(tracker.repo, claim), { ...proof, issue })) return [];
+      return deliveryFacts(claims.values(), recoveryHistory).flatMap(({ head, merge, matches }) =>
+        matches.filter(m => m.issue === issue).map(({ files }) => ({ head, merge, files })));
+    },
     deliveryFacts(repo: string) {
       return tracker.repo.toLowerCase() === repo.toLowerCase() && permits("personal")
         ? deliveryFacts(claims.values(), recoveryHistory) : [];

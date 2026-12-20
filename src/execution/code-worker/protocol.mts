@@ -2,7 +2,7 @@ import { gitSha1Pattern } from "../../connections/git/object-id.mts";
 import { uuidPattern } from "../../audit/checkpoint-validation.mts";
 import { isGitFileMode } from "../../connections/git/file-mode.mts";
 import { sha256Hex as contentDigest, sha256HexPattern as workerDigest } from "../../integrity/sha256.mts";
-import { codeEditFileHardLimit, type CodeWorkerConfig, readCodeWorkerConfig } from "../../config/runtime.mts";
+import { codeEditFileHardLimit, type CodeWorkerConfig, minimumWorkerWaitBytes, readCodeWorkerConfig } from "../../config/runtime.mts";
 import { deliveryPath } from "../../delivery/plan.mts";
 import { maxCodeProposalBytes } from "../local-code-changes.mts";
 import { readIsolationEvidence, type IsolationEvidence } from "../isolation-evidence.mts";
@@ -79,6 +79,12 @@ export function readCodexTiming(input: unknown, id: string, at: number): CodexTi
   return { attemptId, thread, startedAt, finishedAt };
 }
 
+export function withOfferLimits(capacity: object, { maxContextBytes, messageBytes }: CodeWorkerConfig) {
+  const extended = { ...capacity, maxContextBytes, messageBytes };
+  // 不能让可选声明挤掉旧主机仍可接收的心跳。
+  return Buffer.byteLength(JSON.stringify(extended)) <= minimumWorkerWaitBytes ? extended : capacity;
+}
+
 export function readWorkerCapacity(input: unknown, maxSlots: number) {
   const value = object(input);
   if (!value || value.version !== workerProtocolVersion || !matches(value.instance, workerId)
@@ -86,7 +92,9 @@ export function readWorkerCapacity(input: unknown, maxSlots: number) {
   const bytes = value.editFileBytes;
   if (bytes !== undefined && (!positive(bytes) || bytes > codeEditFileHardLimit)) return;
   if (value.modelStart !== undefined && value.modelStart !== true) return;
+  const { maxContextBytes, messageBytes } = value;
   return { instance: value.instance, repo: value.repo.toLowerCase(), slots: value.slots, ready: value.ready,
+    ...(positive(maxContextBytes) && positive(messageBytes) ? { maxContextBytes, messageBytes } : {}),
     ...(value.modelStart === true ? { modelStart: true as const } : {}),
     ...(bytes === undefined ? {} : { editFileBytes: bytes }) };
 }
@@ -212,4 +220,5 @@ export function readCodexInterval(input: unknown): CodexInterval | undefined {
   return { processId, startedMs, finishedMs };
 }
 
-export type CodeWorkerDevice = { id: string; name: string; instance: string; repo: string; slots: number; ready: boolean; local?: boolean; editFileBytes?: number; modelStart?: true };
+export type CodeWorkerDevice = { id: string; name: string; instance: string; repo: string; slots: number; ready: boolean;
+  local?: boolean; editFileBytes?: number; modelStart?: true; maxContextBytes?: number; messageBytes?: number };

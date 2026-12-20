@@ -3,6 +3,8 @@ import test from "node:test";
 import type { Claim } from "../../src/delivery/issue/state.mts";
 import { deliveryFacts } from "../../src/workbench/issue/experience.mts";
 import { createIssueDispatch } from "../../src/workbench/issue/dispatch.mts";
+import { workerScope } from "../../src/workbench/issue/recovery/worker.mts";
+import { deviceWaitBinding } from "../../src/delivery/device-wait.mts";
 import { fixture } from "../github/workbench/auto-merge/fixtures.mts";
 
 const head = "a".repeat(40);
@@ -122,5 +124,33 @@ test("[AC-2] [Issue #576] 仅远端正文变化后刷新，即移除原先例且
     assert.equal(read()?.[0]?.issue, 8);
     await service.refresh();
     assert.deepEqual(read(), []);
+  } finally { await service.close(); }
+});
+
+test("[AC-1] [Issue #580] 设备等待阶段匹配同一批个人工单，过期审批和其他身份不读", async () => {
+  const { claim: source, connection } = fixture();
+  assert.ok(source.pull);
+  source.claimedBy = "personal";
+  source.pull = { ...source.pull, state: "MERGED", mergeCommit: "c".repeat(40) };
+  source.pulls = [source.pull];
+  source.state = "CLOSED";
+  const target: Claim = { ...source, number: 8, phase: "waitingDevice", state: "OPEN", pulls: [] };
+  delete target.pull;
+  delete target.target;
+  target.deviceWait = { version: 1, binding: deviceWaitBinding(connection.repo, target) };
+  const proof = workerScope(connection.repo, target);
+  assert.ok(proof);
+  const service = createIssueDispatch(connection, { load: () => [source, target], save: () => true },
+    async () => assert.fail("不可认领"), () => true, 1, new Map([["personal", connection]]), {
+      executionMode: "device", hasAnyWorkerAttempt: () => false,
+      specs: new Map(), conversation: true, pollMs: 60_000, reviewScopeCurrent: () => true,
+      prepare: async () => assert.fail("不可启动"),
+    });
+  try {
+    assert.deepEqual(service.developmentPrecedents(8, { ...proof, repo: "other/project" }), []);
+    assert.deepEqual(service.developmentPrecedents(8, { ...proof, issueRevision: "changed" }), []);
+    assert.deepEqual(service.developmentPrecedents(8, proof), [{
+      head: source.pull.head, merge: source.pull.mergeCommit, files: source.delivery?.files,
+    }]);
   } finally { await service.close(); }
 });

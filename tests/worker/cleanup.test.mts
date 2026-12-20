@@ -7,6 +7,7 @@ import test from "node:test";
 import { setImmediate } from "node:timers/promises";
 import { IssueDeviceUnavailable } from "../../src/delivery/execution-contracts.mts";
 import { readCandidateSnapshot } from "../../src/execution/candidate/snapshot.mts";
+import { readCodeOffer, readWorkerCapacity, withOfferLimits, workerProtocolVersion } from "../../src/execution/code-worker/protocol.mts";
 import { captureIssueCandidate } from "../../src/execution/candidate/issue.mts";
 import { stageCreationTree } from "../../src/execution/issue/creation.mts";
 import { createIssueDeveloper, IssueDeliverySourcesChanged } from "../../src/execution/issue/deliver.mts";
@@ -93,12 +94,91 @@ async function openQueueWorkspace(files = [fileFor(1)], sourcePaths: string[] = 
         async publish() { return assert.fail("未完成检查不得发布"); },
       },
     };
-    return { fixture, session, stop, artifactRoot, monitor, developerOptions, request, modelStarts: () => modelStarts, close };
+    return { fixture, session, stop, seed, git, artifactRoot, monitor, developerOptions, request, modelStarts: () => modelStarts, close };
   } catch (error) {
     await close();
     throw error;
   }
 }
+
+test("[AC-2] [AC-3] [Issue #580] 本机与设备共用先例，超出预算时只发送原任务一次", async t => {
+  let fullBytes = 0;
+  for (const mode of ["local", "device", "context", "message", "small-context", "small-message", "legacy", "retry"]) await t.test(mode, async () => {
+    const { fixture, session, stop, seed, git, monitor, developerOptions, request, close } = await openQueueWorkspace();
+    try {
+      const path = fileFor(1);
+      const origin = "https://github.com/a/b.git";
+      git("remote", "add", "origin", origin);
+      git("checkout", "-qb", "prior");
+      await writeFile(join(seed, path), "export const ready = true;\n");
+      git("commit", "-am", "update");
+      const head = git("rev-parse", "HEAD");
+      git("checkout", "-q", "main");
+      git("merge", "--no-ff", "-qm", "merge", "prior");
+      const merge = git("rev-parse", "HEAD");
+      request.spec.baseRevision = merge;
+      request.candidateCheckpoint = { round: mode === "retry" ? 2 : 1, save: () => assert.fail() };
+      const original = request.publisher.checkout;
+      request.publisher.checkout = async (dir, signal) => {
+        const result = await original(dir, signal);
+        git("-C", dir, "remote", "set-url", "origin", origin);
+        return result;
+      };
+      let reads = 0;
+      const precedents = { workspace: seed, checkoutRepo: queueRepo, read() {
+        reads++;
+        return [{ head, merge, files: [path, "src/hidden.mts"], instructions: "private" }];
+      } };
+      const check = (context: string) => {
+        const value = JSON.parse(context);
+        assert.deepEqual(value.editableFiles.map((f: { path: string }) => f.path), [path]);
+        assert.doesNotMatch(context, /private|hidden/);
+        if (mode === "device" || mode === "local") assert.deepEqual(value.regressionCheck.previouslyChangedFiles, [path]);
+        else assert.equal(value.regressionCheck, undefined);
+      };
+      if (mode === "local") {
+        delete request.requireDevice;
+        const { root, image, timeoutMs } = developerOptions;
+        let context = "";
+        const prepare = createIssueDeveloper(monitor, { root, image, timeoutMs, precedents, startTask(input) {
+          context = input.untrustedContext ?? "";
+          throw new IssueVerificationUncertain("interrupted");
+        } });
+        await assert.rejects(prepare(request, () => {}, stop.signal), IssueVerificationUncertain);
+        check(context);
+        return;
+      }
+      const developerLimits = { ...session.workers.config };
+      if (mode === "context") session.workers.config.maxContextBytes = 160;
+      if (mode === "message") {
+        assert.ok(fullBytes > 0);
+        session.workers.config.messageBytes = fullBytes - 1;
+      }
+      const limits = { ...session.workers.config,
+        maxContextBytes: mode === "small-context" ? 160 : developerLimits.maxContextBytes,
+        messageBytes: mode === "small-message" ? fullBytes - 1 : developerLimits.messageBytes };
+      const report = { ...queueDevice("a"), instance: crypto.randomUUID(), version: workerProtocolVersion };
+      const capacity = readWorkerCapacity(mode === "legacy" ? report : withOfferLimits(report, limits), 1);
+      assert.ok(capacity);
+      const long = { ...report, repo: "a/".padEnd(102, "b") };
+      assert.equal(withOfferLimits(long, limits), long);
+      const device = queueDevice("a", capacity);
+      const poll = session.workers.poll(device, stop.signal);
+      const prepare = createIssueDeveloper(monitor, { ...developerOptions, precedents });
+      const prepared = assert.rejects(prepare(request, () => {}, stop.signal), IssueVerificationUncertain);
+      const offer = await Promise.race([nextOffer(poll), prepared.then(() => assert.fail("未派发"))]);
+      if (mode === "device") fullBytes = Buffer.byteLength(JSON.stringify({ offer }));
+      check(offer.work.context);
+      assert.ok(readCodeOffer(offer, limits));
+      assert.ok(Buffer.byteLength(JSON.stringify({ offer })) <= limits.messageBytes);
+      assert.equal(reads, mode === "retry" ? 0 : 2);
+      assert.equal(fixture.attempts.size, 1);
+      assert.equal(await acceptOffer(session.workers, device, offer), 200);
+      stop.abort();
+      await prepared;
+    } finally { await close(); }
+  });
+});
 
 test("[AC-1] [Issue #435] 设备派单要求叶子用例标明当前工单和验收编号，保留原指令与授权文件", async () => {
   const { fixture, session, stop, monitor, developerOptions, request, modelStarts, close } = await openQueueWorkspace();

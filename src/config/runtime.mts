@@ -55,6 +55,7 @@ export const codeEditFileBytes = (env?: NodeJS.ProcessEnv) =>
 export const repairContinuationLimit = (env?: NodeJS.ProcessEnv) =>
   runtimeInteger("SOULFLOW_GITHUB_REPAIR_MAX_ROUNDS", 1, 16, env);
 
+export const minimumWorkerWaitBytes = 256;
 export function readCodeWorkerConfig(env?: NodeJS.ProcessEnv) {
   const waitMs = runtimeInteger("SOULFLOW_CODE_WORKER_WAIT_MS", 100, 300_000, env);
   const httpTimeoutMs = runtimeInteger("SOULFLOW_CODE_WORKER_HTTP_TIMEOUT_MS", waitMs + 1, 600_000, env);
@@ -62,7 +63,7 @@ export function readCodeWorkerConfig(env?: NodeJS.ProcessEnv) {
   const messageBytes = runtimeInteger("SOULFLOW_CODE_WORKER_MESSAGE_MAX_BYTES", 1024, sourceTransferHardLimit, env);
   return {
     waitMs, httpTimeoutMs, offlineMs, messageBytes,
-    waitBodyBytes: runtimeInteger("SOULFLOW_CODE_WORKER_WAIT_BODY_MAX_BYTES", 256, messageBytes, env),
+    waitBodyBytes: runtimeInteger("SOULFLOW_CODE_WORKER_WAIT_BODY_MAX_BYTES", minimumWorkerWaitBytes, messageBytes, env),
     maxSlots: runtimeInteger("SOULFLOW_CODE_WORKER_MAX_SLOTS", 1, 64, env),
     retryMs: runtimeInteger("SOULFLOW_CODE_WORKER_RETRY_MS", 100, 60_000, env),
     recentAttempts: runtimeInteger("SOULFLOW_CODE_WORKER_RECENT_ATTEMPTS", 1, 256, env),

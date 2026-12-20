@@ -7,7 +7,7 @@ import type { Checkpoint } from "../audit/contracts.mts";
 import { openActivityStore } from "../audit/store.mts";
 import { codeEditFileBytes, type CodeWorkerConfig, loadLocalEnv, readCodeWorkerConfig, runtimeInteger, runtimeSetting } from "../config/runtime.mts";
 import { probeCodeDeviceLogin } from "../execution/code-worker/login.mts";
-import { compactCodeFailure, readCodeOffer, readWorkerCapacity, workerDigest, workerId,
+import { compactCodeFailure, readCodeOffer, readWorkerCapacity, withOfferLimits, workerDigest, workerId,
   workerProtocolVersion, modelStartRequest, type ModelStartReceipt, type CodeOffer, type CodeReceipt, type WorkerFailureStage } from "../execution/code-worker/protocol.mts";
 import { readWorkerTokenTurns } from "../execution/code-worker/usage.mts";
 import { IssueDeliveryFailed } from "../delivery/execution-contracts.mts";
@@ -231,7 +231,8 @@ async function main() {
           if (stop.signal.aborted) break;
           const ready = loggedIn && active.size < slots;
           const wait = new AbortController();
-          const polling = send("wait", { ...capacity, version: workerProtocolVersion, instance: journal.instance, ready },
+          const capacityReport = { ...capacity, version: workerProtocolVersion, instance: journal.instance, ready };
+          const polling = send("wait", withOfferLimits(capacityReport, limits),
             AbortSignal.any([stop.signal, wait.signal])).catch(() => undefined);
           const result = ready ? await polling : await Promise.race([polling, ...active.values()]);
           if (!ready && !result) { wait.abort(); if (!stop.signal.aborted) await sleep(limits.retryMs, undefined, { signal: stop.signal }); continue; }
