@@ -7,11 +7,12 @@ import { contentDigest } from "../code-worker/protocol.mts";
 type WorkerExecution = Parameters<CodeWorkerPool["execute"]>;
 
 export async function remoteProposal({
-  workers, input, previousCandidatePatch, signal, timeoutMs, connected, ensureCurrent, verifyReceipt,
+  workers, input, optionalContext, previousCandidatePatch, signal, timeoutMs, connected, ensureCurrent, verifyReceipt,
   workerOffered, deferIfNoDevice, startGuard, target, removeDeferredWorkspace,
 }: {
   workers: CodeWorkerPool;
   input: Omit<WorkerExecution[0], "previousCandidatePatch">;
+  optionalContext?: string;
   previousCandidatePatch: string | undefined;
   signal: WorkerExecution[1];
   timeoutMs: WorkerExecution[2];
@@ -29,7 +30,7 @@ export async function remoteProposal({
     ...input,
     ...(previousCandidatePatch && candidatePatchDigest
       ? { previousCandidatePatch: { sha256: candidatePatchDigest, patch: previousCandidatePatch } } : {}),
-  }, signal, timeoutMs, connected, ensureCurrent, verifyReceipt, workerOffered, deferIfNoDevice, startGuard)
+  }, signal, timeoutMs, connected, ensureCurrent, verifyReceipt, workerOffered, deferIfNoDevice, startGuard, optionalContext)
     .catch(async (error: unknown) => {
       if (error instanceof IssueDeviceUnavailable) {
         try { await removeDeferredWorkspace(target); }

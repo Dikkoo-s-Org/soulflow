@@ -8,6 +8,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { scrubAuditText } from "../../audit/redaction.mts";
 import { startCodexReadOnlyTask } from "../codex/attempt.mts";
 import { runLocalProposal } from "./local-proposal.mts";
+import { type PrecedentSource, regressionHint } from "./precedents.mts";
 import { recoverCheckedWorkspace } from "./checked-recovery.mts";
 import { remoteProposal } from "./remote-proposal.mts";
 import { applyLocalCandidate } from "../candidate/local-recovery.mts";
@@ -70,6 +71,7 @@ export function createIssueDeveloper(monitor: DispatchMonitor, options: {
   root: string; image: string; model?: string; timeoutMs: number; codexAccounts?: CodexAccountDispatch; workers?: CodeWorkerPool;
   repositoryJest?: RepositoryJestCheck;
   startTask?: typeof startCodexReadOnlyTask;
+  precedents?: PrecedentSource;
   createFilesAllowed?: readonly string[];
   removeDeferredWorkspace?: (path: string) => Promise<void>;
 }): PrepareIssue {
@@ -292,6 +294,12 @@ export function createIssueDeveloper(monitor: DispatchMonitor, options: {
       // 续修可能只放开部分测试，恢复候选则已将新文件载入 editable。
       const createFiles = resume ? [] : [...creation];
       const acceptanceTestInstruction = acceptanceInstruction(number, [...editable.keys(), ...createFiles]);
+      const hint = options.precedents && workerProof && !reviewTarget && !previousFailure && !previousCandidate
+        && !localCandidate && !resume && !failedReviewDraft && candidateCheckpoint?.round === 1
+        ? await regressionHint(options.precedents, number, workerProof, workspace, revision, [...editable.keys()], signal)
+        : undefined;
+      signal.throwIfAborted();
+      const context = hint ? { ...untrustedContext, regressionCheck: hint } : untrustedContext;
       async function prepareRemoteProposal() {
         if (!workers || !workerProof || !revalidateWorker) throw Error("缺少代码设备或已核对的工单授权。");
         stage = "codex";
@@ -311,6 +319,7 @@ export function createIssueDeveloper(monitor: DispatchMonitor, options: {
         };
         const result = await remoteProposal({
           workers, input, previousCandidatePatch: safeCandidatePatch, signal, timeoutMs, connected, ensureCurrent,
+          ...(hint ? { optionalContext: JSON.stringify(context) } : {}),
           verifyReceipt: receipt =>
             !!receipt.candidatePatch && !!receipt.candidateFiles
               && verifyCandidatePatch(editable, receipt.candidateFiles, receipt.candidatePatch),
@@ -333,7 +342,7 @@ export function createIssueDeveloper(monitor: DispatchMonitor, options: {
         session?.assignAccount(account);
       }, accountOptions => prepareCodeProposal(target, editable, diagnostic => runLocalProposal({
         startTask, accountOptions, number, flowId, workspace, model, timeoutMs, signal, session, connected,
-        instructions: spec.instructions, acceptanceTestInstruction, retryInstruction, diagnostic, untrustedContext,
+        instructions: spec.instructions, acceptanceTestInstruction, retryInstruction, diagnostic, untrustedContext: context,
         previousCandidate, previousFailure, reviewFix: !!reviewTarget, hasFailedReviewDraft: !!failedReviewDraft,
         createFiles, resumedCandidate: !!resume,
         startGuard,

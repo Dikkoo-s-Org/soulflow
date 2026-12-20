@@ -279,6 +279,10 @@ function createSingleWorkbenchServer(receiptDelay?: number, live?: LiveOptions, 
         ...(codexAccounts ? { codexAccounts } : {}) }));
       const prepare = monitor && issueDelivery && createIssueDeveloper(monitor, {
         ...issueDelivery, root: `${database}.artifacts/github`, startTask: readOnly,
+        ...(knowledgeDatabase && personal && live && issueTracker ? { precedents: {
+          workspace: live[0], checkoutRepo: issueTracker.remoteRepo ?? issueTracker.repo,
+          read: (issue, proof) => github?.developmentPrecedents(issue, proof) ?? [],
+        } } : {}),
         ...(createFilesAllowed ? { createFilesAllowed } : {}),
         ...(codexAccounts ? { codexAccounts } : {}), ...(deliveryWorkers ? { workers: deliveryWorkers } : {}),
       });
@@ -300,7 +304,7 @@ function createSingleWorkbenchServer(receiptDelay?: number, live?: LiveOptions, 
         : undefined;
       const scopedReview = repository && review
         ? Object.assign(repository.limit(review), review.version ? { version: review.version } : {}) : review;
-      const github = issueTracker && monitor && verify ? createIssueDispatch(issueTracker,
+      const github: ReturnType<typeof createIssueDispatch> | undefined = issueTracker && monitor && verify ? createIssueDispatch(issueTracker,
         audit.checkpoint<Claim>(`github-issues:${issueTracker.repo.toLowerCase()}`),
         repository ? repository.limit(verify) : verify,
         audit.record, dispatchConcurrency, memberTrackers, issueDelivery && prepare && {

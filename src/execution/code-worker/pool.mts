@@ -340,7 +340,7 @@ export function createCodeWorkerPool(store: Checkpoint<WorkerAttempt, RemoteCode
     async execute(work: CodeWork, signal: AbortSignal, timeoutMs: number, started: (thread: string) => void,
       revalidate: (signal: AbortSignal) => Promise<void>,
       verifyCandidate?: (receipt: Extract<CodeReceipt, { phase: "failed" }>) => boolean,
-      offered?: (attemptId: string) => void, deferIfNoDevice = false, startGuard?: ModelStartGuard) {
+      offered?: (attemptId: string) => void, deferIfNoDevice = false, startGuard?: ModelStartGuard, optionalContext?: string) {
       if (!validCodeWork(work, config)) throw Error("已批准的远端工单上下文无效。");
       if (startGuard && !workerDigest.test(startGuard.version)) throw Error("模型启动证据版本无效。");
       if ([...attempts.values()].some(row => row.repo.toLowerCase() === work.repo.toLowerCase() && row.issue === work.issue
@@ -369,9 +369,13 @@ export function createCodeWorkerPool(store: Checkpoint<WorkerAttempt, RemoteCode
         // 等待设备只消耗可用性预算；设备收到工单后重新计时，留出执行时间和回执宽限。
         const executionDeadline = AbortSignal.any([signal, AbortSignal.timeout(timeoutMs + config.receiptGraceMs)]);
         const id = randomUUID();
-        const digest = contentDigest(JSON.stringify(work));
-        const offer = { id, digest, version: workerProtocolVersion, work,
-          ...(startGuard ? { startVersion: startGuard.version } : {}) };
+        const buildOffer = (payload: CodeWork) => ({ id, digest: contentDigest(JSON.stringify(payload)),
+          version: workerProtocolVersion, work: payload, ...(startGuard ? { startVersion: startGuard.version } : {}) });
+        // 可选资料放不下时仍派发原任务。占位前确定唯一载荷，回执和重连都核对这份摘要。
+        const supplemented = optionalContext ? { ...work, context: optionalContext } : undefined;
+        let offer = buildOffer(supplemented && validCodeWork(supplemented, config) ? supplemented : work);
+        if (offer.work !== work && Buffer.byteLength(JSON.stringify({ offer })) > config.messageBytes) offer = buildOffer(work);
+        const { digest } = offer;
         if (Buffer.byteLength(JSON.stringify({ offer })) > config.messageBytes) throw Error("工单上下文超过设备接收上限。");
         const assignedAt = now();
         const attempt: WorkerAttempt = { id, device: device.id, name: device.name, instance: device.instance, repo: work.repo, issue: work.issue,
