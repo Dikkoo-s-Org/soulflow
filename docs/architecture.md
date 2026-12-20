@@ -286,6 +286,10 @@ souflow 通过 Codex App Server 运行规划，复用本机 Codex 登录。`SOUL
 
 ### 主机向指定设备派发代码工单
 
+已有 GitHub 工单在现有整单复核中对照验收输入和固定文件。能引用源码时，复核须指出每张工单仍缺的交付，或指出已满足目标的工单。两类判断都要求提供可核对的工单源码或测试原文。已满足或依据不足时阻断本批，不自动关闭工单。明确补测试可以是独立目标。仅出现在缺陷验证步骤中的测试不能单独证明还要改代码。
+
+设备取固定提交遇到可识别的短暂网络故障时，在原派发的总时限内按 `SOULFLOW_CODE_WORKER_RETRY_MS` 等待并补取一次。鉴权失败、未知错误、取消或再次失败时停止。成功取回后仍核对提交、文件摘要和适用的开工许可。不会重复规划、申请新派发或重放发布。参见[开工前对照](acceptance/start-recovery.md)。
+
 开启 GitHub 对话工单交付与 Tailscale 接入后，为每台 Mac 各生成一份新的设备接入文件。使用文件的 `id` 配置主机侧的 `SOULFLOW_CODE_DEVICE_IDS`。每台执行设备使用同版本的 souflow 源码、各自已登录的 Codex 和 GitHub CLI、本机已安装的 Docker 检查镜像。把接入文件的位置填入设备本地 `.env` 的 `SOULFLOW_CODE_WORKER_ENROLLMENT_FILE`，再从仓库根目录运行下面的命令。
 
 ```sh
