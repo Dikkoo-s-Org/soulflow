@@ -42,9 +42,7 @@ function directMaterial(text: string, issue: boolean): DirectMaterial | "needs-p
   const lines = raw.map(line => line.trim()).filter(Boolean);
   const first = lines[0] ?? "";
   // 只接受肯定的开发指令或明确的开发目标字段。示例中的命令不构成实际委托。
-  if (!issue && !/^(?:(?:请|请你|帮我|本次请|本轮请|希望你|需要你|继续|请继续)\s*)?(?:开发|实现|修改|修复|新增|添加|交付)(?:目标[：:]|[^否]|$)/u.test(first)) return;
-  if (lines.some(line => /^(?:示例|例子|例如|引用|测试输入|样例|假设|文案|代码示例)[：:]/u.test(line)
-    || /^(?:不要|不需要|无需|禁止|请勿|别|暂不|不)(?:再|实际|进行|自动)*(?:开发|实现|修改|修复|新增|交付|建单|派发)/u.test(line))) return;
+  if (!issue && !/^(?:(?:请你?|帮我|本次请|本轮请|希望你|需要你|请?继续)\s*)?(?:开发|实现|修改|修复|新增|添加|交付)/u.test(first)) return;
   const goal = /^(?:可演示结果|目标与范围|开发目标|目标|实施结果|交付结果|预期交付结果|实现结果|预期结果|交付物)[：:]\s*(\S.*)$/u;
   const paths = /^(?:允许修改(?:的文件)?|修改路径|修改范围|修改文件|文件范围)[：:]\s*(\S.*)$/u;
   const criterion = /^AC-([1-9]\d*)[：:]\s*(.+?)\s*→\s*(.+)$/u;
@@ -93,11 +91,14 @@ export function prepareDirectPlan(flow: Flow, planSha256: string, issue?: number
     || !sha256HexPattern.test(planSha256) || flow.source.kind !== "request" || flow.source.upstream.length
     || !flow.source.id || !Number.isSafeInteger(flow.source.version) || flow.source.version < 1) return;
   const depth = requestedDepth(flow.prompt);
-  const directions = planningInstruction(flow.prompt).split(/\r?\n/u).filter(line =>
-    !/^\s*(?:AC-\d+|不做什么)[：:]/u.test(line));
+  // 只在肯定委托下直接准备。引文、反例与不做的范围仍交给复核，不参与本轮意图判定。
+  const directions = planningInstruction(flow.prompt).split(/\r?\n/u).map(line => line.trim()).filter(line =>
+    !/^(?:AC-\d+|不做什么)[：:]/u.test(line));
+  const uncertain = /示例|样例|举例|例子|例如|假设|引用|测试输入|只是测试|仅供|是否|能否|[?？]|先调研|进行调研|补充调研|调研后|先研究/u;
+  // 否定的对象可能是整项委托或其中一部分，交给原规划判断，避免靠枚举动词决定。
+  const limitation = /(?:^|[，,。！？；;：:\s]|本轮|这次|本次|先|但|请|暂时)(?:不|别|勿|禁止|取消|暂缓|暂停|无需|仅需|仅限|只需)/u;
   if (depth === "research-only" || depth === "deep" || publicResearchHeader.test(directions[0]?.trim() ?? "")
-    || directions.some(line => /先调研|进行调研|补充调研|调研后|先研究|只是测试|仅供参考|示例|暂缓执行/u.test(line)
-      || /(?:不|不要|请勿|暂不|禁止|不需要|别|取消)(?:实际|直接|继续|自动|再)*(?:开发|实现|执行|交付|派发)/u.test(line))) return;
+    || directions.some(line => uncertain.test(line) || limitation.test(line))) return;
   const requested = flow.discoveredIssue ?? requestedIssueTarget(flow.prompt);
   if (requested?.number !== issue || (issue === undefined && /(?:[#＃]|\/issues\/)\d+/u.test(flow.prompt))) return;
   const direct: DirectPreparation = { ...repository, planSha256,
