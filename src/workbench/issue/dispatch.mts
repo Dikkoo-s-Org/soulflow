@@ -14,6 +14,7 @@ import { qualityBindingCurrent } from "../../planning/tickets/quality/policy.mts
 import { activePrePrAmendment } from "./amendment/record.mts";
 import { createIssueClaims, stillAssignee } from "./claims.mts";
 import { createIssueDevelopment } from "./development.mts";
+import { deliveryFacts } from "./experience.mts";
 import type { ClaimedIssueNumbers } from "./discovery.mts";
 import { IssueActionError, readTakeoverRequest, type IssueDeliveryOptions } from "./contracts.mts";
 import { storedClaimField } from "./checkpoint.mts";
@@ -490,6 +491,10 @@ export function createIssueDispatch(tracker: IssueTracker, store: Checkpoint<Sto
     answerRepair: (id: string, actor: string, value: unknown) => confirmations.has(id)
       ? confirmations.answer(id, actor, value) : reviews.answerRepair(id, actor, value),
     acceptRepairs: reviews.acceptRepairs, reviewStatus: reviews.reviewStatus,
+    deliveryFacts(repo: string) {
+      return tracker.repo.toLowerCase() === repo.toLowerCase() && permits("personal")
+        ? deliveryFacts(claims.values(), recoveryHistory) : [];
+    },
     experienceDrafts() {
       return [...claims.values()].flatMap(claim => {
         const pull = claim.pull;

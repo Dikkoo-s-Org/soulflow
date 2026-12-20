@@ -13,11 +13,13 @@
 #knowledge .knowledge-layout { display: grid; grid-template-columns: 34% 1fr; height: min(530px, 62vh); }
 #knowledge section { min-width: 0; overflow: auto; padding: 24px; overflow-wrap: anywhere; }
 #knowledge section:first-child { background: var(--surface); border-right: 1px solid var(--line); padding: 18px; }
-#knowledge .knowledge-modes { display: flex; gap: 6px; }
+#knowledge .knowledge-modes { display: flex; flex-wrap: wrap; gap: 4px; }
+#knowledge-detail a { color: var(--accent-dark); }
 #knowledge :where(.knowledge-modes) button, #knowledge-items button {
   background: none; font-weight: 600; color: var(--muted); padding: 10px; border: 1px solid transparent;
   border-radius: 10px; text-align: left; font-size: 14px;
 }
+#knowledge :where(.knowledge-modes) button { padding: 8px 6px; }
 #knowledge-items button { display: block; width: 100%; margin-bottom: 6px; overflow-wrap: anywhere; }
 #knowledge-items small { display: block; margin-top: 7px; font-weight: 400; }
 #knowledge button[aria-pressed="true"], #knowledge-items button[aria-current="true"] {
@@ -35,7 +37,8 @@
   #knowledge .knowledge-layout { grid-template-columns: 1fr; grid-template-rows: minmax(120px, 32%) 1fr; height: 70dvh; }
   #knowledge header, #knowledge footer, #knowledge section { padding: 12px; }
   #knowledge header, #knowledge footer { flex-wrap: wrap; }
-  #knowledge .knowledge-modes { flex-wrap: wrap; }
+  #knowledge section:first-child { padding: 8px 12px; }
+  #knowledge #knowledge-filter { margin: 6px 0; }
 }
 #knowledge textarea { resize: vertical; min-height: 115px; line-height: 1.5; }
 #knowledge .knowledge-controls { flex-wrap: wrap; padding: 20px 0; }
