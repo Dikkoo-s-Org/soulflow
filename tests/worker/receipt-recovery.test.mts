@@ -126,7 +126,7 @@ test("[AC-2] [Issue #513] 真实设备检出后首轮和补丁重试均在 start
 
 type FailureScope = Parameters<ReturnType<typeof createCodeWorkerPool>["failedAttempt"]>[0];
 type FailureFixture = { body: string; testScript?: string; typecheck?: string; lint?: string; unapproved?: string;
-  replacement?: string; qualityExitCode?: 1 | 2 };
+  replacement?: string; otherReplacement?: string; qualityExitCode?: 1 | 2 };
 type CheckRun = { step: "install" | "check"; status: number; stdout: string };
 
 // 只替换 Docker 进程边界，质量脚本和诊断 reporter 仍由真实子进程执行。
@@ -165,7 +165,7 @@ process.stderr.write(result.stderr);
 process.exitCode = result.status ?? 125;
 `;
 
-async function runDeviceTestFailure(t: TestContext, scope: FailureScope, fixture: FailureFixture) {
+async function runDeviceCheck(t: TestContext, scope: FailureScope, fixture: FailureFixture) {
   const root = await mkdtemp(join(tmpdir(), "souflow-worker-test-receipt-"));
   t.after(() => rm(root, { recursive: true, force: true }));
   const repository = join(root, "repository");
@@ -241,33 +241,25 @@ async function runDeviceTestFailure(t: TestContext, scope: FailureScope, fixture
       queueMicrotask(() => options.onThread?.(thread));
       return {
         close() {}, finished: Promise.resolve("completed" as const),
-        output: () => JSON.stringify({ report: "测试补丁", edits: [{ path, before, after: fixture.replacement ?? "const actual = 200;" }] }),
+        output: () => JSON.stringify({ report: "测试补丁", edits: [
+          { path, before, after: fixture.replacement ?? "const actual = 200;" },
+          ...(fixture.otherReplacement ? [{ path: otherPath, before: "export {};", after: fixture.otherReplacement }] : []),
+        ] }),
       } as ReturnType<typeof startCodexReadOnlyTask>;
     };
     const result = await doWork(offer, root, "fixture-image", timeoutMs, signal,
       async (receipt, at) => { await post(receipt, at); }, stage => stages.push(stage),
       { diagnostics: [], attempt: 1, applying: false }, () => () => {}, startTask);
-    assert.equal(result.phase, "failed");
-    assert.equal(result.failureStage, "tests");
-    assert.ok(result.isolation && result.candidatePatch && result.candidateFiles);
     assert.deepEqual(stages, ["codex", "patch", "dependencies", "patch", "tests"]);
-    assert.equal(result.isolation.step, "quality");
-    assert.equal(result.isolation.outcome, "exit");
-    assert.equal(result.isolation.exitCode, fixture.qualityExitCode ?? 1);
-    assert.doesNotMatch(JSON.stringify(result.isolation), /fixture-private|expected|actual/);
     const receipt = await post(result);
     assert.deepEqual(await execution, receipt);
     pool.close();
     const reopened = createCodeWorkerPool(store, allowed);
     try {
       const attempt = reopened.failedAttempt(scope);
-      assert.ok(attempt);
-      assert.equal(attempt.id, offer.id);
-      assert.equal(attempt.failureStage, "tests");
-      assert.deepEqual(attempt.isolation, result.isolation);
-      assert.equal(attempt.candidatePatchDigest, result.candidatePatchDigest);
+      const tested = reopened.testedPatch(scope);
       const trace = (await readFile(tracePath, "utf8")).trim().split("\n").map(line => JSON.parse(line) as CheckRun);
-      return { attempt, revision: executionRevision, trace, sourceText };
+      return { attempt, tested, offerId: offer.id, result, revision: executionRevision, trace, sourceText };
     } finally { reopened.close(); }
   } finally {
     pool.close();
@@ -278,21 +270,41 @@ async function runDeviceTestFailure(t: TestContext, scope: FailureScope, fixture
   }
 }
 
+async function runDeviceTestFailure(t: TestContext, scope: FailureScope, fixture: FailureFixture) {
+  const { attempt, offerId, result, revision, trace, sourceText } = await runDeviceCheck(t, scope, fixture);
+  assert.equal(result.phase, "failed");
+  assert.equal(result.failureStage, "tests");
+  assert.ok(result.isolation && result.candidatePatch && result.candidateFiles);
+  assert.equal(result.isolation.step, "quality");
+  assert.equal(result.isolation.outcome, "exit");
+  assert.equal(result.isolation.exitCode, fixture.qualityExitCode ?? 1);
+  assert.doesNotMatch(JSON.stringify(result.isolation), /fixture-private|expected|actual/);
+  assert.ok(attempt);
+  assert.equal(attempt.id, offerId);
+  assert.equal(attempt.failureStage, "tests");
+  assert.deepEqual(attempt.isolation, result.isolation);
+  assert.equal(attempt.candidatePatchDigest, result.candidatePatchDigest);
+  return { attempt, revision, trace, sourceText };
+}
+
 const diagnosticScope = { repo: "a/b", issue: 2, issueRevision: contentDigest("诊断测试工单"),
   plan: { flowId: id(1), version: 1, flowDigest: contentDigest("方案"), batchDigest: contentDigest("工单批次") } } satisfies FailureScope;
 
-test("[AC-1] [Issue #531] 实际编译产生的两处 TS2550 以调用列号写入失败回执", async t => {
+function deviceTypecheck() {
   const require = createRequire(import.meta.url);
   const tsc = require.resolve("typescript/bin/tsc");
   const types = dirname(dirname(require.resolve("@types/node/package.json")));
-  const calls = ["const actual = Promise.withResolvers<number>();", "const second = Promise.withResolvers<string>();"];
   const args = [tsc, "--pretty", "false", "--noEmit", "--target", "es2022", "--module", "nodenext", "--skipLibCheck",
     "--typeRoots", types, "--types", "node", testFiles[0]];
-  const typecheck = `import { spawnSync } from "node:child_process";
+  return `import { spawnSync } from "node:child_process";
 const result = spawnSync(process.execPath, ${JSON.stringify(args)}, { stdio: "inherit" });
 process.exitCode = result.status ?? 1;`;
+}
+
+test("[AC-1] [Issue #531] 实际编译产生的两处 TS2550 以调用列号写入失败回执", async t => {
+  const calls = ["const actual = Promise.withResolvers<number>();", "const second = Promise.withResolvers<string>();"];
   const { attempt, trace, sourceText } = await runDeviceTestFailure(t, diagnosticScope, {
-    body: "", replacement: calls.join("\n"), typecheck, qualityExitCode: 2,
+    body: "", replacement: calls.join("\n"), typecheck: deviceTypecheck(), qualityExitCode: 2,
   });
   const first = sourceText.split("\n").findIndex(line => line === "const actual = 403;") + 1;
   assert.ok(first > 0);
@@ -301,6 +313,77 @@ process.exitCode = result.status ?? 1;`;
     `${testFiles[0]}:${first + index}:${call.indexOf("withResolvers") + 1} TS2550`));
   assert.equal(attempt.isolation?.diagnosticsIncomplete, undefined);
   assert.match(attempt.candidatePatchDigest ?? "", /^[a-f0-9]{64}$/);
+});
+
+const useConstCode = "BIOME:warning:lint/style/useConst";
+
+function useConstLint() {
+  const require = createRequire(import.meta.url);
+  const manifest = require.resolve("@biomejs/biome/package.json");
+  assert.equal(require(manifest).version, "2.6.8");
+  const biome = join(dirname(manifest), "bin", "biome");
+  const args = [biome, "lint", "--only=style/useConst", "--error-on-warnings", "--reporter=json", ...testFiles];
+  const reporter = new URL("../../src/execution/issue/quality-diagnostics.mjs", import.meta.url);
+  // 复用隔离检查的报告解析器，避免测试自行推算字节位置和列号。
+  return `import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { writeFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+const result = spawnSync(process.execPath, ${JSON.stringify(args)}, { encoding: "utf8" });
+if (result.error) throw result.error;
+assert.ok(result.status === 0 || result.status === 1, result.stderr);
+if (result.status) {
+  writeFileSync("biome-report.json", result.stdout);
+  const parsed = spawnSync(process.execPath, [fileURLToPath(${JSON.stringify(reporter.href)}), "biome-report.json"], { stdio: "inherit" });
+  assert.equal(parsed.status, 0);
+}
+process.exitCode = result.status;`;
+}
+
+test("[AC-1] [Issue #536] Biome 跨文件报告 let 位置并保留首次失败回执", async t => {
+  const first = "/*🧪*/ let quantity = 1; let description = 'x';";
+  const { attempt, trace, sourceText } = await runDeviceTestFailure(t, diagnosticScope, {
+    body: "", replacement: `${first}\n  let\n    volume = 2;`, otherReplacement: "\tlet reserve = 3;", lint: useConstLint(),
+  });
+  const line = sourceText.split("\n").findIndex(text => text.startsWith("const actual")) + 1;
+  const secondColumn = [...first.slice(0, first.lastIndexOf("let "))].length + 1;
+  assert.deepEqual(trace.map(({ step, status }) => [step, status]), [["install", 0], ["check", 1]]);
+  assert.deepEqual(new Set(attempt.isolation?.diagnostics), new Set([
+    `${testFiles[0]}:${line}:7 ${useConstCode}`, `${testFiles[0]}:${line}:${secondColumn} ${useConstCode}`,
+    `${testFiles[0]}:${line + 1}:3 ${useConstCode}`, `${testFiles[1]}:1:2 ${useConstCode}`,
+  ]));
+  assert.equal(attempt.isolation?.diagnosticsIncomplete, undefined);
+  assert.match(attempt.candidatePatchDigest ?? "", /^[a-f0-9]{64}$/);
+});
+
+test("[AC-1] [Issue #536] 修正声明后 Biome 复检通过并保存受检回执", async t => {
+  const { result, attempt, tested, offerId, revision, trace } = await runDeviceCheck(t, diagnosticScope, {
+    body: "", replacement: "/*🧪*/ const quantity = 1; const description = 'x';\n  const\n    volume = 2;",
+    otherReplacement: "\tconst reserve = 3;", lint: useConstLint(), typecheck: deviceTypecheck(),
+  });
+  assert.deepEqual(trace.map(({ step, status }) => [step, status]), [["install", 0], ["check", 0]]);
+  assert.equal(result.phase, "tested");
+  assert.deepEqual(tested, { id: offerId, revision, patch: result.patch });
+  assert.equal(attempt, undefined);
+});
+
+test("[AC-1] [Issue #536] 分开声明和赋值的续修无法通过 TypeScript 复检", async t => {
+  const { attempt, trace, sourceText } = await runDeviceTestFailure(t, diagnosticScope, {
+    body: "", replacement: "const delayed: number;\ndelayed = 2;", typecheck: deviceTypecheck(), qualityExitCode: 2,
+  });
+  const line = sourceText.split("\n").findIndex(text => text.startsWith("const actual")) + 1;
+  assert.deepEqual(trace.map(({ step, status }) => [step, status]), [["install", 0], ["check", 2]]);
+  assert.deepEqual(attempt.isolation?.diagnostics, [`${testFiles[0]}:${line}:7 TS1155`, `${testFiles[0]}:${line + 1}:1 TS2588`]);
+});
+
+test("[AC-2] [Issue #536] 回执拒绝非正整数及超出安全范围的 useConst 位置", () => {
+  const receipt = { id: id(68), digest: contentDigest("派发"), phase: "failed", at: 3, failureStage: "tests" };
+  const parse = (position: string) => readCodeReceipt({ ...receipt, isolation: { step: "quality", outcome: "exit", exitCode: 1,
+    diagnostics: [`${testFiles[0]}:1:1 ${useConstCode}`, `${testFiles[0]}:${position} ${useConstCode}`] } });
+  assert.equal(parse("1:7")?.phase, "failed");
+  for (const position of ["0:7", "1:0", "-1:7", "1:1.5", "9007199254740992:7", "1:9007199254740992"]) {
+    assert.equal(parse(position), undefined, position);
+  }
 });
 
 test("AC-1 · 设备只从真实 Node 普通及嵌套断言中回传安全定位", async t => {
