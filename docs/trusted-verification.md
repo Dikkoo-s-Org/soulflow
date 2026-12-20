@@ -1,5 +1,20 @@
 # 维护者核验的运行验收证据
 
+## 同一提交的回放
+
+从 [#538](https://github.com/Dikkoo-s-Org/soulflow/pull/538) 起，可通过下方相同的启动配置加载 `version: 2`。沿用 v1 的工单、计划、PR、有效期和文件摘要绑定，把顶层的 `environment` 移到每条 `results` 内。在原有验收编号、摘要、事实、结果和文件之外，每项补齐下列信息。
+
+| 字段 | 记录方式 |
+| --- | --- |
+| `testedCommit` | 实际受检提交，须等于 `head` 或 `integration` |
+| `runType` | 真机用 `physical`，隔离回放用 `isolated-replay`，替身用 `substitute`，外部接手用 `external-takeover` 并填写 `source` |
+| `commands`、`environment` | 记录可公开的命令数组和环境说明 |
+| `coverage`、`scope`、`limitations` | 区分 `complete` 和 `partial`，明确实际覆盖和未验证部分 |
+
+两路复核可看见相同的事实和局限。只在集成后代运行、使用替身或仅有部分覆盖时，不能据此单独判定验收通过。换头、过期或材料摘要变化后需要重新核对。回放清单不能授权返修、合并或读取真实经验。
+
+## 启动配置与原有格式
+
 双机、截图或审计验收不能仅凭测试名称认定通过。维护者先核对实际结果，把可公开的材料放进受控本地目录，再配置 `SOULFLOW_GITHUB_VERIFICATION_EVIDENCE={"path":"/absolute/evidence/manifest.json","sha256":"清单文件的 SHA-256"}`。配置只在启动时读取；模型、PR 和 HTTP 请求均不能创建或批准此包。自定义启动入口可用同样的 `issueDelivery.verificationBundle` 配置。
 
 同一工作台需要加载多份证明时，为同一配置传入非空 JSON 数组，每项保留原有的 `path` 和 `sha256`。工作台按清单里的仓库名和工单号匹配证明。任一项无效，或两项绑定同一仓库和工单，启动会失败并报告对应项的序号。补证时只更新该工单的清单和配置摘要，重启后仅该单因证明更新而重新复核，其他工单继续使用各自的证明。改回原单对象并重启即可恢复单份配置，无需迁移数据库。
