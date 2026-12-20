@@ -135,6 +135,38 @@ test("AC-4 自动发现只允许绑定工单单独待授权，缺少绑定时可
   } finally { await run.close(); }
 });
 
+test("[Issue #483] [AC-2] 缺计划不选单，重新发起后只生成一份待授权提案", async () => {
+  const prior = await readyQualityFlow("修复校验");
+  const current = await readyQualityFlow(prior.prompt);
+  const github = { status: "read" as const, repo: "a/b" };
+  prior.project = { repository: { revision: "a".repeat(40), commits: [] }, github,
+    plan: { status: "unavailable", path: "plan.md", readFailure: "missing" } };
+  current.project = { repository: { revision: "b".repeat(40), commits: [] }, github,
+    plan: { status: "read", path: "plan.md" } };
+  const issue = makeIssue(1);
+  const saved = new Map<string, IssueProposal>();
+  let selections = 0;
+  const service = createConversationDelivery({ permits: () => true, suggest: async () => [issue],
+    claimApproved: async () => assert.fail("须先授权") },
+  { load: () => [], save(id, p) { saved.set(id, p); return true; } },
+  async () => {
+    selections++;
+    return readGitHubSelection(JSON.stringify({ issues: [up] }), [issue], available, ["AC-1"], readable);
+  }, passingQualityReview, async () => ({ [route]: "export {};", "src/main.mts": "export {};" }));
+  try {
+    assert.equal(service.begin(prior), false);
+    assert.equal(saved.size, 0);
+    assert.equal(service.begin(current, "已恢复"), true);
+    await setImmediate();
+    assert.equal(service.begin(current, "已恢复"), false);
+    assert.equal(selections, 1);
+    assert.equal(saved.size, 1);
+    assert.equal([...saved.values()][0]?.base, "b".repeat(40));
+    assert.deepEqual(service.cards([prior, current], "member").map(card => card.flowId), [current.id]);
+    assert.equal(prior.project.plan.readFailure, "missing");
+  } finally { await service.close(); }
+});
+
 test("授权卡仅由发起者回答，固定计划并阻止双击重复派发", async () => {
   const flow = await readyQualityFlow("继续推进首版开发");
   flow.project = { repository: { revision: "f".repeat(40), commits: [] }, plan: { status: "read" }, github: { status: "read" } };
