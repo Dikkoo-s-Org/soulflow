@@ -2,7 +2,7 @@ import { maxAcceptanceCriteria } from "../planning/tickets/quality/policy.mts";
 import { gitObjectIdPattern } from "../connections/git/object-id.mts";
 import { TicketValidationError } from "../planning/tickets/errors.mts";
 import { execFile } from "node:child_process";
-import { promisify } from "node:util";
+import { isDeepStrictEqual, promisify } from "node:util";
 import { qualitySources } from "../connections/git/sources.mts";
 import { currentDevelopmentPlan } from "../planning/conversation/flow.mts";
 import type { Flow } from "../planning/conversation/state.mts";
@@ -106,7 +106,50 @@ export function createLocalDispatchPlanner({ workspace, split, routing, monitor,
       }
       return { tickets, batchAcceptance };
     };
-    const { tickets, batchAcceptance } = await prepareVerifiedDraft(async feedback => {
+    const reusableDraft = () => {
+      if (!github || correction !== undefined || !flow.project?.repository?.revision || !criteria.length
+        || Buffer.byteLength(flow.prompt) > ticketOutputMaxBytes) return;
+      // 只接受计划明确列出的唯一结果，不从工单标题、文件数量或自然语言推断范围。
+      const goals = context.plan.sections.filter(section => section.title === "交付目标" || section.title === "目标");
+      const goal = goals[0]?.text;
+      if (goals.length !== 1 || !goal?.trim() || /[\r\n\u2028\u2029]/u.test(goal)) return;
+      let raw: unknown;
+      try {
+        raw = JSON.parse(flow.prompt);
+      } catch (error) {
+        if (error instanceof SyntaxError) return;
+        throw error;
+      }
+      if (!raw || typeof raw !== "object" || !("tickets" in raw) || !Array.isArray(raw.tickets)
+        || raw.tickets.length !== 1 || !("batchAcceptance" in raw)
+        || !Array.isArray(raw.batchAcceptance) || raw.batchAcceptance.length) return;
+      let parsed: ReturnType<typeof parseDraft>;
+      try {
+        parsed = parseDraft(flow.prompt);
+      } catch (error) {
+        if (error instanceof TicketValidationError) return;
+        throw error;
+      }
+      const [ticket] = parsed.tickets;
+      if (!ticket || ticket.dependsOn.length || ticket.delivery?.outcome !== goal
+        || ticket.validation?.length !== criteria.length) return;
+      for (const [index, criterion] of criteria.entries()) {
+        const check = ticket.validation[index];
+        if (!check || ticket.criteria[index] !== criterion.id || check.criterion !== criterion.id
+          || check.procedure.includes(" → ") || check.expected.includes(" → ")) return;
+        const text = `${check.procedure} → ${check.expected}`;
+        if (criterion.text !== text && criterion.text !== `${criterion.id}：${text}`) return;
+      }
+      // 原解析器兼容旧草稿并会清理部分字段。直接复用还要求原始 JSON 与当前入口的完整结构一致。
+      const { modelRoute, ...fields } = ticket;
+      const original = { ...fields,
+        ...(creation ? { createFiles: ticket.createFiles ?? [] } : {}),
+        ...(modelRoute ? { difficulty: modelRoute.difficulty, routingReason: modelRoute.reason } : {}) };
+      if (!isDeepStrictEqual(raw, { tickets: [original], batchAcceptance: [] })) return;
+      return parsed;
+    };
+    signal.throwIfAborted();
+    const { tickets, batchAcceptance } = reusableDraft() ?? await prepareVerifiedDraft(async feedback => {
       signal.throwIfAborted();
       const session = monitor?.begin({ flowId: run.flowId, batchId: run.id, planVersion: run.plan.version,
         title: flow.title, task: feedback ? "纠正工单引用" : correction ? "按复核意见修订工单" : "拆分工单" });

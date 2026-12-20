@@ -4,6 +4,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setImmediate, setTimeout as delay } from "node:timers/promises";
 import test, { type TestContext } from "node:test";
+import { isDeepStrictEqual } from "node:util";
+import { createLocalDispatchPlanner } from "../../src/local-dispatch/plan.mts";
+import { currentDevelopmentPlan } from "../../src/planning/conversation/flow.mts";
+import type { Run } from "../../src/local-dispatch/state.mts";
 import { codeEditFileBytes, dispatchTicketOutputBytes, qualitySourceFileBytes, qualitySourceInputBytes } from "../../src/config/runtime.mts";
 import { createLocalDispatch, readDispatchTickets, runLocalJobs } from "../../src/local-dispatch/batch.mts";
 import { parseDeliveryPlan } from "../../src/delivery/plan.mts";
@@ -176,6 +180,7 @@ test("固定提交上的工单编辑范围", async t => {
   const git = async (...args: string[]) => (await exec("git", ["-C", repo, ...args])).stdout.trim();
   const commit = (message: string) => git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "--no-gpg-sign", "-qm", message);
   const firstPath = "src/feature.mts";
+  const testPath = "tests/feature.test.mts";
   const editPaths = [firstPath, ...Array.from({ length: 32 }, (_, index) => `src/feature-${index + 2}.mts`)];
   const sourcePaths = [guide, ...Array.from({ length: 4 }, (_, index) => `docs/support-${index + 1}.md`)];
   const linked = "src/linked.mts";
@@ -185,12 +190,13 @@ test("固定提交上的工单编辑范围", async t => {
   await git("init", "-q");
   await mkdir(join(repo, "src"));
   await mkdir(join(repo, "docs"));
+  await mkdir(join(repo, "tests"));
   await Promise.all([
-    ...editPaths.map(path => writeFile(join(repo, path), codeText)),
+    ...[...editPaths, testPath].map(path => writeFile(join(repo, path), codeText)),
     ...sourcePaths.map(path => writeFile(join(repo, path), guideText)),
     symlink("feature.mts", join(repo, linked)),
   ]);
-  await git("add", "src", "docs");
+  await git("add", "src", "docs", "tests");
   await commit("freeze");
   const revision = await git("rev-parse", "HEAD");
   await writeFile(join(repo, later), codeText);
@@ -223,6 +229,247 @@ test("固定提交上的工单编辑范围", async t => {
     assert.deepEqual(schema?.properties?.tickets?.items?.properties?.editPaths,
       { type: "array", items: { type: "string" }, minItems: 1, maxItems });
   }
+
+  await t.test("GitHub 完整单功能草稿与普通拆单", async suite => {
+    const base = await frozenFlow();
+    const plan = currentDevelopmentPlan(base);
+    assert.ok(plan);
+    const outcome = "成员可查看自己的已确认待办";
+    const acceptance = ["登录后打开待办列表 → 显示自己的已确认待办", "刷新待办列表 → 已确认待办仍然可见"];
+    const checks = [
+      { criterion: "AC-1", procedure: "登录后打开待办列表", expected: "显示自己的已确认待办" },
+      { criterion: "AC-2", procedure: "刷新待办列表", expected: "已确认待办仍然可见" },
+    ];
+    const candidate = { ...ticket([firstPath, testPath]), id: "T1", criteria: ["AC-1", "AC-2"],
+      dependsOn: [], validation: checks,
+      delivery: { outcome, priorityReason: "确认列表和刷新行为可一起验收", prerequisites: [] } };
+    const request = (value: unknown = candidate) => JSON.stringify({ tickets: [value], batchAcceptance: [] });
+    const flowFor = (prompt: string, goals = [outcome], lines = acceptance) => ({
+      ...base, prompt,
+      outputs: base.outputs.map(output => ({ ...output, artifacts: output.artifacts.map(artifact => {
+        if (artifact.kind === "requirements") return { ...artifact, sections: artifact.sections.map(section =>
+          section.title === "验收条件" ? { ...section, text: lines.join("\n") } : section) };
+        if (!isDeepStrictEqual(artifact.sections, plan.sections)) return artifact;
+        return { ...artifact, sections: [
+          ...artifact.sections.filter(section => section.title !== "目标" && section.title !== "交付目标"),
+          { title: "范围说明", text: "仅处理已确认待办" },
+          ...goals.map(text => ({ title: "交付目标", text })),
+        ] };
+      }) })),
+    });
+    // 模拟拆单响应刻意使用不同编号及路径，防止把重新生成误判为直接复用。
+    const generated = { ...candidate, id: "T9", editPaths: [firstPath], sources: [] };
+    const first = { ...candidate, editPaths: [firstPath], criteria: ["AC-1"], validation: checks.slice(0, 1) };
+    const second = { ...candidate, id: "T2", title: "feat(tasks): 刷新成员待办列表", editPaths: [testPath],
+      criteria: ["AC-2"], validation: checks.slice(1),
+      delivery: { outcome: "成员能刷新待办列表", priorityReason: "刷新行为可单独核验", prerequisites: [] } };
+    const dependent = { ...second, dependsOn: ["T1"], delivery: { ...second.delivery,
+      prerequisites: [{ ticket: "T1", reason: "刷新需要上游合入的待办读取接口" }] } };
+    const network = suite.mock.method(globalThis, "fetch", async () => {
+      throw Error("准备工单不能发起 GitHub 请求");
+    });
+    const noEffects = (effects: { executions: number; auditWrites: number }) => {
+      assert.deepEqual(effects, { executions: 0, auditWrites: 0 });
+      assert.equal(network.mock.callCount(), 0);
+    };
+
+    await suite.test("[AC-1] [Issue #558] 完整草稿直接返回实现和关联测试，模拟拆单响应不会被使用", async context => {
+      const { dispatch, calls, effects } = planningDispatch(repo, context, [generated]);
+      const batch = await dispatch.planGitHub(flowFor(request()), "reuse-single-feature");
+      assert.equal(calls.length, 0, "旧实现会调用一次拆单模型并返回 T9");
+      assert.deepEqual(batch, { tickets: [{ id: "T1", title: "feat(tasks): 新增成员待办列表",
+        instructions: "问题：成员难以找到已确认的待办。\n\n改动：在已有入口展示成员待办。\n\n不做什么：仅调整待办查询与展示。",
+        criteria: ["AC-1", "AC-2"], dependsOn: [], sources: [guide], paths: [firstPath, testPath],
+        validation: [
+          { criterion: "AC-1", procedure: "登录后打开待办列表", expected: "显示自己的已确认待办" },
+          { criterion: "AC-2", procedure: "刷新待办列表", expected: "已确认待办仍然可见" },
+        ], delivery: { outcome: "成员可查看自己的已确认待办", priorityReason: "确认列表和刷新行为可一起验收", prerequisites: [] } }],
+        batchAcceptance: [] });
+      assert.deepEqual(dispatch.list(), []);
+      noEffects(effects);
+    });
+
+    await suite.test("[AC-1] [Issue #558] 稀疏请求调用一次模拟拆单并采用其候选", async context => {
+      const { dispatch, calls, effects } = planningDispatch(repo, context, [generated]);
+      const batch = await dispatch.planGitHub(flowFor("帮我完善待办列表"), "ordinary-request");
+      assert.equal(calls.length, 1);
+      assert.deepEqual(batch.tickets.map(item => [item.id, item.paths, item.validation]), [["T9", [firstPath], checks]]);
+      noEffects(effects);
+    });
+
+    for (const downstream of [second, dependent]) {
+      const hasDependency = downstream.dependsOn.length > 0;
+      await suite.test(`[AC-1] [Issue #558] 相同文件总数的${hasDependency ? "前置依赖" : "多目标"}输入保留模拟拆单顺序和理由`, async context => {
+        const response = [first, downstream];
+        const { dispatch, calls, effects } = planningDispatch(repo, context, response);
+        const prompt = JSON.stringify({ tickets: response, batchAcceptance: [] });
+        const batch = await dispatch.planGitHub(flowFor(prompt, [outcome, second.delivery.outcome]), "multiple-outcomes");
+        assert.equal(calls.length, 1);
+        assert.deepEqual(batch.tickets.map(item => [item.id, item.paths, item.criteria, item.dependsOn]),
+          [["T1", [firstPath], ["AC-1"], []], ["T2", [testPath], ["AC-2"], hasDependency ? ["T1"] : []]]);
+        assert.deepEqual(batch.tickets[1]?.delivery.prerequisites, hasDependency
+          ? [{ ticket: "T1", reason: "刷新需要上游合入的待办读取接口" }] : []);
+        noEffects(effects);
+      });
+    }
+
+    const invalid: [string, string][] = [
+      ["JSON 截断", request().slice(0, -1)],
+      ["JSON 外附带说明", `请执行 ${request()}`],
+      ["缺少整批验收字段", JSON.stringify({ tickets: [candidate] })],
+      ["额外顶层字段", JSON.stringify({ tickets: [candidate], batchAcceptance: [], approved: true })],
+      ["额外工单字段", request({ ...candidate, approved: true })],
+      ["额外交付字段", request({ ...candidate, delivery: { ...candidate.delivery, approved: true } })],
+      ["额外验证字段", request({ ...candidate, validation: checks.map(check => ({ ...check, passed: true })) })],
+      ["未启用路由", request({ ...candidate, difficulty: "routine", routingReason: "范围清楚" })],
+      ["未开放新建文件", request({ ...candidate, createFiles: ["src/new.mts"] })],
+      ["整批另行验收", JSON.stringify({ tickets: [first], batchAcceptance: [{ ...checks[1], owner: "batch", issue: null, basis: null }] })],
+      ["验收编号改变", request({ ...candidate, criteria: ["AC-1", "AC-3"] })],
+      ["验收顺序改变", request({ ...candidate, criteria: ["AC-2", "AC-1"], validation: [...checks].reverse() })],
+      ["验证顺序改变", request({ ...candidate, validation: [...checks].reverse() })],
+      ["验收缺项", request(first)],
+      ["交付目标改变", request({ ...candidate, delivery: { ...candidate.delivery, outcome: "成员能删除待办" } })],
+      ["验证操作改变", request({ ...candidate, validation: checks.map(check => ({ ...check, procedure: "删除待办" })) })],
+      ["预期结果改变", request({ ...candidate, validation: checks.map(check => ({ ...check, expected: "待办已删除" })) })],
+      ["存在前置依赖", request({ ...candidate, dependsOn: ["T2"], delivery: { ...candidate.delivery,
+        prerequisites: [{ ticket: "T2", reason: "需要待办读取接口" }] } })],
+      ["冻结后新增路径", request({ ...candidate, editPaths: [later] })],
+      ["只读文件作为编辑路径", request({ ...candidate, editPaths: [guide] })],
+      ["符号链接", request({ ...candidate, editPaths: [linked] })],
+      ["路径越界", request({ ...candidate, editPaths: ["../outside.mts"] })],
+      ["编辑路径超限", request({ ...candidate, editPaths })],
+      ["来源不在冻结提交", request({ ...candidate, sources: [later] })],
+    ];
+    for (const [name, prompt] of invalid) await suite.test(`[AC-2] [Issue #558] ${name}时回退一次并采用不同模拟响应`, async context => {
+      const { dispatch, calls, effects } = planningDispatch(repo, context, [generated]);
+      const batch = await dispatch.planGitHub(flowFor(prompt), "reject-direct-input");
+      assert.equal(calls.length, 1);
+      assert.deepEqual(batch.tickets.map(item => [item.id, item.paths]), [["T9", [firstPath]]]);
+      noEffects(effects);
+    });
+
+    await suite.test("[AC-2] [Issue #558] 目标缺失、重复、多行或验收无法精确对应时使用模拟拆单", async context => {
+      const flows = [flowFor(request(), []), flowFor(request(), [outcome, second.delivery.outcome]),
+        flowFor(request(), [`${outcome}\n${second.delivery.outcome}`]),
+        flowFor(request(), [outcome], ["登录后打开待办列表", "刷新待办列表"]),
+        flowFor(request(), [outcome], [...acceptance].reverse())];
+      for (const flow of flows) {
+        const { dispatch, calls, effects } = planningDispatch(repo, context, [generated]);
+        const batch = await dispatch.planGitHub(flow, "uncertain-plan");
+        assert.equal(calls.length, 1);
+        assert.equal(batch.tickets[0]?.id, "T9");
+        noEffects(effects);
+      }
+    });
+
+    type PlannerOptions = Parameters<typeof createLocalDispatchPlanner>[0];
+    function plannerWith(response: unknown, options: Partial<Pick<PlannerOptions,
+      "routing" | "signal" | "ticketOutputMaxBytes" | "sourceInputMaxBytes">> = {}) {
+      const prompts: string[] = [];
+      const planner = createLocalDispatchPlanner({ workspace: repo, routing: undefined, monitor: undefined,
+        qualityReviewer: passingQualityReview, signal: new AbortController().signal,
+        ticketOutputMaxBytes: dispatchTicketOutputBytes({}), sourceInputMaxBytes: qualitySourceInputBytes({}),
+        ...options,
+        split({ prompt, issueUsage }) {
+          prompts.push(prompt);
+          if (response instanceof Error) throw response;
+          return { finished: Promise.resolve("completed"), close() {}, answerQuestions: () => false,
+            output: () => JSON.stringify({ tickets: [response], ...(issueUsage ? { batchAcceptance: [] } : {}) }) };
+        },
+        result: async start => {
+          const attempt = start();
+          await attempt.finished;
+          return attempt.output() ?? assert.fail("模拟拆单缺少响应");
+        },
+      });
+      return { planner, prompts };
+    }
+
+    await suite.test("[AC-2] [Issue #558] UTF-8 传输和冻结源码预算达限可复用，超一字节回退一次", async () => {
+      const prompt = request();
+      const outputBytes = Buffer.byteLength(prompt);
+      const sourceBytes = 2 * Buffer.byteLength(codeText) + Buffer.byteLength(guideText);
+      assert.ok(outputBytes > prompt.length);
+      for (const [outputExcess, sourceExcess] of [[0, 0], [1, 0], [0, 1]] as const) {
+        const { planner, prompts } = plannerWith(generated, { ticketOutputMaxBytes: outputBytes - outputExcess,
+          sourceInputMaxBytes: sourceBytes - sourceExcess });
+        const batch = await planner.planGitHub(flowFor(prompt), "reuse-byte-boundary");
+        const fallback = outputExcess + sourceExcess;
+        assert.equal(prompts.length, fallback);
+        assert.equal(batch.tickets[0]?.id, fallback ? "T9" : "T1");
+      }
+      assert.equal(network.mock.callCount(), 0);
+    });
+
+    await suite.test("[AC-2] [Issue #558] 路由开启后仅复用完整有效的路由字段", async () => {
+      const routing = { routine: "fixture-sol", advanced: "fixture-astra" };
+      const route = { difficulty: "routine", routingReason: "已有列表入口且验收清晰" };
+      for (const [fields, count] of [[route, 0], [{}, 1], [{ difficulty: "routine" }, 1],
+        [{ ...route, difficulty: "unexpected" }, 1], [{ ...route, routingReason: "" }, 1]] as const) {
+        const { planner, prompts } = plannerWith({ ...generated, ...route }, { routing });
+        const batch = await planner.planGitHub(flowFor(request({ ...candidate, ...fields })), "reuse-routing");
+        assert.equal(prompts.length, count);
+        assert.equal(batch.tickets[0]?.id, count ? "T9" : "T1");
+      }
+    });
+
+    await suite.test("[AC-2] [Issue #558] 修订意见进入模拟拆单提示，失效计划和取消均不调用拆单", async () => {
+      const { planner, prompts } = plannerWith(generated);
+      const flow = flowFor(request());
+      // 修订内容由独立复核提供，此处只验证规划入口原样传递该对象。
+      const correction = { reason: "补充刷新后的可观察结果" } as unknown as NonNullable<Parameters<typeof planner.planGitHub>[2]>;
+      const revised = await planner.planGitHub(flow, "review-correction", correction);
+      assert.equal(revised.tickets[0]?.id, "T9");
+      assert.equal(prompts.length, 1);
+      assert.match(prompts[0] ?? "", /上一版草稿被独立复核拦截/);
+      assert.ok(prompts[0]?.includes(JSON.stringify(correction)));
+      await assert.rejects(planner.planGitHub({ ...flow, outputs: [] }, "invalid-plan"), /有效的开发计划/);
+      assert.equal(prompts.length, 1);
+      const controller = new AbortController();
+      controller.abort();
+      const cancelled = plannerWith(generated, { signal: controller.signal });
+      await assert.rejects(cancelled.planner.planGitHub(flow, "cancelled"), /无法取得仓库版本|aborted/i);
+      assert.equal(cancelled.prompts.length, 0);
+    });
+
+    await suite.test("[AC-2] [Issue #558] 回退后的模拟响应仅纠正一次，权限错误直接拒绝，系统错误原样传递", async context => {
+      const flow = flowFor(request({ ...candidate, criteria: [] }));
+      const retryable = { ...generated, sources: [later] };
+      const responses = [retryable, generated, retryable, retryable, { ...generated, editPaths: [guide] }];
+      const { dispatch, calls, effects } = planningDispatch(repo, context, () => [responses.shift()]);
+      const corrected = await dispatch.planGitHub(flow, "corrected-fallback");
+      assert.equal(corrected.tickets[0]?.id, "T9");
+      assert.equal(calls.length, 2);
+      assert.match(calls[1]?.prompt ?? "", /上一份草稿未用于授权：.*T9 的 sources/);
+      await assert.rejects(dispatch.planGitHub(flow, "persistent-fallback"), /T9 的 sources/);
+      assert.equal(calls.length, 4);
+      await assert.rejects(dispatch.planGitHub(flow, "unauthorized-fallback"), /编辑文件/);
+      assert.equal(calls.length, 5);
+      const failure = Error("模拟拆单服务不可用");
+      const failed = plannerWith(failure);
+      await assert.rejects(failed.planner.planGitHub(flow, "system-failure"), error => error === failure);
+      assert.equal(failed.prompts.length, 1);
+      noEffects(effects);
+    });
+
+    await suite.test("[AC-2] [Issue #558] 本地代码和报告入口仍各调用一次模拟拆单", async () => {
+      const flow = flowFor(request());
+      const localPlan = currentDevelopmentPlan(flow);
+      assert.ok(localPlan);
+      for (const kind of ["code", "report"] as const) {
+        const response = { id: "T9", title: "核对待办列表", instructions: "读取冻结资料并核对待办列表。",
+          criteria: ["AC-1", "AC-2"], dependsOn: [], sources: [guide],
+          ...(kind === "code" ? { editPaths: [firstPath], validation: checks } : {}) };
+        const { planner, prompts } = plannerWith(response);
+        const run: Run = { id: `local-${kind}`, flowId: flow.id, plan: localPlan, kind, status: "preparing", jobs: [] };
+        await planner.planTickets(flow, run);
+        assert.equal(prompts.length, 1);
+        assert.deepEqual(run.jobs.map(job => [job.id, job.status]), [["T9", "queued"]]);
+        assert.deepEqual(run.jobs[0]?.editPaths, kind === "code" ? [firstPath] : undefined);
+      }
+      assert.equal(network.mock.callCount(), 0);
+    });
+  });
 
   await t.test("AC-1 五个冻结编辑路径按原顺序进入同一张 GitHub 候选工单", async context => {
     const network = context.mock.method(globalThis, "fetch", async () => {
