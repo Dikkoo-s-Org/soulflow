@@ -18,6 +18,7 @@ type GitHubIssuePayload = Partial<NonNullable<Claim["approval"]>> & {
   sourceHandoff?: Claim["sourceHandoff"]; sourceRefresh?: Claim["sourceRefresh"]; original?: string | undefined;
   amendment?: ApprovedPrePrAmendment | undefined; amendmentId?: string | undefined;
   localCandidate?: Claim["localCandidateRecovery"];
+  workerRepairDecision?: Claim["workerRepairDecision"];
 };
 
 export type GitHubIssueEvent = EventOf<{ "github.issue": GitHubIssuePayload }>;

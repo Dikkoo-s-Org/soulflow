@@ -72,6 +72,10 @@ export function storedClaimField(value: unknown, { id }: CheckpointRow): string 
   }
   if (value.sourceHandoff !== undefined && !isStoredSourceHandoff(value.sourceHandoff)) return "sourceHandoff";
   if (value.repairContinuation !== undefined && !isStoredRepairContinuation(value.repairContinuation)) return "repairContinuation";
+  const decision = value.workerRepairDecision;
+  if (decision !== undefined && (!isRecord(decision) || !isText(decision.binding) || !workerDigest.test(decision.binding)
+    || !isText(decision.attemptId) || !uuidPattern.test(decision.attemptId) || decision.actor !== value.claimedBy
+    || !isPositiveInteger(decision.at) || !["approved", "declined"].some(item => item === decision.decision))) return "workerRepairDecision";
   const roundId = isRecord(value.reviewFix) ? value.reviewFix.roundId : undefined;
   if (roundId !== undefined && (!isText(roundId) || !uuidPattern.test(roundId))) return "reviewFix.roundId";
   if (value.takeovers !== undefined) {

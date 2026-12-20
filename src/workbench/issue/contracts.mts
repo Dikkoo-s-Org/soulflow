@@ -69,6 +69,7 @@ export type IssueDeliveryOptions = DeviceWaitPolicy & { specs: ReadonlyMap<numbe
   hasWorkerAttempt?: (repo: string, issue: number) => boolean;
   automaticWorkerRepair?: {
     authorized: (claim: Claim) => boolean;
+    confirmationBinding?: (claim: Claim) => string | undefined;
     attemptsForIssue: (repo: string, issue: number) => readonly WorkerAttempt[];
   };
   testedPatch?: import("../../delivery/execution-contracts.mts").TestedDevicePatch;

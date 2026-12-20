@@ -236,8 +236,8 @@ function attributedCheckFailure(row: WorkerAttempt, c: Claim, files: readonly st
     && validIsolationDiagnostics(check, changed) && coversDiagnostics(receipt.candidatePatch, check.diagnostics, row.revision, receipt.candidateFiles);
 }
 
-function automaticRecovery(repo: string, c: Claim, delivery: IssueDeliveryOptions | undefined): IssueDeliveryOptions | undefined {
-  const gate = delivery?.automaticWorkerRepair;
+function repairEvidence(repo: string, c: Claim, delivery: IssueDeliveryOptions) {
+  const gate = delivery.automaticWorkerRepair;
   const approval = c.approval;
   const spec = c.delivery;
   if (!gate || !(c.pendingWorkerAttempt ? c.phase === "waiting" || c.phase === "uncertain" : c.phase === "deliveryFailed")
@@ -249,7 +249,7 @@ function automaticRecovery(repo: string, c: Claim, delivery: IssueDeliveryOption
     || c.retryCount || c.retriedWorkerAttempt || c.recoveryDispatchAttempt || c.recoveredWorkerAttempts?.length
     || c.failure?.stage !== "device" || c.failure.reason !== "device-failed" || c.failure.workerStage !== "tests"
     || c.interruptedDevelopment || c.deviceWait?.version !== 1 || !c.deviceWait.offered || c.deviceWait.binding !== deviceWaitBinding(repo, c)
-    || !delivery.reviewScopeCurrent?.(c) || !gate.authorized(c)) return;
+    || !delivery.reviewScopeCurrent?.(c)) return;
   const scope = workerScope(repo, c);
   const attempt = scope && delivery.failedWorkerAttempt?.(scope);
   if (!attempt || attempt.id !== c.deviceWait.offered || attempt.revision !== spec.baseRevision
@@ -258,12 +258,50 @@ function automaticRecovery(repo: string, c: Claim, delivery: IssueDeliveryOption
     || !isDeepStrictEqual(c.failure, workerDeliveryFailure(attempt))) return;
   // 新派发先落池再交接认领记录。两个写入之间重启时，即便新派发已取消也不能重复消费。
   const [row, extra] = gate.attemptsForIssue(repo, c.number);
-  if (!row || extra || row.id !== attempt.id || row.revision !== spec.baseRevision
+  if (!row?.receipt || row.awaitingOutcome || extra || row.id !== attempt.id || row.revision !== spec.baseRevision
     || !attributedCheckFailure(row, c, spec.files)) return;
+  return { approval, revision: spec.baseRevision, attempt, row, receipt: row.receipt };
+}
+
+// 认领绑定含原发起人、仓库、工单、计划和文件范围。回执摘要还锁定失败候选及诊断。
+function confirmationDigest(proposal: string, c: Claim, evidence: NonNullable<ReturnType<typeof repairEvidence>>) {
+  return contentDigest(JSON.stringify([proposal, c.deviceWait?.binding, evidence.row.id, evidence.row.digest,
+    evidence.receipt.digest, c.sessionId]));
+}
+
+export function workerRepairCandidate(repo: string, c: Claim, delivery: IssueDeliveryOptions) {
+  if (c.phase !== "deliveryFailed" || c.workerRepairDecision || c.pendingWorkerAttempt || c.takeovers?.length
+    || (c.observedIssueRevision !== undefined && c.observedIssueRevision !== c.approval?.issueRevision)
+    || c.failure?.workerStage !== "tests" || !workerRecoveryKind(c, undefined)) return;
+  const proposal = delivery.automaticWorkerRepair?.confirmationBinding?.(c);
+  if (!proposal || delivery.automaticWorkerRepair?.authorized(c)) return;
+  const evidence = repairEvidence(repo, c, delivery);
+  if (!evidence) return;
+  return { binding: confirmationDigest(proposal, c, evidence), attemptId: evidence.attempt.id,
+    approval: evidence.approval, revision: evidence.revision };
+}
+
+function automaticRecovery(repo: string, c: Claim, delivery: IssueDeliveryOptions | undefined): IssueDeliveryOptions | undefined {
+  const gate = delivery?.automaticWorkerRepair;
+  if (!delivery || !gate || c.failure?.workerStage !== "tests" || c.retryCount) return;
+  const decision = c.workerRepairDecision;
+  const proposal = decision && gate.confirmationBinding?.(c);
+  if (decision) {
+    if (!proposal || decision.decision !== "approved" || decision.actor !== c.claimedBy || c.takeovers?.length
+      || decision.attemptId !== c.deviceWait?.offered
+      || (c.observedIssueRevision !== undefined && c.observedIssueRevision !== c.approval?.issueRevision)) return;
+  } else if (!gate.authorized(c)) return;
+  const evidence = repairEvidence(repo, c, delivery);
+  if (!evidence || proposal && decision?.binding !== confirmationDigest(proposal, c, evidence)) return;
+  const { approval, revision, attempt } = evidence;
+  const authorized = (claim: Claim) => decision
+    ? isDeepStrictEqual(claim.workerRepairDecision, decision) && !claim.takeovers?.length
+      && gate.confirmationBinding?.(claim) === proposal
+    : gate.authorized(claim);
   return { ...delivery, sourceRefresh: { issue: c.number, requestId: c.requestId, version: approval.version,
-    issueRevision: approval.issueRevision, revision: spec.baseRevision, attemptId: attempt.id },
+    issueRevision: approval.issueRevision, revision, attemptId: attempt.id },
   recoverDeviceTestAttempts: new Set([attempt.id]),
-  reviewScopeCurrent: claim => delivery.reviewScopeCurrent?.(claim) === true && gate.authorized(claim)
+  reviewScopeCurrent: claim => delivery.reviewScopeCurrent?.(claim) === true && authorized(claim)
     && (claim.recoveryDispatchAttempt !== undefined || gate.attemptsForIssue(repo, c.number).length === 1) };
 }
 
@@ -277,7 +315,8 @@ export function queueWorkerRecovery(c: Claim, { delivery, repo, save }: Recovery
   const decision = readWorkerRecovery(repo, c, automatic ?? delivery);
   // 不能把互相矛盾的设备失败记录覆盖为一致，再在下一次轮询中把它当成自动续派依据。
   if (decision?.action === "worker-failure-restored" && c.failure?.stage === "device" && !c.retryCount
-    && delivery?.sourceRefresh?.issue !== c.number && delivery?.automaticWorkerRepair?.authorized(c)) {
+    && delivery?.sourceRefresh?.issue !== c.number && (delivery?.automaticWorkerRepair?.authorized(c)
+      || delivery?.automaticWorkerRepair?.confirmationBinding?.(c) || c.workerRepairDecision)) {
     return { claim: c, ready: false, automatic: undefined };
   }
   if (decision?.action) save(decision.claim, decision.action);

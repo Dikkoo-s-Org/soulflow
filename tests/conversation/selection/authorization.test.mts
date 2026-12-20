@@ -110,7 +110,10 @@ test("原 GitHub 卡的同范围修复授权", async t => {
       assert.equal(claim !== undefined, !blocked && scenario !== "decline");
       if (claim) {
         assert.equal(restored.automaticRepairAuthorized(claim, flow), granted);
+        assert.equal(!!restored.repairConfirmationBinding(claim, flow), !granted && scenario !== "stale-base");
+        assert.equal(restored.repairConfirmationBinding({ ...claim, claimedBy: "another" }, flow), undefined);
         assert.ok(claim.delivery && claim.approval);
+        assert.equal(restored.repairConfirmationBinding({ ...claim, delivery: { ...claim.delivery, files: ["src/other.mts"] } }, flow), undefined);
         assert.equal(restored.automaticRepairAuthorized({ ...claim, delivery: { ...claim.delivery, files: ["src/other.mts"] } }, flow), false);
         assert.equal(restored.automaticRepairAuthorized({ ...claim, approval: { ...claim.approval, version: 8 } }, flow), false);
         assert.equal(restored.automaticRepairAuthorized({ ...claim, claimedBy: "another" }, flow), false);
