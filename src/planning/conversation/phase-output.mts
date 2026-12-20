@@ -3,12 +3,18 @@ import { issueRevision } from "../../connections/issue-tracker.mts";
 import { gitSha1Pattern } from "../../connections/git/object-id.mts";
 import { scrubAuditText } from "../../audit/redaction.mts";
 import { isStoredResearchEvaluation } from "./research-evaluation.mts";
-import { isRepositorySource } from "./checkpoint.mts";
+import { isText } from "../../audit/checkpoint-validation.mts";
 import { definitions, planningPath, publicResearchHeader, publicResearchQuery, type PlanningRoute } from "./phases.mts";
 import type { ArtifactKind, ArtifactVersion, ClarificationOrigin, Flow, Phase, PhaseTarget, PlanningRound } from "./state.mts";
 import { isRecord, isPositiveInteger } from "../../audit/checkpoint-validation.mts";
 
 type DocumentArtifact = import("./state.mts").Artifact;
+export function isRepositorySource(value: unknown): value is NonNullable<DocumentArtifact["repositorySource"]> {
+  return isRecord(value) && isText(value.repo) && /^[a-z\d][a-z\d-]{0,38}\/[a-z\d_.-]{1,100}$/i.test(value.repo)
+    && !value.repo.endsWith("/.") && !value.repo.endsWith("/..")
+    && isText(value.revision) && gitSha1Pattern.test(value.revision);
+}
+
 type Evidence = import("./state.mts").PlanningEvidence;
 type Conclusion = import("./state.mts").PlanningConclusion;
 type Diagnostic = import("./state.mts").EvidenceDiagnostic;
@@ -264,7 +270,7 @@ function readPlanningDecision(input: string | undefined): (Record<string, unknow
 }
 
 // 这些检查只能否决精简，不能代替调研判断、质量复核或执行授权。
-function conflictsWithShortcut(text: string) {
+export function conflictsWithShortcut(text: string) {
   return /权限|鉴权|认证|授权|并发|竞态|迁移|沙箱|安全边界|持久化|permission|auth(?:orization|entication)?\b|concurren|migration|sandbox|race condition/iu.test(text)
     || /(?:验收|范围|依赖|前置|方案|结果|标准|边界)[^。；\n]{0,16}(?:待定|待确认|未定|不明确|未确定|未知|待补充|待明确)|尚?未(?:就绪|合入|合并)|\b(?:tbd|blocked by|depends on)\b/iu.test(text);
 }
@@ -323,9 +329,13 @@ function planningDirective(subject: string) {
   return match[1] ? "switch" : "direct";
 }
 
-function requestedDepth(prompt: string) {
+export function planningInstruction(prompt: string) {
   // 引文和代码是任务材料。留一个占位符，避免删除后将两侧文字拼成新指令。
-  const instruction = prompt.replace(/\x60{3}[\s\S]*?\x60{3}|\x60[^\x60\n]*\x60|「[^」]*」|『[^』]*』|“[^”]*”|‘[^’]*’|"[^"\n]*"|'[^'\n]*'/gu, "…");
+  return prompt.replace(/\x60{3}[\s\S]*?\x60{3}|\x60[^\x60\n]*\x60|「[^」]*」|『[^』]*』|“[^”]*”|‘[^’]*’|"[^"\n]*"|'[^'\n]*'/gu, "…");
+}
+
+export function requestedDepth(prompt: string) {
+  const instruction = planningInstruction(prompt);
   const modes = /(?:仅|只)(?:需|要|做|进行)?调研|仅做研究|\bresearch[ -]only\b|(?:深度|深入|完整)规划|\bdeep planning\b/giu;
   let depth: "research-only" | "deep" | "full" | undefined;
   for (const match of instruction.matchAll(modes)) {
@@ -335,6 +345,9 @@ function requestedDepth(prompt: string) {
     // 分号和逗号都能分隔示例项。是否另起要求取决于后一个分句的指令。
     const context = before.trimEnd().split(/[。！？!?]/u).at(-1) ?? "";
     const directed = /(?:请|本次|本轮|这次|现在|帮我|务必)(?:先|暂时|只需|仅需|希望|请|帮忙|帮我|你)*$/u.test(clause);
+    // 编号验收中的对照输入并非本轮指令，例如“信息不足或只调研的请求”。
+    if (!directed && /^\s*AC-\d+[：:]/u.test(before.split("\n").at(-1) ?? "")
+      && /^的(?:请求|输入|用例|场景)/u.test(instruction.slice(match.index + match[0].length))) continue;
     // 逗号也可连接多个示例。仅在示例之后另起明确的本轮要求时切回指令语境。
     const example = /(?:示例|例子|例如|比如|验收|用例|输入|引文|引用|样例|文案|名称|标题|标签|按钮名|显示名|文字|文本)[^\n。！？；，,]*[：:]\s*([^\n]*)$/u.exec(context);
     // “针对登录场景”给出调研对象。单独出现“场景”不能把后面的请求当作示例。

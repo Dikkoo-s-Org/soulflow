@@ -1,10 +1,16 @@
-import { gitSha1Pattern } from "../../connections/git/object-id.mts";
+import { createHash } from "node:crypto";
+import { directPlanCurrent } from "./phase-io.mts";
+import { isRepositorySource } from "./phase-output.mts";
+export { isRepositorySource } from "./phase-output.mts";
 import { uuidPattern, isListOf, isPositiveInteger, isRecord, isText } from "../../audit/checkpoint-validation.mts";
 import type { CheckpointRow } from "../../audit/contracts.mts";
 import { sha256HexPattern } from "../../integrity/sha256.mts";
 import type { Artifact, Flow, PlanningRound } from "./state.mts";
 import { definitions, isPlanningRoute, phaseAt, planningPath } from "./phases.mts";
 import { isStoredResearchEvaluation } from "./research-evaluation.mts";
+
+// 同键重提和直接复用都核对受理时的原始码元，脱敏后的副本不能代替原文。
+export const admissionDigest = (input: string) => createHash("sha256").update(input, "utf16le").digest("hex");
 
 // 独立状态缺失代表旧批次；已有记录必须完整，不能把残缺的等待或占位当作未设置。
 export function storedBatchEvidence(value: unknown) {
@@ -112,12 +118,6 @@ function isStoredArtifact(value: unknown, flow: Flow, historical = false) {
       && isStoredResearchEvaluation(value.researchEvaluation, value as unknown as Artifact, flow, historical));
 }
 
-export function isRepositorySource(value: unknown): value is NonNullable<Artifact["repositorySource"]> {
-  return isRecord(value) && isText(value.repo) && /^[a-z\d][a-z\d-]{0,38}\/[a-z\d_.-]{1,100}$/i.test(value.repo)
-    && !value.repo.endsWith("/.") && !value.repo.endsWith("/..")
-    && isText(value.revision) && gitSha1Pattern.test(value.revision);
-}
-
 function isStoredClarification(value: unknown) {
   if (!isRecord(value) || !isClarificationLink(value) || !isText(value.question) || !isText(value.answer)) return false;
   const origin = value.origin;
@@ -200,5 +200,14 @@ export function storedFlowField(payload: unknown, row: CheckpointRow): string | 
   if (replan !== undefined && (!isRecord(replan) || !isText(replan.batchId) || !isText(replan.findings)
     || !optionalText(replan.previousRevision) || (replan.sourcePaths !== undefined && !isListOf(replan.sourcePaths, isText)))) return "flow.replan";
   if (!optionalText(payload.planText)) return "planText";
+  if (flow.direct !== undefined) {
+    if (!isRecord(flow.direct) || !isRecord(admission) || admission.promptSha256 !== admissionDigest(flow.prompt)
+      || attempt !== undefined || !isText(payload.planText)
+      || !payload.planText.trim() || !isText(flow.direct.planSha256) || !sha256HexPattern.test(flow.direct.planSha256)
+      || (flow.direct.issue !== undefined && !isPositiveInteger(flow.direct.issue))) return "flow.direct";
+    try {
+      if (!directPlanCurrent(flow as unknown as Flow, payload.planText)) return "flow.direct";
+    } catch { return "flow.direct"; }
+  } else if (outputs.some(output => output.title === "原始开发依据")) return "flow.direct";
   return undefined;
 }

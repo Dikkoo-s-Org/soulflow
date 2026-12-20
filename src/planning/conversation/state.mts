@@ -161,8 +161,25 @@ export type PlanningRound = {
   completed: number;
   formalDelivery?: true;
 };
+// 原始材料直接形成开发依据时，单独记录来源，避免把它表示为模型生成的调研或 PRD。
+export type DirectPreparation = {
+  repo: string;
+  revision: string;
+  planSha256: string;
+  sourceSha256: string;
+  issue?: number;
+  issueRevision?: string;
+  blocked?: string;
+  material?: {
+    instructions: string;
+    paths: string[];
+    dependencies: number[];
+    validation: { criterion: string; procedure: string; expected: string }[];
+  };
+};
 export type Flow = {
   id: string;
+  direct?: DirectPreparation;
   planning?: PlanningRound;
   planningHistory?: readonly PlanningRound[];
   prompt: string;

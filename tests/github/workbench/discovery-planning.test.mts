@@ -17,17 +17,251 @@ import { snapshotIssueCandidates } from "../../../src/planning/project-context.m
 import { createConversationDelivery, type IssueProposal } from "../../../src/workbench/conversation/delivery.mts";
 import { createWorkbenchServer, loadPlanningCandidates } from "../../../src/workbench/demo-server.mts";
 import { declaredDependencies, issueReferences, planningRepositories, requestedIssueNumber } from "../../../src/planning/issue-references.mts";
-import type { Selection } from "../../../src/planning/github-selection.mts";
+import { createGitHubSelector, type Selection } from "../../../src/planning/github-selection.mts";
+import { createPlannedIssuePublication } from "../../../src/workbench/issue/publication.mts";
+import { publicationBatch } from "../../../src/workbench/conversation/publication.mts";
+import { storedFlowField } from "../../../src/planning/conversation/checkpoint.mts";
+import { planningDigest } from "../../../src/planning/tickets/quality/packet.mts";
 import { planDiscoveredIssues, readCandidatePlanningScope } from "../../../src/workbench/issue/discovery.mts";
 import { createIssueDispatch, type Claim } from "../../../src/workbench/issue/dispatch.mts";
 import type { IssuePublication } from "../../../src/workbench/issue/publication.mts";
 import { openWorkbenchStores, readStageBackfillIssue, stageBackfillArea } from "../../../src/workbench/workbench-stores.mts";
-import { passingQualityReview, readyQualityFlow } from "../../fixtures/planning-quality.mts";
+import { passingQualityReview, qualityReviewOutput, readyQualityFlow } from "../../fixtures/planning-quality.mts";
 
 const repo = "example/repo";
 const issue = (number: number): IssueDetail => ({
   number, state: "OPEN", title: `规划工单 ${number}`, body: "保留原验收", assignees: [], pulls: [],
   url: `https://github.com/${repo}/issues/${number}`,
+});
+
+async function directPublishedIssue() {
+  const tracked = issue(42);
+  const tracker: IssueTracker = {
+    repo, async account() { return "member"; }, async candidates() { return [tracked]; },
+    async read() { return structuredClone(tracked); }, async assign() { assert.fail("生成夹具不应认领"); },
+    creation: {
+      async create(input) { Object.assign(tracked, input); return tracked.number; },
+      async findCreated() { return []; },
+    },
+  };
+  const publish = createPlannedIssuePublication({ load: () => [], save: () => true });
+  const draft = { id: "T1", title: "订单状态查询", dependsOn: [], paths: ["src/orders.mts"], sources: [],
+    delivery: { outcome: "按订单编号返回状态", priorityReason: "查询结果可单独验证", prerequisites: [] },
+    instructions: "问题：订单状态不可见\n\n改动：提供订单查询\n\n不做什么：保留原有查询权限",
+    criteria: ["AC-1", "AC-2"], validation: [
+      { criterion: "AC-1", procedure: "查询存在的订单", expected: "返回订单状态" },
+      { criterion: "AC-2", procedure: "查询不存在的订单", expected: "返回未找到" },
+    ] };
+  await publish(publicationBatch({ id: randomUUID(), actor: "member", flowId: randomUUID(), planId: "plan", version: 1,
+    base: "a".repeat(40), status: "pending", createdAt: Date.now(), items: [], drafts: [draft] }, [draft]),
+    tracker, new AbortController().signal);
+  return tracked;
+}
+
+async function directIssueFixture(target: IssueDetail, database?: string) {
+  const audit = openActivityStore(database);
+  const counts = { phase: 0, evaluate: 0, selection: 0, catalog: 0, review: 0, claim: 0 };
+  let permitted = true;
+  let current = structuredClone(target);
+  let candidates = snapshotIssueCandidates([target]);
+  const selector = createGitHubSelector("fixture", { timeoutMs: 1000, newIssues: true }, async () => {
+    counts.catalog++;
+    return [{ path: "src/orders.mts", size: 50 }];
+  }, async () => { counts.selection++; return assert.fail("完整工单无需模型选单"); });
+  const service = createConversationDelivery({ permits: () => permitted,
+    async suggest(number) { assert.equal(number, 42); return [structuredClone(current)]; },
+    async claimApproved(_id, actor, specs) {
+      assert.equal(actor, "member");
+      assert.deepEqual([...specs.keys()], [42]);
+      assert.deepEqual(specs.get(42)?.files, ["src/orders.mts"]);
+      counts.claim++;
+    },
+  }, audit.checkpoint<IssueProposal>("direct-proposals"), selector, async (packet, signal) => {
+    counts.review++;
+    assert.deepEqual(packet.tickets.map(ticket => ticket.id), ["42"]);
+    assert.deepEqual(packet.tickets[0]?.criteria, ["AC-1", "AC-2"]);
+    assert.equal(packet.tickets[0]?.issue?.text, current.body);
+    signal.throwIfAborted();
+    const review = qualityReviewOutput(packet);
+    assert.equal(packet.references.prd, undefined);
+    review.evidence.evidence = [{ ref: "issue:42", quote: current.body.slice(0, 40) }];
+    return JSON.stringify(review);
+  }, async () => ({ "src/orders.mts": "export function orders() {}" }), undefined, { repo });
+  const workflow = createConversationFlows(async () => { counts.phase++; return "interrupted"; }, 1, audit.record,
+    async () => ({ planText: "固定开发计划", evidence: { plan: { status: "read" }, github: { status: "read", repo },
+      repository: { revision: "a".repeat(40), commits: [] }, issueCandidates: structuredClone(candidates) } }),
+    audit.checkpoint<StoredFlow>("flows"), service.begin, undefined, {
+      async readSources() { counts.evaluate++; return {}; }, async evaluate() { return assert.fail("不得生成调研评价"); },
+    });
+  workflow.openQueue(() => true);
+  const settle = async () => { await setImmediate(); await workflow.settled(); await setImmediate(); };
+  const submit = async (requestId = randomUUID(), prompt = "请开发工单 #42") => {
+    const admitted = workflow.admit(prompt, "member", requestId);
+    assert.equal(admitted.status, 202);
+    await settle();
+    const flow = workflow.list()[0];
+    assert.ok(flow);
+    return flow;
+  };
+  return { audit, workflow, service, counts, settle, submit,
+    permit(value: boolean) { permitted = value; },
+    change(value: IssueDetail) { current = structuredClone(value); },
+    freeze(value: typeof candidates) { candidates = value; },
+    async close() { workflow.closeQueue(); await workflow.settled(); await service.close(); audit.close(); } };
+}
+
+test("[AC-2] [Issue #562] 实际发布模板经正式队列和原选单校验进入独立复核与审批", async () => {
+  const target = await directPublishedIssue();
+  const fixture = await directIssueFixture(target);
+  try {
+    const flow = await fixture.submit();
+    assert.equal(flow.status, "ready");
+    assert.equal(flow.direct?.issue, 42);
+    assert.equal(flow.direct?.issueRevision, issueRevision(target));
+    assert.equal(flow.outputs[0]?.artifacts[1]?.sections[0]?.text, target.body);
+    assert.deepEqual(flow.outputs.flatMap(output => output.artifacts.map(item => item.kind)), ["requirements", "development-plan"]);
+    assert.deepEqual(fixture.counts, { phase: 0, evaluate: 0, selection: 0, catalog: 1, review: 1, claim: 0 });
+    const status = fixture.service.statuses([flow], "member")[0];
+    assert.equal(status?.status, "pending");
+    assert.ok(status?.quality?.batchDigest);
+    const card = fixture.service.cards([flow], "member")[0];
+    assert.ok(card);
+    const approval = { authorization: card.questions[0]?.options[0]?.label };
+    assert.equal(await fixture.service.answer(card.id, "other", approval, [flow]), 404);
+    assert.equal(fixture.counts.claim, 0);
+    assert.equal(await fixture.service.answer(card.id, "member", approval, [flow]), 200);
+    assert.equal(await fixture.service.answer(card.id, "member", approval, [flow]), 409);
+    assert.equal(fixture.counts.claim, 1);
+  } finally { await fixture.close(); }
+});
+
+test("[AC-2] [Issue #562] 用户附加的限制不能被工单原文覆盖", async () => {
+  for (const extra of ["仅允许修改 tests/orders.mts", "暂缓执行", "先调研再决定是否实施",
+    "仅允许修改 tests/orders.mts，目标仍是 #42", "暂缓执行 #42"]) {
+    const fixture = await directIssueFixture(await directPublishedIssue());
+    try {
+      const flow = await fixture.submit(randomUUID(), `请开发工单 #42，${extra}`);
+      assert.equal(flow.direct, undefined);
+      assert.ok(fixture.counts.phase > 0);
+      assert.equal(fixture.counts.claim, 0);
+      assert.deepEqual(fixture.service.cards([flow], "member"), []);
+    } finally { await fixture.close(); }
+  }
+});
+
+test("[AC-2] [Issue #562] 高风险目标需要规划，不等于正文缺失", async () => {
+  const issue = await directPublishedIssue();
+  issue.body = issue.body.replace("按订单编号返回状态", "修改查询权限");
+  const fixture = await directIssueFixture(issue);
+  try {
+    const flow = await fixture.submit();
+    assert.equal(flow.direct, undefined);
+    assert.ok(fixture.counts.phase > 0);
+    assert.equal(fixture.counts.claim, 0);
+  } finally { await fixture.close(); }
+});
+
+for (const mode of ["目标变化", "正文截断", "版本不符", "缺少路径", "重复编号", "越界路径", "伪造引用", "缺失依赖"] as const) {
+  test(`[AC-2] [Issue #562] ${mode}保留原目标和补证入口`, async () => {
+    const original = await directPublishedIssue();
+    const target = structuredClone(original);
+    if (mode === "缺少路径") target.body = target.body.replace("> 允许修改：src/orders.mts\n", "");
+    if (mode === "重复编号") target.body = target.body.replace("AC-2", "AC-1");
+    if (mode === "越界路径") target.body = target.body.replace("src/orders.mts", "src/unlisted.mts");
+    if (mode === "伪造引用") target.body = target.body.replace("> AC-1", "> > AC-1");
+    if (mode === "缺失依赖") target.body = target.body.replace("\n\n\n>", "\n\n依赖 #41\n\n>");
+    const fixture = await directIssueFixture(target);
+    try {
+      if (mode === "目标变化") fixture.change({ ...target, body: target.body + "\n已修改" });
+      const frozen = snapshotIssueCandidates([target]);
+      const candidate = frozen[0];
+      assert.ok(candidate);
+      if (mode === "正文截断") candidate.truncated = true;
+      if (mode === "版本不符") candidate.revision = "0".repeat(64);
+      fixture.freeze(frozen);
+      const flow = await fixture.submit();
+      assert.equal(flow.direct?.issue, 42);
+      const status = fixture.service.statuses([flow], "member")[0];
+      assert.equal(status?.status, "blocked");
+      assert.ok(status?.error);
+      assert.ok(fixture.service.replanFeedback(flow, "member"));
+      assert.deepEqual(fixture.service.cards([flow], "member"), []);
+      assert.equal(fixture.counts.phase, 0);
+      assert.equal(fixture.counts.selection, 0);
+      assert.equal(fixture.counts.review, 0);
+      assert.equal(fixture.counts.claim, 0);
+    } finally { await fixture.close(); }
+  });
+}
+
+test("[AC-3] [Issue #562] 持久化重启核对原材料、受理键、撤权、工单改版与重新审批", async t => {
+  const root = await mkdtemp(join(tmpdir(), "souflow-direct-recovery-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const database = join(root, "audit.sqlite");
+  const target = await directPublishedIssue();
+  const requestId = randomUUID();
+  const first = await directIssueFixture(target, database);
+  const original = await first.submit(requestId);
+  const old = first.service.cards([original], "member")[0];
+  assert.ok(old);
+  const digest = planningDigest(original);
+  assert.ok(digest);
+  const originalOutputs = structuredClone(original.outputs);
+  const stored = first.audit.checkpoint<StoredFlow>("flows").load(storedFlowField)[0];
+  assert.ok(stored);
+  assert.equal(stored.admission?.attempt, undefined);
+  assert.equal(first.audit.readFlowHistory(original.id).filter(event => event.kind === "phase.started").length, 0);
+  await first.close();
+  const restored = await directIssueFixture(target, database);
+  try {
+    const flow = restored.workflow.list()[0];
+    assert.ok(flow);
+    assert.equal(flow.id, original.id);
+    assert.equal(planningDigest(flow), digest);
+    assert.deepEqual(flow.outputs, originalOutputs);
+    const repeated = restored.workflow.admit("请开发工单 #42", "member", requestId);
+    assert.equal(repeated.status, 202);
+    assert.equal(repeated.receipt.flowId, original.id);
+    assert.equal(restored.workflow.admit("请开发工单 #43", "member", requestId).status, 409);
+    assert.equal(restored.workflow.list().length, 1);
+    const approval = { authorization: old.questions[0]?.options[0]?.label };
+    assert.equal(await restored.service.answer(old.id, "member", approval, [flow]), 409);
+    restored.workflow.reopenReady();
+    await restored.settle();
+    const card = restored.service.cards([flow], "member")[0];
+    assert.ok(card);
+    assert.notEqual(card.id, old.id);
+    assert.equal(restored.counts.review, 1);
+    restored.permit(false);
+    assert.equal(await restored.service.answer(card.id, "member", approval, [flow]), 409);
+    assert.equal(restored.counts.claim, 0);
+    restored.permit(true);
+    const changed = { ...target, body: target.body.replace("返回订单状态", "返回订单状态及更新时间") };
+    restored.change(changed);
+    assert.equal(await restored.service.answer(card.id, "member", approval, [flow]), 409);
+    assert.equal(restored.counts.claim, 0);
+    const feedback = restored.service.replanFeedback(flow, "member");
+    assert.ok(feedback);
+    restored.freeze(snapshotIssueCandidates([changed]));
+    assert.equal(restored.workflow.replan(flow, feedback, "member"), 200);
+    await restored.settle();
+    assert.equal(flow.direct?.issueRevision, issueRevision(changed));
+    assert.notEqual(planningDigest(flow), digest);
+    assert.deepEqual(flow.planHistory, originalOutputs.flatMap(output => output.artifacts));
+    assert.equal(flow.outputs[0]?.artifacts[1]?.version, 2);
+    const fresh = restored.service.cards([flow], "member")[0];
+    assert.ok(fresh);
+    assert.notEqual(fresh.id, card.id);
+    assert.equal(restored.counts.review, 2);
+    assert.equal(await restored.service.answer(card.id, "member", approval, [flow]), 409);
+    assert.equal(await restored.service.answer(fresh.id, "member", approval, [flow]), 200);
+    assert.equal(await restored.service.answer(fresh.id, "member", approval, [flow]), 409);
+    assert.equal(restored.counts.claim, 1);
+    assert.equal(restored.counts.phase, 0);
+    assert.equal(restored.counts.evaluate, 0);
+    assert.equal(restored.counts.selection, 0);
+    t.diagnostic(JSON.stringify(restored.counts));
+  } finally { await restored.close(); }
 });
 
 const requestedRepo = "DikkooXie/souflow";

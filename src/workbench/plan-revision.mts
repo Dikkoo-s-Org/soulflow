@@ -28,11 +28,12 @@ export function createPlanRevision({ flows, dispatch, acceptance, issuePlanning,
       || (flow.requestedBy && flow.requestedBy !== actor) || (!flow.requestedBy && member)
       || hasBatchLock(flow.id)) return;
     const plan = currentDevelopmentPlan(flow);
-    if (!plan) return;
+    if (!plan && !flow.direct?.blocked) return;
     const runs = dispatch?.list() ?? [];
     if (hasAcceptanceLock(flow, runs)) return;
     const remote = issuePlanning?.replanFeedback(flow, actor);
     if (remote) return remote;
+    if (!plan) return;
     const run = [...runs].reverse().find(item => item.flowId === flow.id && item.kind === "code"
       && item.plan.id === plan.id && item.plan.version === plan.version);
     if (run?.status === "failed" && run.error && run.quality
