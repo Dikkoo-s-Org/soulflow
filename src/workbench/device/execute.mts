@@ -1,4 +1,7 @@
 import { gitFileMode } from "../../connections/git/file-mode.mts";
+import { transientFetchFailure } from "../../connections/git/errors.mts";
+import { readCodeWorkerConfig } from "../../config/runtime.mts";
+import { setTimeout as sleep } from "node:timers/promises";
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
@@ -30,12 +33,21 @@ export async function doWork(offer: CodeOffer, root: string, image: string, time
   const model = process.env.SOULFLOW_CODEX_EXECUTION_MODEL?.trim();
   const git = async (...args: string[]) => (await exec("git", ["-C", workspace, "-c", "core.hooksPath=/dev/null",
     "-c", "credential.helper=", "-c", "credential.helper=!gh auth git-credential", ...args], {
-    signal, timeout: timeoutMs, env: { ...process.env, GIT_TERMINAL_PROMPT: "0", GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" },
+    signal, timeout: timeoutMs, env: { ...process.env, LC_ALL: "C", GIT_TERMINAL_PROMPT: "0", GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" },
   })).stdout.trim();
   try {
     await mkdir(workspace, { mode: 0o700 });
     await git("init", "--quiet");
-    await git("fetch", "--no-tags", "--no-recurse-submodules", "--depth=1", `https://github.com/${work.repo}.git`, work.revision);
+    const fetchRevision = () => git("fetch", "--no-tags", "--no-recurse-submodules", "--depth=1", `https://github.com/${work.repo}.git`, work.revision);
+    try {
+      await fetchRevision();
+    } catch (error) {
+      // 沿用设备传入的总截止信号和原派发，只补取一次同一提交，不重放会话或发布。
+      signal.throwIfAborted();
+      if (!transientFetchFailure(error)) throw error;
+      await sleep(readCodeWorkerConfig().retryMs, undefined, { signal });
+      await fetchRevision();
+    }
     await git("switch", "--detach", "FETCH_HEAD");
     if (await git("rev-parse", "HEAD") !== work.revision) throw Error("设备签出的提交与工单不同。");
     const sources = await readEditableFiles(workspace, work.files.map(file => file.path));
