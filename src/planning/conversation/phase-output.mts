@@ -1,4 +1,4 @@
-import { issueReferences } from "../issue-references.mts";
+import { issueReferences, requestedIssueTarget } from "../issue-references.mts";
 import { issueRevision } from "../../connections/issue-tracker.mts";
 import { gitSha1Pattern } from "../../connections/git/object-id.mts";
 import { scrubAuditText } from "../../audit/redaction.mts";
@@ -394,7 +394,7 @@ export function requestedDepth(prompt: string) {
   return depth;
 }
 
-function hasDevelopmentAction(prompt: string) {
+function hasDevelopmentAction(prompt: string, deliveryOnly = false) {
   // 肯定与否定共用动作词表。逐项判断，避免“不新增，修复旧功能”被整体排除。
   const actions = /(?:(不需要|不要|无需|不用|禁止|不得|不|别)\s*)?(?:再|进行|自动)*(?:实现|开发|修改|交付|建单|派发|提交|规划|修复|新增|添加)/gu;
   let negatedEnd: number | undefined;
@@ -403,10 +403,23 @@ function hasDevelopmentAction(prompt: string) {
     const between = prompt.slice(negatedEnd ?? 0, action.index);
     const joined = negatedEnd !== undefined && !/[，,。！？；;!?\n]|但是|但请|不过|然而|改为|改成/u.test(between)
       && /(?:或(?:者)?|和|与|及|以及|、)\s*$/u.test(between);
+    if (deliveryOnly && (action[0].endsWith("规划") || (action[0].endsWith("开发")
+      && /^(?:计划|工具|文档|流程|环境|人员|阶段)/u.test(prompt.slice(action.index + action[0].length))))) continue;
     if (!action[1] && !joined) return true;
     negatedEnd = action.index + action[0].length;
   }
   return false;
+}
+
+// 仅供解释选单未开始的原因，不用于派发或授予权限。
+export function expectsIssueSelection(flow: Flow) {
+  if (flow.status !== "ready" || flow.planning?.route === "research-only") return false;
+  if (flow.discoveredIssue) return true;
+  const [first, ...body] = flow.prompt.split(/\r?\n/u);
+  const instruction = publicResearchHeader.test(first?.trim() ?? "") ? body.join("\n") : flow.prompt;
+  return requestedDepth(instruction) !== "research-only"
+    && !/(?:只|仅)(?:做)?(?:规划|讨论|分析)|(?:不|别|无需)(?:进行)?(?:选单|派发|交付)/u.test(instruction)
+    && (!!requestedIssueTarget(instruction) || hasDevelopmentAction(instruction, true));
 }
 
 export function selectPlanningRound(flow: Flow, researchVersion: number, text: string | undefined,

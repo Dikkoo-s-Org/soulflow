@@ -140,6 +140,8 @@ function storedProjectField(project: unknown): string | undefined {
   if (!isRecord(project)) return "flow.project";
   const { plan, github, repository, planningSources, issueCandidates, relatedIssues, relatedPullRequests, relatedIssueOmissions } = project;
   if (!isRecord(plan) || (plan.status !== "unconfigured" && plan.status !== "unavailable" && plan.status !== "read")
+    || (plan.readFailure !== undefined && (plan.status !== "unavailable" || !isText(plan.path)
+      || !["missing", "too-long", "unreadable"].some(value => value === plan.readFailure)))
     || !optionalText(plan.path) || (plan.sha256 !== undefined && (plan.status !== "read" || !isText(plan.path)
       || !plan.path.trim() || !isText(plan.sha256) || !sha256HexPattern.test(plan.sha256)))) return "flow.project.plan";
   if (!isRecord(github) || (github.status !== "unconfigured" && github.status !== "unavailable" && github.status !== "read")
