@@ -34,6 +34,7 @@ export type WorkbenchSnapshot = {
   requests: DecisionCard[];
   flows: (SnapshotFlow & {
     canReplan?: boolean;
+    selectionPlanProblem?: NonNullable<SnapshotFlow["project"]>["plan"]["readFailure"];
     readonly planningQuestions: Readonly<{ cards: number; questions: number; pendingCards: number }>;
   })[];
   dispatches: (SnapshotRun & { acceptance?: ReturnType<ReturnType<typeof createAcceptance>["history"]> })[];

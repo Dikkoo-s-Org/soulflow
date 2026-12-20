@@ -93,6 +93,30 @@ test("rejects a new workflow when existing Codex sessions have filled capacity",
   assert.deepEqual((await read()).flows, []);
 });
 
+test("[Issue #483] [AC-2] 只为预期交付的新会话解释计划读取失败", async t => {
+  const { initial } = await startPlanningPair(t);
+  const { sources, flows } = planningSources(initial);
+  const flow = flows[0];
+  assert.ok(flow);
+  const page = createWorkbenchSnapshot({ ...sources, issuePlanning: { cards: () => [], statuses: () => [] } });
+  flow.status = "ready";
+  flow.project = { github: { status: "read", repo: "a/b" },
+    plan: { status: "unavailable", path: "docs/plan.md", readFailure: "missing" } };
+  const problem = () => page().flows[0]?.selectionPlanProblem;
+  for (const prompt of ["请实际开发。", "执行 #123", "修复导出按钮"]) {
+    flow.prompt = prompt;
+    assert.equal(problem(), "missing", prompt);
+  }
+  assert.equal(createWorkbenchSnapshot(sources)().flows[0]?.selectionPlanProblem, undefined);
+  for (const prompt of ["只规划，不开发。", "整理会议记录。", "只调研开发工具。", "介绍现有开发计划"]) {
+    flow.prompt = prompt;
+    assert.equal(problem(), undefined, prompt);
+  }
+  flow.prompt = "请实际开发。";
+  delete flow.project.plan.readFailure;
+  assert.equal(problem(), undefined);
+});
+
 async function startPlanningPair(t: TestContext) {
   const { url, post } = await start(t);
   const prompts = ["项目 A 的游戏", "项目 B 的导出"];
