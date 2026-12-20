@@ -44,7 +44,12 @@ export async function routeDecisionPost({ request, path, member, githubActor, al
       if (!allowed(regular ? "implementer" : "reviewer", regular ? "decision.answer" : "dispatch.review", action[1])) return true;
       const body = await readJson(request, answerBodyBytes);
       if ("status" in body) return send(body.status, { error: body.error });
-      status = inbox.submit(action[1], body.value);
+      const submitted = codex ? codex.submit(action[1], body.value, githubActor) : inbox.submit(action[1], body.value);
+      if (submitted === 403) return send(403, { error: "只有原需求的发起成员可以回答这条补充提问。" });
+      if (submitted === 503 && codex?.snapshot().requests.some(card => card.id === action[1] && card.status === "closed")) {
+        return send(503, { ...state(), error: "答复已保存，原阶段未能恢复。请核对原任务记录，无需重复回答。" });
+      }
+      status = submitted;
       if (status === 404 && dispatch) {
         const review = await dispatch.review(action[1], body.value, flows.list(), member?.id);
         if (review !== 404) return send(review, review === 200 ? state() : {

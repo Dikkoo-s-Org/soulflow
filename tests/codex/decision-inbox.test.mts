@@ -8,7 +8,9 @@ import { setTimeout as delay } from "node:timers/promises";
 import test from "node:test";
 import { startCodexQuestionAttempt } from "../../src/execution/codex/attempt.mts";
 import type { DispatchMonitor } from "../../src/execution/dispatch-monitor.mts";
-import { type Flow, phases } from "../../src/planning/conversation/flow.mts";
+import { type Flow, type Phase, phases } from "../../src/planning/conversation/flow.mts";
+import { buildPhaseOutput, clarificationOrigin, nextTargets, selectPlanningRound } from "../../src/planning/conversation/phase-output.mts";
+import { phaseAt } from "../../src/planning/conversation/phases.mts";
 import { createWorkbenchServer } from "../../src/workbench/demo-server.mts";
 import { publicResearchQuery } from "../../src/planning/conversation/phases.mts";
 import { checkResearchReferences } from "../../src/planning/conversation/phase-io.mts";
@@ -110,6 +112,194 @@ const planningInput = {
 const completed = () => ({
   finished: Promise.resolve("completed" as const), close() {}, output: () => "", answerQuestions: () => false,
 });
+
+const unresolvedChoice = {
+  id: "visibility", title: "结果范围", prompt: "两种结果不能同时成立，应采用哪一种？",
+  status: "blocking", priority: "unresolved", decision: "none", impact: "behavior",
+  options: [{ label: "全部显示", description: "保留完整结果" }, { label: "仅显示本人", description: "限制结果范围" }],
+};
+
+function conflictFlow(): Flow {
+  return { id: "flow-489", title: "核对交付范围", prompt: "沿用原要求完成本次开发。", requestedBy: "alice",
+    source: { id: "flow-489/request", version: 3, kind: "request", upstream: [] }, status: "running", outputs: [] };
+}
+
+function conflictStage(flow: Flow, mode: "requirements" | "technology" | "merged" | "research") {
+  if (mode === "merged") flow.planning = selectPlanningRound(flow, 1, JSON.stringify({
+    intent: "implementation", risk: "low", permission: "unchanged", dependency: "clear", gap: "none",
+    technology: "settled", basis: "request", issue: null, reason: "已核对原委托。",
+  }), () => false);
+  for (let ordinal = 0; ; ordinal++) {
+    const phase: Phase | undefined = phaseAt(ordinal, flow.planning);
+    assert.ok(phase);
+    const targets = nextTargets(flow, phase);
+    const selected = mode === "merged" ? phase.artifacts.includes("requirements") && phase.artifacts.includes("technology")
+      : phase.artifacts.includes(mode);
+    if (selected) return { phase, targets };
+    const { output } = buildPhaseOutput(flow, phase, targets, phase.fields.map(field => `已核对 ${field}`), [], false);
+    flow.outputs = [...flow.outputs, output];
+  }
+}
+
+for (const mode of ["requirements", "technology", "merged"] as const) {
+  for (const scenario of ["含蓄未决", "明确冲突", "仅正文自述已询问"] as const) {
+    test(`[AC-1] [Issue #489] ${mode} ${scenario}在真实阶段入口保存补卡并暂缓旧稿`, async t => {
+      const flow = conflictFlow();
+      flow.prompt = scenario === "含蓄未决" ? "请按两份现有约定完成展示。" : "两份约定的展示结果相互冲突，请完成开发。";
+      const { phase, targets } = conflictStage(flow, mode);
+      const before = structuredClone(flow.outputs);
+      const events: string[] = [];
+      const saved: DecisionCard[] = [];
+      const parking: boolean[] = [];
+      const prompts: string[] = [];
+      const inbox = createCodexInbox(process.cwd(), { limit: 1, answerMaxLength: 100,
+        onParkingChange(id, parked) { assert.equal(id, flow.id); parking.push(parked); },
+        store: { load: () => [], save(_id, card, event) {
+          assert.ok(event);
+          saved.push(structuredClone(card)); events.push(event.kind); return true;
+        } },
+        startAttempt(options) {
+          prompts.push(options.prompt);
+          const fields = options.outputSchema?.required;
+          assert.ok(Array.isArray(fields));
+          assert.ok(fields.includes("阻塞问题"));
+          assert.match(options.prompt, /优先级/u);
+          assert.match(options.prompt, /原生结构化提问/u);
+          assert.ok(options.prompt.includes(JSON.stringify(flow.source.id)));
+          assert.ok(options.prompt.includes('"version":3'));
+          const text = prompts.length === 1 ? scenario === "仅正文自述已询问" ? "我已经询问用户并获得确认。"
+            : scenario === "明确冲突" ? "" : "未交付的旧稿" : "按答复重新准备";
+          return { ...completed(), output: () => JSON.stringify(Object.fromEntries(fields.map(field =>
+            [field, field === "阻塞问题" ? JSON.stringify([unresolvedChoice]) : text]))) };
+        },
+      });
+      t.after(() => inbox.close());
+      let delivered = false;
+      const result = inbox.runPhase(flow, phase, targets).then(value => { delivered = true; return value; });
+      await new Promise<void>(resolve => setImmediate(resolve));
+      const snapshot = inbox.snapshot();
+      assert.equal(delivered, false);
+      assert.deepEqual(flow.outputs, before);
+      assert.equal(flow.status, "running");
+      assert.equal(snapshot.active, 0);
+      assert.equal(inbox.canBegin(), true);
+      assert.deepEqual(parking, [true]);
+      assert.equal(snapshot.requests.length, 1);
+      const card = snapshot.requests[0];
+      assert.ok(card);
+      assert.equal(card.status, "pending");
+      assert.equal(card.flowId, flow.id);
+      assert.equal(card.session, phase.title);
+      assert.deepEqual(card.clarificationOrigin, clarificationOrigin(flow, phase, targets));
+      assert.equal(card.clarificationOrigin?.request.version, 3);
+      assert.equal(card.questions[0]?.id, unresolvedChoice.id);
+      assert.equal(card.questions[0]?.prompt, unresolvedChoice.prompt);
+      assert.deepEqual(card.questions[0]?.options, unresolvedChoice.options);
+      assert.deepEqual(saved, [card]);
+      assert.deepEqual(events, ["decision.opened"]);
+      assert.equal(inbox.submit(card.id, { visibility: "仅显示本人" }, "alice"), 200);
+      const values = await result;
+      assert.deepEqual(values, phase.fields.map(() => "按答复重新准备"));
+      assert.equal(prompts.length, 2);
+      assert.ok(prompts[1]?.includes(card.id));
+      assert.ok(prompts[1]?.includes("仅显示本人"));
+      assert.deepEqual(parking, [true, false]);
+      assert.deepEqual(events, ["decision.opened", "decision.answered"]);
+      assert.equal(saved[1]?.status, "closed");
+      assert.equal(inbox.snapshot().requests.length, 1);
+    });
+  }
+}
+
+test("[AC-1] [Issue #489] 同编号不同问题仍须询问，损坏的阻塞问题不能放行旧稿", async t => {
+  const flow = conflictFlow();
+  const { phase, targets } = conflictStage(flow, "requirements");
+  flow.clarifications = [{ cardId: "prior", questionId: unresolvedChoice.id, question: "首页如何排序？",
+    answer: "按时间", origin: clarificationOrigin(flow, phase, targets) }];
+  let field = "[";
+  const inbox = createCodexInbox(process.cwd(), { limit: 1, answerMaxLength: 100,
+    startAttempt() {
+      const body = Object.fromEntries(phase.fields.map(key => [key, "未交付的旧稿"]));
+      return { ...completed(), output: () => JSON.stringify({ ...body, 阻塞问题: field }) };
+    },
+  });
+  t.after(() => inbox.close());
+  for (const bad of ["[", JSON.stringify([{ ...unresolvedChoice, impact: ["scope"] }]),
+    JSON.stringify([{ ...unresolvedChoice, priority: null }]),
+    JSON.stringify([{ ...unresolvedChoice, decision: undefined }]),
+    JSON.stringify([{ ...unresolvedChoice, title: "密码登录要求" }]),
+    JSON.stringify([unresolvedChoice, unresolvedChoice])]) {
+    field = bad;
+    assert.equal(await inbox.runPhase(flow, phase, targets), "invalid-structure");
+  }
+  assert.equal(inbox.snapshot().requests.length, 0);
+  field = JSON.stringify([unresolvedChoice]);
+  const pending = inbox.runPhase(flow, phase, targets);
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.equal(inbox.snapshot().requests[0]?.status, "pending");
+  await inbox.close();
+  assert.equal(await pending, "interrupted");
+});
+
+for (const change of [{ id: "deletion" }, { title: "删除权限" }, { options: [
+  { label: "仅主管可删", description: "集中审核" }, { label: "本人可删", description: "各自负责" },
+] }]) {
+  test(`[AC-2] [Issue #489] 相同题干的 ${Object.keys(change)[0]} 变化时原答复不适用`, async t => {
+    const flow = conflictFlow();
+    const { phase, targets } = conflictStage(flow, "requirements");
+    const body = Object.fromEntries(phase.fields.map(key => [key, "未交付的旧稿"]));
+    let question = unresolvedChoice;
+    const inbox = createCodexInbox(process.cwd(), { limit: 1, answerMaxLength: 100,
+      startAttempt() {
+        const output = JSON.stringify({ ...body, 阻塞问题: JSON.stringify([question]) });
+        return { ...completed(), output: () => output };
+      },
+    });
+    t.after(() => inbox.close());
+    const result = inbox.runPhase(flow, phase, targets);
+    await new Promise<void>(resolve => setImmediate(resolve));
+    const card = inbox.snapshot().requests[0];
+    assert.ok(card);
+    question = { ...unresolvedChoice, ...change };
+    assert.equal(inbox.submit(card.id, { visibility: "全部显示" }, "alice"), 200);
+    await new Promise<void>(resolve => setImmediate(resolve));
+    assert.deepEqual(inbox.snapshot().requests.map(card => card.status), ["closed", "pending"]);
+    await inbox.close();
+    assert.equal(await result, "interrupted");
+  });
+}
+
+for (const scenario of ["已答", "优先级已裁决", "普通实现", "纯调研", "正文关键词"] as const) {
+  test(`[AC-1] [Issue #489] ${scenario}不产生多余补卡`, async t => {
+    const flow = conflictFlow();
+    const { phase, targets } = conflictStage(flow, scenario === "纯调研" ? "research" : "requirements");
+    if (scenario === "已答") flow.clarifications = [{ cardId: "confirmed", questionId: unresolvedChoice.id,
+      question: unresolvedChoice.prompt, answer: "全部显示", origin: clarificationOrigin(flow, phase, targets) }];
+    const rows = scenario === "普通实现" || scenario === "正文关键词" ? []
+      : [{ ...unresolvedChoice, priority: scenario === "优先级已裁决" ? "resolved" : "unresolved" }];
+    let starts = 0;
+    const inbox = createCodexInbox(process.cwd(), { limit: 1, answerMaxLength: 100,
+      startAttempt(options) {
+        starts++;
+        const fields = options.outputSchema?.required;
+        assert.ok(Array.isArray(fields));
+        assert.equal(fields.includes("阻塞问题"), scenario !== "纯调研");
+        if (scenario === "纯调研") assert.doesNotMatch(options.prompt, /「阻塞问题」/u);
+        if (scenario === "已答") assert.ok(options.prompt.includes("confirmed"));
+        const result = Object.fromEntries(fields.map(field => [field, scenario === "正文关键词"
+          ? "权限、冲突、阻塞问题和待确认只是示例文案。" : "普通阶段正文"]));
+        result["阻塞问题"] = JSON.stringify(rows);
+        return { ...completed(), output: () => JSON.stringify(result) };
+      },
+    });
+    t.after(() => inbox.close());
+    const result = await inbox.runPhase(flow, phase, targets);
+    assert.ok(Array.isArray(result));
+    assert.equal(starts, 1);
+    assert.deepEqual(inbox.snapshot().requests, []);
+    assert.equal(inbox.snapshot().active, 0);
+  });
+}
 
 for (const route of ["full", "simple"] as const) {
   test(`[AC-2] [Issue #533] 只在包含开发计划的步骤接入规划许可 (${route})`, async t => {

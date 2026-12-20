@@ -1,9 +1,10 @@
 import { randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import { auditDecisionAnswers, scrubAuditText } from "../../audit/redaction.mts";
 import { publicResearchQuery } from "../../planning/conversation/phases.mts";
 import type { Checkpoint, RecordEvents } from "../../audit/contracts.mts";
 import type { CodexInboxEvent } from "../events.mts";
-import { readDecisionAnswers } from "../../decisions/questions.mts";
+import { maxQuestionsPerDecision, readDecisionAnswers } from "../../decisions/questions.mts";
 import { startCodexQuestionAttempt, startCodexReadOnlyTask, type CodexAttemptEvent } from "../../execution/codex/attempt.mts";
 import { finishCodexTask } from "../../execution/codex/admission.mts";
 import { runtimeTimeout } from "../../config/runtime.mts";
@@ -13,7 +14,8 @@ import type { DispatchMonitor } from "../../execution/dispatch-monitor.mts";
 import { frozenPlanningInput, type createPlanningExperience } from "../frozen-planning-sources.mts";
 import type { PlanningUseScope } from "../../knowledge/entries.mts";
 import { maxArtifactTextLength, clarificationOrigin, type Flow, makePhasePrompt, type Phase, type PhaseRunResult, type PhaseTarget } from "../../planning/conversation/flow.mts";
-import { checkResearchReferences, parsePhaseOutput } from "../../planning/conversation/phase-io.mts";
+import { checkResearchReferences, parsePhaseOutput, phaseResponseFields, readBlockingQuestions } from "../../planning/conversation/phase-io.mts";
+import type { PhaseContinuation } from "../../planning/conversation/flow.mts";
 import type { DecisionCard } from "./demo.mts";
 
 type Attempt = ReturnType<typeof startCodexQuestionAttempt> & {
@@ -21,7 +23,26 @@ type Attempt = ReturnType<typeof startCodexQuestionAttempt> & {
 };
 type Start = (options: Parameters<typeof startCodexQuestionAttempt>[0]) => Attempt;
 type Answers = NonNullable<ReturnType<typeof readDecisionAnswers>>;
+type Confirmed = NonNullable<Flow["clarifications"]>;
+type RetryPhase = { canRetry(): boolean };
+type PhaseStep = {
+  flow: Flow;
+  phase: Phase;
+  targets: readonly PhaseTarget[];
+  sourceInput?: string;
+  current(): string | undefined;
+  reopen(confirmed: Confirmed): boolean;
+  park(): void;
+  complete(result: PhaseRunResult | RetryPhase): void;
+};
 const at = (label: string) => ({ label, at: new Date().toISOString() });
+
+function phaseBinding({ flow, phase, targets }: PhaseStep) {
+  return JSON.stringify([flow.id, flow.requestedBy, flow.prompt, flow.source, flow.replan, flow.discoveredIssue,
+    flow.planning, flow.project?.github.repo, flow.project?.repository?.revision,
+    flow.outputs.map(output => output.artifacts.map(({ id, version }) => [id, version])),
+    phase, targets, clarificationOrigin(flow, phase, targets)]);
+}
 const terminal = {
   "question-cleared": { status: "closed", label: "原提问已关闭" },
   "question-expired": { status: "expired", label: "待答问题已失效" },
@@ -45,6 +66,13 @@ export function createCodexInbox(workspace: string, options: {
   const { limit, answerMaxLength, startAttempt = startCodexQuestionAttempt, record, monitor, store, onParkingChange } = options;
   const requests = store?.load() ?? [];
   const routes = new Map<string, (answers: Answers) => boolean>();
+  const supplements = new Map<string, {
+    card: DecisionCard;
+    owner: string;
+    current(): boolean;
+    confirm(answers: Record<string, string>): boolean;
+    cancel(): void;
+  }>();
   const unsavedTerminals = new Map<DecisionCard, { card: DecisionCard; event: CodexInboxEvent }>();
   const active = new Set<Attempt>();
   const settlements = new Set<Promise<void>>();
@@ -55,6 +83,16 @@ export function createCodexInbox(workspace: string, options: {
   let closed = false;
   // 待答原连接保留资源，新增工作按运行数准入，同时限制存活连接总数。
   const canBegin = () => !closed && active.size - parkedAttempts.size < limit && active.size < limit * 2;
+
+  // 等待答复期间原模型已经结束。恢复时先取得本收件箱的容量，再由原调度器分配模型执行位。
+  const retries = new Set<() => void>();
+  function drainRetries() {
+    for (const start of retries) {
+      if (!closed && !canBegin()) break;
+      retries.delete(start);
+      start();
+    }
+  }
 
   function save(request: DecisionCard, event: CodexInboxEvent) {
     if (store) return store.save(request.id, {
@@ -96,9 +134,7 @@ export function createCodexInbox(workspace: string, options: {
     transition(request, update.status, `工作台重启 · ${update.label}`);
   }
 
-  function begin(prompt: string, step?: { flow: Flow; phase: Phase; targets: readonly PhaseTarget[];
-    sourceInput?: string;
-    complete: (result: PhaseRunResult) => void }): 200 | 409 | 503 {
+  function begin(prompt: string, step?: PhaseStep): 200 | 409 | 503 {
     if (!canBegin()) return 409;
     const attemptId = randomUUID();
     const flowId = step?.flow.id;
@@ -107,6 +143,8 @@ export function createCodexInbox(workspace: string, options: {
     const title = [...prompt.split("\n")[0] ?? prompt].slice(0, 40).join("");
     const monitored = monitor?.begin({ title: step?.flow.title ?? title, task: step?.phase.title ?? "直接澄清", flowId });
     let asked = false;
+    const binding = step && phaseBinding(step);
+    const nativeCards: DecisionCard[] = [];
     let unanswered = false;
     let outputTooLong = false;
     let researchReceipt = "";
@@ -128,6 +166,7 @@ export function createCodexInbox(workspace: string, options: {
       if (value) parkedAttempts.add(attempt);
       else parkedAttempts.delete(attempt);
       onParkingChange?.(flowId, value);
+      if (value) drainRetries();
     }
 
     function parkWhileWaiting() {
@@ -197,6 +236,7 @@ export function createCodexInbox(workspace: string, options: {
         }
         monitored?.waiting(true);
         asked = true;
+        nativeCards.push(request);
         waiting.set(request.id, request);
         routes.set(request.id, answers => routeAnswer(request, answers));
         requests.push(request);
@@ -215,7 +255,7 @@ export function createCodexInbox(workspace: string, options: {
       if (parked && !waiting.size) attempt.close();
     };
     try {
-      const fields = step?.phase.fields;
+      const fields = step && phaseResponseFields(step.phase);
       const query = step?.phase.title === "调研" && !step.flow.discoveredIssue && !step.flow.replan
         ? publicResearchQuery(step.flow.prompt) : undefined;
       const researchContext = step?.phase.title === "调研" && options.researchContext;
@@ -268,6 +308,7 @@ export function createCodexInbox(workspace: string, options: {
       }
       monitored?.finish(outcome);
       record?.({ kind: "attempt.finished", ...trace, details: { outcome } });
+      drainRetries();
       if (step) {
         const interrupted = unanswered || outcome === "needs-reconciliation" || outcome === "interrupted" || closed;
         if (interrupted || outcome !== "completed" || outputTooLong) {
@@ -291,6 +332,79 @@ export function createCodexInbox(workspace: string, options: {
             values[0] = checkResearchReferences(values[0] ?? "", researchReceipt);
             values[1] = checkResearchReferences(values[1], researchReceipt) + "\n\n" + researchReceipt;
             if (values.some(value => value.length > maxArtifactTextLength)) return step.complete("output-too-long");
+          }
+          // 有效问题独立于草稿。等待裁决时允许正文暂缺，重做后仍须通过完整校验。
+          const blockers = readBlockingQuestions(step.phase, output);
+          if (!blockers || blockers.length) {
+            if (!blockers) {
+              if (handedOffPlanning) await planning?.finish();
+              return step.complete("invalid-structure");
+            }
+            const origin = clarificationOrigin(step.flow, step.phase, step.targets);
+            const questions = blockers.filter(question => {
+              // 同一需求里可能复用编号或题干。可回查原卡时还须确认选项与当时完全一致。
+              const matches = (card: DecisionCard) => card.flowId === step.flow.id
+                && isDeepStrictEqual(card.clarificationOrigin, origin)
+                && card.questions.some(item => item.id === question.id && item.title === question.title
+                  && item.prompt.trim() === question.prompt && isDeepStrictEqual(item.options, question.options));
+              const answered = step.flow.clarifications?.some(answer => {
+                if (!answer.answer.trim() || answer.questionId !== question.id || answer.question.trim() !== question.prompt
+                  || !isDeepStrictEqual(answer.origin, origin)) return false;
+                const card = requests.find(item => item.id === answer.cardId);
+                return !card || (matches(card) && card.status === "closed" && card.answers?.[question.id] === answer.answer);
+              });
+              if (answered) return false;
+              for (const card of nativeCards) {
+                if (!matches(card)) continue;
+                if (card.status !== "closed" || !card.answers?.[question.id]?.trim()) unanswered = true;
+                return false;
+              }
+              return true;
+            });
+            if (unanswered || questions.length > maxQuestionsPerDecision) {
+              if (handedOffPlanning) await planning?.finish();
+              return step.complete("interrupted");
+            }
+            if (questions.length) {
+              // 模型已经结束，旧稿不能交付。补卡只保留原委托和重新准备阶段所需的绑定。
+              if (handedOffPlanning) await planning?.finish();
+              const claim = step.current();
+              if (closed || !claim || phaseBinding(step) !== binding) return step.complete("interrupted");
+              const owner = step.flow.requestedBy ?? "personal";
+              const id = randomUUID();
+              const card: DecisionCard = {
+                id, attemptId, flowId: step.flow.id, session: step.phase.title, title: step.flow.title,
+                prompt: step.flow.prompt, questions, clarificationOrigin: origin,
+                status: "pending", timeline: [at("阶段存在待裁决问题，已暂停交付")],
+              };
+              const cardBinding = () => JSON.stringify([card.id, card.attemptId, card.flowId, card.session,
+                card.prompt, card.clarificationOrigin, card.questions]);
+              const expected = cardBinding();
+              const current = () => !closed && step.current() === claim && phaseBinding(step) === binding
+                && cardBinding() === expected && (step.flow.requestedBy ?? "personal") === owner;
+              if (!save(card, { kind: "decision.opened", ...trace, subject: id,
+                details: { phase: step.phase.title, count: questions.length, origin } })) return step.complete("interrupted");
+              requests.push(card);
+              supplements.set(id, {
+                card, owner, current,
+                confirm(answers) {
+                  const confirmed = questions.map(question => ({ cardId: id, questionId: question.id,
+                    question: question.prompt, answer: answers[question.id] ?? "", origin }));
+                  // 先保存原委托重新排队的状态。执行位被占用时重启也能从该阶段恢复。
+                  if (!step.reopen(confirmed)) {
+                    step.complete("interrupted");
+                    return false;
+                  }
+                  const status = step.flow.status;
+                  step.complete({ canRetry: () => status === step.flow.status && phaseBinding(step) === binding
+                    && cardBinding() === expected && card.status === "closed" && isDeepStrictEqual(card.answers, answers) });
+                  return true;
+                },
+                cancel() { step.complete("interrupted"); },
+              });
+              step.park();
+              return;
+            }
           }
           const previous = step.flow.outputs;
           step.complete(values);
@@ -359,27 +473,77 @@ export function createCodexInbox(workspace: string, options: {
     },
     begin,
     canBegin,
-    async runPhase(flow: Flow, phase: Phase, targets: readonly PhaseTarget[], planText?: string) {
-      const sourceInput = await frozenPlanningInput(workspace, flow.project);
+    async runPhase(flow: Flow, phase: Phase, targets: readonly PhaseTarget[], planText?: string,
+      continuation?: PhaseContinuation): Promise<PhaseRunResult> {
       const executionPhase = phase.title === "调研"
         ? { ...phase, fields: [...phase.fields, "规划判断"] } : phase;
-      return new Promise<PhaseRunResult>(resolve => {
-        const status = begin(makePhasePrompt(flow, executionPhase, targets, planText), {
-          flow, phase: executionPhase, targets, ...(sourceInput ? { sourceInput } : {}),
-          complete: resolve,
-        });
-        if (status !== 200) resolve(status === 409 ? "interrupted" : "execution-failed");
-      });
+      let parked = false;
+      const parking = (value: boolean) => {
+        if (parked === value) return;
+        parked = value;
+        onParkingChange?.(flow.id, value);
+      };
+      let retry: RetryPhase | undefined;
+      try {
+        for (;;) {
+          if (closed) return "interrupted";
+          const sourceInput = await frozenPlanningInput(workspace, flow.project);
+          const pending = retry;
+          const result = await new Promise<PhaseRunResult | RetryPhase>(resolve => {
+            const start = () => {
+              try {
+                if (closed || (pending && !pending.canRetry())) return resolve("interrupted");
+                parking(false);
+                const promptPhase = { ...executionPhase, fields: phaseResponseFields(executionPhase) };
+                const status = begin(makePhasePrompt(flow, promptPhase, targets, planText), {
+                  flow, phase: executionPhase, targets, ...(sourceInput ? { sourceInput } : {}),
+                  current: continuation?.current ?? (() => flow.status === "running" ? flow.id : undefined),
+                  reopen(confirmed) {
+                    if (continuation) return continuation.reopen(confirmed);
+                    flow.clarifications = [...(flow.clarifications ?? []), ...confirmed];
+                    return true;
+                  },
+                  park: () => parking(true), complete: resolve,
+                });
+                if (status !== 200) resolve(status === 409 ? "interrupted" : "execution-failed");
+              } catch { resolve("interrupted"); }
+            };
+            // 已受理委托在阶段之间也要等待容量，不能因另一条答复恢复而中断。
+            if ((pending || continuation) && !closed && !canBegin()) retries.add(start);
+            else start();
+          });
+          if (!result || typeof result === "string" || !("canRetry" in result)) return result;
+          retry = result;
+        }
+      } finally { parking(false); }
     },
-    submit(id: string, input: unknown): 200 | 404 | 409 | 422 | 503 {
+    submit(id: string, input: unknown, githubActor?: string): 200 | 403 | 404 | 409 | 422 | 503 {
       const request = requests.find(card => card.id === id);
       if (!request) return 404;
+      const supplement = supplements.get(id);
       const reply = routes.get(id);
-      if (!reply || request.status !== "pending") return 409;
+      if (closed || request.status !== "pending" || (!supplement && !reply)) return 409;
+      if (supplement) {
+        if ((githubActor ?? "personal") !== supplement.owner) return 403;
+        if (supplement.card !== request || !supplement.current()) return 409;
+      }
       const answers = readDecisionAnswers(request.questions, input, answerMaxLength);
       if (!answers) return 422;
       const recordedAnswers = Object.fromEntries(Object.entries(auditDecisionAnswers(request.questions, answers))
         .flatMap(([key, value]) => value === undefined ? [] : [[key, scrubAuditText(value)]]));
+      if (supplement) {
+        if (request.questions.some(({ id }) => !recordedAnswers[id]?.trim() || recordedAnswers[id] !== answers[id])) return 422;
+        // 补卡没有仍在等待投递的模型连接。答复与确认必须同一次保存，失败时仍可重试。
+        const confirmed: DecisionCard = { ...request, status: "closed", answers: recordedAnswers,
+          timeline: [...request.timeline, at("已确认回答，等待重新准备原阶段")] };
+        if (!save(confirmed, { kind: "decision.answered", flowId: request.flowId, attemptId: request.attemptId,
+          subject: id, details: { answers: recordedAnswers,
+            ...(request.clarificationOrigin ? { origin: request.clarificationOrigin } : {}) } })) return 503;
+        Object.assign(request, confirmed);
+        supplements.delete(id);
+        return supplement.confirm(recordedAnswers) ? 200 : 503;
+      }
+      if (!reply) return 409;
       const updated: DecisionCard = { ...request, status: "submitted", answers: recordedAnswers,
         timeline: [...request.timeline, at("已提交回答")] };
       // 先持久化答复意图。若进程在投递与确认之间退出，重启只显示待核对。
@@ -390,6 +554,12 @@ export function createCodexInbox(workspace: string, options: {
     },
     close() {
       closed = true;
+      for (const [id, supplement] of supplements) {
+        supplements.delete(id);
+        transition(supplement.card, "expired", "工作台关闭，待裁决问题已失效");
+        supplement.cancel();
+      }
+      drainRetries();
       const attempts = [...active, ...evaluations];
       for (const attempt of attempts) attempt.close();
       return Promise.allSettled([...settlements, ...attempts.map(attempt => attempt.finished)]).then(retryTerminals);
