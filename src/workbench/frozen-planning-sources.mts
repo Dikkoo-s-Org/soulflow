@@ -76,8 +76,49 @@ function queryScores(question: string, paths: readonly string[]) {
 
 type Score = ReturnType<typeof queryScores>;
 
-function relatedSources(ts: PlanningCompiler, path: string, text: string, score: Score) {
+// 排序只看当前已读文件。让编译器区分导入别名、局部同名变量和属性，不解析磁盘依赖。
+function namedFunctionImports(ts: PlanningCompiler, path: string, text: string, targets: ReadonlySet<string>) {
+  const imports = new Set<number>();
+  const focused = new Set<number>();
+  const initializers = new Set<TS.Expression>();
+  const name = frozenRoot + path;
+  const program = frozenProgram(ts, new Map([[name, text]]));
+  const file = program.getSourceFile(name);
+  if (!file || program.getSyntacticDiagnostics(file).length) return imports;
+  const checker = program.getTypeChecker();
+  function visit(node: TS.Node, focus = false) {
+    if (ts.isTypeNode(node)) return;
+    if (!focus && ts.isVariableDeclaration(node) && ts.isIdentifier(node.name)
+      && targets.has(node.name.text) && node.initializer) initializers.add(node.initializer);
+    if (ts.isIdentifier(node)) {
+      const symbol = ts.isShorthandPropertyAssignment(node.parent) && node.parent.name === node
+        ? checker.getShorthandAssignmentValueSymbol(node.parent) : checker.getSymbolAtLocation(node);
+      const declaration = symbol?.declarations?.length === 1 ? symbol.declarations[0] : undefined;
+      if (declaration && (ts.isImportSpecifier(declaration) || ts.isImportClause(declaration) || ts.isNamespaceImport(declaration))) {
+        const clause = ts.isImportClause(declaration) ? declaration
+          : ts.isNamespaceImport(declaration) ? declaration.parent : declaration.parent.parent;
+        if (!clause.isTypeOnly && !(ts.isImportSpecifier(declaration) && declaration.isTypeOnly)) {
+          (focus ? focused : imports).add(clause.parent.pos);
+        }
+      } else if (focus && declaration) {
+        const variable = ts.isBindingElement(declaration) ? declaration.parent.parent : declaration;
+        if (ts.isVariableDeclaration(variable) && variable.initializer) initializers.add(variable.initializer);
+      }
+    }
+    ts.forEachChild(node, child => visit(child, focus));
+  }
+  for (const node of file.statements) {
+    if (ts.isFunctionDeclaration(node) && node.name && targets.has(node.name.text) && node.body) visit(node.body);
+  }
+  // 问题同时点名局部计算结果时，先追它的取值来源。按节点去重，循环引用不会反复入队。
+  for (const expression of initializers) visit(expression, true);
+  return focused.size ? focused : imports;
+}
+
+function relatedSources(ts: PlanningCompiler, path: string, text: string, score: Score, targets: ReadonlySet<string>) {
   const tree = ts.createSourceFile(path, text, ts.ScriptTarget.Latest, true);
+  const direct = tree.statements.some(node => ts.isFunctionDeclaration(node) && node.name && targets.has(node.name.text))
+    ? namedFunctionImports(ts, path, text, targets) : undefined;
   const names = new Set<string>();
   const conditions = new Set<string>();
   function branch(node: TS.Node) {
@@ -107,7 +148,7 @@ function relatedSources(ts: PlanningCompiler, path: string, text: string, score:
   }
   if (planningTestPath.test(path)) inspect(tree);
   else branch(tree);
-  const links = new Map<string, number>();
+  const links = new Map<string, { relevance: number; direct: boolean }>();
   for (const node of tree.statements) {
     if (!ts.isImportDeclaration(node) && !ts.isExportDeclaration(node)) continue;
     const specifier = node.moduleSpecifier;
@@ -128,7 +169,9 @@ function relatedSources(ts: PlanningCompiler, path: string, text: string, score:
     // 条件依赖用于发现候选，实际调用关系仍由固定资料的绑定导航核对。
     const relevance = used.length ? 1 + score(used.map(item => item.text).join(" ")) * 2
       : names.size ? -1 : score(node.getText(tree)) * (controlsBranch ? 2 : 1);
-    links.set(target, Math.max(links.get(target) ?? -1, relevance));
+    const previous = links.get(target);
+    links.set(target, { relevance: Math.max(previous?.relevance ?? -1, relevance),
+      direct: !!previous?.direct || !!direct?.has(node.pos) });
   }
   return links;
 }
@@ -161,12 +204,17 @@ export async function freezePlanningSources(workspace: string, revision: string,
     return unique ? [unique] : [];
   }));
   const question = query?.question ?? "";
+  const targets = new Set(question.replace(sourceName, " ").match(/[$\p{ID_Start}][$\p{ID_Continue}]*/gu) ?? []);
   const candidates = [...catalog.keys()].filter(path => /^(?:src|tests)\/.*\.[cm]?[jt]s$/u.test(path));
   const score = queryScores(question, candidates);
-  const queue = new Map<string, { weight: number; reason: string; linked: boolean }>();
+  const queue = new Map<string, { weight: number; reason: string; linked: boolean; direct: boolean }>();
   const files: (PlanningSourceFile & { reason?: string })[] = [];
-  function suggest(path: string, weight: number, reason: string, linked = false) {
-    if (!files.some(file => file.path === path) && (queue.get(path)?.weight ?? -1) < weight) queue.set(path, { weight, reason, linked });
+  function suggest(path: string, weight: number, reason: string, linked = false, direct = false) {
+    const prior = queue.get(path);
+    if (files.some(file => file.path === path) || prior?.weight === Infinity) return;
+    if (!prior || (direct && !prior.direct) || (direct === prior.direct && prior.weight < weight)) {
+      queue.set(path, { weight, reason, linked, direct });
+    }
   }
   for (const path of paths([...(query?.priority ?? []), question])) suggest(path, Infinity, "问题或复核明确指定");
   for (const path of paths(material)) suggest(path, 0, "辅助资料提及");
@@ -209,7 +257,8 @@ export async function freezePlanningSources(workspace: string, revision: string,
     const seenFolders = new Set(files.filter(file => file.status === "read").map(file => posix.dirname(file.path)));
     const priority = ([path, item]: [string, { weight: number; linked: boolean }]) =>
       !item.linked && seenFolders.has(posix.dirname(path)) ? item.weight / 2 : item.weight;
-    const ranked = [...queue].sort((a, b) => priority(b) - priority(a));
+    const tier = (item: { weight: number; direct: boolean }) => item.weight === Infinity ? 2 : item.direct ? 1 : 0;
+    const ranked = [...queue].sort((a, b) => tier(b[1]) - tier(a[1]) || priority(b) - priority(a));
     const has = (test: boolean) => files.some(file => file.status === "read" && planningTestPath.test(file.path) === test);
     const needTest = !has(true);
     const next = ranked[0]?.[1].weight === Infinity || !query || (!needTest && has(false)) ? ranked[0]
@@ -232,8 +281,9 @@ export async function freezePlanningSources(workspace: string, revision: string,
     reads++;
     files.push({ path, status: "read", bytes, sha256: sha256Hex(selected), ...(query ? { reason } : {}) });
     if (!compiler || !/\.[cm]?[jt]s$/u.test(path)) continue;
-    for (const [target, relevance] of relatedSources(compiler, path, selected, score)) {
-      if (catalog.has(target)) suggest(target, 1 + rank(target) + relevance, "已读文件的相对导入或转导出，调用关系待核对", true);
+    for (const [target, { relevance, direct }] of relatedSources(compiler, path, selected, score, targets)) {
+      if (catalog.has(target)) suggest(target, 1 + rank(target) + relevance, direct
+        ? "点名函数内引用的相对导入，实际定义待核对" : "已读文件的相对导入或转导出，调用关系待核对", true, direct);
     }
   }
   await yieldTurn();
@@ -493,13 +543,8 @@ const planningTestPath = /\.(?:test|spec)\.mts$/;
 // 编译器遇到重复声明或导出冲突时仍可能返回其中一个符号。
 const bindingConflicts = new Set([2300, 2308, 2323, 2393, 2440, 2451, 2484, 2528]);
 
-function appendDefinitionNavigation(compiler: PlanningCompiler, contents: Record<string, string>,
-  append: (entry: DefinitionNavigation) => boolean, includeCallers: boolean) {
-  const files = new Map<string, string>();
-  for (const [path, text] of Object.entries(contents)) {
-    if (/\.(?:[cm]?[jt]s|[jt]sx)$/.test(path)) files.set(`${frozenRoot}${path}`, text);
-  }
-  const program = compiler.createProgram([...files.keys()], {
+function frozenProgram(compiler: PlanningCompiler, files: ReadonlyMap<string, string>) {
+  return compiler.createProgram([...files.keys()], {
     module: compiler.ModuleKind.NodeNext, noEmit: true, allowJs: true, checkJs: true,
     allowImportingTsExtensions: true, noLib: true, types: [],
   }, {
@@ -516,6 +561,15 @@ function appendDefinitionNavigation(compiler: PlanningCompiler, contents: Record
     getNewLine: () => "\n",
     writeFile() {},
   });
+}
+
+function appendDefinitionNavigation(compiler: PlanningCompiler, contents: Record<string, string>,
+  append: (entry: DefinitionNavigation) => boolean, includeCallers: boolean) {
+  const files = new Map<string, string>();
+  for (const [path, text] of Object.entries(contents)) {
+    if (/\.(?:[cm]?[jt]s|[jt]sx)$/.test(path)) files.set(`${frozenRoot}${path}`, text);
+  }
+  const program = frozenProgram(compiler, files);
   const checker = program.getTypeChecker();
   const reliability = new Map<TS.SourceFile, boolean>();
 

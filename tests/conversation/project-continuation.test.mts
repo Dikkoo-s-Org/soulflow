@@ -298,6 +298,67 @@ test("[Issue #500] 条件依赖优先于无关同目录入口，纯类型导入�
   assert.ok(selection.files.every(file => file.status === "read"));
 });
 
+const budgetFiles = {
+  "tests/report.test.mts": 'test("report", () => {});',
+  "src/report.mts": [
+    'import { reportBudget } from "./report-budget.mts";',
+    'import type { Estimate } from "./estimate.mts";',
+    'import { limit as ceiling } from "./policy.mts";',
+    'import { unused } from "./unused.mts";',
+    'export function calculateReport(reportBudget: number): Estimate { return ceiling + reportBudget; }',
+    'export function other() { return reportBudget; }',
+  ].join("\n"),
+  "src/report-budget.mts": "export const reportBudget = 99;",
+  "src/estimate.mts": "export type Estimate = number;",
+  "src/unused.mts": "export const unused = 3;",
+  "src/policy.mts": "export const limit = 2;",
+};
+
+test("[Issue #544] [AC-1] 点名函数时优先其实际引用的别名，排除同名参数、类型和无关导入", async t => {
+  const { repo, evidence } = await frozenNavigationFixture(t, budgetFiles);
+  const selected = await freezePlanningSources(repo, evidence.repository.revision, [], 3, {
+    priority: ["tests/report.test.mts", "src/report.mts"], question: "calculateReport 的 report budget 如何计算？",
+  });
+  assert.deepEqual(selected?.files.map(file => file.path), ["tests/report.test.mts", "src/report.mts", "src/policy.mts"]);
+});
+
+test("[Issue #544] [AC-1] 同时指定计算结果时沿解构和别名追到取值规则，不优先无关日志", async t => {
+  const { repo, evidence } = await frozenNavigationFixture(t, {
+    ...budgetFiles,
+    "src/report.mts": [
+      'import { reportBudget } from "./report-budget.mts";',
+      'import { limit as config } from "./policy.mts";',
+      'export function calculateReport() { const { max } = config; const bytes = 2 * max; console.log(reportBudget); return bytes; }',
+    ].join("\n"),
+    "src/policy.mts": "export const limit = { max: 2 };",
+  });
+  const selected = await freezePlanningSources(repo, evidence.repository.revision, [], 3, {
+    priority: ["tests/report.test.mts", "src/report.mts"], question: "calculateReport 的 report budget 里 bytes 如何计算？",
+  });
+  assert.deepEqual(selected?.files.map(file => file.path), ["tests/report.test.mts", "src/report.mts", "src/policy.mts"]);
+});
+
+test("[Issue #544] [AC-2] 点名不替换指定资料，不越过文件和字节上限，未点名沿用原排序", async t => {
+  const { repo, evidence, commit } = await frozenNavigationFixture(t, budgetFiles);
+  const { revision } = evidence.repository;
+  await writeFile(join(repo, "src/policy.mts"), "export const limit = 999;");
+  await commit("Change current policy");
+  const priority = ["tests/report.test.mts", "src/report.mts"];
+  const question = "calculateReport 的 report budget 如何计算？";
+  const read = (text: string, extra: string[] = []) =>
+    freezePlanningSources(repo, revision, [], 3, { question: text, priority: [...priority, ...extra] });
+  assert.deepEqual((await read("recalculateReport 的 report budget 如何计算？"))?.files.map(f => f.path),
+    [...priority, "src/report-budget.mts"]);
+  assert.deepEqual((await read(question, ["src/unused.mts"]))?.files.map(f => f.path), [...priority, "src/unused.mts"]);
+  const selection = await read(question);
+  assert.ok(selection && selection.files.length === 3);
+  const frozen = { ...evidence, planningSources: selection };
+  const packet = await frozenPlanningInput(repo, frozen);
+  assert.ok(packet);
+  assert.equal(JSON.parse(packet).files["src/policy.mts"], budgetFiles["src/policy.mts"]);
+  await assert.rejects(frozenPlanningInput(repo, frozen, { maxBytes: 1 }), /字节预算/);
+});
+
 test("[AC-1] [Issue #500] 无路径时按测试用例、调用方和转导出补查固定版本", async t => {
   const { repo, evidence, commit } = await orderRepository(t);
   const { revision } = evidence.repository;
