@@ -4,7 +4,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setImmediate, setTimeout as delay } from "node:timers/promises";
 import test, { type TestContext } from "node:test";
-import { isDeepStrictEqual } from "node:util";
 import { createLocalDispatchPlanner } from "../../src/local-dispatch/plan.mts";
 import { currentDevelopmentPlan } from "../../src/planning/conversation/flow.mts";
 import type { Run } from "../../src/local-dispatch/state.mts";
@@ -232,8 +231,6 @@ test("固定提交上的工单编辑范围", async t => {
 
   await t.test("GitHub 完整单功能草稿与普通拆单", async suite => {
     const base = await frozenFlow();
-    const plan = currentDevelopmentPlan(base);
-    assert.ok(plan);
     const outcome = "成员可查看自己的已确认待办";
     const acceptance = ["登录后打开待办列表 → 显示自己的已确认待办", "刷新待办列表 → 已确认待办仍然可见"];
     const checks = [
@@ -244,17 +241,17 @@ test("固定提交上的工单编辑范围", async t => {
       dependsOn: [], validation: checks,
       delivery: { outcome, priorityReason: "确认列表和刷新行为可一起验收", prerequisites: [] } };
     const request = (value: unknown = candidate) => JSON.stringify({ tickets: [value], batchAcceptance: [] });
-    const flowFor = (prompt: string, goals = [outcome], lines = acceptance) => ({
+    const flowFor = (prompt: string, goals = [outcome], lines = acceptance, createFiles: string[] = []) => ({
       ...base, prompt,
       outputs: base.outputs.map(output => ({ ...output, artifacts: output.artifacts.map(artifact => {
         if (artifact.kind === "requirements") return { ...artifact, sections: artifact.sections.map(section =>
           section.title === "验收条件" ? { ...section, text: lines.join("\n") } : section) };
-        if (!isDeepStrictEqual(artifact.sections, plan.sections)) return artifact;
-        return { ...artifact, sections: [
-          ...artifact.sections.filter(section => section.title !== "目标" && section.title !== "交付目标"),
-          { title: "范围说明", text: "仅处理已确认待办" },
-          ...goals.map(text => ({ title: "交付目标", text })),
-        ] };
+        if (artifact.kind !== "development-plan") return artifact;
+        // 沿用真实受理生成的栏目，避免用工作台永远不会生成的标题证明复用成功。
+        const text = [candidate.title, ...goals, candidate.instructions, [...candidate.editPaths, ...createFiles].join("、"),
+          ...lines.map((line, i) => `AC-${i + 1}：${line}`)].join("\n");
+        return { ...artifact, sections: artifact.sections.map(section =>
+          section.title === "开发计划" ? { ...section, text } : section) };
       }) })),
     });
     // 模拟拆单响应刻意使用不同编号及路径，防止把重新生成误判为直接复用。
@@ -329,6 +326,8 @@ test("固定提交上的工单编辑范围", async t => {
       ["验证顺序改变", request({ ...candidate, validation: [...checks].reverse() })],
       ["验收缺项", request(first)],
       ["交付目标改变", request({ ...candidate, delivery: { ...candidate.delivery, outcome: "成员能删除待办" } })],
+      ["冻结提交中合法但计划外的编辑路径", request({ ...candidate, editPaths: [firstPath, "src/feature-2.mts"] })],
+      ["计划未包含的改动", request({ ...candidate, instructions: candidate.instructions.replace("展示成员待办", "删除成员待办") })],
       ["验证操作改变", request({ ...candidate, validation: checks.map(check => ({ ...check, procedure: "删除待办" })) })],
       ["预期结果改变", request({ ...candidate, validation: checks.map(check => ({ ...check, expected: "待办已删除" })) })],
       ["存在前置依赖", request({ ...candidate, dependsOn: ["T2"], delivery: { ...candidate.delivery,
@@ -398,6 +397,36 @@ test("固定提交上的工单编辑范围", async t => {
         assert.equal(prompts.length, fallback);
         assert.equal(batch.tickets[0]?.id, fallback ? "T9" : "T1");
       }
+      assert.equal(network.mock.callCount(), 0);
+    });
+
+    await suite.test("[AC-2] [Issue #558] 新建路径须同时获得计划和入口许可", async () => {
+      const allowed = "src/new.mts";
+      const outside = "src/outside.mts";
+      for (const [requested, planned, count] of [[[], [], 0], [[allowed], [allowed], 0], [[allowed], [], 1]] as const) {
+        const { planner, prompts } = plannerWith({ ...generated, createFiles: [] });
+        const flow = flowFor(request({ ...candidate, createFiles: requested }), [outcome], acceptance, [...planned]);
+        const batch = await planner.planGitHub(flow, "reuse-create", undefined, [allowed]);
+        assert.equal(prompts.length, count);
+        assert.deepEqual(batch.tickets.map(t => [t.id, t.paths, t.createFiles ?? []]),
+          count ? [["T9", [firstPath], []]] : [["T1", [firstPath, testPath], requested]]);
+      }
+      const { planner, prompts } = plannerWith(generated);
+      const flow = flowFor(request({ ...candidate, createFiles: [outside] }), [outcome], acceptance, [outside]);
+      await assert.rejects(planner.planGitHub(flow, "reject-create", undefined, [allowed]), /获批的精确路径/);
+      assert.equal(prompts.length, 0);
+      assert.equal(network.mock.callCount(), 0);
+    });
+
+    await suite.test("[AC-1] [Issue #558] 当前计划按原文保留完整草稿时无需重新拆单", async () => {
+      const { planner, prompts } = plannerWith(generated);
+      const flow = flowFor(request());
+      const section = currentDevelopmentPlan(flow)?.sections[0];
+      assert.ok(section);
+      section.text = flow.prompt;
+      const batch = await planner.planGitHub(flow, "original-plan");
+      assert.equal(prompts.length, 0);
+      assert.deepEqual(batch.tickets.map(t => [t.id, t.paths]), [["T1", [firstPath, testPath]]]);
       assert.equal(network.mock.callCount(), 0);
     });
 

@@ -109,10 +109,6 @@ export function createLocalDispatchPlanner({ workspace, split, routing, monitor,
     const reusableDraft = () => {
       if (!github || correction !== undefined || !flow.project?.repository?.revision || !criteria.length
         || Buffer.byteLength(flow.prompt) > ticketOutputMaxBytes) return;
-      // 只接受计划明确列出的唯一结果，不从工单标题、文件数量或自然语言推断范围。
-      const goals = context.plan.sections.filter(section => section.title === "交付目标" || section.title === "目标");
-      const goal = goals[0]?.text;
-      if (goals.length !== 1 || !goal?.trim() || /[\r\n\u2028\u2029]/u.test(goal)) return;
       let raw: unknown;
       try {
         raw = JSON.parse(flow.prompt);
@@ -131,15 +127,24 @@ export function createLocalDispatchPlanner({ workspace, split, routing, monitor,
         throw error;
       }
       const [ticket] = parsed.tickets;
-      if (!ticket || ticket.dependsOn.length || ticket.delivery?.outcome !== goal
-        || ticket.validation?.length !== criteria.length) return;
+      if (!ticket?.delivery || ticket.dependsOn.length || ticket.validation?.length !== criteria.length) return;
+      const checks: string[] = [];
       for (const [index, criterion] of criteria.entries()) {
         const check = ticket.validation[index];
         if (!check || ticket.criteria[index] !== criterion.id || check.criterion !== criterion.id
           || check.procedure.includes(" → ") || check.expected.includes(" → ")) return;
         const text = `${check.procedure} → ${check.expected}`;
         if (criterion.text !== text && criterion.text !== `${criterion.id}：${text}`) return;
+        checks.push(`${criterion.id}：${text}`);
       }
+      // 使用当前版本的实际计划正文。无法逐项核对时交回原拆单入口，不从自由文本猜测范围。
+      const [document] = context.plan.sections;
+      if (context.plan.sections.length !== 1 || !document) return;
+      const { outcome } = ticket.delivery;
+      const paths = [...(ticket.editPaths ?? []), ...(ticket.createFiles ?? [])];
+      const heading = ticket.title.endsWith(`: ${outcome}`) ? ticket.title : `${ticket.title}\n${outcome}`;
+      const projection = [heading, ticket.instructions, paths.join("、"), ...checks].join("\n");
+      if (document.text !== flow.prompt && document.text.replaceAll("\r\n", "\n") !== projection) return;
       // 原解析器兼容旧草稿并会清理部分字段。直接复用还要求原始 JSON 与当前入口的完整结构一致。
       const { modelRoute, ...fields } = ticket;
       const original = { ...fields,
