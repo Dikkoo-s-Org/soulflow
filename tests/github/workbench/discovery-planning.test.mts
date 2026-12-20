@@ -22,7 +22,7 @@ import { planDiscoveredIssues, readCandidatePlanningScope } from "../../../src/w
 import { createIssueDispatch, type Claim } from "../../../src/workbench/issue/dispatch.mts";
 import type { IssuePublication } from "../../../src/workbench/issue/publication.mts";
 import { openWorkbenchStores, readStageBackfillIssue, stageBackfillArea } from "../../../src/workbench/workbench-stores.mts";
-import { readyQualityFlow } from "../../fixtures/planning-quality.mts";
+import { passingQualityReview, readyQualityFlow } from "../../fixtures/planning-quality.mts";
 
 const repo = "example/repo";
 const issue = (number: number): IssueDetail => ({
@@ -64,7 +64,8 @@ function requestedFixture(rows: IssueDetail[] = requestedRows()) {
   return { tracker, audit, dispatch, queries, reads, calls, async close() { await dispatch.close(); audit.close(); } };
 }
 
-for (const prompt of ["请开发工单 #123", "继续处理 Issue #123", "请开发 https://github.com/DikkooXie/souflow/issues/123"]) {
+for (const prompt of ["请开发工单 #123", "继续处理 Issue #123", "请开发 https://github.com/DikkooXie/souflow/issues/123",
+  "继续开发 souflow，仅选择并执行已有 GitHub 工单 #123「修复漏选」。不另建或重派其他单。\nAC-1 测试名含 [Issue #123]。运行 npm run check。"]) {
   test(`[AC-1] [Issue #547] 普通受理定向冻结第九张工单并送入选单与复核 ${prompt}`, async () => {
     const fixture = requestedFixture();
     const { tracker, dispatch, audit, queries, reads, calls } = fixture;
@@ -106,9 +107,9 @@ for (const prompt of ["请开发工单 #123", "继续处理 Issue #123", "请开
         return [{ number: target.number, revision: issueRevision(target), title: target.title, issueText: target.body.slice(0, 3000),
           reason: "明确指定", files: ["src/target.mts"], instructions: "实现指定工单并验证", dependsOn: [],
           criteria: ["AC-1"], validation: [{ criterion: "AC-1", procedure: "运行指定工单检查", expected: "通过检查" }] }];
-      }, async packet => {
+      }, async (packet, signal) => {
         reviewed.push(packet.tickets.map(ticket => ticket.id));
-        throw Error("夹具在独立复核入口停止");
+        return passingQualityReview(packet, signal);
       }, async () => ({ "src/target.mts": "export const target = true;" }), undefined, tracker);
       try {
         assert.equal(service.begin(flow, "当前计划"), true);
@@ -118,6 +119,11 @@ for (const prompt of ["请开发工单 #123", "继续处理 Issue #123", "请开
         assert.deepEqual(selected, [[123]]);
         assert.deepEqual(reviewed, [["123"]]);
         assert.deepEqual(saved.find(row => row.status === "reviewing")?.items.map(item => item.number), [123]);
+        assert.equal(saved.at(-1)?.status, "pending");
+        const [card] = service.cards([flow], "member");
+        assert.ok(card);
+        assert.equal(card.id, saved.at(-1)?.id);
+        assert.match(card.prompt, /^#123 /);
         assert.equal(flow.discoveredIssue, undefined);
         assert.deepEqual(calls, { assign: 0, verify: 0, prepare: 0 });
       } finally { await service.close(); }
@@ -132,6 +138,10 @@ test("[AC-2] [Issue #547] 示例、引用、否定、多单、异仓及非法编
   const examples = ["背景资料见 #123", "测试示例：请开发工单 #123", "请开发工单 #123，仅为示例",
     "问题：普通对话可能遗漏目标。\n改动：识别请求。\n不做什么：#123 仅为测试示例。\nAC-1：提交「请开发工单 #123」。",
     "> 请开发工单 #123", "`请开发工单 #123`", "```\n请开发工单 #123\n```", "    请开发工单 #123",
+    "\n    请开发工单 #123", " \t请开发工单 #123",
+    "请开发工单 #123。仅是测试示例。", "请开发 #123。然后处理 #124", "请开发 #123。请勿执行。",
+    "请开发 #123。依赖 other/repo#123", "请开发 #123。参考 Issue 124", "请开发 #123。参考 #0123",
+    "请开发 #123。\nhttps://github.com/other/repo/issues/123",
     "不要开发 #123", "请勿继续处理 Issue #123", "请开发 #123 和 #2", "请开发 #123、other/repo#2",
     "请开发 #123 https://github.com/other/repo/issues/2", "请开发 https://github.com/other/repo/issues/123",
     "请开发 https://github.com/DikkooXie/souflow/pull/123", "请开发 #0", "请开发 #-1", "请开发 #0123",
@@ -197,9 +207,16 @@ test("[AC-3] [Issue #547] 冻结失效或模型越界时禁止换单、建单和
   assert.ok(target);
   const selection: Selection = { number: 123, title: target.title, revision: issueRevision(target), issueText: target.body,
     reason: "指定工单", instructions: "实施", files: [], dependsOn: [], criteria: [], validation: [] };
-  for (const mode of ["missing", "changed", "wrong-repo", "no-version", "empty", "new", "other", "mixed", "duplicate", "wrong-version"]) {
+  const stale = ["missing", "changed", "wrong-repo", "no-version", "no-body", "body", "title", "truncated"];
+  for (const mode of [...stale, "empty", "new", "other", "mixed", "duplicate", "wrong-version"]) {
     const flow = await readyQualityFlow("请开发工单 #123");
     const frozen = snapshotIssueCandidates([target]);
+    const [candidate] = frozen;
+    assert.ok(candidate);
+    if (mode === "no-body") delete candidate.body;
+    if (mode === "body") candidate.body = "旧需求";
+    if (mode === "title") candidate.title = "其他工单";
+    if (mode === "truncated") candidate.truncated = !candidate.truncated;
     flow.project = { repository: { revision: "a".repeat(40), commits: [] }, plan: { status: "read" },
       github: { status: "read", repo: mode === "wrong-repo" ? "other/repo" : requestedRepo },
       issueCandidates: mode === "no-version" ? [{ number: 123, title: target.title }] : frozen };
@@ -230,13 +247,76 @@ test("[AC-3] [Issue #547] 冻结失效或模型越界时禁止换单、建单和
       assert.equal(service.begin(flow, "当前计划"), true);
       await setImmediate();
       assert.equal(saved.at(-1)?.status, "blocked", mode);
-      assert.equal(selections, ["missing", "changed", "wrong-repo", "no-version"].includes(mode) ? 0 : 1, mode);
+      assert.equal(selections, stale.includes(mode) ? 0 : 1, mode);
       assert.equal(reviews, 0, mode);
       assert.equal(claims, 0, mode);
       assert.deepEqual(service.cards([flow], "member"), []);
       assert.ok(service.replanFeedback(flow, "member"));
     } finally { await service.close(); }
   }
+});
+
+test("[AC-3] [Issue #547] 重启后重新核实迁移仓库与审批，旧卡不能认领或重复执行", async t => {
+  const target = requestedRows().at(-1);
+  assert.ok(target);
+  const flow = await readyQualityFlow(`请开发 ${target.url}`);
+  flow.project = { repository: { revision: "a".repeat(40), commits: [] }, plan: { status: "read" },
+    github: { status: "read", repo }, issueCandidates: snapshotIssueCandidates([target]) };
+  const saved = new Map<string, IssueProposal>();
+  const queries: (number | undefined)[] = [];
+  const claimed: number[] = [];
+  const open = (mapped: boolean) => {
+    const service = createConversationDelivery({
+      permits: () => true,
+      async suggest(number) { queries.push(number); return [target]; },
+      async claimApproved(_id, _actor, specs) { claimed.push(...specs.keys()); },
+    }, { load: () => structuredClone([...saved.values()]),
+      save(id, proposal) { saved.set(id, structuredClone(proposal)); return true; } },
+    async () => [{ number: 123, title: target.title, revision: issueRevision(target), issueText: target.body.slice(0, 3000),
+      reason: "指定工单", instructions: "实施原工单", files: ["src/target.mts"], dependsOn: [], criteria: ["AC-1"],
+      validation: [{ criterion: "AC-1", procedure: "运行指定工单检查", expected: "通过检查" }] }],
+    passingQualityReview, async () => ({ "src/target.mts": "export const target = true;" }), undefined,
+    mapped ? { repo, remoteRepo: requestedRepo } : { repo });
+    t.after(service.close);
+    return service;
+  };
+  const first = open(true);
+  assert.ok(first.begin(flow, "当前计划"));
+  await setImmediate();
+  const [old] = first.cards([flow], "member");
+  assert.ok(old);
+  await first.close();
+  const approval = { authorization: "授权执行并开草稿 PR" };
+  const restored = open(true);
+  assert.deepEqual(restored.cards([flow], "member"), []);
+  assert.equal(await restored.answer(old.id, "member", approval, [flow]), 409);
+  assert.ok(restored.begin(flow, "当前计划"));
+  await setImmediate();
+  const [second] = restored.cards([flow], "member");
+  assert.ok(second);
+  assert.notEqual(second.id, old.id);
+  await restored.close();
+  const lost = open(false);
+  assert.deepEqual(lost.cards([flow], "member"), []);
+  assert.equal(await lost.answer(second.id, "member", approval, [flow]), 409);
+  assert.ok(lost.begin(flow, "当前计划"));
+  assert.equal(lost.statuses([flow], "member")[0]?.status, "blocked");
+  assert.deepEqual(queries, [123, 123]);
+  await lost.close();
+  const restart = open(true);
+  assert.deepEqual(restart.cards([flow], "member"), []);
+  assert.ok(restart.begin(flow, "当前计划", true));
+  await setImmediate();
+  assert.equal(restart.begin(flow, "当前计划"), false);
+  const [fresh] = restart.cards([flow], "member");
+  assert.ok(fresh);
+  assert.notEqual(fresh.id, old.id);
+  assert.deepEqual(queries, [123, 123, 123]);
+  assert.equal(await restart.answer(old.id, "member", approval, [flow]), 409);
+  assert.deepEqual(claimed, []);
+  assert.equal(await restart.answer(fresh.id, "member", approval, [flow]), 200);
+  assert.equal(await restart.answer(fresh.id, "member", approval, [flow]), 409);
+  assert.deepEqual(claimed, [123]);
 });
 
 test("[AC-3] [Issue #547] 重启后的旧建单草稿重试必须重新定向读取原工单", async () => {
@@ -326,6 +406,28 @@ test("仓库级自动规划跳过已认领和已受理工单，下一轮继续�
     assert.deepEqual(reads, [[21], [21, 22], [21, 22, 23]]);
     assert.deepEqual(flows.list().map(flow => flow.discoveredIssue?.number), [22, 23, 24]);
   } finally { audit.close(); }
+});
+
+test("[AC-2] [Issue #547] 无请求编号的 HTTP 入口保留 Markdown 代码缩进", async () => {
+  const server = createWorkbenchServer();
+  try {
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    const address = server.address();
+    assert.ok(address && typeof address !== "string");
+    const origin = `http://127.0.0.1:${address.port}`;
+    const prompt = "\n    请开发工单 #123";
+    const response = await fetch(origin + "/api/workflows", { method: "POST", headers: { origin, "content-type": "application/json" },
+      body: JSON.stringify({ prompt }) });
+    assert.equal(response.status, 200);
+    const result = await response.json() as { flowId: string; flows: { id: string; prompt: string }[] };
+    assert.equal(result.flows.find(flow => flow.id === result.flowId)?.prompt, prompt);
+  } finally {
+    const closed = once(server, "workbenchClosed");
+    server.close();
+    server.closeAllConnections();
+    await closed;
+  }
 });
 
 test("后台发现经工作台接线把配置内工单写入受理记录", { timeout: 15_000 }, async t => {

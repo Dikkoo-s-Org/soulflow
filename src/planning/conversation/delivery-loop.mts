@@ -2,6 +2,8 @@ import { GitSourceError } from "../../connections/git/errors.mts";
 import { TicketValidationError, QualityReviewError } from "../tickets/errors.mts";
 import { issueRevision } from "../../connections/issue-tracker.mts";
 import { matchesPlanningIssue } from "../issue-references.mts";
+import { snapshotIssueCandidates } from "../project-context.mts";
+import { isDeepStrictEqual } from "node:util";
 import { sha256Hex } from "../../integrity/sha256.mts";
 import type { SelectGitHubIssues, Selection } from "../github-selection.mts";
 import { planningDigest, qualityBlock, qualityPacket, reviewQuality, reviewTicketSources, withTicketSourceEvidence,
@@ -268,7 +270,7 @@ export async function planConversationDelivery({
     }
     return;
   }
-  if (explicit && (issues.length !== 1 || !frozen?.has(explicit.number))) {
+  if (explicit && (issues.length !== 1 || !isDeepStrictEqual(candidates, snapshotIssueCandidates(issues)))) {
     blockTarget("指定工单正文或版本已变化，请从原对话重新读取项目资料。");
     return;
   }

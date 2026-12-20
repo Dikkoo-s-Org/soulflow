@@ -1,6 +1,6 @@
 import { TicketValidationError } from "../../planning/tickets/errors.mts";
 import type { IssueTracker } from "../../connections/issue-tracker.mts";
-import { planningRepositories, requestedIssueNumber } from "../../planning/issue-references.mts";
+import { planningRepositories, requestedIssueTarget } from "../../planning/issue-references.mts";
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import type { Checkpoint } from "../../audit/contracts.mts";
@@ -47,15 +47,19 @@ export function createConversationDelivery(github: Pick<ReturnType<typeof create
   const checkedTargets = new Set<string>();
   function requestedTarget(flow: Flow) {
     if (flow.discoveredIssue) return;
+    const target = requestedIssueTarget(flow.prompt);
+    if (!target) return;
+    // null 表示明确点名但连接无法核实，尤其是重启后旧仓库别名失效的情况。
     const repo = (tracker?.repo ?? flow.project?.github.repo)?.toLowerCase();
-    if (!repo) return;
+    if (!repo) return null;
     const repositories = planningRepositories(repo, tracker?.remoteRepo);
-    const number = requestedIssueNumber(flow.prompt, repositories);
-    return number === undefined ? undefined : { number, repo, repositories };
+    if (target.repo && !repositories.has(target.repo)) return null;
+    return { number: target.number, repo, repositories };
   }
   function currentProposal(p: IssueProposal, flow: Flow | undefined) {
     if (!flow || !validated(p, flow)) return false;
     const requested = requestedTarget(flow);
+    if (requested === null) return false;
     if (!requested) return true;
     const candidates = flow.project?.issueCandidates;
     return (p.approvedAt !== undefined || checkedTargets.has(p.id)) && !p.drafts && p.items.length === 1
@@ -158,6 +162,13 @@ export function createConversationDelivery(github: Pick<ReturnType<typeof create
     if (abort.signal.aborted || !plan || !base || !planText || !actor || !github.permits(actor)) return false;
     const prior = [...proposals.values()].reverse().find(p => p.flowId === flow.id && p.planId === plan.id && p.version === plan.version);
     const requested = requestedTarget(flow);
+    if (requested === null) {
+      if (prior && (prior.approvedAt !== undefined || !["pending", "uncertain", "blocked"].includes(prior.status))) return false;
+      if (prior?.status === "blocked") return false;
+      const blocked = prior ?? { id: randomUUID(), actor, flowId: flow.id, planId: plan.id, version: plan.version,
+        base, createdAt: Date.now(), items: [] };
+      return save({ ...blocked, status: "blocked", error: "无法核对指定工单所属的仓库，请检查仓库连接后重新规划。" });
+    }
     // 重启时不能直接恢复旧审批卡。保留旧提案供追溯，重新读取目标并生成独立审批标识。
     const restored = requested && prior?.status === "pending" && prior.approvedAt === undefined && !checkedTargets.has(prior.id);
     if (restored && prior) {
