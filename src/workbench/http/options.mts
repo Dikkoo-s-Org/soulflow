@@ -32,7 +32,10 @@ export type WorkbenchSnapshot = {
   inputLimits: ReturnType<typeof readInputLimits>;
   member?: Pick<Member, "id" | "label" | "login">;
   requests: DecisionCard[];
-  flows: (SnapshotFlow & { canReplan?: boolean })[];
+  flows: (SnapshotFlow & {
+    canReplan?: boolean;
+    readonly planningQuestions: Readonly<{ cards: number; questions: number; pendingCards: number }>;
+  })[];
   dispatches: (SnapshotRun & { acceptance?: ReturnType<ReturnType<typeof createAcceptance>["history"]> })[];
   issuePlans?: ReturnType<ReturnType<typeof createConversationDelivery>["statuses"]>;
   deliveryReviews?: {
