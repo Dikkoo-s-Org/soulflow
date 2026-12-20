@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { createRequire } from "node:module";
+import { createRequire, stripTypeScriptTypes } from "node:module";
 import { isDeepStrictEqual } from "node:util";
 import type { DiagnosticWithLocation, Node, SourceFile } from "typescript";
 import { codeEditFileBytes, localGitTimeoutMs } from "../../../config/runtime.mts";
@@ -103,10 +103,13 @@ function consumeSourceDiagnostics(revision: string, file: CandidateFile, hunks: 
     const text = candidateSource(revision, file, hunks);
     if (!text) return false;
     const ts = createRequire(import.meta.url)("typescript") as typeof import("typescript");
-    // JS 中的类型注解能生成语法树，但不是合法的 JavaScript。只检查回执还原的单文件。
-    if (code === useConstCode && /\.m?js$/.test(file.path) && ts.transpileModule(text, {
-      fileName: file.path, reportDiagnostics: true, compilerOptions: { allowJs: true, target: ts.ScriptTarget.Latest },
-    }).diagnostics?.length !== 0) return false;
+    if (code === useConstCode) {
+      // 语法树可能容忍重复声明或无语句块的条件声明。按仓库运行方式擦除类型后只解析，不执行候选。
+      const input = file.path.endsWith(".ts") || file.path.endsWith(".mts") ? stripTypeScriptTypes(text) : text;
+      execFileSync(process.execPath, ["--input-type=module", "--check"], {
+        input, env: {}, timeout: localGitTimeoutMs(), stdio: ["pipe", "ignore", "ignore"],
+      });
+    }
     const source = ts.createSourceFile(file.path, text, ts.ScriptTarget.Latest, true);
     const syntax = (source as typeof source & { parseDiagnostics?: readonly DiagnosticWithLocation[] }).parseDiagnostics;
     // Git 只按 LF 计行。若编译器还按单独的 CR、行分隔符或段落分隔符断行，不能用诊断行号认定新增行。

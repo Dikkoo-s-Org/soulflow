@@ -130,6 +130,9 @@ const useConstScenarios: Readonly<Record<string, readonly [number, string] | und
   "const-css": [2, "拒绝 CSS 中形似声明的纯文本"],
   "const-js-type": [2, "拒绝 JS 文件中的类型注解"],
   "const-mjs-type": [2, "拒绝 MJS 文件中的类型注解"],
+  "const-mjs-if": [2, "拒绝 MJS 中无语句块的条件声明"],
+  "const-mts-if": [2, "拒绝 MTS 中无语句块的条件声明"],
+  "const-duplicate": [2, "拒绝同一作用域中的重复声明"],
   "const-restart": [1, "续派记录写入前重启可在原提交续派一次"],
   "const-write-error": [1, "设备池写入后认领交接失败时重启不重复派发"],
   "const-second-failure": [1, "声明和赋值分开的续修复检失败时停止发布"],
@@ -164,13 +167,15 @@ const useConstScenarios: Readonly<Record<string, readonly [number, string] | und
 
 function useConstSample(scenario: string, path: string) {
   const context = "/*🧪*/ let prior = 0;";
-  const first = "/*🧪*/ let quantity = 1; const adjacent = 2; let description = 'x';";
+  const conditional = scenario === "const-mjs-if" || scenario === "const-mts-if";
+  const first = `${conditional ? "if (true) " : "/*🧪*/ "}let quantity = 1; const adjacent = 2; let description = 'x';`;
   const comment = "/* let hidden = 2; */";
   const quoted = "const message = 'let hidden = 2;';";
   const additions = [first, scenario === "const-second-failure" ? "\tlet volume: number;" : "\tlet",
     scenario === "const-second-failure" ? "volume = 2;" : "  volume = 2;", comment, quoted];
   if (scenario === "const-syntax") additions.push("let broken = ;");
   if (scenario === "const-js-type" || scenario === "const-mjs-type") additions[2] = "  volume: number = 2;";
+  if (scenario === "const-duplicate") additions[2] = "  quantity = 2;";
   const before = `${context}\n${fileText}`;
   const after = `${context}\n${additions.join("\n")}\n`;
   const extra = { path: "src/queue-extra.mts", before: "export {};\n", after: "  let reserve = 3;\n// second line\n" };
@@ -184,7 +189,7 @@ function useConstSample(scenario: string, path: string) {
     "const-comment": `${path}:5:${comment.indexOf("let") + 1}`, "const-string": `${path}:6:${quoted.indexOf("let") + 1}`,
   };
   const diagnostics = [
-    `${changedLocation[scenario] ?? `${path}:2:7`} ${scenario === "const-other-rule" ? "BIOME:warning:lint/style/useNamingConvention" : useConstCode}`,
+    `${changedLocation[scenario] ?? `${path}:2:${conditional ? 11 : 7}`} ${scenario === "const-other-rule" ? "BIOME:warning:lint/style/useNamingConvention" : useConstCode}`,
     `${path}:2:${secondColumn} ${scenario === "const-mixed" ? "TS2322" : useConstCode}`,
     `${path}:3:2 ${useConstCode}`,
     `${extra.path}:1:3 ${useConstCode}`,
@@ -253,7 +258,7 @@ async function originalFailure(scenario: string, t: TestContext) {
   const typeMismatch = ["typescript", "not-authorized", "old-error"].includes(scenario);
   const oldError = scenario === "old-error" || scenario === "assertion-old-error";
   const extensions: Record<string, string> = { "const-html": "html", "const-css": "css", "const-js-type": "js",
-    "const-mjs-type": "mjs", "const-javascript": "js" };
+    "const-mjs-type": "mjs", "const-javascript": "js", "const-mjs-if": "mjs", "const-duplicate": "mjs" };
   const extension = extensions[scenario];
   const path = assertion ? "tests/queue.test.mts" : extension ? `src/queue-1.${extension}` : fileFor(1);
   const above = assertion ? [
