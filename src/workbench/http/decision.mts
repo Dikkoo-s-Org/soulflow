@@ -25,10 +25,10 @@ export async function routeDecisionPost({ request, path, member, githubActor, al
         if (!allowed("implementer", "github.repair.authorize", action[1])) return true;
         const body = await readJson(request, answerBodyBytes);
         if ("status" in body) return send(body.status, { error: body.error });
-        const result = github.answerRepair(action[1], githubActor, body.value);
+        const result = await github.answerRepair(action[1], githubActor, body.value);
         return send(result, result === 200 ? state() : { ...state(),
-          error: result === 422 ? "请选择有效授权选项。" : result === 503 ? "暂时无法保存授权。"
-            : "修复授权已处理，或原工单、PR 或复核版本已变化。" });
+          error: result === 422 ? "请选择有效授权选项。" : result === 503 ? "暂时无法核对或保存授权。"
+            : "修复授权已处理，或原工单、派发回执、PR 或复核版本已变化。" });
       }
       if (issuePlanning?.has(action[1])) {
         if (!allowed("implementer", "github.authorize", action[1])) return true;

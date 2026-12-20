@@ -15,4 +15,5 @@ export type IssueAuthorizationState = {
   approval?: { flowId: string; planId: string; version: number; issueRevision: string; quality?: QualityBinding };
   claimUncertain?: boolean;
   prePrAmendments?: ApprovedPrePrAmendment[];
+  workerRepairDecision?: { binding: string; attemptId: string; actor: string; decision: "approved" | "declined"; at: number };
 };

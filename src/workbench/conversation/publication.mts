@@ -217,6 +217,25 @@ export function createConversationPublication({ proposals, github, boundProposal
     finally { active.delete(task); }
   }
 
+  function repairProposal(claim: Claim, flow: Flow | undefined) {
+    const p = boundProposal(claim, flow);
+    const spec = claim.delivery;
+    if (!p || !flow || !spec || p.status !== "submitted"
+      || !hasIndependentIssue(p) || flow.requestedBy !== p.actor || !github.permits(p.actor)
+      || spec.baseRevision !== p.base || flow.project?.repository?.revision !== p.base
+      || spec.basePlanPath !== (flow.project.plan.status === "read" ? flow.project.plan.path : undefined)
+      || spec.dependsOn.length || spec.sourceFrom?.length || spec.createFiles?.length) return;
+    const selected = p.items.find(item => item.number === claim.number && item.revision === claim.approval?.issueRevision);
+    const draft = p.drafts?.[p.published?.indexOf(claim.number) ?? -1];
+    const ticket = p.drafts ? draft : selected;
+    if (!ticket || ticket.dependsOn.length) return;
+    const files = draft?.paths ?? selected?.files;
+    const sources = draft?.sources ?? selected?.sourcePaths ?? [];
+    const instructions = draft ? draftInstructions(draft) : ticket.instructions;
+    if (isDeepStrictEqual(spec.files, files) && isDeepStrictEqual(spec.sourcePaths ?? [], sources)
+      && spec.instructions === [instructions, ...verificationText(ticket.validation)].join("\n")) return p;
+  }
+
   return {
     async resumeEvidence(p: IssueProposal, flow: Flow, actor: string,
       approved: NonNullable<IssueProposal["taskEvidence"]>, task: string) {
@@ -239,22 +258,15 @@ export function createConversationPublication({ proposals, github, boundProposal
       return finishPublication(resumed, flow, actor, true);
     },
     automaticRepairAuthorized(claim: Claim, flow: Flow | undefined): boolean {
-      const p = boundProposal(claim, flow);
-      const spec = claim.delivery;
-      if (!p || !flow || !spec || p.status !== "submitted" || p.repairAuthorization !== repairAuthorization(p)
-        || !hasIndependentIssue(p) || flow.requestedBy !== p.actor || !github.permits(p.actor)
-        || spec.baseRevision !== p.base || flow.project?.repository?.revision !== p.base
-        || spec.basePlanPath !== (flow.project.plan.status === "read" ? flow.project.plan.path : undefined)
-        || spec.dependsOn.length || spec.sourceFrom?.length || spec.createFiles?.length) return false;
-      const selected = p.items.find(item => item.number === claim.number && item.revision === claim.approval?.issueRevision);
-      const draft = p.drafts?.[p.published?.indexOf(claim.number) ?? -1];
-      const ticket = p.drafts ? draft : selected;
-      if (!ticket || ticket.dependsOn.length) return false;
-      const files = draft?.paths ?? selected?.files;
-      const sources = draft?.sources ?? selected?.sourcePaths ?? [];
-      const instructions = draft ? draftInstructions(draft) : ticket.instructions;
-      return isDeepStrictEqual(spec.files, files) && isDeepStrictEqual(spec.sourcePaths ?? [], sources)
-        && spec.instructions === [instructions, ...verificationText(ticket.validation)].join("\n");
+      const p = repairProposal(claim, flow);
+      return !!p && p.repairAuthorization === repairAuthorization(p);
+    },
+    repairConfirmationBinding(claim: Claim, flow: Flow | undefined) {
+      const p = repairProposal(claim, flow);
+      // 只允许为有效原单补一次决定。已有但不匹配的审批摘要不能降为待补确认。
+      if (p && p.repairAuthorization === undefined) {
+        return sha256Hex(JSON.stringify([repairAuthorization(p), p.taskEvidence?.history.at(-1)?.revision]));
+      }
     },
     async answer(id: string, actor: string, input: unknown, flows: Flow[]) {
       const p = proposals.get(id);
