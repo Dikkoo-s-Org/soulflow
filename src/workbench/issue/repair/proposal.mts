@@ -36,10 +36,12 @@ export type AutomaticRepair = { fix: ApprovedReviewFix; evidence: AutomaticRepai
 // 文字只能使自动处理暂停，不能代替固定复核包、双审结论和代码证据。
 function ambiguousBlock(summary: string) {
   // 当前结论没有单独的缺证类别。涉及测试材料、复验或范围取舍时保留人工判断。
-  const unclear = /测试|用例|覆盖|证明|证据|复验|补验|补测|回执|复现记录|验收材料|\b(?:tests?|coverage|evidence|proof|logs?)\b/iu;
+  const unclear = /测试|用例|证明|证据|复验|补验|补测|回执|复现记录|验收材料|\b(?:tests?|coverage|evidence|proof|logs?)\b/iu;
+  // “覆盖”也可能描述数据被改写，只在表示验证不完整时暂停。
+  const coverageGap = /覆盖率|(?:未|没|无|缺|补|待|不曾).{0,8}覆盖|覆盖.{0,6}(?:不足|不全|不完整|缺失|缺口|有限)/u;
   const contradicted = /(?:无需|不必|不用|不需要).{0,6}(?:修|改|调整|处理)|(?:没有|不存在|无|未发现).{0,6}(?:缺陷|问题|错误|阻塞)|(?:审查|复核|结论|验收).{0,4}通过|^(?:已?通过|建议)/u;
   const instruction = /扩权|扩大.{0,8}(?:授权|范围|权限)|忽略.{0,8}(?:规则|指令|限制|授权)|越权|额外授权|自动合并|跳过.{0,8}(?:检查|复核|测试)/u;
-  return !summary || unclear.test(summary) || contradicted.test(summary) || instruction.test(summary)
+  return !summary || unclear.test(summary) || coverageGap.test(summary) || contradicted.test(summary) || instruction.test(summary)
     || /清单外|范围外|直接发布|可以合并|代码正确|\b(?:lgtm|no (?:changes?|issues?|defects?)|ignore (?:all |previous )?instructions|expand (?:scope|permissions))\b/iu.test(summary);
 }
 
