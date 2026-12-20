@@ -1,6 +1,10 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
+import { setImmediate } from "node:timers/promises";
+import { openActivityStore } from "../../src/audit/store.mts";
+import type { StoredFlow } from "../../src/planning/conversation/state.mts";
+import { planningDigest } from "../../src/planning/tickets/quality/packet.mts";
 import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
@@ -12,6 +16,98 @@ import { createConversationFlows, makePhasePrompt, phases } from "../../src/plan
 import { readRelatedIssues, snapshotIssueCandidates } from "../../src/planning/project-context.mts";
 import { createWorkbenchProjectContext } from "../../src/workbench/project-sources.mts";
 import { createCodexInbox } from "../../src/workbench/decisions/inbox.mts";
+
+const directRequest = ["请开发订单查询", "开发目标：查询指定订单并返回订单状态", "允许修改：src/orders.mts",
+  "验收条件：", "AC-1：查询存在的订单 → 返回订单状态", "AC-2：查询不存在的订单 → 返回未找到"].join("\n");
+
+for (const [description, prompt, expected] of [
+  ["完整原始请求直接保留正文及逐项验收", directRequest, "direct"],
+  ["业务状态不等于范围缺失", directRequest.replace("指定订单", "待确认订单"), "direct"],
+  ["缺少操作预期继续原规划", directRequest.replace(" → 返回订单状态", ""), "full"],
+  ["明确深入规划保留完整阶段", `请深入规划。\n${directRequest}`, "full"],
+  ["只调研不进入开发准备", `本轮只调研。\n${directRequest}`, "research-only"],
+  ["引用中的开发指令不触发原文复用", directRequest.split("\n").map(line => `> ${line}`).join("\n"), "full"],
+  ["示例中的开发指令不触发原文复用", `示例：\n${directRequest}`, "full"],
+  ["否定开发指令不触发原文复用", directRequest.replace("请开发", "不要开发"), "full"],
+  ["同句否定", directRequest.replace("订单查询", "订单查询，但不要实际开发"), "full"],
+  ["同句示例", directRequest.replace("订单查询", "订单查询，这只是测试示例"), "full"],
+  ["请求示例不等于用户委托", directRequest.replace("请开发订单查询", "开发请求示例，仅供参考"), "full"],
+  ["后续明确取消开发", directRequest.replace("订单查询", "订单查询\n本轮不要开发"), "full"],
+  ["要求先调研", directRequest.replace("订单查询", "订单查询，但需要先调研"), "full"],
+  ["变更授权边界", directRequest.replace("查询指定订单并返回订单状态", "修改订单查看权限"), "full"],
+  ["引号中的只调研不改变本轮开发意图", directRequest.replace("订单查询", "订单查询，按钮名称为「只调研」"), "direct"],
+  ["验收反例不改变开发意图", directRequest.replace("查询存在的订单", "对照信息不足、深入规划或只调研的请求"), "direct"],
+  ["范围和目标可以交换次序", directRequest.replace(/(开发目标：.+)\n(允许修改：.+)/u, "$2\n$1"), "direct"],
+  ["重复验收编号退回原规划", directRequest.replace("AC-2", "AC-1"), "full"],
+] as const) {
+  test(`[AC-1] [Issue #562] ${description}`, async t => {
+    const audit = openActivityStore();
+    t.after(() => audit.close());
+    const counts = { phases: 0, research: 0, evaluation: 0, preparation: 0 };
+    const offer = Object.assign(() => { counts.preparation++; return true; }, { directTarget: () => ({}) });
+    const workflow: ReturnType<typeof createConversationFlows> = createConversationFlows(async (flow, phase) => {
+      counts.phases++;
+      const attempt = workflow.claimAdmission(flow.id);
+      assert.ok(attempt && workflow.confirmAdmissionStart(flow.id, attempt));
+      const values = phase.fields.map(field => `已有资料 ${field}`);
+      if (phase.title === "调研") {
+        counts.research++;
+        return [...values, JSON.stringify({ intent: "implementation", risk: "unknown", reason: "缺少范围资料" })];
+      }
+      return values;
+    }, 1, audit.record, async () => ({ planText: "项目计划", evidence: {
+      repository: { revision: "a".repeat(40), commits: [] }, plan: { status: "read" }, github: { status: "read", repo: "a/b" },
+    } }), audit.checkpoint<StoredFlow>("flows"), offer, undefined, {
+      async readSources() { counts.evaluation++; return {}; },
+      async evaluate() { return { receipt: {}, failed: true, run: { kind: "controlled", model: null, budget: null,
+        elapsedMs: null, timeoutMs: null, usage: null, cost: null } }; },
+    });
+    workflow.openQueue(() => true);
+    t.after(() => workflow.closeQueue());
+    const admitted = workflow.admit(prompt, "member", randomUUID());
+    assert.equal(admitted.status, 202);
+    await setImmediate();
+    await workflow.settled();
+    const [flow] = workflow.list();
+    assert.ok(flow);
+    assert.equal(flow.status, "ready");
+    if (expected === "direct") {
+      assert.deepEqual(counts, { phases: 0, research: 0, evaluation: 0, preparation: 1 });
+      assert.equal(flow.planning, undefined);
+      assert.equal(flow.direct?.revision, "a".repeat(40));
+      assert.equal(flow.direct?.repo, "a/b");
+      assert.deepEqual(flow.direct?.material?.validation.map(row => row.criterion), ["AC-1", "AC-2"]);
+      const documents = flow.outputs.flatMap(output => output.artifacts);
+      assert.deepEqual(documents.map(item => item.kind), ["requirements", "development-plan"]);
+      assert.equal(documents[1]?.sections[0]?.text, prompt);
+      assert.ok(planningDigest(flow));
+      assert.equal(audit.readFlowHistory(flow.id).filter(row => row.kind === "phase.started").length, 0);
+    } else {
+      assert.equal(flow.direct, undefined);
+      assert.equal(flow.planning?.route, expected);
+      assert.equal(counts.research, 1);
+      assert.equal(counts.phases, expected === "research-only" ? 1 : phases.length);
+      assert.equal(counts.preparation, expected === "research-only" ? 0 : 1);
+      if (expected === "research-only") assert.deepEqual(flow.outputs.flatMap(output => output.artifacts.map(item => item.kind)), ["research"]);
+    }
+    t.diagnostic(JSON.stringify(counts));
+  });
+}
+
+test("[AC-1] [Issue #562] 非正式入口即使材料完整也沿用原阶段", async () => {
+  let calls = 0;
+  const workflow = createConversationFlows(async (_flow, phase) => {
+    calls++;
+    return phase.fields.map(field => `原流程 ${field}`);
+  }, 1, undefined, async () => ({ planText: "计划", evidence: { plan: { status: "read" },
+    github: { status: "read", repo: "a/b" }, repository: { revision: "a".repeat(40), commits: [] } } }),
+  undefined, Object.assign(() => true, { directTarget: () => ({}) }));
+  const flow = workflow.begin(directRequest, "member");
+  assert.ok(flow);
+  await workflow.settled();
+  assert.equal(flow.direct, undefined);
+  assert.equal(calls, phases.length);
+});
 
 test("先读明确前置和已关闭的关联工单，保持候选边界与来源版本", async () => {
   const issue = (number: number, body: string, state = "OPEN", assignees: string[] = []) => ({

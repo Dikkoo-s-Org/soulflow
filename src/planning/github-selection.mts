@@ -10,6 +10,8 @@ import { codeEditFileBytes } from "../config/runtime.mts";
 import { currentDevelopmentPlan, type Flow } from "./conversation/flow.mts";
 import { acceptanceCriteria, prepareVerifiedDraft, readVerification, verificationSchema, type Verification } from "./tickets/quality.mts";
 import { snapshotIssueCandidates } from "./project-context.mts";
+import { directPlanCurrent } from "./conversation/phase-io.mts";
+import { isDeepStrictEqual } from "node:util";
 import { validateTicketPlan } from "./tickets/validate.mts";
 
 export type Selection = { number: number; reason: string; title: string; revision: string; files: string[]; instructions: string; dependsOn: number[];
@@ -108,6 +110,27 @@ export function createGitHubSelector(workspace: string, options: { model?: strin
     const readable = new Set(catalog.map(entry => entry.path));
     const criteria = acceptanceCriteria(flow);
     if (!criteria.length || criteria.length > maxAcceptanceCriteria) throw new TicketValidationError("工单校验未通过：缺少本轮验收项，或验收范围过大。");
+    const direct = flow.direct;
+    if (direct?.issue !== undefined) {
+      const candidate = candidates[0];
+      const material = direct.material;
+      if (!material || !directPlanCurrent(flow, planText) || candidates.length !== 1 || !candidate
+        || candidate.number !== direct.issue || issueRevision(candidate) !== direct.issueRevision
+        || !isDeepStrictEqual(snapshotIssueCandidates(candidates), flow.project?.issueCandidates)) {
+        throw new TicketValidationError("指定工单与原始开发依据不一致，请重新读取项目资料。");
+      }
+      // 使用原选单解析器核对目录、依赖、验收覆盖和验证步骤，省去模型重述工单的调用。
+      const row = { number: candidate.number, reason: "按完整的冻结工单正文准备交付。",
+        files: material.paths, sourcePaths: [], instructions: material.instructions,
+        dependsOn: material.dependencies, criteria: material.validation.map(item => item.criterion),
+        validation: material.validation };
+      try {
+        return readGitHubSelection(JSON.stringify({ issues: [row] }), candidates, files,
+          criteria.map(item => item.id), readable);
+      } catch {
+        throw new TicketValidationError("指定工单的修改路径、依赖或验收未通过原选单校验，请补齐依据后重新规划。");
+      }
+    }
     const candidateNumbers = [...new Set(candidates.map(issue => issue.number))];
     const allowNew = options.newIssues && !discoveredIssue;
     const outputSchema = allowNew ? { ...schema, required: [...schema.required, "intent"],

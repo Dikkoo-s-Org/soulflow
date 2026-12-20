@@ -3,6 +3,7 @@ import { gitObjectIdPattern } from "../../../connections/git/object-id.mts";
 import { TicketValidationError } from "../errors.mts";
 import { sha256Hex } from "../../../integrity/sha256.mts";
 import type { Flow } from "../../conversation/state.mts";
+import { directPlanCurrent } from "../../conversation/phase-io.mts";
 import { ticketDeliveryLines, type TicketDelivery } from "../delivery.mts";
 import { type TicketDraft, validateTicketPlan } from "../validate.mts";
 import { acceptanceCriteria, readBatchAcceptance, readVerification, type BatchAcceptance, type Verification } from "./acceptance.mts";
@@ -27,6 +28,18 @@ function planningDocuments(flow: Flow) {
   if (flow.status !== "ready" || flow.source.kind !== "request" || !flow.source.id || !Number.isSafeInteger(flow.source.version) || flow.source.version < 1
     || flow.source.upstream.length || !flow.prompt.trim()) throw new TicketValidationError("工单校验未通过：缺少有效原始需求。");
   const artifacts = flow.outputs.flatMap(output => output.artifacts);
+  if (flow.direct) {
+    if (!directPlanCurrent(flow) || flow.direct.blocked || !flow.direct.material) {
+      throw new TicketValidationError("工单校验未通过：原始开发依据或冻结版本已变化。");
+    }
+    const criteria = acceptanceCriteria(flow);
+    if (!criteria.length || criteria.length !== flow.direct.material.validation.length
+      || criteria.some((row, index) => row.id !== flow.direct?.material?.validation[index]?.criterion)) {
+      throw new TicketValidationError("工单校验未通过：原始验收编号无法逐项核对。");
+    }
+    return { source: flow.source, request: flow.prompt, clarifications: flow.clarifications,
+      documents: artifacts, criteria, project: flow.project, direct: flow.direct };
+  }
   const byKind = new Map<string, { id: string; version: number }>([["request", flow.source]]);
   const ids = new Set([flow.source.id]);
   const documents = kinds.map(kind => {
@@ -61,6 +74,16 @@ export function qualityPacket(flow: Flow, revision: string, id: string, tickets:
   sources: Readonly<Record<string, string>> = {}, batchAcceptance: readonly BatchAcceptance[] = []) {
   const planning = planningDocuments(flow);
   const criteria = planning.criteria.map(item => item.id);
+  const direct = flow.direct;
+  if (direct?.material) {
+    const material = direct.material;
+    const outside = tickets.some(ticket => [...ticket.paths, ...(ticket.createFiles ?? [])]
+      .some(path => !material.paths.includes(path)));
+    if (outside || (direct.issue !== undefined && (tickets.length !== 1 || tickets[0]?.id !== String(direct.issue)
+      || tickets[0]?.issue?.revision !== direct.issueRevision || batchAcceptance.length))) {
+      throw new TicketValidationError("工单校验未通过：工单或文件超出原始开发依据的范围。");
+    }
+  }
   const accepted = readBatchAcceptance(batchAcceptance, flow, criteria);
   const outsideTickets = new Set(accepted.map(item => item.criterion));
   const errors = validateTicketPlan(criteria.filter(item => !outsideTickets.has(item)), tickets);

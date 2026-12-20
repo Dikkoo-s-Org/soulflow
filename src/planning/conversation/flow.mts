@@ -1,19 +1,19 @@
 import type { Artifact, Flow, Phase, PhaseTarget, StoredFlow, ReplanFeedback, WorkflowAdmission, DiscoveredIssue } from "./state.mts";
 export type { Artifact, ArtifactVersion, ClarificationOrigin, DiscoveredIssue, Flow, Phase, PhaseTarget, StoredFlow } from "./state.mts";
-import { sha256HexPattern } from "../../integrity/sha256.mts";
-import { createHash, randomUUID } from "node:crypto";
+import { sha256Hex, sha256HexPattern } from "../../integrity/sha256.mts";
+import { randomUUID } from "node:crypto";
 import type { Checkpoint, RecordEvents } from "../../audit/contracts.mts";
 import type { ConversationEvent, PhaseFailureReason } from "./events.mts";
 import { scrubAuditText } from "../../audit/redaction.mts";
 import type { ProjectContext } from "../project-context.mts";
-import { storedFlowField } from "./checkpoint.mts";
+import { admissionDigest, storedFlowField } from "./checkpoint.mts";
 import { buildPhaseOutput, checkDocumentAcceptance, nextTargets, readDocumentEvidence, selectPlanningRound, stripDocumentEvidence } from "./phase-output.mts";
 import { evaluateResearchReport, isStoredResearchEvaluation, researchReport } from "./research-evaluation.mts";
 import type { ResearchEvaluator, TaskConclusionReference, TaskEvidenceBinding, TaskEvidenceObservation,
   TaskEvidenceScope, TaskEvidenceState, TaskEvidenceWait } from "./state.mts";
 import { definitions, maxArtifactTextLength, phaseAt } from "./phases.mts";
 import { createConversationQueue } from "./queue.mts";
-import { validatePhaseValues } from "./phase-io.mts";
+import { directPlanCurrent, prepareDirectPlan, validatePhaseValues } from "./phase-io.mts";
 
 export { clarificationOrigin } from "./phase-output.mts";
 export { isWorkflowRequestId } from "./checkpoint.mts";
@@ -33,6 +33,7 @@ function usesPrd(plan: Artifact, prd: Artifact) {
 }
 
 export function currentDevelopmentPlan(flow: Flow) {
+  if (flow.direct && (flow.direct.blocked || !directPlanCurrent(flow))) return;
   const plan = documentVersion(flow, "development-plan");
   const prd = documentVersion(flow, "prd");
   if (plan && (!prd || usesPrd(plan, prd))) return plan;
@@ -176,6 +177,7 @@ export function createConversationFlows(runPhase: RunPhase, limit: number, recor
   loadProject?: (flow: Flow) => Promise<ProjectContext>, store?: Checkpoint<StoredFlow, ConversationEvent>,
   offerDelivery?: ((flow: Flow, planText?: string, retry?: boolean) => boolean) & {
     handlesTickets?: (flow: Flow, planText?: string) => boolean;
+    directTarget?: (flow: Flow, planText: string) => { issue?: number } | undefined;
   },
   readClarifications?: (flowId: string) => NonNullable<Flow["clarifications"]>, researchEvaluator?: ResearchEvaluator) {
   const flows: Flow[] = [];
@@ -257,12 +259,28 @@ export function createConversationFlows(runPhase: RunPhase, limit: number, recor
   async function run(flow: Flow, admitted = false) {
     let phaseTitle: string | undefined;
     let failureReason: PhaseFailureReason | undefined;
+    let readySaved = false;
     try {
       if (loadProject && !flow.project) {
         const context = await loadProject(flow);
         if (!flows.includes(flow)) return;
         flow.project = context.evidence;
         if (context.planText) planTexts.set(flow.id, context.planText);
+      }
+      // 只有正式受理队列可以直接整理材料。尚未调用模型，不创建模型领取、启动或完成回执。
+      const planText = planTexts.get(flow.id);
+      const entry = admitted ? admissions.get(flow.id) : undefined;
+      if (entry && !entry.admission.attempt && flow.status === "queued" && !flow.outputs.length
+        && !flow.planning && !flow.direct && planText?.trim() && entry.admission.promptSha256 === admissionDigest(flow.prompt)) {
+        const target = offerDelivery?.directTarget?.(flow, planText);
+        const prepared = target && prepareDirectPlan(flow, sha256Hex(planText), target.issue);
+        if (prepared) {
+          const next: Flow = { ...flow, ...prepared, status: "ready" };
+          if (!save(next, { kind: "flow.finished", flowId: flow.id, details: { status: "ready" } })) return;
+          Object.assign(flow, next);
+          readySaved = true;
+          return;
+        }
       }
       for (let ordinal = flow.outputs.length; ; ordinal += 1) {
         const phase = phaseAt(ordinal, flow.planning);
@@ -327,7 +345,7 @@ export function createConversationFlows(runPhase: RunPhase, limit: number, recor
       if (!admitted || flow.status !== "queued") flow.status = "interrupted";
     } finally {
       const attempt = admitted ? admissions.get(flow.id)?.admission.attempt : undefined;
-      if (flows.includes(flow) && flow.status !== "queued" && !save(flow, {
+      if (!readySaved && flows.includes(flow) && flow.status !== "queued" && !save(flow, {
         kind: "flow.finished", flowId: flow.id, attemptId: attempt?.id,
         details: { status: flow.status, phase: phaseTitle,
           ...(failureReason ? { reason: failureReason } : {}),
@@ -386,8 +404,7 @@ export function createConversationFlows(runPhase: RunPhase, limit: number, recor
     admit(input: string, memberId: string, requestId: string, discoveredIssue?: DiscoveredIssue):
       { status: 202; receipt: { flowId: string; status: Flow["status"] } } | { status: 409 | 503 } {
       if (!store) return { status: 503 };
-      // 保留原文的 UTF-16 码元，避免脱敏或编码替换让不同请求得到同一摘要。
-      const promptSha256 = createHash("sha256").update(input, "utf16le").digest("hex");
+      const promptSha256 = admissionDigest(input);
       for (const { flow, admission } of admissions.values()) {
         if (admission.memberId !== memberId || admission.requestId !== requestId) continue;
         if (admission.promptSha256 !== promptSha256 || flow.discoveredIssue?.repo !== discoveredIssue?.repo
@@ -423,11 +440,13 @@ export function createConversationFlows(runPhase: RunPhase, limit: number, recor
       return 200;
     },
     replan(flow: Flow, feedback: ReplanFeedback, actor?: string): 200 | 409 | 503 {
-      if (!flows.includes(flow) || flow.status !== "ready" || !loadProject || atLimit() || !currentDevelopmentPlan(flow)
+      if (!flows.includes(flow) || flow.status !== "ready" || !loadProject || atLimit()
+        || (!currentDevelopmentPlan(flow) && !(flow.direct?.blocked && directPlanCurrent(flow)))
         || (flow.requestedBy && flow.requestedBy !== actor) || !feedback.findings.trim()) return 409;
-      const { project, planning, ...current } = flow;
+      const { project, planning, direct, ...current } = flow;
+      const readmit = !!direct && admissions.has(flow.id);
       const previousRevision = project?.repository?.revision;
-      const updated: Flow = { ...current, status: "running", outputs: [],
+      const updated: Flow = { ...current, status: readmit ? "queued" : "running", outputs: [],
         planHistory: [...(flow.planHistory ?? []), ...flow.outputs.flatMap(output => output.artifacts)],
         ...(planning ? { planningHistory: [...(flow.planningHistory ?? []), planning] } : {}),
         replan: { batchId: feedback.batchId, findings: scrubAuditText(feedback.findings),
@@ -444,11 +463,15 @@ export function createConversationFlows(runPhase: RunPhase, limit: number, recor
       Object.assign(flow, updated);
       delete flow.project;
       delete flow.planning;
-      launch(flow);
+      delete flow.direct;
+      if (readmit) wakeQueued();
+      else launch(flow);
       return 200;
     },
     reviseDocument(flow: Flow, kind: "prd" | "development-plan",
       revision: NonNullable<ReturnType<typeof readPlanRevision>>): 200 | 409 | 422 | 503 {
+      // 原文整理的计划必须通过重新冻结原始材料改版，手改正文不能继续使用原来源证明。
+      if (flow.direct) return 409;
       const document = documentVersion(flow, kind);
       if (!flows.includes(flow) || flow.status !== "ready" || !document || document.version !== revision.version) return 409;
       const prd = documentVersion(flow, "prd");

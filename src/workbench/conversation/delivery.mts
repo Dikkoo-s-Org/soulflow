@@ -1,6 +1,9 @@
 import { TicketValidationError } from "../../planning/tickets/errors.mts";
 import type { IssueTracker } from "../../connections/issue-tracker.mts";
-import { planningRepositories, requestedIssueTarget } from "../../planning/issue-references.mts";
+import { matchesPlanningIssue, planningRepositories, requestedIssueTarget } from "../../planning/issue-references.mts";
+import { directPlanCurrent } from "../../planning/conversation/phase-io.mts";
+import { snapshotIssueCandidates } from "../../planning/project-context.mts";
+import { issueRevision } from "../../connections/issue-tracker.mts";
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import type { Checkpoint } from "../../audit/contracts.mts";
@@ -24,8 +27,10 @@ import { createEvidenceControl, type IssueProposal, proposalCheckpoint, storedPr
 
 export type { IssueProposal } from "./proposal.mts";
 
+const proposalSource = (flow: Flow) => flow.direct?.blocked && directPlanCurrent(flow)
+  ? flow.source : currentDevelopmentPlan(flow);
 const valid = (p: IssueProposal, flow: Flow | undefined) => {
-  const plan = flow && currentDevelopmentPlan(flow);
+  const plan = flow && proposalSource(flow);
   return plan?.id === p.planId && plan.version === p.version;
 };
 const validated = (p: IssueProposal, flow: Flow | undefined) => valid(p, flow) && creationProofCurrent(p)
@@ -58,6 +63,16 @@ export function createConversationDelivery(github: Pick<ReturnType<typeof create
   }
   function currentProposal(p: IssueProposal, flow: Flow | undefined) {
     if (!flow || !validated(p, flow)) return false;
+    if (flow.direct) {
+      const direct = flow.direct;
+      const repo = tracker?.repo ?? flow.project?.github.repo;
+      if (!directPlanCurrent(flow) || direct.blocked || !direct.material || !repo
+        || repo.toLowerCase() !== direct.repo.toLowerCase() || p.base !== direct.revision
+        || flow.requestedBy !== p.actor || !github.permits(p.actor)
+        || (p.approvedAt === undefined && !checkedTargets.has(p.id))) return false;
+      if (direct.issue !== undefined && (p.drafts || p.items.length !== 1 || p.items[0]?.number !== direct.issue
+        || p.items[0].revision !== direct.issueRevision)) return false;
+    }
     const requested = requestedTarget(flow);
     if (requested === null) return false;
     if (!requested) return true;
@@ -155,13 +170,38 @@ export function createConversationDelivery(github: Pick<ReturnType<typeof create
     return !!connection?.creation && connection.repo.toLowerCase() === project.github.repo.toLowerCase();
   }
 
+  function directTarget(flow: Flow, planText: string): { issue?: number } | undefined {
+    const actor = flow.requestedBy;
+    const project = flow.project;
+    if (abort.signal.aborted || !actor || !github.permits(actor) || !planText.trim()
+      || project?.github.status !== "read" || !project.github.repo || !project.repository?.revision) return;
+    const requested = requestedTarget(flow);
+    if (requested === null) return;
+    const issue = flow.discoveredIssue?.number ?? requested?.number;
+    if (issue !== undefined) return { issue };
+    if (handlesTickets(flow, planText)) return {};
+  }
+
   function begin(flow: Flow, planText?: string, retry = false) {
-    const plan = currentDevelopmentPlan(flow);
+    const plan = proposalSource(flow);
     const base = flow.project?.repository?.revision;
     const actor = flow.requestedBy;
     if (abort.signal.aborted || !plan || !base || !planText || !actor || !github.permits(actor)) return false;
     const prior = [...proposals.values()].reverse().find(p => p.flowId === flow.id && p.planId === plan.id && p.version === plan.version);
     const requested = requestedTarget(flow);
+    if (flow.direct) {
+      const direct = flow.direct;
+      const repo = tracker?.repo ?? flow.project?.github.repo;
+      const changed = !directPlanCurrent(flow, planText) || !repo || repo.toLowerCase() !== direct.repo.toLowerCase()
+        || (flow.discoveredIssue?.number ?? requested?.number) !== direct.issue;
+      if (direct.blocked || changed) {
+        if (prior?.approvedAt !== undefined || (prior?.status === "blocked" && flow.replan?.batchId !== prior.id)) return false;
+        const blocked: IssueProposal = { id: randomUUID(), actor, flowId: flow.id, planId: plan.id, version: plan.version,
+          base, createdAt: Date.now(), items: [], status: "blocked",
+          error: direct.blocked ?? "原始开发依据或仓库连接已变化，请重新核对原目标。" };
+        return save(blocked);
+      }
+    }
     if (requested === null) {
       if (prior && (prior.approvedAt !== undefined || !["pending", "uncertain", "blocked"].includes(prior.status))) return false;
       if (prior?.status === "blocked") return false;
@@ -170,12 +210,12 @@ export function createConversationDelivery(github: Pick<ReturnType<typeof create
       return save({ ...blocked, status: "blocked", error: "无法核对指定工单所属的仓库，请检查仓库连接后重新规划。" });
     }
     // 重启时不能直接恢复旧审批卡。保留旧提案供追溯，重新读取目标并生成独立审批标识。
-    const restored = requested && prior?.status === "pending" && prior.approvedAt === undefined && !checkedTargets.has(prior.id);
+    const restored = (requested || flow.direct) && prior?.status === "pending" && prior.approvedAt === undefined && !checkedTargets.has(prior.id);
     if (restored && prior) {
       if (!save({ ...prior, status: "blocked", error: "工作台恢复后需重新核对指定工单及其冻结版本。" })) return false;
     } else if (retry ? !prior || !["uncertain", "blocked"].includes(prior.status) || prior.approvedAt !== undefined : !!prior) return false;
     const snapshot = structuredClone(flow);
-    const reuse = !requested && retry && planned?.sourceReview && prior?.actor === actor && prior.base === base
+    const reuse = !requested && !flow.direct && retry && planned?.sourceReview && prior?.actor === actor && prior.base === base
       && prior.status === "uncertain" && (prior.failureReason === "missing-batch-sources" || prior.sourceReviewRequired)
       && prior.drafts?.length && creationProofCurrent(prior) ? prior : undefined;
     const p: IssueProposal = { id: reuse?.id ?? randomUUID(), flowId: flow.id, planId: plan.id, version: plan.version,
@@ -191,7 +231,7 @@ export function createConversationDelivery(github: Pick<ReturnType<typeof create
           ...(requested ? { requested } : {}),
           save(next) {
             if (!save(next)) return false;
-            if (requested && next.status === "pending") checkedTargets.add(next.id);
+            if ((requested || snapshot.direct) && next.status === "pending") checkedTargets.add(next.id);
             return true;
           },
           track(next) { draft = next; },
@@ -202,7 +242,7 @@ export function createConversationDelivery(github: Pick<ReturnType<typeof create
           },
         });
       } catch (error) {
-        if (error instanceof IssueCoverageGap) {
+        if (error instanceof IssueCoverageGap || (snapshot.direct && error instanceof TicketValidationError)) {
           save({ ...draft, status: "blocked", error: error.message });
           return;
         }
@@ -226,7 +266,7 @@ export function createConversationDelivery(github: Pick<ReturnType<typeof create
     register: github.registerTaskEvidence });
   return {
     taskEvidence,
-    begin: Object.assign(begin, { handlesTickets }),
+    begin: Object.assign(begin, { handlesTickets, directTarget }),
     cards(flows: Flow[], actor: string): DecisionCard[] {
       return [...proposals.values()].filter(p => p.actor === actor && p.status === "pending"
         && currentProposal(p, flows.find(flow => flow.id === p.flowId))).map(p => ({
@@ -330,6 +370,32 @@ export function createConversationDelivery(github: Pick<ReturnType<typeof create
     locks(flowId: string) { return [...proposals.values()].some(p => p.flowId === flowId
       && p.approvedAt !== undefined); },
     ...publication,
+    async answer(id: string, actor: string, input: unknown, flows: Flow[]) {
+      const p = proposals.get(id);
+      const flow = p && flows.find(item => item.id === p.flowId);
+      const direct = flow?.direct;
+      if (!p || !flow || !direct || p.actor !== actor || p.status !== "pending"
+        || !input || typeof input !== "object" || !("authorization" in input)
+        || input.authorization === "暂不执行") return publication.answer(id, actor, input, flows);
+      if (abort.signal.aborted || !currentProposal(p, flow)) return 409;
+      // 审批卡展示后工单仍可能被修改、关闭或认领。异步回读后再次核对原卡和成员权限。
+      if (direct.issue !== undefined) {
+        const number = direct.issue;
+        let eligible: Awaited<ReturnType<typeof github.suggest>>;
+        try { eligible = await github.suggest(number); } catch { return 503; }
+        if (abort.signal.aborted || proposals.get(id) !== p || !currentProposal(p, flow)) return 409;
+        const issue = eligible[0];
+        const repositories = planningRepositories(direct.repo, tracker?.remoteRepo);
+        if (eligible.length !== 1 || !issue || !matchesPlanningIssue(issue, number, repositories)
+          || issueRevision(issue) !== direct.issueRevision
+          || !isDeepStrictEqual(snapshotIssueCandidates(eligible), flow.project?.issueCandidates)) {
+          if (!save({ ...p, status: "blocked", error: `指定工单 #${number} 已变化或不可用，请重新读取原工单并复核。` })) return 503;
+          checkedTargets.delete(id);
+          return 409;
+        }
+      }
+      return publication.answer(id, actor, input, flows);
+    },
     async close() { abort.abort(); await Promise.allSettled(active); },
   };
 }

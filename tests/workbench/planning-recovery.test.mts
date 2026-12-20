@@ -32,6 +32,8 @@ import { makeIssue } from "../conversation/fixtures/batch.mts";
 import { openPublicationWorkbench } from "../conversation/fixtures/environment.mts";
 import { sha256Hex } from "../../src/integrity/sha256.mts";
 import { readGitHubSelection } from "../../src/planning/github-selection.mts";
+import { storedFlowField } from "../../src/planning/conversation/checkpoint.mts";
+import { prepareDirectPlan } from "../../src/planning/conversation/phase-io.mts";
 
 test("[AC-3] [Issue #513] 真实 HTTP 按结论等待、补证逐项批准，重启保留历史且重复请求不扩大认领", async t => {
   const root = await mkdtemp(join(tmpdir(), "souflow-task-evidence-http-"));
@@ -551,6 +553,55 @@ test("[Issue #473] [AC-1] [AC-2] 只调研经工作台受理和重启后仍只�
   }
   assert.deepEqual((await server.read(owner)).dispatches, []);
   assert.equal(calls.length, 1);
+});
+
+test("[AC-3] [Issue #562] SQLite 恢复保留旧规划，拒绝替换原文、文件范围和固定提交", async t => {
+  const root = await mkdtemp(join(tmpdir(), "souflow-direct-checkpoint-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const legacy = await readyQualityFlow("继续开发已有功能");
+  const planText = "固定计划";
+  const prompt = "请开发查询\n目标：查询订单\n允许修改：src/orders.mts\nAC-1：查询订单 → 返回状态";
+  const id = randomUUID();
+  const flow: Flow = { id, requestedBy: "member", title: "订单查询", prompt, status: "ready", outputs: [],
+    source: { id: `${id}/request`, version: 1, kind: "request", upstream: [] },
+    project: { github: { status: "read", repo: "a/b" }, plan: { status: "read" },
+      repository: { revision: "a".repeat(40), commits: [] } } };
+  const prepared = prepareDirectPlan(flow, sha256Hex(planText));
+  assert.ok(prepared?.direct.material);
+  Object.assign(flow, prepared);
+  const saved: StoredFlow = { flow, planText, admission: { memberId: "member", requestId: randomUUID(),
+    promptSha256: createHash("sha256").update(prompt, "utf16le").digest("hex") } };
+  const database = join(root, "valid.sqlite");
+  const audit = openActivityStore(database);
+  assert.ok(audit.checkpoint<StoredFlow>("flows").save(id, saved));
+  assert.ok(audit.checkpoint<StoredFlow>("flows").save(legacy.id, { flow: legacy }));
+  audit.close();
+  const restored = openActivityStore(database);
+  try {
+    const rows = restored.checkpoint<StoredFlow>("flows").load(storedFlowField);
+    assert.deepEqual(rows.find(row => row.flow.id === id), saved);
+    assert.deepEqual(rows.find(row => row.flow.id === legacy.id)?.flow, legacy);
+  } finally { restored.close(); }
+  const changes: ((row: StoredFlow) => void)[] = [
+    row => { row.flow.prompt += "修改范围"; },
+    row => { present(row.admission).promptSha256 = createHash("sha256").update("另一请求", "utf16le").digest("hex"); },
+    row => { present(row.flow.direct?.material).paths.push("src/other.mts"); },
+    row => { present(row.flow.project?.repository).revision = "b".repeat(40); },
+    row => { present(present(row.flow.outputs[0]).artifacts[1]).sections = [{ title: "开发计划", text: "另一版" }]; },
+    row => { row.planText = "不同计划"; },
+    row => { delete row.flow.direct; },
+    row => { delete row.admission; },
+  ];
+  for (const [index, change] of changes.entries()) {
+    const corrupt = openActivityStore(join(root, `invalid-${index}.sqlite`));
+    try {
+      const row = structuredClone(saved);
+      change(row);
+      const checkpoint = corrupt.checkpoint<StoredFlow>("flows");
+      assert.ok(checkpoint.save(id, row));
+      assert.throws(() => checkpoint.load(storedFlowField), /flow\.direct/u);
+    } finally { corrupt.close(); }
+  }
 });
 
 test("工作台从 SQLite 恢复固定计划摘要，兼容旧记录并拒绝不可信摘要", async t => {

@@ -275,9 +275,34 @@ export async function planConversationDelivery({
     return;
   }
   // 只向选单器提供临时的单工单约束，原对话和持久化受理记录保持不变。
-  const selectionFlow = explicit ? { ...snapshot, discoveredIssue: { repo: explicit.repo, number: explicit.number } } : snapshot;
-  const selection = reuse && p.drafts ? "new" : issues.length || (!binding && !explicit && planned)
-    ? await select(selectionFlow, planText, issues, signal) : [];
+  const selectionFlow = explicit && !snapshot.direct ? { ...snapshot, discoveredIssue: { repo: explicit.repo, number: explicit.number } } : snapshot;
+  if (snapshot.direct?.issue !== undefined && (target !== snapshot.direct.issue || reuse || issues.length !== 1
+    || !isDeepStrictEqual(candidates, snapshotIssueCandidates(issues)))) {
+    blockTarget("指定工单的冻结依据已失效，请核对原目标后重新规划。");
+    return;
+  }
+  let selection: Awaited<ReturnType<SelectGitHubIssues>>;
+  try {
+    selection = reuse && p.drafts ? "new" : issues.length || (!binding && !explicit && planned)
+      ? await select(selectionFlow, planText, issues, signal) : [];
+  } catch (error) {
+    if (snapshot.direct?.issue === undefined || !(error instanceof TicketValidationError)) throw error;
+    blockTarget(error.message);
+    return;
+  }
+  if (snapshot.direct?.issue !== undefined) {
+    const material = snapshot.direct.material;
+    const item = selection === "new" ? undefined : selection[0];
+    if (!material || selection === "new" || selection.length !== 1 || !item || item.number !== snapshot.direct.issue
+      || item.revision !== snapshot.direct.issueRevision || !isDeepStrictEqual(item.files, material.paths)
+      || !isDeepStrictEqual(item.dependsOn, material.dependencies)
+      || !isDeepStrictEqual(item.criteria, material.validation.map(row => row.criterion))
+      || !isDeepStrictEqual(item.validation, material.validation) || item.instructions !== material.instructions
+      || item.sourcePaths?.length || item.issueText !== candidates?.[0]?.body || item.title !== candidates?.[0]?.title) {
+      blockTarget("选单结果与原工单的文件、正文或验收不一致，未进入复核或建单。");
+      return;
+    }
+  }
   if (explicit && (selection === "new" || selection.length !== 1 || selection[0]?.number !== explicit.number
     || selection[0].revision !== frozen?.get(explicit.number))) {
     blockTarget("选单结果未唯一匹配指定工单及其冻结版本，未进入复核或建单。");
