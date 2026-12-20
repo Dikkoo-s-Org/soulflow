@@ -8,6 +8,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import test from "node:test";
 import type { createWorkbenchServer } from "../../src/workbench/demo-server.mts";
 import { openActivityStore } from "../../src/audit/store.mts";
+import { scrubAuditText } from "../../src/audit/redaction.mts";
 import { storedFlowField } from "../../src/planning/conversation/checkpoint.mts";
 import { createConversationFlows, type StoredFlow } from "../../src/planning/conversation/flow.mts";
 import { snapshotIssueCandidates, type ProjectEvidence } from "../../src/planning/project-context.mts";
@@ -195,4 +196,22 @@ test("AC-1/4/6 三槽满载仍可受理，重启只推进未领取需求", { tim
   assert.equal(responseOther.status, 202);
   assert.notEqual((await responseOther.json()).flowId, a.flowId);
   assert.equal((await submit("旧请求")).status, 200);
+  await t.test("[AC-2] [Issue #421] 非法代理项不能占用受理键，合法替换字符可重放", async () => {
+    const id = randomUUID();
+    for (const invalid of ["\uD800", "\uDC00"]) assert.equal((await submit(invalid, id)).status, 422);
+    const accepted = await submit("🎯\uFFFD", id);
+    assert.equal(accepted.status, 202);
+    assert.equal((await submit("🎯\uD800", id)).status, 422);
+    assert.deepEqual(await (await submit("🎯\uFFFD", id)).json(), await accepted.json());
+  });
+  await t.test("[AC-2] [Issue #421] 两份脱敏后相同的请求仍按原文判定冲突", async () => {
+    const id = randomUUID();
+    const first = "密码=synthetic-first", other = "密码=synthetic-second";
+    assert.equal(scrubAuditText(first), scrubAuditText(other));
+    assert.doesNotMatch(scrubAuditText(first), /synthetic/);
+    const accepted = await submit(first, id);
+    assert.equal(accepted.status, 202);
+    assert.equal((await submit(other, id)).status, 409);
+    assert.deepEqual(await (await submit(first, id)).json(), await accepted.json());
+  });
 });

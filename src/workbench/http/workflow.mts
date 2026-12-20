@@ -48,6 +48,8 @@ export async function routeWorkflowPost(context: WorkbenchRequest, options: Work
       return send(422, { error: `请填写不超过 ${promptMaxLength} 字的需求。` });
     }
     if (path === "/api/workflows") {
+      // 在保存或计算摘要前拒绝孤立代理项，防止后续编码把它替换成另一个合法字符。
+      if (/[\uD800-\uDFFF]/u.test(prompt)) return send(422, { error: "需求中含有无效字符，请检查后重试。" });
       if (input && Object.hasOwn(input, "requestId")) {
         if (!isWorkflowRequestId(input.requestId)) return send(422, { error: "请提交有效的请求标识。" });
         if (!member) return send(403, { error: "请以工作台成员身份登录。" });
