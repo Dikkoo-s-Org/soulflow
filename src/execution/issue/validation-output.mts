@@ -1,5 +1,6 @@
 import { scrubAuditText } from "../../audit/redaction.mts";
-import { readFocusedCounts, readFocusedRun, type DeliveryValidation } from "../../delivery/validation.mts";
+import { fullCheckFields, readFocusedCounts, readFocusedRun, readFullCheckCounts, type DeliveryValidation,
+  type FullCheckCounts } from "../../delivery/validation.mts";
 
 export function readFocusedTests(output: string, testFiles: readonly string[]):
   Pick<DeliveryValidation, "passed" | "nodeVersion" | "focusedCounts" | "focusedRun"> {
@@ -42,7 +43,34 @@ export function readFocusedTests(output: string, testFiles: readonly string[]):
   return { passed, nodeVersion, focusedCounts, focusedRun };
 }
 
-export function readSkippedTests(output: string): Pick<DeliveryValidation, "skipped" | "skippedTotal"> {
+function readFullCheckSummary(lines: readonly string[], skippedTotal: number | undefined) {
+  // 仅允许末行的一个换行符。顶层计划之后必须紧接完整、有序的 Node 统计。
+  const end = lines.length - (lines.at(-1) === "" ? 1 : 0);
+  const planIndex = end - fullCheckFields.length - 1;
+  const plan = /^1\.\.(\d+)$/.exec(lines[planIndex] ?? "");
+  if (!plan || !Number.isSafeInteger(Number(plan[1]))) return;
+  let headers = 0;
+  for (let index = 0; index < planIndex; index++) {
+    const line = lines[index] ?? "";
+    if (line === "TAP version 13" && ++headers > 1) return;
+    // npm 的前置日志和嵌套计划可以存在，其他顶层计划或统计会使来源不唯一。
+    const label = /^# (\w+)\b/.exec(line)?.[1];
+    if (line.startsWith("1..") || (label && fullCheckFields.some(field => field === label))) return;
+  }
+  const counts: Partial<FullCheckCounts> = {};
+  for (const [index, field] of fullCheckFields.entries()) {
+    const line = lines[planIndex + index + 1];
+    const prefix = `# ${field} `;
+    if (!line?.startsWith(prefix)) return;
+    const value = line.slice(prefix.length);
+    const pattern = field === "duration_ms" ? /^\d+(?:\.\d+)?$/ : /^\d+$/;
+    if (!pattern.test(value)) return;
+    counts[field] = Number(value);
+  }
+  return readFullCheckCounts(counts, skippedTotal);
+}
+
+export function readSkippedTests(output: string): Pick<DeliveryValidation, "skipped" | "skippedTotal" | "fullCheckCounts"> {
   const lines = output.split(/\r?\n/);
   const reported = lines.flatMap(line => {
     const match = /^# skipped (\d+)$/.exec(line);
@@ -59,8 +87,11 @@ export function readSkippedTests(output: string): Pick<DeliveryValidation, "skip
       ...(suite ? { suite: true as const } : {}) }];
   });
   const [skippedTotal] = reported;
+  const uniqueTotal = reported.length === 1 && Number.isSafeInteger(skippedTotal) ? skippedTotal : undefined;
+  const fullCheckCounts = readFullCheckSummary(lines, uniqueTotal);
   return { skipped: skipped.slice(0, 32),
-    ...(reported.length === 1 && Number.isSafeInteger(skippedTotal) ? { skippedTotal } : {}) };
+    ...(uniqueTotal === undefined ? {} : { skippedTotal: uniqueTotal }),
+    ...(fullCheckCounts ? { fullCheckCounts } : {}) };
 }
 
 export function readJestTests(output: string, testFile: string) {

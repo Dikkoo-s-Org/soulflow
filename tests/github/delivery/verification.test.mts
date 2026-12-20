@@ -12,6 +12,9 @@ import {
   passingAcceptanceTests } from "../../../src/execution/issue/deliver.mts";
 import { type Claim, createIssueDispatch } from "../../../src/workbench/issue/dispatch.mts";
 import { repairFromReceipt } from "../../../src/workbench/issue/repair/proposal.mts";
+import type { CheckedIssue } from "../../../src/delivery/execution-contracts.mts";
+import { readSkippedTests } from "../../../src/execution/issue/validation-output.mts";
+import { deliveryValidationEvidence } from "../../../src/workbench/issue/validation-evidence.mts";
 import { spec } from "./fixtures.mts";
 
 test("同一个 PR 合并后仍能复核合并前的差异", async t => {
@@ -101,6 +104,91 @@ test("实际通过的验收测试回执去重，排除跳过的用例和汇总�
   assert.deepEqual(passingAcceptanceTests(fileSummary), []);
 });
 
+test("[AC-1] [Issue #566] 从同一次真实 Node TAP 独立核对全量统计、父测试、套件和跳过明细", () => {
+  const env = { ...process.env };
+  delete env.NODE_TEST_CONTEXT;
+  const tap = execFileSync(process.execPath, ["--test-reporter=tap", "--input-type=module", "-e", `
+    import { describe, test } from "node:test";
+    test("普通通过", () => {});
+    test("父测试", async t => { await t.test("子测试", () => {}); });
+    describe("正常套件", () => {
+      test("套件内通过", () => {});
+      test("条件跳过", { skip: "缺少设备" }, () => {});
+      test.todo("待办用例");
+    });
+    describe("跳过套件", { skip: "未配置环境" }, () => {});
+  `], { encoding: "utf8", env });
+  // 从原始输出逐个读取字段，耗时也取自同一进程。
+  const field = (name: string) => {
+    const rows = tap.split(/\r?\n/).filter(line => line.startsWith(`# ${name} `));
+    assert.equal(rows.length, 1, name);
+    return Number(rows[0]?.split(" ")[2]);
+  };
+  const counts = { tests: field("tests"), suites: field("suites"), pass: field("pass"), fail: field("fail"),
+    cancelled: field("cancelled"), skipped: field("skipped"), todo: field("todo"), duration_ms: field("duration_ms") };
+  assert.equal(counts.pass, 4);
+  assert.equal(counts.skipped, 1);
+  assert.equal(counts.todo, 1);
+  assert.equal(counts.tests, counts.pass + counts.skipped + counts.todo);
+  assert.ok(counts.suites > 0 && Number.isFinite(counts.duration_ms) && counts.duration_ms >= 0);
+  const expected = { fullCheckCounts: counts, skippedTotal: 1, skipped: [
+    { name: "条件跳过", reason: "缺少设备" }, { name: "跳过套件", reason: "未配置环境", suite: true },
+  ] };
+  assert.deepEqual(readSkippedTests(tap), expected);
+  assert.deepEqual(readSkippedTests(tap.replace(/\r?\n/g, "\r\n")), expected);
+  const mixed = `> npm run check\n前置检查完成\n${tap}`;
+  assert.deepEqual(readSkippedTests(mixed), expected);
+  assert.doesNotMatch(JSON.stringify(readSkippedTests(mixed)), /前置检查完成|父测试|普通通过|待办用例/);
+});
+
+const fullCheckTail = ["1..1", "# tests 3", "# suites 1", "# pass 1", "# fail 0", "# cancelled 0",
+  "# skipped 1", "# todo 1", "# duration_ms 12.75"].join("\n");
+
+test("[AC-1] [Issue #566] 拒绝重复、残缺、错序、混入日志及数值矛盾的全量统计", () => {
+  const parse = (text: string) => readSkippedTests(text).fullCheckCounts;
+  const expected = { tests: 3, suites: 1, pass: 1, fail: 0, cancelled: 0, skipped: 1, todo: 1, duration_ms: 12.75 };
+  assert.deepEqual(parse(fullCheckTail), expected);
+  assert.deepEqual(parse(`    1..2\n${fullCheckTail}\n`), expected);
+  assert.deepEqual(parse(fullCheckTail.replace("12.75", "0")), { ...expected, duration_ms: 0 });
+  const rows = fullCheckTail.split("\n");
+  const rejected = ["", "旧输出\n# skipped 1\n", `${fullCheckTail}\n${fullCheckTail}`,
+    `# pass 1\n${fullCheckTail}`, `1..2\n${fullCheckTail}`, `TAP version 13\nTAP version 13\n${fullCheckTail}`,
+    `${fullCheckTail}\n额外日志`, `${fullCheckTail}\n\n`, `${fullCheckTail} `, `${fullCheckTail}\r`,
+    fullCheckTail.replace("# pass 1", "    # pass 1"), fullCheckTail.replace("1..1", "    1..1"),
+    fullCheckTail.replace("# suites 1\n# pass 1", "# pass 1\n# suites 1"),
+    fullCheckTail.replace("# pass 1", "# pass 1\n日志"), fullCheckTail.replace("# tests 3", "# tests 4"),
+    fullCheckTail.replace("# pass 1", "# pass 0").replace("# fail 0", "# fail 1"),
+    fullCheckTail.replace("# pass 1", "# pass 0").replace("# cancelled 0", "# cancelled 1"),
+    fullCheckTail.replace("# tests 3", `# tests ${Number.MAX_SAFE_INTEGER}`).replace("# pass 1", `# pass ${Number.MAX_SAFE_INTEGER}`),
+  ];
+  for (const [index, row] of rows.entries()) {
+    rejected.push(rows.filter((_, i) => i !== index).join("\n"), fullCheckTail.replace(row, `${row}\n${row}`));
+    if (index === 0) continue;
+    const label = row.slice(0, row.lastIndexOf(" "));
+    const values = ["-1", "+1", "NaN", "Infinity", "1e2", "0x10", "", "1 ", "9".repeat(400)];
+    if (label !== "# duration_ms") values.push("0.5", String(Number.MAX_SAFE_INTEGER + 1));
+    for (const value of values) rejected.push(fullCheckTail.replace(row, `${label} ${value}`));
+  }
+  for (const text of rejected) assert.equal(parse(text), undefined, text);
+});
+
+test("[AC-1] [Issue #566] 汇总失效仍保留跳过原因、套件、脱敏和三十二条上限", () => {
+  const secret = ["password", "fixture-sensitive-value"].join("=");
+  const details = Array.from({ length: 34 }, (_, index) => [
+    `ok ${index + 1} - ${index === 0 ? secret : `用例${index}`} # SKIP${index === 1 ? "" : ` ${secret}`}`,
+    "  ---", "  duration_ms: 0.1", `  type: '${index === 0 ? "suite" : "test"}'`, "  ...",
+  ].join("\n")).join("\n");
+  const old = readSkippedTests(`${details}\n# skipped 33\n`);
+  assert.equal(old.skipped.length, 32);
+  assert.equal(old.skippedTotal, 33);
+  assert.equal(old.skipped[0]?.suite, true);
+  assert.equal(old.skipped[1]?.reason, "声明跳过，未提供原因");
+  assert.equal(old.skipped[31]?.name, "用例31");
+  assert.doesNotMatch(JSON.stringify(old), /fixture-sensitive-value/);
+  assert.deepEqual(readSkippedTests(`${details}\n${fullCheckTail.replace("# skipped 1", "# skipped 33")}`), old);
+  assert.deepEqual(readSkippedTests(`${details}\n# skipped 33\n# skipped 33`), { skipped: old.skipped });
+});
+
 test("隔离检查保留 TAP 回执，自选报告格式的子测试不受影响", async t => {
   const workspace = await mkdtemp(join(tmpdir(), "souflow-check-reporter-"));
   t.after(() => rm(workspace, { recursive: true, force: true }));
@@ -127,6 +215,92 @@ test("隔离检查保留 TAP 回执，自选报告格式的子测试不受影响
   const output = execFileSync("sh", [script], { cwd: workspace, encoding: "utf8", env });
   assert.match(output, /TAP version/);
   assert.deepEqual(passingAcceptanceTests(output), ["[AC-1] 保留测试回执"]);
+});
+
+const fullCheckHead = "a".repeat(40);
+const fullCheckPath = "tests/selected.test.mts";
+const checkCommand = { step: "check", exitCode: 0 } as const;
+
+function reviewFullCheck(changes: Record<string, unknown> = {}, head = fullCheckHead) {
+  const validation = { ...readSkippedTests(fullCheckTail), commands: [checkCommand], testFiles: [], passed: [], ...changes };
+  const checked = JSON.parse(JSON.stringify({ head: fullCheckHead, passingTests: [], validation })) as CheckedIssue;
+  const scope = { request: "核对全量统计", files: [fullCheckPath], criteria: ["AC-1", "AC-2"].map(criterion =>
+    ({ criterion, text: "验收要求", procedure: "检查运行记录", expected: "通过" })) };
+  return deliveryValidationEvidence(checked, head, scope, new Set([fullCheckPath]), 566);
+}
+
+function fullCheckCommands(result: ReturnType<typeof reviewFullCheck>) {
+  const command = result.evidence.find(item => item.id === "verification:commands");
+  assert.ok(command?.kind === "verification");
+  assert.deepEqual(command.criteria, []);
+  return command.text;
+}
+
+test("[AC-2] [Issue #566] 同头全检回执往返后仅在成功且无冲突的命令证据中展示完整统计", () => {
+  const result = reviewFullCheck();
+  const text = fullCheckCommands(result);
+  assert.match(text, /Node 全量通过 1 个，失败 0 个，取消 0 个，跳过 1 个，待办 1 个，共 3 个测试用例，套件 1 个，耗时 12\.75 ms。/);
+  assert.match(text, /npm run check，退出码 0/);
+  assert.match(text, /全量跳过 1 个测试用例，套件另列/);
+  assert.doesNotMatch(text, /Node 专项通过/);
+  assert.equal(result.evidence.length, 1);
+  assert.equal(result.counts.size, 0);
+  assert.ok(result.diagnostic);
+  assert.deepEqual(reviewFullCheck({}, "b".repeat(40)).evidence, []);
+  const failed = { step: "check", exitCode: 1 };
+  const jest = { step: "jest", exitCode: 0 };
+  const hidden = (changes: Record<string, unknown>) => {
+    const command = fullCheckCommands(reviewFullCheck(changes));
+    assert.doesNotMatch(command, /Node 全量通过/);
+    return command;
+  };
+  assert.match(hidden({ commands: [failed] }), /npm run check，退出码 1/);
+  assert.match(hidden({ commands: [checkCommand, failed] }), /npm run check，退出码 0/);
+  assert.match(hidden({ commands: [jest, checkCommand] }), /Jest --runInBand --runTestsByPath/);
+  assert.match(hidden({ fullCheckCounts: undefined }), /全量跳过 1 个测试用例/);
+  for (const commands of [[], [failed, checkCommand], [checkCommand, checkCommand], [jest],
+    [{ step: "focused", exitCode: 0 }], [{ step: "check", exitCode: "0" }]]) hidden({ commands });
+  hidden({ repositoryJest: { repo: "fixture/reports", packagePath: "tests", testFile: "selected.test.js", passed: 1 } });
+  for (const skippedTotal of [undefined, null, "1", 0, 2]) hidden({ skippedTotal });
+  const counts = result.validation?.fullCheckCounts;
+  assert.ok(counts);
+  for (const [key, value] of Object.entries(counts)) {
+    for (const invalid of [undefined, String(value), null, -1]) hidden({ fullCheckCounts: { ...counts, [key]: invalid } });
+    if (key !== "duration_ms") {
+      for (const invalid of [0.5, Number.MAX_SAFE_INTEGER + 1]) hidden({ fullCheckCounts: { ...counts, [key]: invalid } });
+    }
+  }
+  for (const invalid of [null, [], {}, { ...counts, tests: 4 }, { ...counts, pass: 0, fail: 1 },
+    { ...counts, pass: 0, cancelled: 1 }, { ...counts, tests: Number.MAX_SAFE_INTEGER, pass: Number.MAX_SAFE_INTEGER },
+    { ...counts, duration_ms: Number.POSITIVE_INFINITY }]) hidden({ fullCheckCounts: invalid });
+});
+
+test("[AC-2] [Issue #566] 全量统计不改变专项工单归属，也不能抵消必测跳过和待办", () => {
+  const own = { path: fullCheckPath, name: "[AC-1] [Issue #566] 当前工单" };
+  const foreign = { path: fullCheckPath, name: "[AC-2] [Issue #565] 其他工单同编号" };
+  for (const status of ["passed", "skipped", "todo"] as const) {
+    const events = [own, foreign].map((row, index) => ({ ...row, line: index + 1, column: 1, kind: "leaf", status: "passed" }));
+    if (status !== "passed") events.push({ ...own, name: "[AC-1] [Issue #566] 必测分支", line: 3, column: 1, kind: "leaf", status });
+    const focusedCounts = { passed: 2, failed: 0, skipped: Number(status === "skipped"), todo: Number(status === "todo") };
+    const scoped = { commands: [{ step: "focused", exitCode: 0 }, checkCommand], testFiles: [fullCheckPath],
+      passed: [own, foreign], focusedCounts, focusedRun: { counts: { ...focusedCounts, suites: 0 }, events } };
+    const result = reviewFullCheck(scoped);
+    const legacy = reviewFullCheck({ ...scoped, fullCheckCounts: undefined });
+    const commands = fullCheckCommands(result);
+    assert.match(commands, /Node 全量通过 1 个/);
+    assert.match(commands, /Node 专项通过 2 个/);
+    assert.doesNotMatch(fullCheckCommands(legacy), /Node 全量通过/);
+    assert.deepEqual(result.counts, legacy.counts);
+    assert.deepEqual(result.requiredSkipped, legacy.requiredSkipped);
+    assert.deepEqual(result.problems, legacy.problems);
+    assert.deepEqual(result.evidence.filter(item => item.id !== "verification:commands"),
+      legacy.evidence.filter(item => item.id !== "verification:commands"));
+    assert.equal(result.counts.has("AC-2"), false);
+    assert.equal(result.counts.get("AC-1") ?? 0, status === "passed" ? 1 : 0);
+    assert.equal(result.requiredSkipped.has("AC-1"), status !== "passed");
+    assert.equal(result.evidence.some(item => item.kind === "verification" && item.outcome === "partial"
+      && item.criteria.includes("AC-1")), status !== "passed");
+  }
 });
 
 test("交付复核按当前头和工单版本保存，旧提交回执保留为历史", async t => {
