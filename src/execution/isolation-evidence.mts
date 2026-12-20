@@ -121,7 +121,8 @@ function record(value: unknown): Record<string, unknown> {
 }
 
 function assertionDiagnostics(output: string, approvedFiles: readonly string[], maxBytes: number,
-  fullCheck: boolean): string[] | DiagnosticsIncompleteReason {
+  fullCheckFailures?: number): string[] | DiagnosticsIncompleteReason {
+  const fullCheck = fullCheckFailures !== undefined;
   if (Buffer.byteLength(output) > maxBytes) return "byte-limit";
   let rows: unknown;
   try { rows = JSON.parse(output); } catch { return "parse-failed"; }
@@ -142,32 +143,37 @@ function assertionDiagnostics(output: string, approvedFiles: readonly string[], 
     if (fullCheck && !path.endsWith(".test.mts")) return "no-location";
     diagnostics.add(diagnostic);
   }
+  // 失败数可能包含父测试，实际断言位置数只能作为下界。
+  if (fullCheck && rows.length > fullCheckFailures) return "parse-failed";
   const result = [...diagnostics];
   return Buffer.byteLength(JSON.stringify(result)) <= maxBytes ? result : "byte-limit";
 }
 
 export function readAssertionDiagnostics(output: string, approvedFiles: readonly string[],
   maxBytes = readCodeWorkerConfig().diagnosticMaxBytes): string[] | undefined {
-  const result = assertionDiagnostics(output, approvedFiles, maxBytes, false);
+  const result = assertionDiagnostics(output, approvedFiles, maxBytes);
   return Array.isArray(result) ? result : undefined;
 }
 
 // 只有主机全检需要说明缺失原因。设备和专项仍通过原接口取得完整的位置数组。
-export function fullCheckAssertionEvidence(stdout: string, stderr: unknown, afterSummary: string,
+export function fullCheckAssertionEvidence(stdout: string, stderr: unknown,
+  summary: { afterSummary: string; consistent: boolean; failed: number; cancelled: number },
   approvedFiles: readonly string[], maxBytes = readCodeWorkerConfig().diagnosticMaxBytes):
   Pick<IsolationEvidence, "diagnostics" | "diagnosticsIncomplete" | "diagnosticsIncompleteReasons"> {
   const incomplete = (reason: DiagnosticsIncompleteReason) => ({
     diagnosticsIncomplete: true as const, diagnosticsIncompleteReasons: [reason],
   });
+  if (!summary.consistent) return incomplete("parse-failed");
+  if (summary.cancelled) return incomplete("no-location");
   const prefix = "SOUFLOW_ASSERTIONS ";
   const reports = stdout.match(/^SOUFLOW_ASSERTIONS[^\r\n]*$/gm) ?? [];
   if (typeof stderr === "string" && /^SOUFLOW_ASSERTIONS/m.test(stderr)) return incomplete("parse-failed");
   if (!reports.length) return incomplete("no-location");
   const report = reports[0];
   if (reports.length !== 1 || !report?.startsWith(prefix)
-    || afterSummary.trim() !== report.trimEnd()) return incomplete("parse-failed");
+    || summary.afterSummary.trim() !== report.trimEnd()) return incomplete("parse-failed");
   // 整份报告共同证明失败来源，任一位置不可信时都不能交给后续修复流程。
-  const result = assertionDiagnostics(report.slice(prefix.length), approvedFiles, maxBytes, true);
+  const result = assertionDiagnostics(report.slice(prefix.length), approvedFiles, maxBytes, summary.failed);
   return Array.isArray(result) ? { diagnostics: result } : incomplete(result);
 }
 

@@ -90,10 +90,10 @@ async function isolatedCheckOutput(workspace: string, image: string, timeoutMs: 
       if (!observed) throw failure;
       if (fullCheck) {
         if (failed?.signal != null) throw failure;
-        const evidence = fullCheckAssertionEvidence(stdout, failed?.stderr, observed.afterSummary, approvedFiles ?? []);
+        const evidence = fullCheckAssertionEvidence(stdout, failed?.stderr, observed, approvedFiles ?? []);
         throw new IssueDeliveryFailed({ ...failure.failure, isolation: { ...isolation, ...evidence } });
       }
-      if (!assertions) throw failure;
+      if (!assertions || observed.cancelled || !observed.failed) throw failure;
       const reports = stdout.match(/^SOUFLOW_ASSERTIONS [^\r\n]*$/gm);
       const report = reports?.length === 1 && reports[0];
       const diagnostics = report && stdout.trimEnd().endsWith(report)
@@ -228,11 +228,14 @@ function observedNodeTestFailure(stdout: string, script: string) {
   const start = output.indexOf(banner);
   if (start < 0) return false;
   // 先确认原检查已经进入测试并产生失败汇总，断言定位由专用 reporter 提取。
-  const summary = /^1\.\.[1-9]\d*\n# tests \d+\n# suites \d+\n# pass \d+\n# fail [1-9]\d*\n# cancelled 0\n# skipped \d+\n# todo \d+\n# duration_ms \d+(?:\.\d+)?$/m;
+  const summary = /^1\.\.[1-9]\d*\n# tests (\d+)\n# suites \d+\n# pass (\d+)\n# fail (\d+)\n# cancelled (\d+)\n# skipped (\d+)\n# todo (\d+)\n# duration_ms \d+(?:\.\d+)?$/m;
   const tap = output.slice(start + banner.length);
   const match = summary.exec(tap);
-  if (!match) return false;
-  return { afterSummary: tap.slice(match.index + match[0].length) };
+  if (!match || (match[3] === "0" && match[4] === "0")) return false;
+  const counts = match.slice(1).map(Number);
+  const consistent = counts.every(Number.isSafeInteger) && counts[0] === counts.slice(1).reduce((a, b) => a + b, 0);
+  return { afterSummary: tap.slice(match.index + match[0].length), consistent,
+    failed: Number(match[3]), cancelled: Number(match[4]) };
 }
 
 export async function isolatedTestAssertionDiagnostics(workspace: string, image: string, timeoutMs: number,

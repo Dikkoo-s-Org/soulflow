@@ -55,7 +55,7 @@ if (focused) {
     "--test-reporter-destination=" + report);
   const run = spawnSync(process.execPath, [...command, glob], { encoding: "utf8" });
   process.stdout.write("\n> " + script + "\n\n" + run.stdout);
-  if (assertions) process.stdout.write("\nSOUFLOW_ASSERTIONS " + readFileSync(report, "utf8") + "\n");
+  if (assertions && run.status !== 0) process.stdout.write("\nSOUFLOW_ASSERTIONS " + readFileSync(report, "utf8") + "\n");
   process.exitCode = run.status ?? 125;
 }
 `;
@@ -133,11 +133,26 @@ for (const failing of [true, false]) {
       assert.deepEqual(result.validation.passed, [{ path: issue571Focused, name: issue571Name }]);
       assert.equal(result.validation.skippedTotal, 1);
       assert.equal(result.validation.skipped.length, 1);
+      const counts = result.validation.fullCheckCounts;
+      assert.ok(counts && Number.isFinite(counts.duration_ms) && counts.duration_ms >= 0);
+      assert.deepEqual(counts, { tests: 3, suites: 0, pass: 2, fail: 0, cancelled: 0, skipped: 1, todo: 0,
+        duration_ms: counts.duration_ms });
       assert.equal(result.validation.stripTypes, fixture.script.includes("--experimental-strip-types") ? true : undefined);
     }
     assert.deepEqual(await fixture.calls(), [{ focused: true, assertions: false }, { focused: false, assertions: true }]);
   });
 }
+
+test("[AC-2] [Issue #571] Node 部分取消不补跑，设备保留原行为", async t => {
+  const fixture = await issue571Fixture(t);
+  const tap = `\n> ${fixture.script}\n\nTAP version 13\n1..2\n# tests 2\n# suites 0\n# pass 0\n# fail 1\n`
+    + "# cancelled 1\n# skipped 0\n# todo 0\n# duration_ms 10\n";
+  const exit = { step: "quality", outcome: "exit", exitCode: 1 } as const;
+  await fixture.inject(tap + "SOUFLOW_ASSERTIONS null");
+  await issue571Failure(fixture.run, { ...exit, diagnosticsIncomplete: true, diagnosticsIncompleteReasons: ["no-location"] });
+  await issue571Failure(fixture.device, exit);
+  assert.equal((await fixture.calls()).length, 2);
+});
 
 test("[AC-2] [Issue #571] 主机全检逐例拒绝不可靠的断言报告并保留缺失原因", async t => {
   const fixture = await issue571Fixture(t);
@@ -156,6 +171,7 @@ test("[AC-2] [Issue #571] 主机全检逐例拒绝不可靠的断言报告并保
     [marker([{ ...location, column: 1.5 }]), "parse-failed"],
     [marker([{ ...location, message: "PRIVATE_DETAIL" }]), "parse-failed"],
     [marker([location, { ...location, path: "tests/private.test.mts" }]), "outside-scope"],
+    [marker([location, { ...location, path: issue571Focused }]), "parse-failed"],
     [marker(Array(17).fill(location)), "count-limit"],
     [`SOUFLOW_ASSERTIONS ${" ".repeat(limit)}${JSON.stringify([location])}`, "byte-limit"],
   ] as const;
@@ -165,10 +181,15 @@ test("[AC-2] [Issue #571] 主机全检逐例拒绝不可靠的断言报告并保
   }
   await fixture.inject(tap + valid, 1, valid);
   await issue571Failure(fixture.run, { ...exit, diagnosticsIncomplete: true, diagnosticsIncompleteReasons: ["parse-failed"] });
+  await fixture.inject(tap.replace("# fail 1", "# fail 2") + valid);
+  await issue571Failure(fixture.run, { ...exit, diagnosticsIncomplete: true, diagnosticsIncompleteReasons: ["parse-failed"] });
+  // 父项与子项都计为失败时，允许只定位子项的断言。
+  await fixture.inject(tap.replace("# tests 1", "# tests 2").replace("# fail 1", "# fail 2") + valid);
+  await issue571Failure(fixture.run, { ...exit, diagnostics: [`${issue571Approved}:4:3 TEST:ERR_ASSERTION`] });
   await fixture.inject(tap + valid);
   await issue571Failure(fixture.run, { ...exit, diagnostics: [`${issue571Approved}:4:3 TEST:ERR_ASSERTION`] });
   const calls = await fixture.calls();
-  assert.equal(calls.length, cases.length + 2);
+  assert.equal(calls.length, cases.length + 4);
   assert.ok(calls.every(call => call.assertions && !call.focused));
 });
 
