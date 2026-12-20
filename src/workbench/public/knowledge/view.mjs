@@ -12,6 +12,7 @@ let planningAvailable = false;
 let items = [];
 let selected;
 let search = false;
+let deliveries = false;
 let generation = 0;
 
 function node(tag, text, className) {
@@ -99,7 +100,7 @@ async function compare(command, current) {
 
 function editing(active) {
   list.inert = active;
-  for (const input of [filter, byId("review"), byId("search"), byId("new"), openPlanningUsage]) input.disabled = active;
+  for (const input of [filter, byId("review"), byId("search"), byId("new"), openPlanningUsage, openDeliveries]) input.disabled = active;
 }
 
 function edit(row, saved) {
@@ -283,10 +284,53 @@ function show(row) {
   detail.append(controls);
 }
 
+function showDelivery(row) {
+  const link = (label, path) => {
+    const anchor = node("a", label);
+    anchor.href = "https://github.com/" + repo + "/" + path;
+    anchor.target = "_blank";
+    anchor.rel = "noopener noreferrer";
+    return anchor;
+  };
+  const title = node("h3");
+  title.append(link("工单 #" + row.issue, "issues/" + row.issue), " · ", link("PR #" + row.pull, "pull/" + row.pull));
+  detail.replaceChildren(node("span", "已合并 · CI 通过", "knowledge-tag"), title,
+    node("p", row.reviewPassed ? "该提交有双审通过记录" : "该提交未核实双审"),
+    node("small", "同步于 " + new Date(row.syncedAt).toLocaleString("zh-CN")));
+  for (const match of row.matches) {
+    detail.append(node("p", "待交付 #" + match.issue + " 的共同授权文件\n" + match.files.join("\n")));
+  }
+  detail.append(node("p", "获批范围（不代表实际改动）\n" + row.files.join("\n")),
+    "PR 提交 ", link(row.head.slice(0, 10), "commit/" + row.head), " · 合并 ",
+    link(row.merge.slice(0, 10), "commit/" + row.merge));
+  if (row.failures.length) detail.append(node("p", "同一请求的失败记录\n" + row.failures.join("\n")));
+  if (row.takeovers.length) detail.append(node("p", "已核实的同版接手\n" + row.takeovers.join("\n")));
+  if (row.legacy) detail.append(node("p", "另有旧失败记录，无法确认所属请求和原因。"));
+}
+
+function renderDeliveries(query) {
+  const rows = items.filter(row => ["#" + row.issue, "#" + row.pull, row.head, row.merge, ...row.files,
+    ...row.matches.map(match => "#" + match.issue)].some(value => value.toLowerCase().includes(query)));
+  const chosen = rows.find(row => row.issue === selected) ?? rows[0];
+  selected = chosen?.issue;
+  list.replaceChildren();
+  for (const row of rows) {
+    const item = button("工单 #" + row.issue + " · PR #" + row.pull, () => { selected = row.issue; render(); });
+    item.className = "";
+    item.setAttribute("aria-current", String(selected === row.issue));
+    item.append(node("small", row.matches.length ? "关联 " + row.matches.map(m => "#" + m.issue).join("、") : row.files[0]));
+    list.append(item);
+  }
+  if (chosen) showDelivery(chosen);
+  else detail.replaceChildren(node("h3", query ? "没有匹配的交付" : "暂无可核实的交付"));
+  feedback("仅供回查。CI 通过不代表验收通过，文件重合不代表修复方法适用。");
+}
+
 function render() {
   editing(false);
   ++generation;
   const query = filter.value.trim().toLowerCase();
+  if (deliveries) return renderDeliveries(query);
   const rows = items.filter(row => [row.title, row.body, row.category].some(text => text.toLowerCase().includes(query)));
   const chosen = rows.find(row => row.id === selected) ?? rows[0];
   selected = chosen?.id;
@@ -352,15 +396,26 @@ function showPlanningUsage() {
 }
 
 const openPlanningUsage = button("规划引用记录", showPlanningUsage);
+const openDeliveries = button("交付事实", () => load(false, "", true));
+byId("search").after(openDeliveries);
+const originalHint = filter.placeholder;
 openPlanningUsage.hidden = true;
 byId("refresh").after(openPlanningUsage);
 
-async function load(approved, note) {
+async function load(approved, note, facts = false) {
   const current = ++generation;
   editing(false);
   search = approved;
+  if (deliveries !== facts) {
+    filter.value = "";
+    selected = undefined;
+  }
+  deliveries = facts;
+  filter.placeholder = facts ? "搜索工单、PR、提交或文件" : originalHint;
+  openDeliveries.setAttribute("aria-pressed", String(facts));
+  byId("new").hidden = facts;
   byId("search").setAttribute("aria-pressed", String(search));
-  byId("review").setAttribute("aria-pressed", String(!search));
+  byId("review").setAttribute("aria-pressed", String(!search && !facts));
   items = [];
   list.replaceChildren();
   detail.replaceChildren();
@@ -377,12 +432,13 @@ async function load(approved, note) {
       openPlanningUsage.hidden = !planningAvailable;
       byId("project").textContent = `${repo} · 个人工作台`;
     }
-    const data = search ? await request("/approved") : await request("", { action: "refresh" });
+    const data = facts ? await request("/deliveries") : search ? await request("/approved") : await request("", { action: "refresh" });
     if (current !== generation) return;
     items = data.items;
     filter.disabled = false;
     byId("new").disabled = false;
     render();
+    if (facts) return;
     feedback(note || (search ? "只显示当前可复用的批准版本。" : "请逐条核对内容与来源。交付复核通过后仍需本人批准。"));
   } catch (error) {
     if (current === generation) feedback(error.message, true);
@@ -397,7 +453,7 @@ byId("review").onclick = () => load(false);
 byId("search").onclick = () => load(true);
 byId("refresh").onclick = () => {
   if (detail.querySelector("form")) return feedback("输入已保留。请先保存或取消编辑，再刷新。");
-  return load(search);
+  return load(search, "", deliveries);
 };
 filter.oninput = render;
 dialog.onclose = () => {
