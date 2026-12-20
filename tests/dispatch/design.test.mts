@@ -195,6 +195,34 @@ test("[AC-1] [Issue #577] 复用现有复核判断基线，已满足或只照抄
   await assert.rejects(review("satisfied", original.scope.evidence), /源码/);
 });
 
+test("[AC-1] [Issue #577] 每张已有工单都要有对应源码，空正文不降低其它工单要求", async () => {
+  const { signal, flow, ticket, payload, sources } = await fixture(true);
+  const tickets = [ticket];
+  const quotes = sourceFinding().evidence;
+  const files: Record<string, string> = { ...sources };
+  for (let i = 2; i <= 8; i++) {
+    const file = `src/fixture${i}.mts`;
+    files[file] = `export const pending = ${i};`;
+    tickets.push({ ...ticket, id: String(i), paths: [file], sources: [path],
+      issue: { revision: "b".repeat(64), text: i === 2 ? "" : issueText } });
+    quotes.push({ ref: `repo:${file}`, quote: files[file] });
+  }
+  const packet = qualityPacket(flow, revision, payload.id, tickets, files);
+  const review = async (status: string, count: number) => {
+    const row = { ...sourceFinding(), status, evidence: quotes.slice(0, count) };
+    const capture = attempts([JSON.stringify({ ...batchFinding(packet), evidence: row })]);
+    const reviewer = createCodexQualityReviewer(process.cwd(), undefined, 1000, capture.startAttempt, "github");
+    const receipt = await reviewQuality(packet, { ...payload, tickets }, reviewer, signal);
+    assert.equal(capture.calls.length, 1);
+    assert.match(capture.calls[0]?.prompt ?? "", /evidence 8 条/);
+    assert.ok((capture.calls[0]?.outputMaxBytes ?? 0) > qualityReviewOutputBytes(packet));
+    return receipt;
+  };
+  await assert.rejects(review("gap", 1), /源码/);
+  await assert.rejects(review("pass", 1), /基线/);
+  assert.equal(qualityBlock(await review("gap", 8)), "");
+});
+
 test("[AC-2] [Issue #426] 多张已有 Issue 共用固定引用，独立区分每张工单的可编辑与只读路径", async () => {
   const existing = await fixture(true);
   const other = "tests/confirmation.test.mts";
