@@ -1,11 +1,13 @@
 import { isEntryId, parseCommand } from "../../knowledge/entries.mts";
 import type { Knowledge } from "../../knowledge/store.mts";
+import type { WorkbenchHttpOptions } from "./options.mts";
 import { uuidPattern } from "../../audit/checkpoint-validation.mts";
 import { readJson, type WorkbenchRequest } from "./request.mts";
 
 const root = "/api/knowledge";
 
-export async function routeKnowledge({ request, path, member, send }: WorkbenchRequest, store?: Knowledge) {
+export async function routeKnowledge({ request, path, member, send }: WorkbenchRequest, store?: Knowledge,
+  github?: WorkbenchHttpOptions["github"]) {
   if (!store || member || (path !== root && !path.startsWith(`${root}/`))) return false;
   const { repo } = store;
   try {
@@ -14,6 +16,7 @@ export async function routeKnowledge({ request, path, member, send }: WorkbenchR
         const [researchPathAvailable, planningAvailable] = await Promise.all([store.researchPathAvailable(), store.planningAvailable()]);
         return send(200, { repo, researchPathAvailable, planningAvailable });
       }
+      if (path === `${root}/deliveries`) return send(200, { repo, items: github?.deliveryFacts(repo) ?? [] });
       const usage = `${root}/planning-usage`;
       if (path === usage || path.startsWith(`${usage}/`)) {
         const flowId = path === usage ? null : path.slice(usage.length + 1);

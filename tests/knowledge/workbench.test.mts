@@ -240,6 +240,16 @@ async function start(options: WorkbenchOptions, origin = options.project?.github
   return { read, post, close, url, workspace };
 }
 
+test("[AC-3] [Issue #576] 交付事实独立于经验表，换仓立即不可用", async () => {
+  const app = await start({ knowledgeDatabase: `postgresql://fixture:${randomUUID()}@127.0.0.1:1/souflow_knowledge`,
+    project: { githubRepo: "fixture/project" } });
+  try {
+    assert.deepEqual(await (await app.read("/deliveries")).json(), { repo: "fixture/project", items: [] });
+    execFileSync("git", ["-C", app.workspace, "remote", "set-url", "origin", "https://github.com/fixture/other.git"]);
+    assert.equal((await app.read("/deliveries")).status, 404);
+  } finally { await app.close(); }
+});
+
 test("[AC-3] [Issue #490] 默认关闭，无绑定仓库及成员工作台不启用项目经验", async () => {
   const members = { implementer: "a".repeat(32), reviewer: "b".repeat(32) };
   for (const options of [{ project: { githubRepo: "fixture/project" } }, { knowledgeDatabase: "unused" },
@@ -247,9 +257,11 @@ test("[AC-3] [Issue #490] 默认关闭，无绑定仓库及成员工作台不启
     const app = await start(options);
     try {
       assert.equal((await app.read()).status, "members" in options ? 401 : 404);
+      assert.equal((await app.read("/deliveries")).status, "members" in options ? 401 : 404);
       if ("members" in options) {
         const headers = { authorization: `Basic ${Buffer.from(`reviewer:${members.reviewer}`).toString("base64")}` };
         assert.equal((await fetch(`${app.url}/api/knowledge`, { headers })).status, 404);
+        assert.equal((await fetch(`${app.url}/api/knowledge/deliveries`, { headers })).status, 404);
       }
     } finally { await app.close(); }
   }

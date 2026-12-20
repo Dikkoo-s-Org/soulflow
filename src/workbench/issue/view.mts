@@ -18,6 +18,10 @@ const reasonNames = { unavailable: "暂无更细的失败记录", format: "替�
   "device-failed": "执行设备已确认失败", "device-interrupted": "执行设备已确认中断",
   "receipt-too-large": "设备本机检查已通过，但回执超过大小限制" };
 
+export function failureMessage(failure: Pick<NonNullable<Claim["failure"]>, "stage" | "workerStage" | "reason">) {
+  return `${stageNames[failure.workerStage ?? failure.stage]} · ${reasonNames[failure.reason]}`;
+}
+
 function failureEvidence(failure: NonNullable<Claim["failure"]>) {
   const patchSummary = failure.patchDiagnostics
     ? describePatchDiagnostics(failure.patchDiagnostics) : describeLegacyFileSize(failure.patchIssue);
@@ -118,7 +122,7 @@ export function issueDispatchSnapshot(repo: string, claims: ReadonlyMap<number, 
       ...(actor === item.claimedBy && approval && delivery?.sourceFrom?.length && !handoffRelease && handoffReleaseNotRequired !== true
         ? { handoffReleasePending: true as const } : {}),
       ...(approval ? { flowId: approval.flowId } : {}),
-      ...(failure ? { failureMessage: `${stageNames[failure.workerStage ?? failure.stage]} · ${reasonNames[failure.reason]}`,
+      ...(failure ? { failureMessage: failureMessage(failure),
         ...failureEvidence(failure) } : {}),
       pulls: pull ? [...item.pulls.filter(other => other.number !== pull.number), pull] : item.pulls,
       progress: item.state === "CLOSED" ? "已关闭"

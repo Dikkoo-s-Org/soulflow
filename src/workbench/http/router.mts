@@ -131,7 +131,7 @@ export function createWorkbenchRequestHandler(options: WorkbenchHttpOptions, git
       }
     }
     if (request.method === "GET") {
-      if (await routeKnowledge(context, options.knowledge)) return;
+      if (await routeKnowledge(context, options.knowledge, github)) return;
       if (await routeTicketIntake(context, options)) return;
       if (routeTicketDraftGet(context, options.ticketDrafts)) return;
       if (routeRemoteGet(context, options.remoteLink)) return;
