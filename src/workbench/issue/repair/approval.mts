@@ -26,7 +26,8 @@ export function readRecheckPermit(raw: string, repo: string): RecheckPermit {
 
 export const approvedReviewFixInstructionLimit = 4000;
 export type ApprovedReviewFix = { issue: number; pull: number; head: string; base: string; files: string[]; instructions: string;
-  testFiles?: string[]; testFailureNote?: string; failedDraft?: FailedReviewDraft; repairId?: string };
+  testFiles?: string[]; testFailureNote?: string; failedDraft?: FailedReviewDraft; repairId?: string;
+  once?: RecheckPermit & { expiresAt: number } };
 const testPath = /^tests\/[\w./-]+\.test\.[cm]?[jt]s$/;
 export type ReviewIntegrationRetry = { issue: number; repairId: string; revision: string; note: string; testFiles?: string[] };
 
@@ -45,8 +46,30 @@ export function readReviewIntegrationRetry(raw: string): ReviewIntegrationRetry 
   return value as ReviewIntegrationRetry;
 }
 
+function readOnceReviewFix(value: Record<string, unknown>): ApprovedReviewFix {
+  try {
+    if (exactKeys(value, ["mode", "repo", "issue", "issueRevision", "pull", "head", "base", "baseRevision", "expiresAt", "files"])) {
+      const { repo, issue, issueRevision, pull, head, base, baseRevision, expiresAt, files } = value;
+      if (typeof repo === "string" && /^[a-zA-Z0-9_.-]+\/[a-zA-Z0-9_.-]+$/.test(repo)
+        && typeof expiresAt === "string" && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{3})?Z$/.test(expiresAt)
+        && Array.isArray(files) && files.length > 0 && files.length <= deliveryPlanMaxFiles
+        && new Set(files).size === files.length && files.every(path => typeof path === "string" && deliveryPath.test(path))) {
+        const deadline = Date.parse(expiresAt);
+        const canonical = expiresAt.includes(".") ? expiresAt : expiresAt.replace(/Z$/, ".000Z");
+        if (Number.isFinite(deadline) && new Date(deadline).toISOString() === canonical) {
+          const permit = readRecheckPermit(JSON.stringify({ repo, issue, issueRevision, pull, head, base, baseRevision }), repo);
+          return { issue: permit.issue, pull: permit.pull, head: permit.head, base: permit.base, files, instructions: "",
+            once: { ...permit, expiresAt: deadline } };
+        }
+      }
+    }
+  } catch { /* 不回显启动配置原文。 */ }
+  throw Error("一次性 PR 续修需要精确指定仓库、工单及正文修订、PR、头提交、目标分支和提交、UTC 到期时间及文件范围。");
+}
+
 export function readApprovedReviewFix(raw: string): ApprovedReviewFix {
   const value = JSON.parse(raw);
+  if (value?.mode === "once") return readOnceReviewFix(value);
   if (!exactKeys(value, ["issue", "pull", "head", "base", "files", "instructions"],
     ["testFiles", "testFailureNote", "failedDraft", "repairId"])
     || ![value.issue, value.pull].every(number => Number.isSafeInteger(number) && number > 0)

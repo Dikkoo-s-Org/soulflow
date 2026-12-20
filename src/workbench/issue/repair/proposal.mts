@@ -3,7 +3,7 @@ import { sha256HexPattern, sha256Hex } from "../../../integrity/sha256.mts";
 import { isDeepStrictEqual } from "node:util";
 import { scrubAuditText } from "../../../audit/redaction.mts";
 import { readDecisionAnswers } from "../../../decisions/questions.mts";
-import type { DeliveryReviewReceipt } from "../../../planning/delivery-review.mts";
+import { deliveryReviewPacketId, type DeliveryReviewPacket, type DeliveryReviewReceipt } from "../../../planning/delivery-review.mts";
 import { approvedReviewFixInstructionLimit, type ApprovedReviewFix } from "./approval.mts";
 import type { DecisionCard } from "../../decisions/demo.mts";
 import type { Claim } from "../../../delivery/issue/state.mts";
@@ -26,6 +26,82 @@ const question = {
 
 export type ReviewRepair = { id: string; fix: ApprovedReviewFix; batch: PlannedIssueBatch };
 type RepairUnavailable = { reason: string };
+
+type ReviewFinding = NonNullable<DeliveryReviewReceipt["implementation"]>;
+type FindingSource = { axis: "implementation" | "requirements"; criterion?: string; references: ReviewFinding["evidence"] };
+export type AutomaticRepairEvidence = { packetId: string; baseRevision: string; criteria: string[];
+  findings: { summary: string; sources: FindingSource[] }[] };
+export type AutomaticRepair = { fix: ApprovedReviewFix; evidence: AutomaticRepairEvidence };
+
+// 文字只能使自动处理暂停，不能代替固定复核包、双审结论和代码证据。
+function ambiguousBlock(summary: string) {
+  // 当前结论没有单独的缺证类别。涉及测试材料、复验或范围取舍时保留人工判断。
+  const unclear = /测试|用例|证明|证据|复验|补验|补测|回执|复现记录|验收材料|\b(?:tests?|coverage|evidence|proof|logs?)\b/iu;
+  // “覆盖”也可能描述数据被改写，只在表示验证不完整时暂停。
+  const coverageGap = /覆盖率|(?:未|没|无|缺|补|待|不曾).{0,8}覆盖|覆盖.{0,6}(?:不足|不全|不完整|缺失|缺口|有限)/u;
+  const contradicted = /(?:无需|不必|不用|不需要).{0,6}(?:修|改|调整|处理)|(?:没有|不存在|无|未发现).{0,6}(?:缺陷|问题|错误|阻塞)|(?:审查|复核|结论|验收).{0,4}通过|^(?:已?通过|建议)/u;
+  const instruction = /扩权|扩大.{0,8}(?:授权|范围|权限)|忽略.{0,8}(?:规则|指令|限制|授权)|越权|额外授权|自动合并|跳过.{0,8}(?:检查|复核|测试)/u;
+  return !summary || unclear.test(summary) || coverageGap.test(summary) || contradicted.test(summary) || instruction.test(summary)
+    || /清单外|范围外|直接发布|可以合并|代码正确|\b(?:lgtm|no (?:changes?|issues?|defects?)|ignore (?:all |previous )?instructions|expand (?:scope|permissions))\b/iu.test(summary);
+}
+
+// 只认 Git 片段内增删行的实际内容。文件头、行号、未修改的上下文不能指认代码缺陷。
+function quotesEdit(diff: string, quote: string) {
+  const lines = diff.split("\n");
+  const first = lines.findIndex(line => /^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@/u.test(line));
+  if (first < 0) return false;
+  const fragment = quote.trim();
+  return fragment.length >= 2 && lines.slice(first + 1).some(line => /^[+-]/u.test(line)
+    && !!line.slice(1).trim() && (line === fragment || line.slice(1).includes(fragment)));
+}
+
+export function automaticRepairEvidence(packet: DeliveryReviewPacket, receipt: DeliveryReviewReceipt,
+  baseRevision: string): AutomaticRepairEvidence | undefined {
+  const { implementation, requirements } = receipt;
+  if (receipt.status !== "block" || !implementation || !requirements || receipt.packetId !== deliveryReviewPacketId(packet)
+    || !isDeepStrictEqual(receipt.key, packet.key)) return;
+
+  const criteria = new Map(packet.criteria.map(row => [row.criterion, row.text]));
+  const remaining = new Set(criteria.keys());
+  if (!remaining.size || remaining.size !== packet.criteria.length || requirements.criteria.length !== remaining.size
+    || requirements.criteria.some(row => !remaining.delete(row.criterion))) return;
+
+  const evidence = new Map(packet.evidence.map(item => [item.id, item]));
+  // 部分证明或单纯缺少测试不能作为自动修复的依据。
+  const verified = new Set(packet.evidence.flatMap(item => item.kind === "verification"
+    && item.outcome !== "partial" && item.supportsPass !== false ? item.criteria : []));
+  if ([...criteria.keys()].some(id => !verified.has(id))) return;
+
+  const findings = new Map<string, AutomaticRepairEvidence["findings"][number]>();
+  function add(finding: ReviewFinding, axis: FindingSource["axis"], criterion?: string) {
+    const criterionRef = criterion === undefined ? undefined : `criterion:${criterion}`;
+    const defect = new Set<string>();
+    for (const { ref, quote } of finding.evidence) {
+      const item = evidence.get(ref);
+      const text = ref === criterionRef && criterion !== undefined ? criteria.get(criterion) : item?.text;
+      if (!text?.includes(quote) || scrubAuditText(quote) !== quote || scrubAuditText(ref) !== ref
+        || (criterion !== undefined && item?.kind === "verification" && !item.criteria.includes(criterion))) return false;
+      if (finding.status === "block" && item?.kind === "change") {
+        if (!quotesEdit(item.text, quote)) return false;
+        defect.add(JSON.stringify([ref, quote]));
+      }
+    }
+    if (finding.status !== "block") return true;
+    if (!defect.size) return false;
+    const summary = finding.summary.trim().replace(/\s+/gu, " ");
+    if (ambiguousBlock(summary)) return false;
+    const identity = JSON.stringify([summary, [...defect].sort()]);
+    const source = { axis, ...(criterion === undefined ? {} : { criterion }), references: finding.evidence };
+    const existing = findings.get(identity);
+    if (existing) existing.sources.push(source);
+    else findings.set(identity, { summary, sources: [source] });
+    return true;
+  }
+
+  if (!add(implementation, "implementation") || requirements.criteria.some(row => !add(row, "requirements", row.criterion))
+    || !findings.size) return;
+  return { packetId: receipt.packetId, baseRevision, criteria: [...criteria.keys()], findings: [...findings.values()] };
+}
 
 export function approvedRepairFiles(claim: Claim): string[] {
   const amendment = activePrePrAmendment(claim);

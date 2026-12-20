@@ -3,7 +3,7 @@ export type { ReviewIssueDelivery } from "./contracts.mts";
 import { scrubAuditText } from "../../audit/redaction.mts";
 import { issueRevision, samePullRevision } from "../../connections/issue-tracker.mts";
 import { qualitySources } from "../../connections/git/sources.mts";
-import { type DeliveryEvidence, type DeliveryReviewer, type DeliveryReviewScope,
+import { type DeliveryEvidence, type DeliveryReviewer, type DeliveryReviewReceipt, type DeliveryReviewScope,
   reviewDelivery } from "../../planning/delivery-review.mts";
 import type { Claim } from "../../delivery/issue/state.mts";
 import { loadTrustedVerifications, type TrustedVerification, type TrustedVerificationConfigs } from "../trusted-verification.mts";
@@ -17,7 +17,7 @@ import { candidateAuthorization } from "./recovery/issue-candidate.mts";
 import { workerScope } from "./recovery/worker.mts";
 
 import { isDeepStrictEqual } from "node:util";
-import { approvedRepairFiles } from "./repair/proposal.mts";
+import { approvedRepairFiles, automaticRepairEvidence, type AutomaticRepairEvidence } from "./repair/proposal.mts";
 import type { ReviewRun, ReviewRunReceipt } from "../../delivery/execution-contracts.mts";
 import type { Checkpoint } from "../../audit/contracts.mts";
 import { isIssueBranch } from "../../connections/git/issue-branch.mts";
@@ -311,7 +311,14 @@ export type ReviewEvidenceSummary = Omit<ReturnType<typeof summarizeEvidence>, "
   reviewTests?: { criteria: readonly string[]; test: string; runDigest: string }[];
 };
 
+const automaticEvidence = new WeakMap<DeliveryReviewReceipt, AutomaticRepairEvidence>();
+
+export function currentAutomaticEvidence(receipt: DeliveryReviewReceipt) {
+  return automaticEvidence.get(receipt);
+}
+
 export type IssueDeliveryReviewerWithClock = ReviewIssueDelivery & { verificationNow?: () => number;
+  automaticVerificationVersion?: (claim: Claim) => string | undefined;
   recheckVersion?: ReturnType<typeof createPublishedRecheck>["version"] };
 type TrustedReview = { repo: string } & (
   // 预加载证明使用自定义时钟时，调用方可传入同一时钟，用于标记历史回执过期。
@@ -477,9 +484,16 @@ export function createGitHubDeliveryReviewer(workspace: string, getScope: (claim
     if (authorized) await verifyCurrent();
     if (!evidenceCurrent() || (receipt.status === "pass" && ((needsRecheck && !rechecked)
       || (expectedBase && !issue.pulls.some(row => row.number === pull.number && row.baseRevision === expectedBase))))) return;
-    return { ...receipt, evidenceSummary, missing, recheck: recheckState,
+    const result = { ...receipt, evidenceSummary, missing, recheck: recheckState,
       ...(!ready && state !== "eligible" ? { waitingForEvidence: true } : {}),
       ...(rechecked ? { recheckDigest: rechecked.digest } : {}), ...(expectedBase === undefined ? {} : { reviewedBaseRevision: expectedBase }) };
+    // 只有当前固定复核包能够证明引文出处。持久化摘要供追溯，重新启动时重新取得材料。
+    if (expectedBase && ready && !rejectedRun && (!needsRecheck || rechecked)
+      && issue.pulls.some(link => samePullRevision(pull, link))) {
+      const proof = automaticRepairEvidence(packet, receipt, expectedBase);
+      if (proof) automaticEvidence.set(result, structuredClone(proof));
+    }
+    return result;
   };
   review.scopeVersion = claim => {
     const scope = getScope(claim);
@@ -488,6 +502,7 @@ export function createGitHubDeliveryReviewer(workspace: string, getScope: (claim
   if (recheck) review.recheckVersion = recheck.version;
   if (trusted) {
     review.version = claim => observe(claim)?.version;
+    review.automaticVerificationVersion = claim => observe(claim, true)?.version;
     review.verificationNow = verificationNow;
   }
   return review;
