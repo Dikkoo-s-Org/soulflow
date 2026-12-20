@@ -22,7 +22,13 @@ export { makePhasePrompt, readPhaseOutput } from "./phase-io.mts";
 
 export type PhaseRunResult = readonly string[] | PhaseFailureReason | "interrupted" | undefined;
 
-type RunPhase = (flow: Flow, phase: Phase, targets: readonly PhaseTarget[], planText?: string) => Promise<PhaseRunResult>;
+export type PhaseContinuation = {
+  current(): string | undefined;
+  reopen(confirmed: NonNullable<Flow["clarifications"]>): boolean;
+};
+
+type RunPhase = (flow: Flow, phase: Phase, targets: readonly PhaseTarget[], planText?: string,
+  continuation?: PhaseContinuation) => Promise<PhaseRunResult>;
 
 function documentVersion(flow: Flow, kind: "prd" | "development-plan") {
   return flow.outputs.flatMap(output => output.artifacts).find(artifact => artifact.kind === kind);
@@ -290,9 +296,42 @@ export function createConversationFlows(runPhase: RunPhase, limit: number, recor
         if (answers?.length) flow.clarifications = answers;
         const targets = nextTargets(flow, phase);
         if (!admitted && !save(flow, { kind: "phase.started", flowId: flow.id, subject: phase.title })) throw Error();
-        const result = await runPhase(flow, phase, targets, planTexts.get(flow.id));
-        if (!flows.includes(flow)) return;
         const entry = admitted ? admissions.get(flow.id) : undefined;
+        const requestVersion = flow.source.version;
+        const targetVersions = JSON.stringify(targets);
+        function current() {
+          if (!flows.includes(flow) || flow.status !== "running" || flow.outputs.length !== ordinal
+            || flow.source.version !== requestVersion || !phase || phaseAt(ordinal, flow.planning)?.title !== phase.title
+            || JSON.stringify(nextTargets(flow, phase)) !== targetVersions) return;
+          if (!admitted) return flow.id;
+          const claim = entry?.admission.attempt;
+          if (entry?.flow !== flow || admissions.get(flow.id) !== entry || !claim?.started
+            || claim.phaseOrdinal !== ordinal || claim.requestVersion !== requestVersion
+            || claim.targetVersion !== targets[0]?.version || entry.admission.memberId !== flow.requestedBy) return;
+          return claim.id;
+        }
+        const result = await runPhase(flow, phase, targets, planTexts.get(flow.id), {
+          current,
+          reopen(confirmed) {
+            if (!current() || !confirmed.length) return false;
+            const answers = readClarifications?.(flow.id) ?? [...(flow.clarifications ?? []), ...confirmed];
+            if (!confirmed.every(item => answers.some(answer => answer.cardId === item.cardId
+              && answer.questionId === item.questionId && answer.question === item.question && answer.answer === item.answer
+              && JSON.stringify(answer.origin) === JSON.stringify(item.origin)))) return false;
+            const next: Flow = { ...flow, clarifications: answers, status: entry ? "queued" : "running" };
+            if (entry) {
+              // 保留原受理键及当前调度任务。下一次取得共享执行位时重新领取同一阶段。
+              const { memberId, requestId, promptSha256 } = entry.admission;
+              const admission = { memberId, requestId, promptSha256 };
+              if (!save(next, { kind: "flow.resumed", flowId: flow.id,
+                details: { completedPhases: ordinal } }, admission)) return false;
+              entry.admission = admission;
+            } else if (!save(next, { kind: "phase.started", flowId: flow.id, subject: phase.title })) return false;
+            Object.assign(flow, next);
+            return true;
+          },
+        });
+        if (!flows.includes(flow)) return;
         const attempt = entry?.admission.attempt;
         if (admitted && !attempt) return;
         if ((attempt && !attempt.started) || result === "interrupted") {

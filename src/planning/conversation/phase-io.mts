@@ -153,6 +153,48 @@ export function directPlanCurrent(flow: Flow, planText?: string) {
   return !!rebuilt && isDeepStrictEqual(rebuilt.direct, direct) && isDeepStrictEqual(rebuilt.outputs, flow.outputs);
 }
 
+function checksBlockingQuestions(phase: Phase) {
+  return phase.title !== "调研" && phase.artifacts.some(kind => kind === "requirements" || kind === "technology");
+}
+
+export function phaseResponseFields(phase: Phase) {
+  return checksBlockingQuestions(phase) ? [...phase.fields, "阻塞问题"] : phase.fields;
+}
+
+// 与规划判断一样，控制字段单独解析，不进入文档正文或产物字段计数。
+export function readBlockingQuestions(phase: Phase, output: string | undefined) {
+  if (!checksBlockingQuestions(phase) || !output) return [];
+  let rows: unknown;
+  try {
+    const envelope: unknown = JSON.parse(output.trim().replace(/^```(?:json)?\s+|\s+```$/g, ""));
+    if (!isRecord(envelope) || !Object.hasOwn(envelope, "阻塞问题")) return [];
+    const field = envelope["阻塞问题"];
+    if (typeof field !== "string" || field.length > maxArtifactTextLength) return;
+    // 旧适配器可能为新增字段返回普通文本。声明了结构的结果必须完整可读。
+    if (!/^[\s]*[\[{]/u.test(field)) return [];
+    rows = JSON.parse(field);
+  } catch { return; }
+  if (!Array.isArray(rows)) return;
+  const clean = (value: unknown, limit: number): value is string => typeof value === "string"
+    && !!value.trim() && value.length <= limit && scrubAuditText(value) === value;
+  const seen = new Set<string>();
+  const blockers = (rows as unknown[]).filter(row => isRecord(row) && row.status === "blocking"
+    && row.priority === "unresolved" && row.decision === "none");
+  const questions = blockers.flatMap(row => {
+    if (!isRecord(row) || typeof row.impact !== "string" || !["scope", "permission", "behavior", "acceptance"].includes(row.impact)
+      || !clean(row.id, 64) || !/^[a-z][a-z0-9_-]*$/u.test(row.id) || Object.hasOwn(Object.prototype, row.id)
+      || seen.has(row.id) || !clean(row.title, 64) || !clean(row.prompt, 1000)
+      || !Array.isArray(row.options) || row.options.length < 2 || row.options.length > 3) return [];
+    const options = (row.options as unknown[]).flatMap(option => isRecord(option)
+      && clean(option.label, 100) && clean(option.description, 300)
+      ? [{ label: option.label.trim(), description: option.description.trim() }] : []);
+    if (options.length !== row.options.length || new Set(options.map(option => option.label)).size !== options.length) return [];
+    seen.add(row.id);
+    return [{ id: row.id, title: row.title.trim(), prompt: row.prompt.trim(), allowCustom: true, options }];
+  });
+  if (questions.length === blockers.length) return questions;
+}
+
 export function makePhasePrompt(flow: Flow, phase: Phase, targets: readonly PhaseTarget[], planText?: string) {
   flow = { ...flow, outputs: flow.outputs.map(output => ({ ...output, artifacts: output.artifacts.map(projectArtifact) })),
     ...(flow.planHistory ? { planHistory: flow.planHistory.map(projectArtifact) } : {}) };
@@ -184,6 +226,11 @@ export function makePhasePrompt(flow: Flow, phase: Phase, targets: readonly Phas
     ...(phase.artifacts.includes("requirements") || phase.artifacts.includes("prd") ? [
       "首次规划与重新规划都要对照原始需求和对应的原工单正文，逐项核对验收编号、顺序、操作、异常场景及预期结果。沿用有效的澄清答复，核实复核意见。原文缺失或截断时明确标出待核实的内容，不凭历史拆行推断验收项数量。",
       "原工单已有编号时，以原文编号划分验收项。上一版若把同一编号的操作、预期或证明错误拆行，按原工单逐项归并，保留全部有效内容。整体交付要求写入目标与范围，由 PRD 和开发计划完整承接。",
+    ] : []),
+    ...(phase.fields.includes("阻塞问题") ? [
+      "先核对原始委托、指令优先级、已确认答复和可核实的项目约束。仅当不同选择实质改变范围、权限、用户可见行为或验收，且优先级和有效决定均不能裁决时，使用原生结构化提问。含蓄但确有冲突的要求也须核对。普通实现细节自行判断，不按行业、专名或正文关键词提问。",
+      "已由优先级或有效答复裁决的问题不得重问。原生提问取得有效答复后沿用决定。已询问的文字自述不能代替真实提问或答复。将当下可独立回答的未决问题合到一张卡。",
+      "「阻塞问题」填写序列化为字符串的 JSON 数组。没有仍待本人裁决的实质冲突时填写 []。每项为 {id,title,prompt,status:'blocking',priority:'unresolved',decision:'none',impact,options:[{label,description}]}。impact 仅为 scope、permission、behavior、acceptance。id 使用稳定的小写字母开头的字母数字或下划线、连字符，最多64字符。title 最多64字符，prompt 最多1000字符，说明冲突与影响。提供两至三个互异选项，label 最多100字符，description 最多300字符。不得把普通建议、已有决定或执行授权作为阻塞问题。",
     ] : []),
     `原始需求：${JSON.stringify({ ...flow.source, text: flow.prompt })}`,
     ...(flow.clarifications?.length ? [
