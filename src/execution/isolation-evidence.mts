@@ -20,12 +20,15 @@ function readIncompleteReasons(value: unknown, diagnostics: unknown, exitCode: u
   if (!Array.isArray(value) || !value.length || value.length > reasonOrder.length || new Set(value).size !== value.length) return;
   const reasons = reasonOrder.filter(reason => value.includes(reason));
   if (reasons.length !== value.length) return;
+  // 查重报告超限或损坏时整体舍弃。能回读查重位置时，只有范围过滤可以造成缺失。
+  if (Array.isArray(diagnostics) && diagnostics.some(line => typeof line === "string" && line.includes(duplicateCode))) {
+    return reasons.length === 1 && reasons[0] === "outside-scope" ? reasons : undefined;
+  }
   // 查重报告在筛选路径前整份限流，退出码为 1 时可能没有任何可回读的位置。
   if (reasons.includes("count-limit")) {
     if (diagnostics === undefined) {
       if (exitCode !== 1) return;
-    } else if (!Array.isArray(diagnostics) || diagnostics.length !== diagnosticLimit
-      || diagnostics.some(line => typeof line === "string" && line.includes(duplicateCode))) return;
+    } else if (!Array.isArray(diagnostics) || diagnostics.length !== diagnosticLimit) return;
   }
   return reasons;
 }
@@ -226,10 +229,12 @@ export function diagnoseIsolationFailure(error: unknown, install: boolean, signa
   }
   if (duplicates !== undefined) {
     if (mixedAssertions || lines.size || exitCode !== 1) reasons.add("parse-failed");
-    if (!incomplete && !reasons.size) {
+    else if (!reasons.has("parse-failed")) {
+      // 已知缺失时仍可判断查重报告是否损坏，但不能用它补充位置。
+      const disclose = !incomplete && !reasons.size;
       const report = duplicateDiagnostics(duplicates, approvedFiles ?? [], reasons);
       if (report && Buffer.byteLength(JSON.stringify(report)) > maxBytes) reasons.add("byte-limit");
-      else if (report) for (const line of report) lines.add(line);
+      else if (disclose && report) for (const line of report) lines.add(line);
     }
   }
   const diagnostics = [...lines];

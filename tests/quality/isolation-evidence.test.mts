@@ -328,6 +328,13 @@ test("[AC-2] [Issue #546] 查重隐藏越界端点并拒绝损坏和混合报告
   const report = marker([pair]);
   const sensitive = "PRIVATE_DETAIL sourceText private-command";
   const read = (stdout: string, files: readonly string[]) => diagnoseIsolationFailure({ code: 1, stdout }, false, signal, 512, files);
+  const partial = read(report, ["src/worker.mts"]);
+  for (const reasons of [["byte-limit"], ["outside-scope", "parse-failed"]]) {
+    assert.equal(readIsolationEvidence({ ...partial, diagnosticsIncompleteReasons: reasons }), undefined);
+  }
+  const broken = "SOUFLOW_JSCPD broken\n";
+  assert.deepEqual(read(broken + "error TS18003: hidden", []).diagnosticsIncompleteReasons, ["parse-failed", "no-location"]);
+  assert.deepEqual(read(broken + "SOUFLOW_DIAGNOSTICS_INCOMPLETE", []).diagnosticsIncompleteReasons, ["parse-failed"]);
   const full = read(report, ["src/worker.mts", "src/private.mts"]);
   assert.deepEqual(readIsolationEvidence(JSON.parse(JSON.stringify(full))), full);
   assert.deepEqual(full.diagnostics, [`${left} JSCPD:NEW ${right}`]);
