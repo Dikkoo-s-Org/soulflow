@@ -2,6 +2,12 @@
 
 [路线图与验收条件](automated-development-reliability-plan.md) · [效果报告](acceptance/automated-development-results.md) · [前八批交接记录](automated-development-reliability-plan.md#历史交接记录)
 
+## 2026-12-20 自动补证与重大冲突提问
+
+[全量统计 #567](https://github.com/Dikkoo-s-Org/soulflow/pull/567) 把当前提交的完整检查数字交给两路复核，保留按验收编号核对的要求。[冲突提问 #568](https://github.com/Dikkoo-s-Org/soulflow/pull/568) 在原生工具漏发时补发结构化问题，原委托人回答后重做当前阶段。见[补证边界](trusted-verification.md#先看复核已经收到的检查结果)、[核对规划提问](requirements-workflow.md#核对规划提问)和[本轮试验](acceptance/automated-development-results.md#补证与冲突提问对照)。
+
+两单均由工作台执行到设备产出补丁，均由 Codex 接手交付。主干检查可查 [`dfe6482d`](https://github.com/Dikkoo-s-Org/soulflow/actions/runs/50625980807) 和 [`2133a4e1`](https://github.com/Dikkoo-s-Org/soulflow/actions/runs/50627256122)。下轮先保留设备检查失败的具体用例与诊断，再用新工单核对复核是否仍需人工补证。连续记录误问、漏问、接手原因和负责人实际花费的时间。
+
 ## 2026-12-20 自主决策与提问统计
 
 常驻工作台从两条独立委托生成 [#556](https://github.com/Dikkoo-s-Org/soulflow/issues/556) 和 [#557](https://github.com/Dikkoo-s-Org/soulflow/issues/557)，两份首轮设备补丁均通过隔离检查。维护端补齐了工作台需求复核缺少的旧版失败记录或同提交测试统计。经复审和 CI 验证，已合入[规划阶段自主选择](https://github.com/Dikkoo-s-Org/soulflow/pull/559)和[按委托统计提问](https://github.com/Dikkoo-s-Org/soulflow/pull/560)。详见[试用记录](acceptance/automated-development-results.md#自主决策与实际发卡)和[核对规划提问](requirements-workflow.md#核对规划提问)。
