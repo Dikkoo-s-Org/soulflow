@@ -3,6 +3,7 @@ import { qualitySourcePath } from "../../connections/git/sources.mts";
 import type { TakeoverRecord } from "../../delivery/issue/repair.mts";
 import type { Claim } from "../../delivery/issue/state.mts";
 import { failureMessage } from "./view.mts";
+import { approvedRepairFiles } from "./repair/proposal.mts";
 
 type History = {
   binding?: string;
@@ -23,9 +24,9 @@ export function deliveryFacts(claims: Iterable<Claim>, history: (number: number)
     const record = history(number);
     if (!record?.binding) continue;
     const account = claim.account.toLowerCase();
-    const files = new Set([...delivery.files, ...(delivery.createFiles ?? [])].filter(qualitySourcePath));
+    const files = new Set([...approvedRepairFiles(claim), ...(delivery.createFiles ?? [])].filter(qualitySourcePath));
     if (!files.size) continue;
-    if (claim.state === "OPEN" && !pull && !claim.pulls.some(p => p.state !== "CLOSED")
+    if (claim.state === "OPEN" && (!pull || pull.state === "CLOSED") && claim.pulls.every(p => p.state === "CLOSED")
       && !["conflict", "uncertain", "claiming"].includes(claim.phase)) pending.set(number, { account, files });
     const evidence = record.evidence;
     if (pull?.state !== "MERGED" || !pull.mergeCommit || !gitSha1Pattern.test(pull.mergeCommit)

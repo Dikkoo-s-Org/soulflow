@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import type { Claim } from "../../src/delivery/issue/state.mts";
 import { deliveryFacts } from "../../src/workbench/issue/experience.mts";
+import { createIssueDispatch } from "../../src/workbench/issue/dispatch.mts";
+import { fixture } from "../github/workbench/auto-merge/fixtures.mts";
 
 const head = "a".repeat(40);
 const file = "src/demo.mts";
@@ -63,4 +65,62 @@ test("[AC-2] [Issue #576] 仅为同账号有效授权的未交付单推荐至多
     : { ...history(), evidence: { ...history().evidence, pull: Math.min(4, n) } });
   assert.equal(rows.length, 5);
   assert.deepEqual(rows.flatMap(row => row.matches), Array(3).fill({ issue: 20, files: [file] }));
+});
+
+test("[AC-2] [Issue #576] 续修和已应用补批测试可匹配，变更修订后不沿用", () => {
+  const item = claim(1);
+  item.reviewTestFiles = ["tests/review.mts"];
+  item.prePrAmendments = [{ id: "extra", issue: 1, actor: "personal", requestId: "request", flowId: "flow",
+    version: 1, issueRevision: "rev", approvedAt: 1, attemptId: "attempt", revision: head, blockedRevision: "old",
+    testFiles: ["tests/extra.mts"], validation: [] }];
+  item.sourceRefresh = { revision: head, state: "passed", amendmentId: "extra" };
+  const target = claim(2);
+  target.state = "OPEN";
+  delete target.pull;
+  target.pulls = [];
+  const files = ["tests/review.mts", "tests/extra.mts"];
+  target.delivery = { files, instructions: "", dependsOn: [] };
+  const match = () => deliveryFacts([item, target], history)[0]?.matches[0]?.files;
+  assert.deepEqual(match(), ["tests/extra.mts", "tests/review.mts"]);
+  item.sourceRefresh.revision = "changed";
+  assert.deepEqual(match(), ["tests/review.mts"]);
+});
+
+test("[AC-2] [Issue #576] 已关闭未合并的 PR 不阻止仍开放工单匹配", () => {
+  const target = claim(2);
+  target.state = "OPEN";
+  target.pull = { number: 26, state: "CLOSED", url: "" };
+  target.pulls = [target.pull];
+  const matches = () => deliveryFacts([claim(1), target], history)[0]?.matches;
+  assert.equal(matches()?.[0]?.issue, 2);
+  target.pull.state = "OPEN";
+  assert.deepEqual(matches(), []);
+  target.pull.state = "CLOSED";
+  target.pulls.push(pull);
+  assert.deepEqual(matches(), []);
+});
+
+test("[AC-2] [Issue #576] 仅远端正文变化后刷新，即移除原先例且不派发", async () => {
+  const { claim: source, connection } = fixture();
+  assert.ok(source.pull);
+  source.claimedBy = "personal";
+  source.pull = { ...source.pull, state: "MERGED", mergeCommit: "c".repeat(40) };
+  source.pulls = [source.pull];
+  source.state = "CLOSED";
+  const target: Claim = { ...source, number: 8, phase: "deliveryFailed", state: "OPEN", pulls: [] };
+  delete target.pull;
+  delete target.target;
+  connection.read = async number => ({ ...(number === 8 ? target : source), body: number === 8 ? "Changed" : "Add feature" });
+  const service = createIssueDispatch(connection, { load: () => [source, target], save: () => true },
+    async () => assert.fail("不可认领"), () => true, 1, new Map(), {
+      specs: new Map(), conversation: true, pollMs: 60_000, reviewScopeCurrent: () => true,
+      prepare: async () => assert.fail("不可启动"),
+    });
+  try {
+    const read = () => service.deliveryFacts(connection.repo)[0]?.matches;
+    assert.deepEqual(service.deliveryFacts("other/repo"), []);
+    assert.equal(read()?.[0]?.issue, 8);
+    await service.refresh();
+    assert.deepEqual(read(), []);
+  } finally { await service.close(); }
 });

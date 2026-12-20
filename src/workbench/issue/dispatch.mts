@@ -376,9 +376,11 @@ export function createIssueDispatch(tracker: IssueTracker, store: Checkpoint<Sto
     const observed = observeRemoteIssue(issue);
     const current = claims.get(prev.number);
     if (!abort.signal.aborted && current && current.phase !== "claiming" && current.syncedAt <= prev.syncedAt) {
-      // 正文变化不会反映在工单摘要中。失败确认卡必须随本次读取失效。
-      const revision = current.phase === "deliveryFailed" && current.failure?.workerStage === "tests"
-        && delivery?.automaticWorkerRepair?.confirmationBinding ? issueRevision(issue) : current.observedIssueRevision;
+      // 正文变化不会反映在摘要中。已批准工单的先例和失败确认卡都需核对本次读取。
+      const checkRevision = (current.claimedBy === "personal" && current.approval)
+        || (current.phase === "deliveryFailed" && current.failure?.workerStage === "tests"
+          && delivery?.automaticWorkerRepair?.confirmationBinding);
+      const revision = checkRevision ? issueRevision(issue) : current.observedIssueRevision;
       if (onlyChanges && current.observedIssueRevision === revision
         && current.state === observed.state && current.title === observed.title && current.url === observed.url
         && isDeepStrictEqual(current.assignees, observed.assignees) && isDeepStrictEqual(current.pulls, observed.pulls)) return;
