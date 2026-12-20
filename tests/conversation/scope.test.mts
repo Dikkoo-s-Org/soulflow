@@ -120,7 +120,7 @@ test("AC-1 未编号需求按需澄清，按实际范围确定数量并保留来
   const scope = "原始需求中的打开列表、筛选和失败重试分别对应 AC-1、AC-2、AC-3。";
   const lines = ["AC-1：打开列表，显示总数。", "AC-2：筛选后更新总数。", "AC-3：读取失败时允许重试。"];
   const { prompts, text } = await planExample(request, scope, lines.join("\n"));
-  assert.match(prompts.requirements, /有必要时使用 request_user_input/);
+  assert.match(prompts.requirements, /形成包含使用者、场景、范围和编号验收条件的结构化需求/);
   assert.match(prompts.requirements, /未编号需求按需澄清，按实际需求确定验收项数量/);
   assert.match(prompts.requirements, /完整覆盖已确认的范围和异常场景/);
   assert.match(prompts.requirements, /确保来源可追溯/);
@@ -188,30 +188,59 @@ function promptForStep(flow: Flow, route: PlanningRoute, step: PlanningStep, for
 
 const discussionHeading = "重大选择讨论规则。";
 
-function assertDiscussionRules(prompt: string) {
-  const [instruction] = prompt.split("\n\n", 1);
+const previousDiscussion = "会实质影响范围、验收、交付或长期架构的选择尚未确定时，在写定方案前主动使用 request_user_input 征求负责人意见。";
+const decisionTrigger = "只有现有优先级无法解决实质冲突，或必须改变范围、授权、验收或交付终点时，才用 request_user_input 询问尚未决定的差异。";
+
+// 原始委托和历史资料可以包含旧指令，不能用它们证明系统规则生效。
+function promptParts(prompt: string) {
+  const [instruction, ...rest] = prompt.split("\n\n");
   assert.ok(instruction);
+  const input = /^(?:原始需求|已答澄清|前次复核|上一版需求说明与验收|本次读取的项目资料|已有产物|本阶段预定的产物及来源版本)：/u;
+  const context = rest.filter(part => input.test(part));
+  const guidance = rest.filter(part => !input.test(part)).join("\n\n");
+  return { instruction, guidance, context };
+}
+
+function assertDiscussionRules(prompt: string) {
+  const { instruction, guidance } = promptParts(prompt);
+  const system = `${instruction}\n${guidance}`;
+  assert.match(guidance, /只完成当前阶段/);
+  assert.ok(!guidance.includes(discussionHeading));
+  assert.doesNotMatch(guidance, /request_user_input/);
+  assert.equal(system.split("request_user_input").length, 2, "只有共享规则定义征询条件");
+  assert.doesNotMatch(system, /长期架构[^。\n]*(?:征求|提问|询问|确认|请示)|(?:征求|提问|询问|确认|请示)[^。\n]*长期架构/u);
+  assert.doesNotMatch(system, /(?:多个|多种)(?:合格|可行|候选)?方案[^。\n]*(?:必须|一律|主动|需要|应当|就要)(?:向负责人)?(?:提问|询问|征求|确认)/u);
   const sections = instruction.split(discussionHeading);
   assert.equal(sections.length, 2, "首段阶段指令应恰好附加一次讨论规则");
   const rules = sections[1];
   assert.ok(rules);
   assert.match(rules, /对照原始需求和有效答复/);
   assert.match(rules, /区分负责人明确决定、代码现状、历史提案和助手推荐/);
-  assert.match(rules, /会实质影响范围、验收、交付或长期架构的选择尚未确定时，在写定方案前主动使用 request_user_input 征求负责人意见/);
-  assert.match(rules, /候选方案、推荐依据、各方案的代价，以及对权限、迁移和维护的相关影响/);
-  assert.match(rules, /已有实现、历史提案、助手推荐、沉默和超时均不能作为确认依据/);
-  assert.match(rules, /未获明确答复时将该选择保留为待决事项/);
+  assert.match(rules, /以原始委托和最新有效答复为准/);
+  assert.match(rules, /沿用同一问题上较新的明确决定，无需重复提问/);
+  assert.match(rules, /区分自主选择与用户确认，只有负责人给出的明确决定才构成确认/);
+  assert.match(rules, /已有实现、历史提案、助手推荐、沉默和超时均不能作为确认依据，也不产生授权/);
+  assert.match(rules, /在既定授权内，依据长期目标、现有优先级和可核实的证据，自主选择并验证产品及工程细节/);
+  assert.match(rules, /事实不清先查证，本阶段无法验证的效果写明验证办法并标为待核实/);
+  assert.match(rules, /多个合格方案无需提问/);
+  assert.match(rules, /效果相近时优先选择简单、易维护、易回退的方案/);
+  assert.match(rules, /现有优先级能解决的目标冲突直接处理/);
+  assert.match(rules, /授权内的自主选择影响其他工作或交付预期时，说明依据、影响和验证办法，无需等待答复/);
+  assert.ok(rules.includes(decisionTrigger), "征询须同时保留未决差异、优先级前提和四类边界");
+  assert.match(rules, /候选方案、建议、理由、各方案的代价及对权限、迁移和维护的影响/);
+  assert.match(rules, /未获明确答复时将该选择保留为待决事项，不替负责人作出确认或扩大授权/);
+  assert.match(rules, /常规实现直接处理，单纯收集资料无需负责人拍板/);
   return rules;
 }
 
 const draftAcceptance = "AC-1：打开入口，显示对应内容。";
 
-test("[AC-1] [Issue #487] 六个阶段各附加一次讨论规则并传递需求、历史工单与有效答复", async () => {
+test("[AC-1] [Issue #556] 首次规划六个阶段各附加一次自主决策规则，原始委托、历史提案和答复保持原文", async () => {
   const request = "让各团队能检索内部知识。";
   const { flow } = await planExample(request, "各团队能检索内部知识。", draftAcceptance);
   assert.ok(flow.project);
   const proposal = {
-    number: 42, title: "试点存储提案", body: "建议采用单仓存储。",
+    number: 42, title: "试点存储提案", body: `建议采用单仓存储。${previousDiscussion}`,
     url: "https://github.com/example/planning/issues/42", truncated: false,
   };
   const project = {
@@ -221,32 +250,131 @@ test("[AC-1] [Issue #487] 六个阶段各附加一次讨论规则并传递需求
   };
   const conversation = { ...flow, project, clarifications: [confirmedAnswer] };
   const checkContext = (prompt: string) => {
-    const context = prompt.split("\n\n").slice(1);
+    const { context, guidance } = promptParts(prompt);
+    assert.match(guidance, /先检查固定提交中的相关代码入口、工程文档和已有验收，再核对已答澄清/);
+    assert.match(guidance, /同一问题以最新有效答复为准/);
     assert.ok(context.includes(`原始需求：${JSON.stringify({ ...flow.source, text: request })}`));
     assert.ok(context.includes(`已答澄清：${JSON.stringify([confirmedAnswer])}`));
     assert.ok(context.includes(`本次读取的项目资料：${JSON.stringify(project)}`));
   };
   for (const { route, step, formalDelivery } of discussionPhases) {
-    const { prompt } = promptForStep(conversation, route, step, formalDelivery);
+    const { prompt, targets } = promptForStep(conversation, route, step, formalDelivery);
     assertDiscussionRules(prompt);
     checkContext(prompt);
+    assert.ok(promptParts(prompt).context.includes(`本阶段预定的产物及来源版本：${JSON.stringify(targets)}`));
   }
 
-  const { phase, inputs, targets } = promptForStep(conversation, "full", "technology");
+});
+
+for (const replan of [false, true]) {
+  const mode = replan ? "重新规划" : "首次规划";
+  test(`[AC-1] [Issue #556] ${mode}有无项目资料时六个阶段都保留决策规则及正确的来源版本`, async () => {
+    const { flow } = await planExample(numberedRequest, deliveryScope, numberedLines.join("\n"), replan ? splitHistory : undefined);
+    const { project, ...withoutProject } = flow;
+    assert.ok(project);
+    const answers = [confirmedAnswer, { ...confirmedAnswer, cardId: "preview-update", answer: "手机还需检查横屏预览。" }];
+    const previous = flow.planHistory?.find(artifact => artifact.kind === "requirements");
+    if (replan) {
+      assert.ok(flow.replan && previous);
+      assert.equal(previous.version, 1);
+    }
+    for (const sample of [flow, withoutProject]) {
+      for (const { route, step, formalDelivery } of discussionPhases) {
+        const { prompt, inputs, targets } = promptForStep({ ...sample, clarifications: answers }, route, step, formalDelivery);
+        assertDiscussionRules(prompt);
+        const { context, guidance } = promptParts(prompt);
+        assert.ok(context.includes(`原始需求：${JSON.stringify({ ...flow.source, text: numberedRequest })}`));
+        assert.ok(context.includes(`已答澄清：${JSON.stringify(answers)}`));
+        assert.match(guidance, /同一问题以最新有效答复为准/);
+        assert.equal(context.some(part => part.startsWith("本次读取的项目资料：")), sample === flow);
+        assert.equal(guidance.includes("先检查固定提交中的相关代码入口"), sample === flow);
+        assert.equal(context.some(part => part.startsWith("前次复核：")), replan);
+        assert.equal(context.some(part => part.startsWith("上一版需求说明与验收：")), replan);
+        if (replan) {
+          assert.ok(context.includes(`前次复核：${JSON.stringify(flow.replan)}`));
+          assert.ok(context.includes(`上一版需求说明与验收：${JSON.stringify(previous)}`));
+          assert.match(guidance, /复核意见是待核对的依据/);
+        }
+        const existing = context.find(part => part.startsWith("已有产物："));
+        assert.ok(existing);
+        const outputs = JSON.parse(existing.slice("已有产物：".length)) as Flow["outputs"];
+        const versions = (items: Flow["outputs"]) => items.flatMap(output => output.artifacts.map(({ id, kind, version }) => ({ id, kind, version })));
+        assert.deepEqual(versions(outputs), versions(inputs.outputs));
+        assert.ok(versions(outputs).some(item => item.kind === "research" && item.version === (replan ? 2 : 1)));
+        assert.ok(context.includes(`本阶段预定的产物及来源版本：${JSON.stringify(targets)}`));
+      }
+    }
+  });
+}
+
+test("[AC-2] [Issue #556] 旧征询规则和逐项变异不能通过真实提示检查，输入正文不能补足系统指令", async () => {
+  const request = "比较适合长期维护的归档方案。";
+  const { flow } = await planExample(request, request, draftAcceptance);
+  const { phase, inputs, targets, prompt } = promptForStep(flow, "full", "technology");
+  assertDiscussionRules(prompt);
   const previousPrompt = makePhasePrompt(inputs, {
     ...phase,
     instruction: "比较满足需求的技术方案与约束。影响交付的重大选择使用 request_user_input 确认；保留必要的假设。",
   }, targets);
-  checkContext(previousPrompt);
   assert.throws(() => assertDiscussionRules(previousPrompt), assert.AssertionError);
-  // 只保留交付影响或删掉未决前提时，提问动作虽在，触发条件已变。
-  for (const change of ["会实质影响交付的选择尚未确定时", "会实质影响范围、验收、交付或长期架构时"]) {
-    const instruction = phase.instruction.replace("会实质影响范围、验收、交付或长期架构的选择尚未确定时", change);
+  function reject(before: string, after: string) {
+    const instruction = phase.instruction.replace(before, after);
+    assert.notEqual(instruction, phase.instruction, before);
     const changed = makePhasePrompt(inputs, { ...phase, instruction }, targets);
-    checkContext(changed);
-    assert.throws(() => assertDiscussionRules(changed), assert.AssertionError);
+    assert.deepEqual(promptParts(changed).context, promptParts(prompt).context);
+    assert.throws(() => assertDiscussionRules(changed), assert.AssertionError, before);
+  }
+  reject(decisionTrigger, previousDiscussion);
+  reject(decisionTrigger, "只有影响交付时，才用 request_user_input 询问尚未决定的差异。");
+  reject("询问尚未决定的差异", "询问所有差异");
+  reject("现有优先级无法解决实质冲突", "存在实质冲突");
+  reject("必须改变范围", "涉及范围");
+  for (const boundary of ["范围、", "授权、", "验收或", "或交付终点"]) {
+    reject(decisionTrigger, decisionTrigger.replace(boundary, ""));
+  }
+  reject("多个合格方案无需提问", "多个合格方案必须提问");
+  reject("也不产生授权", "可以视为授权");
+  reject("区分自主选择与用户确认", "自主选择等同于用户确认");
+  reject("未获明确答复时将该选择保留为待决事项", "未获明确答复时采用推荐方案");
+  reject("沿用同一问题上较新的明确决定，无需重复提问", "沿用最早的答复并再次提问");
+  reject("现有优先级能解决的目标冲突直接处理", "目标冲突一律提问");
+  reject("无需等待答复", "等待答复后处理");
+  const inputOnly = makePhasePrompt({ ...inputs, prompt: phase.instruction }, {
+    ...phase, instruction: "比较满足需求的技术方案与约束。",
+  }, targets);
+  assert.ok(promptParts(inputOnly).context.some(part => part.includes(decisionTrigger)));
+  assert.throws(() => assertDiscussionRules(inputOnly), assert.AssertionError);
+  for (const extra of [previousDiscussion, "涉及长期架构时必须征求负责人意见。", "多个合格方案必须提问。", discussionHeading]) {
+    const changed = prompt.replace("只完成当前阶段", `${extra}只完成当前阶段`);
+    assert.notEqual(changed, prompt);
+    assert.throws(() => assertDiscussionRules(changed), assert.AssertionError, extra);
   }
 });
+
+for (const { name, request, expected } of [
+  { name: "既定优先级可化解目标冲突", request: "响应速度和维护成本有冲突时，优先降低维护成本。", expected: "现有优先级能解决的目标冲突直接处理" },
+  { name: "既定优先级无法化解实质冲突", request: "必须当天交付且必须完成两天的验证，两项承诺同等重要。", expected: "现有优先级无法解决实质冲突" },
+  { name: "必须改变范围", request: "原定只查单个项目，新的目标还需要跨项目检索。", expected: "范围" },
+  { name: "必须改变授权", request: "现有授权只允许读取公开记录，目标还需要访问受限记录。", expected: "授权" },
+  { name: "必须改变验收", request: "既定验收要求完整导出，现有条件只能提供汇总结果。", expected: "验收" },
+  { name: "必须改变交付终点", request: "委托截止草稿 PR，新的交付要求必须合并上线。", expected: "交付终点" },
+]) {
+  test(`[AC-2] [Issue #556] ${name}时提示保留对应判断条件和原始委托`, async () => {
+    const { flow } = await planExample(request, request, draftAcceptance);
+    const { prompt } = promptForStep(flow, "standard-compare", "requirements-technology");
+    const rules = assertDiscussionRules(prompt);
+    const condition = rules.split("。").find(sentence => sentence.includes("request_user_input"));
+    assert.ok(condition);
+    if (expected === "现有优先级能解决的目标冲突直接处理") {
+      assert.ok(rules.includes(expected));
+      assert.ok(!condition.includes(expected));
+    } else {
+      assert.ok(condition.includes(expected));
+      assert.match(condition, /才用 request_user_input 询问尚未决定的差异/);
+    }
+    assert.ok(promptParts(prompt).context.includes(`原始需求：${JSON.stringify({ ...flow.source, text: request })}`));
+  });
+}
 
 const architectureAnswer = {
   cardId: "architecture", questionId: "storage", question: "长期采用哪种存储架构？", answer: "沿用单仓存储。",
@@ -258,13 +386,18 @@ for (const { name, request, answers } of [
   { name: "沿用已有的明确答复", request: "允许运营人员查阅归档消息。", answers: [architectureAnswer] },
   { name: "沿用同一问题上更新的明确答复", request: "允许团队查找归档的活动记录。", answers: [architectureAnswer, updatedArchitectureAnswer] },
 ]) {
-  test(`[AC-2] [Issue #487] ${name}且无需重复提问`, async () => {
+  test(`[AC-2] [Issue #556] ${name}且无需重复提问`, async () => {
     const { flow } = await planExample(request, request, draftAcceptance);
     const { prompt } = promptForStep({ ...flow, clarifications: answers }, "simple", "integrated-documents", true);
     assert.match(assertDiscussionRules(prompt), /沿用同一问题上较新的明确决定，无需重复提问/);
-    const context = prompt.split("\n\n").slice(1);
+    const { context, guidance } = promptParts(prompt);
     assert.ok(context.includes(`原始需求：${JSON.stringify({ ...flow.source, text: request })}`));
-    if (answers.length) assert.ok(context.includes(`已答澄清：${JSON.stringify(answers)}`));
+    if (answers.length) {
+      assert.ok(context.includes(`已答澄清：${JSON.stringify(answers)}`));
+      assert.match(guidance, /同一问题以最新有效答复为准，沿用明确决定，无需重复提问/);
+    } else {
+      assert.ok(!context.some(part => part.startsWith("已答澄清：")));
+    }
   });
 }
 
@@ -276,7 +409,7 @@ const artifactContracts = {
   "ticket-drafts": { fields: ["建议工单", "依赖与验证"], upstream: ["development-plan"] },
 } as const;
 
-test("[AC-2] [Issue #487] 常规实现直接处理且各阶段保留字段、产物顺序及上游引用", async () => {
+test("[AC-1] [Issue #556] 六个阶段保留字段、产物顺序及上游引用", async () => {
   const request = "给列表增加空状态提示，沿用现有实现。";
   const { flow } = await planExample(request, request, draftAcceptance);
   const originalArtifacts = flow.outputs.flatMap(output => output.artifacts);
@@ -297,7 +430,19 @@ test("[AC-2] [Issue #487] 常规实现直接处理且各阶段保留字段、产
   }
 });
 
-test("[AC-2] [Issue #487] 纯资料收集只生成调研目标且无负责人拍板要求", async () => {
+test("[AC-2] [Issue #556] 常规实现和多个合格方案自主处理，影响其他工作时说明依据且无需等待", async () => {
+  const request = "给列表增加空状态提示，现有两种展示方案都符合要求，沿用当前权限。";
+  const { flow } = await planExample(request, request, draftAcceptance);
+  const { prompt } = promptForStep(flow, "simple", "integrated-drafts");
+  const rules = assertDiscussionRules(prompt);
+  assert.match(rules, /常规实现直接处理/);
+  assert.match(rules, /多个合格方案无需提问/);
+  assert.match(rules, /效果相近时优先选择简单、易维护、易回退的方案/);
+  assert.match(rules, /影响其他工作或交付预期时，说明依据、影响和验证办法，无需等待答复/);
+  assert.ok(promptParts(prompt).context.includes(`原始需求：${JSON.stringify({ ...flow.source, text: request })}`));
+});
+
+test("[AC-2] [Issue #556] 纯资料收集只生成调研目标且系统指令不发起产品提问", async () => {
   const { flow } = await planExample("增加消息归档。", "支持消息归档。", draftAcceptance);
   const research = { ...flow, prompt: "只调研消息归档的现状。", outputs: [] };
   const planning = selectPlanningRound(research, 1, undefined, () => true);
@@ -308,10 +453,12 @@ test("[AC-2] [Issue #487] 纯资料收集只生成调研目标且无负责人拍
   assert.deepEqual(targets.map(({ kind, upstream }) => ({ kind, upstream })), [
     { kind: "research", upstream: [{ id: research.source.id, version: research.source.version }] },
   ]);
-  const [instruction] = prompt.split("\n\n", 1);
-  assert.ok(instruction);
-  assert.ok(!instruction.includes(discussionHeading));
-  assert.doesNotMatch(instruction, /request_user_input|征求负责人意见/);
+  const { instruction, guidance, context } = promptParts(prompt);
+  const system = `${instruction}\n${guidance}`;
+  assert.ok(!system.includes(discussionHeading));
+  assert.doesNotMatch(system, /request_user_input|征求负责人意见|阻塞问题合到一张卡/);
+  assert.match(guidance, /本阶段只查证资料，不发起产品提问/);
+  assert.ok(context.includes(`原始需求：${JSON.stringify({ ...research.source, text: research.prompt })}`));
   const routine = promptForStep(flow, "full", "requirements");
   assert.match(assertDiscussionRules(routine.prompt), /单纯收集资料无需负责人拍板/);
 });
