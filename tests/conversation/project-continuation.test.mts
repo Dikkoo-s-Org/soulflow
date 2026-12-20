@@ -328,14 +328,34 @@ test("[Issue #544] [AC-1] 同时指定计算结果时沿解构和别名追到取
     "src/report.mts": [
       'import { reportBudget } from "./report-budget.mts";',
       'import { limit as config } from "./policy.mts";',
-      'export function calculateReport() { const { max } = config; const bytes = 2 * max; console.log(reportBudget); return bytes; }',
+      'export const calculateReport = () => { const { max } = config; const bytes = 2 * max; console.log(reportBudget); return bytes; };',
     ].join("\n"),
     "src/policy.mts": "export const limit = { max: 2 };",
   });
   const selected = await freezePlanningSources(repo, evidence.repository.revision, [], 3, {
-    priority: ["tests/report.test.mts", "src/report.mts"], question: "calculateReport 的 report budget 里 bytes 如何计算？",
+    priority: ["tests/report.test.mts", "src/report.mts"], question: "请查calculateReport的 report budget 里bytes如何计算？",
   });
   assert.deepEqual(selected?.files.map(file => file.path), ["tests/report.test.mts", "src/report.mts", "src/policy.mts"]);
+});
+
+test("[Issue #544] [AC-1] 保留默认参数的规则，未调用的嵌套函数与外部包不抢占名额", async t => {
+  const { repo, evidence } = await frozenNavigationFixture(t, {
+    ...budgetFiles,
+    "src/report.mts": [
+      'import { reportBudget } from "./report-budget.mts";',
+      'import { limit as ceiling } from "./policy.mts";',
+      'import { basename } from "node:path";',
+      'export function calculateReport(limit = ceiling) {',
+      '  function other() { return reportBudget; }',
+      '  const bytes = basename("a"); return [limit, bytes];',
+      '}',
+    ].join("\n"),
+  });
+  const priority = ["tests/report.test.mts", "src/report.mts"];
+  for (const question of ["calculateReport 的 report budget", "calculateReport 的 report budget 与 bytes"]) {
+    const selected = await freezePlanningSources(repo, evidence.repository.revision, [], 3, { question, priority });
+    assert.deepEqual(selected?.files.map(file => file.path), [...priority, "src/policy.mts"]);
+  }
 });
 
 test("[Issue #544] [AC-2] 点名不替换指定资料，不越过文件和字节上限，未点名沿用原排序", async t => {

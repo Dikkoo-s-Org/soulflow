@@ -76,6 +76,19 @@ function queryScores(question: string, paths: readonly string[]) {
 
 type Score = ReturnType<typeof queryScores>;
 
+function namedFunctions(ts: PlanningCompiler, tree: TS.SourceFile, targets: ReadonlySet<string>) {
+  const matches: TS.FunctionLikeDeclaration[] = [];
+  for (const statement of tree.statements) {
+    if (ts.isFunctionDeclaration(statement) && statement.name && targets.has(statement.name.text)) matches.push(statement);
+    if (!ts.isVariableStatement(statement)) continue;
+    for (const { name, initializer } of statement.declarationList.declarations) {
+      if (ts.isIdentifier(name) && targets.has(name.text) && initializer
+        && (ts.isArrowFunction(initializer) || ts.isFunctionExpression(initializer))) matches.push(initializer);
+    }
+  }
+  return matches;
+}
+
 // 排序只看当前已读文件。让编译器区分导入别名、局部同名变量和属性，不解析磁盘依赖。
 function namedFunctionImports(ts: PlanningCompiler, path: string, text: string, targets: ReadonlySet<string>) {
   const imports = new Set<number>();
@@ -87,7 +100,9 @@ function namedFunctionImports(ts: PlanningCompiler, path: string, text: string, 
   if (!file || program.getSyntacticDiagnostics(file).length) return imports;
   const checker = program.getTypeChecker();
   function visit(node: TS.Node, focus = false) {
-    if (ts.isTypeNode(node)) return;
+    // 保留返回闭包的计算，跳过另行声明的内部函数及类。
+    if (ts.isTypeNode(node) || ts.isFunctionDeclaration(node) || ts.isClassLike(node)
+      || ((ts.isArrowFunction(node) || ts.isFunctionExpression(node)) && ts.isVariableDeclaration(node.parent))) return;
     if (!focus && ts.isVariableDeclaration(node) && ts.isIdentifier(node.name)
       && targets.has(node.name.text) && node.initializer) initializers.add(node.initializer);
     if (ts.isIdentifier(node)) {
@@ -97,7 +112,9 @@ function namedFunctionImports(ts: PlanningCompiler, path: string, text: string, 
       if (declaration && (ts.isImportSpecifier(declaration) || ts.isImportClause(declaration) || ts.isNamespaceImport(declaration))) {
         const clause = ts.isImportClause(declaration) ? declaration
           : ts.isNamespaceImport(declaration) ? declaration.parent : declaration.parent.parent;
-        if (!clause.isTypeOnly && !(ts.isImportSpecifier(declaration) && declaration.isTypeOnly)) {
+        const specifier = clause.parent.moduleSpecifier;
+        if (ts.isStringLiteral(specifier) && /^\.\.?\//u.test(specifier.text)
+          && !clause.isTypeOnly && !(ts.isImportSpecifier(declaration) && declaration.isTypeOnly)) {
           (focus ? focused : imports).add(clause.parent.pos);
         }
       } else if (focus && declaration) {
@@ -107,8 +124,10 @@ function namedFunctionImports(ts: PlanningCompiler, path: string, text: string, 
     }
     ts.forEachChild(node, child => visit(child, focus));
   }
-  for (const node of file.statements) {
-    if (ts.isFunctionDeclaration(node) && node.name && targets.has(node.name.text) && node.body) visit(node.body);
+  for (const node of namedFunctions(ts, file, targets)) {
+    if (!node.body) continue;
+    for (const parameter of node.parameters) visit(parameter);
+    visit(node.body);
   }
   // 问题同时点名局部计算结果时，先追它的取值来源。按节点去重，循环引用不会反复入队。
   for (const expression of initializers) visit(expression, true);
@@ -117,7 +136,7 @@ function namedFunctionImports(ts: PlanningCompiler, path: string, text: string, 
 
 function relatedSources(ts: PlanningCompiler, path: string, text: string, score: Score, targets: ReadonlySet<string>) {
   const tree = ts.createSourceFile(path, text, ts.ScriptTarget.Latest, true);
-  const direct = tree.statements.some(node => ts.isFunctionDeclaration(node) && node.name && targets.has(node.name.text))
+  const direct = namedFunctions(ts, tree, targets).length
     ? namedFunctionImports(ts, path, text, targets) : undefined;
   const names = new Set<string>();
   const conditions = new Set<string>();
@@ -204,7 +223,7 @@ export async function freezePlanningSources(workspace: string, revision: string,
     return unique ? [unique] : [];
   }));
   const question = query?.question ?? "";
-  const targets = new Set(question.replace(sourceName, " ").match(/[$\p{ID_Start}][$\p{ID_Continue}]*/gu) ?? []);
+  const targets = new Set(question.replace(sourceName, " ").match(/[$a-zA-Z_][$\w]*/gu) ?? []);
   const candidates = [...catalog.keys()].filter(path => /^(?:src|tests)\/.*\.[cm]?[jt]s$/u.test(path));
   const score = queryScores(question, candidates);
   const queue = new Map<string, { weight: number; reason: string; linked: boolean; direct: boolean }>();
