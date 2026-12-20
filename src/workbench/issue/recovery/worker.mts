@@ -1,7 +1,7 @@
 import { execFileSync } from "node:child_process";
 import { createRequire } from "node:module";
 import { isDeepStrictEqual } from "node:util";
-import type { DiagnosticWithLocation, Node } from "typescript";
+import type { DiagnosticWithLocation, Node, SourceFile } from "typescript";
 import { codeEditFileBytes, localGitTimeoutMs } from "../../../config/runtime.mts";
 import { gitSha1Pattern } from "../../../connections/git/object-id.mts";
 import { blockingTestDiagnostic, validIsolationDiagnostics } from "../../../execution/isolation-evidence.mts";
@@ -76,8 +76,26 @@ function candidateSource(revision: string, file: CandidateFile, hunks: readonly 
   return verified(parts.flat(), file.after);
 }
 
-function consumePromiseCalls(revision: string, file: CandidateFile, hunks: readonly Hunk[], added: ReadonlySet<number>,
-  pending: Map<string, Set<number>>) {
+const useConstCode = "BIOME:warning:lint/style/useConst";
+type SourceDiagnosticCode = "TS2550" | typeof useConstCode;
+
+function diagnosticNode(ts: typeof import("typescript"), source: SourceFile, node: Node, code: SourceDiagnosticCode) {
+  if (code === useConstCode) {
+    if (ts.isVariableDeclarationList(node) && (node.flags & ts.NodeFlags.Let)) {
+      const keyword = node.getFirstToken(source);
+      if (keyword?.kind === ts.SyntaxKind.LetKeyword) return keyword;
+    }
+    return;
+  }
+  if (ts.isCallExpression(node) && !node.questionDotToken && ts.isPropertyAccessExpression(node.expression)) {
+    const { expression: receiver, name, questionDotToken } = node.expression;
+    if (!questionDotToken && ts.isIdentifier(receiver) && receiver.getText(source) === "Promise"
+      && ts.isIdentifier(name) && name.getText(source) === "withResolvers") return name;
+  }
+}
+
+function consumeSourceDiagnostics(revision: string, file: CandidateFile, hunks: readonly Hunk[], added: ReadonlySet<number>,
+  code: SourceDiagnosticCode, pending: Map<string, Set<number>>) {
   if (![...added].some(line => pending.has(`${file.path}:${line}`))) return true;
   try {
     const text = candidateSource(revision, file, hunks);
@@ -88,14 +106,16 @@ function consumePromiseCalls(revision: string, file: CandidateFile, hunks: reado
     // Git 只按 LF 计行。若编译器还按单独的 CR、行分隔符或段落分隔符断行，不能用诊断行号认定新增行。
     if (syntax?.length !== 0 || source.getLineStarts().some(start => start > 0 && text[start - 1] !== "\n")) return false;
     function visit(node: Node) {
-      if (ts.isCallExpression(node) && !node.questionDotToken && ts.isPropertyAccessExpression(node.expression)) {
-        const { expression: receiver, name, questionDotToken } = node.expression;
-        if (!questionDotToken && ts.isIdentifier(receiver) && receiver.getText(source) === "Promise"
-          && ts.isIdentifier(name) && name.getText(source) === "withResolvers") {
-          const { line, character } = source.getLineAndCharacterOfPosition(name.getStart(source));
-          const location = `${file.path}:${line + 1}`;
-          const columns = pending.get(location);
-          if (added.has(line + 1) && columns?.delete(character + 1) && !columns.size) pending.delete(location);
+      const diagnostic = diagnosticNode(ts, source, node, code);
+      if (diagnostic) {
+        const start = diagnostic.getStart(source);
+        const { line, character } = source.getLineAndCharacterOfPosition(start);
+        const location = `${file.path}:${line + 1}`;
+        const columns = pending.get(location);
+        if (added.has(line + 1) && columns) {
+          // Biome 按 Unicode 码点计列，TypeScript 按 UTF-16 代码单元计列。
+          const column = code === useConstCode ? [...source.text.slice(start - character, start)].length + 1 : character + 1;
+          if (columns.delete(column) && !columns.size) pending.delete(location);
         }
       }
       ts.forEachChild(node, visit);
@@ -110,18 +130,21 @@ function consumePromiseCalls(revision: string, file: CandidateFile, hunks: reado
 // 设备池已用 git apply 验过补丁，诊断位置使用应用后的行号。
 function coversDiagnostics(patch: string, lines: readonly string[], revision: string, files: readonly CandidateFile[]) {
   const required = new Set<string>();
-  const promiseCalls = new Map<string, Set<number>>();
+  const sourceLocations = new Map<string, Set<number>>();
+  let sourceCode: SourceDiagnosticCode | undefined;
   for (const line of lines) {
     const match = /^(.+):([1-9]\d*):(\d+) (\S+)$/.exec(line);
     if (!match) return false;
     const code = match[4];
     const location = `${match[1]}:${match[2]}`;
-    if (code === "TS2550") {
+    if (code === "TS2550" || code === useConstCode) {
+      if (sourceCode && sourceCode !== code) return false;
+      sourceCode = code;
       const column = Number(match[3]);
       if (!Number.isSafeInteger(column) || column < 1) return false;
-      const columns = promiseCalls.get(location) ?? new Set<number>();
+      const columns = sourceLocations.get(location) ?? new Set<number>();
       columns.add(column);
-      promiseCalls.set(location, columns);
+      sourceLocations.set(location, columns);
       continue;
     }
     // 仅处理能局部修复的语法、类型和专项断言问题。模块缺失、环境及未知错误保留给成员核对。
@@ -129,15 +152,17 @@ function coversDiagnostics(patch: string, lines: readonly string[], revision: st
       : !/^TS(?:1005|1109|1128|1136|2322|2339|2345|2352|2551|2554|2741|2769|7006|18048)$/.test(code ?? "")) return false;
     required.add(location);
   }
-  // 普通诊断只按补丁行号归属。不能据此放宽原先必须人工核对的混合失败。
-  if (promiseCalls.size && required.size) return false;
+  // 全文核验只能为同一规则下可逐项确认的诊断提供续派依据。
+  if (sourceCode && required.size) return false;
   let path: string | undefined;
   let next = 0;
   const hunks: Hunk[] = [];
   const added = new Set<number>();
   function finishFile() {
-    const file = path && promiseCalls.size && files.find(item => item.path === path);
-    if (file && !consumePromiseCalls(revision, file, hunks, added, promiseCalls)) return false;
+    if (path && sourceCode && sourceLocations.size) {
+      const file = files.find(item => item.path === path);
+      if (file && !consumeSourceDiagnostics(revision, file, hunks, added, sourceCode, sourceLocations)) return false;
+    }
     hunks.length = 0;
     added.clear();
     return true;
@@ -154,20 +179,20 @@ function coversDiagnostics(patch: string, lines: readonly string[], revision: st
       next = Number(hunk[3]);
       const removed = Number(hunk[2] ?? 1);
       const count = Number(hunk[4] ?? 1);
-      if (promiseCalls.size) hunks.push({ from: Number(hunk[1]) - (removed ? 1 : 0), removed,
+      if (sourceLocations.size) hunks.push({ from: Number(hunk[1]) - (removed ? 1 : 0), removed,
         to: next - (count ? 1 : 0), count, lines: [], original: [] });
-    } else if (promiseCalls.size && line.startsWith("-")) {
+    } else if (sourceLocations.size && line.startsWith("-")) {
       hunks.at(-1)?.original.push(line.slice(1));
     } else if (next && (line.startsWith("+") || line.startsWith(" "))) {
       if (line.startsWith("+")) {
         required.delete(`${path}:${next}`);
-        if (promiseCalls.size) added.add(next);
-      } else if (promiseCalls.size) hunks.at(-1)?.original.push(line.slice(1));
-      if (promiseCalls.size) hunks.at(-1)?.lines.push(line.slice(1));
+        if (sourceLocations.size) added.add(next);
+      } else if (sourceLocations.size) hunks.at(-1)?.original.push(line.slice(1));
+      if (sourceLocations.size) hunks.at(-1)?.lines.push(line.slice(1));
       next++;
     }
   }
-  return finishFile() && required.size === 0 && promiseCalls.size === 0;
+  return finishFile() && required.size === 0 && sourceLocations.size === 0;
 }
 
 // 只采纳设备池已验证并持久化的原补丁。重读协议会复算文件清单和补丁摘要。

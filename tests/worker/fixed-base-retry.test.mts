@@ -122,7 +122,71 @@ const promiseScenarios: Readonly<Record<string, {
   "promise-no-authorization": { name: "两处调用均匹配但缺少授权时不触发续派" },
 };
 
-function gitSample(t: TestContext, scenario: string, path: string) {
+const useConstCode = "BIOME:warning:lint/style/useConst";
+const useConstScenarios: Readonly<Record<string, readonly [number, string] | undefined>> = {
+  "const-calls": [1, "同一行及跨文件的 let 按实际列号匹配并只续派一次"],
+  "const-restart": [1, "续派记录写入前重启可在原提交续派一次"],
+  "const-write-error": [1, "设备池写入后认领交接失败时重启不重复派发"],
+  "const-second-failure": [1, "声明和赋值分开的续修复检失败时停止发布"],
+  "const-git-multi": [1, "从固定提交还原多个片段并验证 let 位置"],
+  "const-git-offset": [2, "拒绝新增位置与片段坐标不符"],
+  "const-git-both": [2, "拒绝两侧偏移且原始上下文不符"],
+  "const-git-missing": [2, "固定 Git 对象缺失时拒绝按工作树核对"],
+  "const-git-wrong": [2, "固定 Git 对象与原文件摘要不同时拒绝续派"],
+  "const-old": [2, "拒绝旧上下文行的 let"],
+  "const-file": [2, "拒绝其他获批文件中的错误位置"],
+  "const-line": [2, "拒绝整组诊断中的一处错行"],
+  "const-column": [2, "拒绝非 ASCII 前缀后的 UTF-16 错列"],
+  "const-adjacent": [2, "拒绝指向相邻 const 声明的位置"],
+  "const-comment": [2, "拒绝注释内的 let"],
+  "const-string": [2, "拒绝字符串内的 let"],
+  "const-syntax": [2, "候选存在语法错误时拒绝整组诊断"],
+  "const-other-rule": [2, "拒绝其他 Biome 规则"],
+  "const-mixed": [2, "拒绝混合 TypeScript 和 useConst 诊断"],
+  "const-incomplete": [2, "拒绝不完整的诊断"],
+  "const-patch-count": [2, "拒绝计数与候选不一致的补丁片段"],
+  "const-before-digest": [2, "拒绝候选的错误原文件摘要"],
+  "const-after-digest": [2, "拒绝候选全文无法达到的结果摘要"],
+  "const-patch-digest": [2, "拒绝错误的候选补丁摘要"],
+  "const-receipt-digest": [2, "拒绝摘要不一致的失败回执"],
+  "const-no-grant": [2, "缺少自动修复授权时拒绝续派"],
+  "const-revoked": [2, "检出后授权失效时拒绝续派"],
+  "const-owner": [2, "负责人变化时拒绝续派"],
+  "const-issue": [2, "工单版本变化时拒绝续派"],
+  "const-plan": [2, "计划版本变化时拒绝续派"],
+  "const-base": [2, "固定基线变化时拒绝续派"],
+};
+
+function useConstSample(scenario: string, path: string) {
+  const context = "/*🧪*/ let prior = 0;";
+  const first = "/*🧪*/ let quantity = 1; const adjacent = 2; let description = 'x';";
+  const comment = "/* let hidden = 2; */";
+  const quoted = "const message = 'let hidden = 2;';";
+  const additions = [first, scenario === "const-second-failure" ? "\tlet volume: number;" : "\tlet",
+    scenario === "const-second-failure" ? "volume = 2;" : "  volume = 2;", comment, quoted];
+  if (scenario === "const-syntax") additions.push("let broken = ;");
+  const before = `${context}\n${fileText}`;
+  const after = `${context}\n${additions.join("\n")}\n`;
+  const extra = { path: "src/queue-extra.mts", before: "export {};\n", after: "  let reserve = 3;\n// second line\n" };
+  const header = (file: string) => [`diff --git a/before/${file} b/after/${file}`, `--- a/before/${file}`, `+++ b/after/${file}`];
+  const patch = [...header(path), `@@ -1,2 +1,${1 + additions.length} @@`, ` ${context}`, `-${fileText.trimEnd()}`,
+    ...additions.map(line => `+${line}`), ...header(extra.path), "@@ -1 +1,2 @@", "-export {};", "+  let reserve = 3;", "+// second line", ""].join("\n");
+  const secondColumn = [...first.slice(0, first.lastIndexOf("let "))].length + 1;
+  const changedLocation: Readonly<Record<string, string>> = {
+    "const-old": `${path}:1:7`, "const-file": `${extra.path}:2:7`, "const-line": `${path}:3:7`, "const-column": `${path}:2:8`,
+    "const-adjacent": `${path}:2:${[...first.slice(0, first.indexOf("const"))].length + 1}`,
+    "const-comment": `${path}:5:${comment.indexOf("let") + 1}`, "const-string": `${path}:6:${quoted.indexOf("let") + 1}`,
+  };
+  const diagnostics = [
+    `${changedLocation[scenario] ?? `${path}:2:7`} ${scenario === "const-other-rule" ? "BIOME:warning:lint/style/useNamingConvention" : useConstCode}`,
+    `${path}:2:${secondColumn} ${scenario === "const-mixed" ? "TS2322" : useConstCode}`,
+    `${path}:3:2 ${useConstCode}`,
+    `${extra.path}:1:3 ${useConstCode}`,
+  ];
+  return { revision: base, before, after, patch, diagnostics, extra };
+}
+
+function gitSample(t: TestContext, scenario: string, path: string, useConst = false) {
   const cwd = process.cwd();
   const root = mkdtempSync(join(tmpdir(), "souflow-recovery-"));
   t.after(() => { process.chdir(cwd); rmSync(root, { recursive: true, force: true }); });
@@ -132,15 +196,17 @@ function gitSample(t: TestContext, scenario: string, path: string) {
   mkdirSync("src");
   const lines = Array.from({ length: 22 }, (_, index) => `// line ${index + 1}`);
   const both = scenario === "git-both";
-  const repeated = "Promise.withResolvers();";
+  const repeated = useConst ? "let repeated = 1;" : "Promise.withResolvers();";
+  const first = useConst ? "let local = 1;" : firstPromiseCall;
+  const second = useConst ? "  let distant = 2;" : secondPromiseCall;
   if (both) lines.splice(1, 12, ...Array.from({ length: 4 }, (_, index) =>
     ["// open", index === 2 ? "// replace" : repeated, "// close"]).flat());
   const offset = scenario === "git-offset";
-  if (offset) lines[5] = firstPromiseCall;
+  if (offset) lines[5] = first;
   const shifted = scenario === "git-separator";
   if (shifted) {
     lines[0] = "// first\u2028// continued";
-    lines[3] = firstPromiseCall;
+    lines[3] = first;
   }
   const before = lines.join("\n") + "\n";
   writeFileSync(path, before);
@@ -149,8 +215,8 @@ function gitSample(t: TestContext, scenario: string, path: string) {
   commit();
   const oldCall = shifted || offset;
   if (both) lines[8] = repeated;
-  else lines[4] = oldCall ? "// safe edit" : firstPromiseCall;
-  lines[16] = oldCall || both ? "// second edit" : secondPromiseCall;
+  else lines[4] = oldCall ? "// safe edit" : first;
+  lines[16] = oldCall || both ? "// second edit" : second;
   if (!oldCall && !both) {
     lines.splice(17, 1);
     lines.splice(5, 0, "// extra line");
@@ -167,10 +233,12 @@ function gitSample(t: TestContext, scenario: string, path: string) {
   if (scenario === "git-wrong") { git("add", path); commit(); }
   const revision = git("rev-parse", "HEAD").trim();
   if (scenario === "git-missing") process.chdir(cwd);
-  if (both) return { revision, before, after, patch, diagnostics: [`${path}:6:9 TS2550`] };
-  const calls = oldCall ? [firstPromiseCall] : [firstPromiseCall, secondPromiseCall];
-  return { revision, before, after, patch, diagnostics: calls.map((call, i) =>
-    `${path}:${i ? 18 : offset ? 6 : 5}:${call.indexOf("withResolvers") + 1} TS2550`) };
+  const code = useConst ? useConstCode : "TS2550";
+  const marker = useConst ? "let" : "withResolvers";
+  if (both) return { revision, before, after, patch, diagnostics: [`${path}:6:${repeated.indexOf(marker) + 1} ${code}`] };
+  const locations = oldCall ? [first] : [first, second];
+  return { revision, before, after, patch, diagnostics: locations.map((text, i) =>
+    `${path}:${i ? 18 : offset ? 6 : 5}:${text.indexOf(marker) + 1} ${code}`) };
 }
 
 async function originalFailure(scenario: string, t: TestContext) {
@@ -189,9 +257,14 @@ async function originalFailure(scenario: string, t: TestContext) {
     : !assertion && oldError ? ["export const previous: number = true;"] : [];
   const prefix = promise?.prefix ? [promise.prefix, "// one", "// two", "// three"] : [];
   const beforeLines = [...prefix, ...above, sourceLine, ...below];
-  const sample = scenario.startsWith("git-") ? gitSample(t, scenario, path) : undefined;
+  const useConst = useConstScenarios[scenario];
+  const constSample = useConst && !scenario.startsWith("const-git-") ? useConstSample(scenario, path) : undefined;
+  const sample = constSample ?? (scenario.startsWith("const-git-") ? gitSample(t, scenario.slice("const-".length), path, true)
+    : scenario.startsWith("git-") ? gitSample(t, scenario, path) : undefined);
   const before = sample?.before ?? [...beforeLines, ""].join("\n");
-  const fixture = await queueFixture([1], sample?.revision ?? base, new Map([[1, { path, text: before }]]));
+  const extra = constSample?.extra;
+  const fixture = await queueFixture([1], sample?.revision ?? base, new Map([[1, { path, text: before,
+    ...(extra ? { additional: [{ path: extra.path, text: extra.before }] } : {}) }]]));
   const original = fixture.claims.get("1");
   assert.ok(original?.approval && original.delivery);
   const device = queueDevice("a");
@@ -200,9 +273,10 @@ async function originalFailure(scenario: string, t: TestContext) {
   const signal = AbortSignal.timeout(workerTimeout);
   try {
     const poll = pool.poll(device, signal);
+    const editable = new Map([[path, { content: before, mode: 0o100644 }]]);
+    if (extra) editable.set(extra.path, { content: extra.before, mode: 0o100644 });
     const job = pool.execute(work, signal, workerTimeout, () => {}, async () => {}, receipt =>
-      verifyCandidatePatch(new Map([[path, { content: before, mode: 0o100644 }]]),
-        receipt.candidateFiles ?? [], receipt.candidatePatch ?? ""));
+      verifyCandidatePatch(editable, receipt.candidateFiles ?? [], receipt.candidatePatch ?? ""));
     const offer = await nextOffer(poll);
     assert.equal(await acceptOffer(pool, device, offer), 200);
     const sessionId = scenario === "not-started" ? "old-thread" : startOffer(pool, device, offer);
@@ -214,7 +288,9 @@ async function originalFailure(scenario: string, t: TestContext) {
       ? [firstPromiseCall, ...(promise.unchanged ? [] : [second]), ...(promise.syntaxError ? ["", "const y = 2;"] : [])]
       : [changedLine];
     const after = sample?.after ?? [...prefix, ...above, ...additions, ...below, ""].join("\n");
-    const candidateFiles = [{ path, before: contentDigest(before), after: contentDigest(after), mode: 0o100644 }];
+    const changed = [{ path, before, after }, ...(extra ? [extra] : [])];
+    const candidateFiles = changed.map(file => ({ path: file.path, before: contentDigest(file.before),
+      after: contentDigest(file.after), mode: 0o100644 as const }));
     const candidatePatch = sample?.patch ?? [`diff --git a/before/${path} b/after/${path}`, `--- a/before/${path}`, `+++ b/after/${path}`,
       ...(prefix.length ? ["@@ -2,4 +2,4 @@", ...prefix.slice(1).map(line => ` ${line}`)]
         : [`@@ -1,${beforeLines.length} +1,${above.length + additions.length + below.length} @@`]),
@@ -233,7 +309,7 @@ async function originalFailure(scenario: string, t: TestContext) {
     ] : [`${path}:${diagnosticLine}:${column} ${code}`];
     const failure = readCodeReceipt({ id: offer.id, digest: offer.digest, phase: "failed", at: 3, failureStage: "tests",
       isolation: { step: "quality", outcome: "exit", exitCode: promise ? 2 : 1, diagnostics,
-        ...(scenario === "incomplete" ? { diagnosticsIncomplete: true } : {}) },
+        ...(["incomplete", "const-incomplete"].includes(scenario) ? { diagnosticsIncomplete: true } : {}) },
       candidateFiles, candidateDigest: contentDigest(JSON.stringify(candidateFiles)),
       ...(scenario === "missing-patch" ? {} : { candidatePatch, candidatePatchDigest: contentDigest(candidatePatch) }) });
     assert.ok(failure?.phase === "failed");
@@ -242,16 +318,37 @@ async function originalFailure(scenario: string, t: TestContext) {
     assert.equal(pool.receipt(device, failure), 200);
     const row = fixture.attempts.get(offer.id);
     assert.ok(row?.receipt);
-    if (scenario === "bad-digest" || scenario === "promise-digest") row.receipt.digest = "b".repeat(64);
+    let savedFailure = failure;
+    if (["const-patch-count", "const-before-digest", "const-after-digest", "const-patch-digest"].includes(scenario)) {
+      // 先保存已经设备池验证的回执，再模拟重启读取时发现持久化内容变化。
+      const files = candidateFiles.map(file => file.path !== path ? file : { ...file,
+        ...(scenario === "const-before-digest" ? { before: "a".repeat(64) } : {}),
+        ...(scenario === "const-after-digest" ? { after: "b".repeat(64) } : {}) });
+      const patch = scenario === "const-patch-count" ? candidatePatch.replace("@@ -1,2 +1,6 @@", "@@ -1,2 +1,7 @@") : candidatePatch;
+      if (scenario === "const-patch-count") assert.notEqual(patch, candidatePatch);
+      const altered = { ...failure, candidateFiles: files, candidateDigest: contentDigest(JSON.stringify(files)),
+        candidatePatch: patch, candidatePatchDigest: scenario === "const-patch-digest" ? "b".repeat(64) : contentDigest(patch) };
+      Object.assign(row.receipt, { candidateFiles: altered.candidateFiles, candidateDigest: altered.candidateDigest,
+        candidatePatch: altered.candidatePatch, candidatePatchDigest: altered.candidatePatchDigest,
+        digest: contentDigest(JSON.stringify(altered)) });
+      savedFailure = altered;
+    }
+    if (["bad-digest", "promise-digest", "const-receipt-digest"].includes(scenario)) row.receipt.digest = "b".repeat(64);
     if (scenario === "conflicting-offer") fixture.attempts.set(id(4), { ...row, id: id(4), state: "cancelled" });
-    const delivery = scenario === "upstream" ? { ...original.delivery, dependsOn: [2] } : original.delivery;
-    const failed = { ...original, delivery, phase: "deliveryFailed" as const, sessionId, failure: workerDeliveryFailure(failure) };
+    const delivery = { ...original.delivery, ...(scenario === "upstream" ? { dependsOn: [2] } : {}),
+      ...(scenario === "const-base" ? { baseRevision: revision } : {}) };
+    const approval = scenario === "const-plan" ? { ...original.approval, version: original.approval.version + 1 } : original.approval;
+    const failed = { ...original, approval, delivery, phase: "deliveryFailed" as const, sessionId, failure: workerDeliveryFailure(savedFailure) };
     if (scenario === "conflicting-failure") failed.failure.candidatePatchDigest = "a".repeat(64);
     fixture.claims.set("1", { ...failed, deviceWait: { version: 1, binding: deviceWaitBinding(queueRepo, failed), offered: offer.id } });
     const issue = fixture.issues.get(1);
     assert.ok(issue);
-    if (scenario === "wrong-owner") fixture.issues.set(1, { ...issue, assignees: ["another"] });
-    return { fixture, oldOffer: offer.id, device, work, failed };
+    if (["wrong-owner", "const-owner"].includes(scenario)) fixture.issues.set(1, { ...issue, assignees: ["another"] });
+    if (scenario === "const-issue") fixture.issues.set(1, { ...issue, body: "新版本工单" });
+    const retryEdits = useConst ? changed.map(file => ({ ...file,
+      after: file.after.replace(/\blet(?=\s+(?:quantity|description|volume|reserve|local|distant)\b)/g, "const"),
+    })) : undefined;
+    return { fixture, oldOffer: offer.id, device, work, failed, retryEdits };
   } finally { pool.close(); }
 }
 
@@ -266,19 +363,25 @@ test("原卡授权的设备工单自动续派", async t => {
   };
   for (const scenario of ["typescript", "syntax", "typo", "old-error", "assertion", "not-authorized", "assertion-not-authorized",
     "assertion-old-error", "not-started", "missing-patch", "incomplete", "bad-digest", "conflicting-failure", "environment", "conflicting-offer",
-    "explicit-override", "wrong-owner", "upstream", "write-error", "second-failure", "revoked", ...Object.keys(promiseScenarios)]) {
+    "explicit-override", "wrong-owner", "upstream", "write-error", "second-failure", "revoked", ...Object.keys(promiseScenarios),
+    ...Object.keys(useConstScenarios)]) {
     const promise = promiseScenarios[scenario];
-    const acceptanceName = promise ? `[AC-1] [Issue #531] ${promise.name}` : acceptanceNames[scenario];
+    const useConst = useConstScenarios[scenario];
+    const acceptanceName = useConst ? `[AC-${useConst[0]}] [Issue #536] ${useConst[1]}`
+      : promise ? `[AC-1] [Issue #531] ${promise.name}` : acceptanceNames[scenario];
     await t.test(acceptanceName ?? `[AC-2] [Issue #471] 原提交上的一次设备续派 ${scenario}`, async child => {
-      const { fixture, oldOffer, device, work, failed } = await originalFailure(scenario, child);
+      const { fixture, oldOffer, device, work, failed, retryEdits } = await originalFailure(scenario, child);
       assert.ok(failed.approval);
       const explicit = { issue: 1, requestId: failed.requestId, version: failed.approval.version,
         issueRevision: failed.approval.issueRevision, revision: base, attemptId: id(3) };
-      let authorized = !["not-authorized", "assertion-not-authorized", "promise-no-authorization"].includes(scenario);
+      let authorized = !["not-authorized", "assertion-not-authorized", "promise-no-authorization", "const-no-grant"].includes(scenario);
+      const writeError = ["write-error", "const-write-error"].includes(scenario);
+      const revoked = ["revoked", "const-revoked"].includes(scenario);
+      const secondFailure = ["second-failure", "const-second-failure"].includes(scenario);
       let pool: ReturnType<typeof createCodeWorkerPool>;
       const options = { delivery: {
         reviewScopeCurrent: () => true,
-        failedWorkerAttempt: () => pool.failedAttempt(work),
+        failedWorkerAttempt: (scope: Parameters<typeof pool.failedAttempt>[0]) => pool.failedAttempt(scope),
         automaticWorkerRepair: { authorized: () => authorized, attemptsForIssue: () => pool.attemptsForIssue(queueRepo, 1) },
         ...(scenario === "explicit-override" ? { sourceRefresh: explicit, recoverDeviceTestAttempts: new Set([explicit.attemptId]) } : {}),
       }, async checkout(request: QueuePrepare) {
@@ -286,7 +389,15 @@ test("原卡授权的设备工单自动续派", async t => {
         assert.deepEqual(request.previousFailure, failed.failure);
         assert.equal(request.requireDevice, true);
         assert.equal(request.sourceHandoff, undefined);
-        if (scenario === "revoked") authorized = false;
+        if (useConst) {
+          const stored = fixture.attempts.get(oldOffer)?.receipt;
+          assert.ok(stored?.candidatePatch && stored.isolation?.diagnostics?.length);
+          assert.equal(request.previousFailure?.candidatePatch, stored.candidatePatch);
+          assert.equal(request.previousFailure?.candidatePatchDigest, contentDigest(stored.candidatePatch));
+          assert.deepEqual(request.previousFailure?.isolation?.diagnostics, stored.isolation.diagnostics);
+          assert.equal(stored.thread, failed.sessionId);
+        }
+        if (revoked) authorized = false;
         return work.revision;
       } };
       const open = () => {
@@ -294,12 +405,28 @@ test("原卡授权的设备工单自动续派", async t => {
         pool = session.workers;
         return session;
       };
-      const expectedOffer = ["typescript", "syntax", "typo", "assertion", "second-failure", "promise-calls", "git-multi"].includes(scenario);
+      const expectedOffer = ["typescript", "syntax", "typo", "assertion", "second-failure", "promise-calls", "git-multi",
+        "const-calls", "const-restart", "const-second-failure", "const-git-multi"].includes(scenario);
       const originalAttempts = structuredClone(fixture.attempts);
+      if (scenario === "const-restart") {
+        const waiting = open();
+        let checkpoint: ReturnType<typeof fixture.claims.get>;
+        try {
+          await waiting.dispatch.refresh();
+          await setImmediate();
+          checkpoint = structuredClone(fixture.claims.get("1"));
+          assert.equal(checkpoint?.pendingWorkerAttempt, oldOffer);
+          assert.equal(checkpoint?.recoveredWorkerAttempts, undefined);
+          assert.deepEqual(checkpoint.failure, failed.failure);
+          assert.deepEqual(fixture.attempts, originalAttempts);
+        } finally { await waiting.close(); }
+        // 模拟进程骤停，重启读取派发前的快照，不带入夹具正常关闭时产生的取消结果。
+        fixture.claims.set("1", checkpoint);
+      }
       let interrupted: ReturnType<typeof fixture.claims.get>;
       const persist = fixture.claims.set.bind(fixture.claims);
       fixture.claims.set = (key, claim) => {
-        if (claim.recoveryDispatchAttempt && scenario === "write-error") {
+        if (claim.recoveryDispatchAttempt && writeError) {
           interrupted = fixture.claims.get(key);
           throw Error("模拟派发已保存、认领交接写入失败");
         }
@@ -330,18 +457,28 @@ test("原卡授权的设备工单自动续派", async t => {
           assert.equal(await acceptOffer(session.workers, device, offer), 200);
           assert.equal(fixture.attempts.get(offer.id)?.state, "accepted");
           assert.deepEqual(fixture.accepted, [offer.id]);
-          if (scenario === "second-failure") {
+          if (secondFailure) {
             startOffer(session.workers, device, offer);
+            const isolation = useConst ? { step: "quality", outcome: "exit", exitCode: 2,
+              diagnostics: [`${failed.delivery.files[0]}:3:8 TS1155`, `${failed.delivery.files[0]}:4:1 TS2588`] } as const : undefined;
             assert.equal(session.workers.receipt(device, { id: offer.id, digest: offer.digest,
-              at: 3, phase: "failed", failureStage: "tests" }), 200);
+              at: 3, phase: "failed", failureStage: "tests", ...(isolation ? { isolation } : {}) }), 200);
             await setImmediate();
+            if (useConst) {
+              assert.equal(fixture.claims.get("1")?.phase, "deliveryFailed");
+              assert.deepEqual(fixture.claims.get("1")?.failure?.isolation, isolation);
+              assert.equal(fixture.attempts.get(offer.id)?.state, "failed");
+              assert.deepEqual(fixture.tested, []);
+              assert.deepEqual(fixture.writes, []);
+            }
           } else {
             const thread = startOffer(session.workers, device, offer);
             assert.equal(fixture.attempts.get(offer.id)?.state, "started");
             assert.equal(fixture.attempts.get(offer.id)?.receipt?.thread, thread);
             assert.deepEqual(session.starts, [thread]);
-            const result = submitTestedOffer(session.workers, device, offer);
-            assert.deepEqual(result.edits, [{ path: failed.delivery.files[0], before: "false", after: "true" }]);
+            if (useConst) assert.notEqual(thread, failed.sessionId);
+            const result = submitTestedOffer(session.workers, device, offer, retryEdits);
+            assert.deepEqual(result.edits, retryEdits ?? [{ path: failed.delivery.files[0], before: "false", after: "true" }]);
             const tested = fixture.attempts.get(offer.id);
             assert.equal(tested?.state, "tested");
             assert.equal(tested?.receipt?.thread, thread);
@@ -355,11 +492,24 @@ test("原卡授权的设备工单自动续派", async t => {
           assert.equal(deadline.aborted, false);
           polling.abort();
           assert.deepEqual(await poll, { status: 200, offer: null });
-          assert.deepEqual(session.prepares, scenario === "write-error" || scenario === "revoked" ? [1] : []);
+          assert.deepEqual(session.prepares, writeError || revoked ? [1] : []);
           assert.equal(fixture.claims.get("1")?.retryCount, undefined);
-          if (acceptanceName) {
+          if (useConst) {
+            assert.deepEqual(fixture.attempts.get(oldOffer), originalAttempts.get(oldOffer));
+            assert.deepEqual(fixture.accepted, []);
+            assert.deepEqual(session.starts, []);
+            assert.deepEqual(fixture.tested, []);
+            assert.deepEqual(fixture.writes, []);
+          }
+          if (acceptanceName && !writeError && !revoked) {
             assert.deepEqual(fixture.attempts, originalAttempts);
-            assert.equal(fixture.claims.get("1")?.pendingWorkerAttempt, undefined);
+            // 远端正文变化在派发前的在线核对中发现，保留原尝试等待人工核对。
+            if (scenario === "const-issue") {
+              const paused = fixture.claims.get("1");
+              assert.equal(paused?.phase, "uncertain");
+              assert.deepEqual(paused?.failure, { stage: "preflight", reason: "unavailable" });
+              assert.equal(paused?.pendingWorkerAttempt, oldOffer);
+            } else assert.equal(fixture.claims.get("1")?.pendingWorkerAttempt, undefined);
             assert.equal(fixture.claims.get("1")?.recoveredWorkerAttempts, undefined);
             assert.deepEqual(fixture.accepted, []);
             assert.deepEqual(session.starts, []);
@@ -368,7 +518,7 @@ test("原卡授权的设备工单自动续派", async t => {
           }
         }
       } finally { polling.abort(); await session.close(); }
-      if (scenario === "write-error") {
+      if (writeError) {
         assert.ok(interrupted);
         persist("1", interrupted);
         assert.equal([...fixture.attempts.values()].at(-1)?.state, "cancelled");
@@ -388,11 +538,16 @@ test("原卡授权的设备工单自动续派", async t => {
           assert.deepEqual(await restartPoll, { status: 200, offer: null });
         }
         assert.deepEqual(restored.prepares, []);
-        assert.equal(fixture.attempts.size, originalAttempts.size + Number(expectedOffer || scenario === "write-error"));
-        if (acceptanceName) {
+        assert.equal(fixture.attempts.size, originalAttempts.size + Number(expectedOffer || writeError));
+        if (useConst) {
+          assert.deepEqual(fixture.attempts.get(oldOffer), originalAttempts.get(oldOffer));
+          assert.deepEqual(fixture.attempts, beforeRestart.attempts);
+          assert.deepEqual(fixture.writes, expectedOffer && !secondFailure ? [1] : []);
+        }
+        if (acceptanceName && !writeError && !revoked) {
           const claim = fixture.claims.get("1");
           assert.equal(claim?.retryCount, expectedOffer ? 1 : undefined);
-          assert.equal(claim?.pendingWorkerAttempt, undefined);
+          assert.equal(claim?.pendingWorkerAttempt, scenario === "const-issue" ? oldOffer : undefined);
           assert.deepEqual(claim?.recoveredWorkerAttempts, expectedOffer ? [oldOffer] : undefined);
           assert.deepEqual(fixture.attempts, beforeRestart.attempts);
           assert.deepEqual(fixture.accepted, beforeRestart.accepted);
