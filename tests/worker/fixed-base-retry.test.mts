@@ -452,7 +452,7 @@ async function originalFailure(scenario: string, t: TestContext) {
     })) : useConst ? changed.map(file => ({ ...file,
       after: file.after.replace(/\blet(?=\s+(?:quantity|description|volume|reserve|local|distant)\b)/g, "const"),
     })) : undefined;
-    return { fixture, oldOffer: offer.id, device, work, failed, retryEdits };
+    return { fixture, oldOffer: offer.id, device, work, failed, retryEdits, editable };
   } finally { pool.close(); }
 }
 
@@ -477,7 +477,7 @@ test("原卡授权的设备工单自动续派", async t => {
       : useConst ? `[AC-${useConst[0]}] [Issue #536] ${useConst[1]}`
       : promise ? `[AC-1] [Issue #531] ${promise.name}` : acceptanceNames[scenario];
     await t.test(acceptanceName ?? `[AC-2] [Issue #471] 原提交上的一次设备续派 ${scenario}`, async child => {
-      const { fixture, oldOffer, device, work, failed, retryEdits } = await originalFailure(scenario, child);
+      const { fixture, oldOffer, device, work, failed, retryEdits, editable } = await originalFailure(scenario, child);
       assert.ok(failed.approval);
       const explicit = { issue: 1, requestId: failed.requestId, version: failed.approval.version,
         issueRevision: failed.approval.issueRevision, revision: base, attemptId: id(3) };
@@ -510,6 +510,15 @@ test("原卡授权的设备工单自动续派", async t => {
       const open = () => {
         const session = fixture.open(options);
         pool = session.workers;
+        if (paired && secondFailure) {
+          // 队列夹具默认不接收失败补丁，续修也要通过与首次相同的候选校验。
+          const execute = pool.execute.bind(pool);
+          pool.execute = (...args) => {
+            assert.equal(args[5], undefined);
+            args[5] = receipt => verifyCandidatePatch(editable, receipt.candidateFiles ?? [], receipt.candidatePatch ?? "");
+            return execute(...args);
+          };
+        }
         return session;
       };
       const expectedOffer = ["typescript", "syntax", "typo", "assertion", "second-failure", "promise-calls", "git-multi",
@@ -584,9 +593,23 @@ test("原卡授权的设备工单自动续派", async t => {
             startOffer(session.workers, device, offer);
             const isolation = paired ? failed.failure.isolation : useConst ? { step: "quality", outcome: "exit", exitCode: 2,
               diagnostics: [`${failed.delivery.files[0]}:3:8 TS1155`, `${failed.delivery.files[0]}:4:1 TS2588`] } as const : undefined;
-            assert.equal(session.workers.receipt(device, { id: offer.id, digest: offer.digest,
-              at: 3, phase: "failed", failureStage: "tests", ...(isolation ? { isolation } : {}) }), 200);
+            const prior = originalAttempts.get(oldOffer)?.receipt;
+            const candidate = paired ? { candidatePatch: prior?.candidatePatch, candidateFiles: prior?.candidateFiles,
+              candidateDigest: prior?.candidateDigest, candidatePatchDigest: prior?.candidatePatchDigest } : {};
+            const next = readCodeReceipt({ id: offer.id, digest: offer.digest, ...candidate,
+              at: 3, phase: "failed", failureStage: "tests", ...(isolation ? { isolation } : {}) });
+            assert.ok(next?.phase === "failed");
+            assert.equal(session.workers.receipt(device, next), 200);
             await setImmediate();
+            if (paired) {
+              assert.ok(prior?.candidatePatchDigest && prior.candidateDigest);
+              const receipt = fixture.attempts.get(offer.id)?.receipt;
+              assert.equal(receipt?.candidatePatchDigest, prior.candidatePatchDigest);
+              assert.equal(receipt?.candidateDigest, prior.candidateDigest);
+              await session.dispatch.refresh();
+              assert.equal(fixture.attempts.size, 2);
+              assert.deepEqual(session.prepares, [1]);
+            }
             if (useConst || paired) {
               assert.equal(fixture.claims.get("1")?.phase, "deliveryFailed");
               assert.deepEqual(fixture.claims.get("1")?.failure?.isolation, isolation);
