@@ -4,7 +4,7 @@ import { setImmediate } from "node:timers/promises";
 import { contentDigest } from "../../../src/execution/code-worker/protocol.mts";
 import { IssueDeliveryFailed } from "../../../src/execution/issue/deliver.mts";
 import { issueRevision, type DeliveryTracker, type IssueDetail, type IssuePull } from "../../../src/connections/issue-tracker.mts";
-import { readApprovedReviewFix, type ApprovedReviewFix } from "../../../src/workbench/issue/repair/approval.mts";
+import { readApprovedReviewFix, readApprovedReviewFixes, type ApprovedReviewFix } from "../../../src/workbench/issue/repair/approval.mts";
 import { repairFromReceipt } from "../../../src/workbench/issue/repair/proposal.mts";
 import { createIssueDispatch, type Claim } from "../../../src/workbench/issue/dispatch.mts";
 import { createPlannedIssuePublication } from "../../../src/workbench/issue/publication.mts";
@@ -157,4 +157,21 @@ test("显式普通卡恢复配置绑定 repairId，不能缺少候选或混入�
     { testFiles: [fix.files[0]] }, { testFailureNote: undefined }, { unknown: true }]) {
     assert.throws(() => readApprovedReviewFix(JSON.stringify({ ...fix, ...changed })), /PR 续修/);
   }
+});
+
+test("[AC-1] [Issue #537] 只有显式一次性配置获得固定授权，旧配置继续使用人工说明", () => {
+  const manual = { issue: 107, pull: 145, head, base: "main", files, instructions: "修复已知评审问题" };
+  assert.deepEqual(readApprovedReviewFixes("[]"), []);
+  assert.deepEqual(readApprovedReviewFixes(JSON.stringify(manual)), [manual]);
+  const { instructions: _instructions, ...target } = manual;
+  const permit = { ...target, mode: "once", repo: "A/B", issueRevision: hash, baseRevision: next, expiresAt: "2030-12-16T10:00:00Z" };
+  const [automatic] = readApprovedReviewFixes(JSON.stringify([permit]));
+  assert.deepEqual(automatic?.once, { repo: "a/b", issue: 107, pull: 145, issueRevision: hash, head, base: "main",
+    baseRevision: next, expiresAt: Date.parse(permit.expiresAt) });
+  assert.deepEqual(automatic?.files, files);
+  for (const change of [{ mode: undefined }, { repo: undefined }, { issueRevision: undefined }, { baseRevision: undefined },
+    { baseRevision: "0".repeat(40) }, { expiresAt: "2030-02-30T10:00:00Z" }, { files: [] }, { instructions: "扩大范围" }]) {
+    assert.throws(() => readApprovedReviewFixes(JSON.stringify({ ...permit, ...change })), /PR 续修/);
+  }
+  assert.throws(() => readApprovedReviewFixes(JSON.stringify([manual, permit])), /同一工单/);
 });

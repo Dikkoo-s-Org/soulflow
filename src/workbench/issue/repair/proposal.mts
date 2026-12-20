@@ -3,7 +3,7 @@ import { sha256HexPattern, sha256Hex } from "../../../integrity/sha256.mts";
 import { isDeepStrictEqual } from "node:util";
 import { scrubAuditText } from "../../../audit/redaction.mts";
 import { readDecisionAnswers } from "../../../decisions/questions.mts";
-import type { DeliveryReviewReceipt } from "../../../planning/delivery-review.mts";
+import { deliveryReviewPacketId, type DeliveryReviewPacket, type DeliveryReviewReceipt } from "../../../planning/delivery-review.mts";
 import { approvedReviewFixInstructionLimit, type ApprovedReviewFix } from "./approval.mts";
 import type { DecisionCard } from "../../decisions/demo.mts";
 import type { Claim } from "../../../delivery/issue/state.mts";
@@ -26,6 +26,56 @@ const question = {
 
 export type ReviewRepair = { id: string; fix: ApprovedReviewFix; batch: PlannedIssueBatch };
 type RepairUnavailable = { reason: string };
+
+type ReviewFinding = NonNullable<DeliveryReviewReceipt["implementation"]>;
+type FindingSource = { axis: "implementation" | "requirements"; criterion?: string; references: ReviewFinding["evidence"] };
+export type AutomaticRepairEvidence = { packetId: string; baseRevision: string; criteria: string[];
+  findings: { summary: string; sources: FindingSource[] }[] };
+export type AutomaticRepair = { fix: ApprovedReviewFix; evidence: AutomaticRepairEvidence };
+
+export function automaticRepairEvidence(packet: DeliveryReviewPacket, receipt: DeliveryReviewReceipt,
+  baseRevision: string): AutomaticRepairEvidence | undefined {
+  const { implementation, requirements } = receipt;
+  if (receipt.status !== "block" || !implementation || !requirements || receipt.packetId !== deliveryReviewPacketId(packet)
+    || !isDeepStrictEqual(receipt.key, packet.key)) return;
+
+  const criteria = new Map(packet.criteria.map(row => [row.criterion, row.text]));
+  const remaining = new Set(criteria.keys());
+  if (!remaining.size || remaining.size !== packet.criteria.length || requirements.criteria.length !== remaining.size
+    || requirements.criteria.some(row => !remaining.delete(row.criterion))) return;
+
+  const evidence = new Map(packet.evidence.map(item => [item.id, item]));
+  // 部分证明或单纯缺少测试不能作为自动修复的依据。
+  const verified = new Set(packet.evidence.flatMap(item => item.kind === "verification"
+    && (item.outcome === "fail" || item.outcome !== "partial" && item.supportsPass !== false) ? item.criteria : []));
+  if ([...criteria.keys()].some(id => !verified.has(id))) return;
+
+  const findings = new Map<string, AutomaticRepairEvidence["findings"][number]>();
+  function add(finding: ReviewFinding, axis: FindingSource["axis"], criterion?: string) {
+    const criterionRef = criterion === undefined ? undefined : `criterion:${criterion}`;
+    const defect = new Set<string>();
+    for (const { ref, quote } of finding.evidence) {
+      const item = evidence.get(ref);
+      const text = ref === criterionRef && criterion !== undefined ? criteria.get(criterion) : item?.text;
+      if (!text?.includes(quote) || scrubAuditText(quote) !== quote || scrubAuditText(ref) !== ref
+        || (criterion !== undefined && item?.kind === "verification" && !item.criteria.includes(criterion))) return false;
+      if (item?.kind === "change" || item?.kind === "verification" && item.outcome === "fail") defect.add(JSON.stringify([ref, quote]));
+    }
+    if (finding.status !== "block") return true;
+    if (!defect.size) return false;
+    const summary = finding.summary.trim().replace(/\s+/gu, " ");
+    const identity = JSON.stringify([summary, [...defect].sort()]);
+    const source = { axis, ...(criterion === undefined ? {} : { criterion }), references: finding.evidence };
+    const existing = findings.get(identity);
+    if (existing) existing.sources.push(source);
+    else findings.set(identity, { summary, sources: [source] });
+    return true;
+  }
+
+  if (!add(implementation, "implementation") || requirements.criteria.some(row => !add(row, "requirements", row.criterion))
+    || !findings.size) return;
+  return { packetId: receipt.packetId, baseRevision, criteria: [...criteria.keys()], findings: [...findings.values()] };
+}
 
 export function approvedRepairFiles(claim: Claim): string[] {
   const amendment = activePrePrAmendment(claim);

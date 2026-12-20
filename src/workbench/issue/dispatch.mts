@@ -22,6 +22,7 @@ import { createIssueReadyQueue } from "./ready-queue.mts";
 import { issueDispatchSnapshot, resolutionEvidence } from "./view.mts";
 import type { IssueUsage } from "./usage.mts";
 import { createIssueReviewRepairs } from "./repair/dispatch.mts";
+import type { AutomaticRepair } from "./repair/proposal.mts";
 import { issuePublicationKeys } from "./publication.mts";
 import { createPrePrAmendmentAuthorization } from "./amendment/authorization.mts";
 import { createIssueDeliveryReviews } from "./reviews.mts";
@@ -62,7 +63,7 @@ export function createIssueDispatch(tracker: IssueTracker, store: Checkpoint<Sto
   const allowedIssues = delivery && new Set(delivery.specs.keys());
   const connectionFor = (actor: string) => memberTrackers.get(actor) ?? tracker;
   const subject = (number: number) => `${tracker.repo}#${number}`;
-  function save(c: StoredClaim, event?: string, patchCheck?: PatchIssue, takeover?: TakeoverRecord) {
+  function save(c: StoredClaim, event?: string, patchCheck?: PatchIssue, takeover?: TakeoverRecord, automatic?: AutomaticRepair) {
     const existing = claims.get(c.number);
     // 异步交付可能持有旧快照，登记事务独立更新同一认领的接手历史。
     if (!takeover && existing?.requestId === c.requestId && existing.takeovers && c.takeovers !== existing.takeovers) {
@@ -88,6 +89,11 @@ export function createIssueDispatch(tracker: IssueTracker, store: Checkpoint<Sto
       ...(c.target ? { branch: c.target.branch } : {}), ...(eventHead ? { head: eventHead } : {}),
       ...(failure ? { failure } : {}), ...(c.retryCount ? { retryCount: c.retryCount } : {}),
       ...(patchCheck ? { patchCheck } : {}),
+      ...(automatic ? { automaticReview: { permit: automatic.fix.once, files: automatic.fix.files, ...automatic.evidence } } : {}),
+      ...(event === "review-fix-checked" && c.checked?.reviewRunReceipt && c.checked.validation ? {
+        reviewCheck: { tree: c.checked.reviewRunReceipt.tree, commands: c.checked.validation.commands.map(({ step, exitCode }) => ({ step, exitCode })),
+          passed: c.checked.validation.passed.length, skipped: c.checked.validation.skipped.length },
+      } : {}),
       ...(!takeover && c.reviewFix ? { reviewFix: c.reviewFix } : {}),
       ...(!takeover && c.repairContinuation ? { repairContinuation: c.repairContinuation } : {}),
       ...(c.deviceWait ? { deviceWait: c.deviceWait } : {}),
@@ -330,6 +336,8 @@ export function createIssueDispatch(tracker: IssueTracker, store: Checkpoint<Sto
   const { dispatchReviewFix, confirmReviewFix } = createIssueReviewRepairs({
     delivery, claims, jobs, maxActive, signal: abort.signal, repo: tracker.repo, connectionFor,
     save, subject, permits, stillAssignee, activeReviewScope, currentRepair,
+    oncePolicy: { evaluate: reviews.automaticRepair, pause: reviews.noteAutomaticPause,
+      start: (claim, automatic) => save(claim, "review-fix-started", undefined, undefined, automatic) },
   });
   function queueRetry(c: Claim) {
     // 进入远端发布后的尝试只能核对回执。重试沿用原工单的持久化授权和源码版本。
