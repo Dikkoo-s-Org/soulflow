@@ -372,9 +372,11 @@ export function createCodeWorkerPool(store: Checkpoint<WorkerAttempt, RemoteCode
         const buildOffer = (payload: CodeWork) => ({ id, digest: contentDigest(JSON.stringify(payload)),
           version: workerProtocolVersion, work: payload, ...(startGuard ? { startVersion: startGuard.version } : {}) });
         // 可选资料放不下时仍派发原任务。占位前确定唯一载荷，回执和重连都核对这份摘要。
-        const supplemented = optionalContext ? { ...work, context: optionalContext } : undefined;
+        const supplemented = optionalContext && Buffer.byteLength(optionalContext) <= (device.maxContextBytes ?? 0)
+          ? { ...work, context: optionalContext } : undefined;
         let offer = buildOffer(supplemented && validCodeWork(supplemented, config) ? supplemented : work);
-        if (offer.work !== work && Buffer.byteLength(JSON.stringify({ offer })) > config.messageBytes) offer = buildOffer(work);
+        const budget = Math.min(config.messageBytes, device.messageBytes ?? 0);
+        if (offer.work !== work && Buffer.byteLength(JSON.stringify({ offer })) > budget) offer = buildOffer(work);
         const { digest } = offer;
         if (Buffer.byteLength(JSON.stringify({ offer })) > config.messageBytes) throw Error("工单上下文超过设备接收上限。");
         const assignedAt = now();
