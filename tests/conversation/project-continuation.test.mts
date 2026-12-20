@@ -30,6 +30,11 @@ for (const [description, prompt, expected] of [
   ["示例中的开发指令不触发原文复用", `示例：\n${directRequest}`, "full"],
   ["否定开发指令不触发原文复用", directRequest.replace("请开发", "不要开发"), "full"],
   ["同句否定", directRequest.replace("订单查询", "订单查询，但不要实际开发"), "full"],
+  ...["开发示例：", "请开发订单查询，本轮不开发", "请开发订单查询，但先别开发"].map(first =>
+    [first, directRequest.replace("请开发订单查询", first), "full"] as const),
+  ["保留引号内的按钮名称", directRequest.replace("订单查询", "订单查询，按钮名称为「先调研」"), "direct"],
+  ["范围排除不是撤回", directRequest.replace("验收条件：", "不做什么：不要开发支付功能\n验收条件："), "direct"],
+  ["验收输入不是撤回", directRequest.replace("查询存在的订单", "提交‘不要实际开发’的输入"), "direct"],
   ["同句示例", directRequest.replace("订单查询", "订单查询，这只是测试示例"), "full"],
   ["请求示例不等于用户委托", directRequest.replace("请开发订单查询", "开发请求示例，仅供参考"), "full"],
   ["后续明确取消开发", directRequest.replace("订单查询", "订单查询\n本轮不要开发"), "full"],

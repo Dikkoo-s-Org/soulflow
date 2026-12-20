@@ -329,9 +329,13 @@ function planningDirective(subject: string) {
   return match[1] ? "switch" : "direct";
 }
 
-export function requestedDepth(prompt: string) {
+export function planningInstruction(prompt: string) {
   // 引文和代码是任务材料。留一个占位符，避免删除后将两侧文字拼成新指令。
-  const instruction = prompt.replace(/\x60{3}[\s\S]*?\x60{3}|\x60[^\x60\n]*\x60|「[^」]*」|『[^』]*』|“[^”]*”|‘[^’]*’|"[^"\n]*"|'[^'\n]*'/gu, "…");
+  return prompt.replace(/\x60{3}[\s\S]*?\x60{3}|\x60[^\x60\n]*\x60|「[^」]*」|『[^』]*』|“[^”]*”|‘[^’]*’|"[^"\n]*"|'[^'\n]*'/gu, "…");
+}
+
+export function requestedDepth(prompt: string) {
+  const instruction = planningInstruction(prompt);
   const modes = /(?:仅|只)(?:需|要|做|进行)?调研|仅做研究|\bresearch[ -]only\b|(?:深度|深入|完整)规划|\bdeep planning\b/giu;
   let depth: "research-only" | "deep" | "full" | undefined;
   for (const match of instruction.matchAll(modes)) {

@@ -1,6 +1,6 @@
 import type { Artifact, DirectPreparation, Flow, Phase, PhaseTarget } from "./state.mts";
 import { maxArtifactTextLength, publicResearchHeader } from "./phases.mts";
-import { conflictsWithShortcut, documentEvidenceMarkers, isRepositorySource, projectArtifact, requestedDepth, stripDocumentEvidence } from "./phase-output.mts";
+import { conflictsWithShortcut, documentEvidenceMarkers, isRepositorySource, planningInstruction, projectArtifact, requestedDepth, stripDocumentEvidence } from "./phase-output.mts";
 import { isDeepStrictEqual } from "node:util";
 import { sha256Hex, sha256HexPattern } from "../../integrity/sha256.mts";
 import { issueRevision } from "../../connections/issue-tracker.mts";
@@ -34,7 +34,7 @@ function publishedMaterial(text: string) {
   return { body, dependencies };
 }
 
-function directMaterial(text: string, issue: boolean): DirectMaterial | undefined {
+function directMaterial(text: string, issue: boolean): DirectMaterial | "needs-planning" | undefined {
   if (!text.trim() || text.length > maxArtifactTextLength || scrubAuditText(text) !== text) return;
   const published = issue && text.startsWith("工单 ") ? publishedMaterial(text) : undefined;
   if (!published && (text.includes("<!--") || /^(?:[ \t]*>| {4}|\t|[ \t]*```|[ \t]*~~~)/mu.test(text))) return;
@@ -67,7 +67,6 @@ function directMaterial(text: string, issue: boolean): DirectMaterial | undefine
     || /^(?:依赖|前置依赖|前置条件)[：:](?!\s*(?:无|无依赖)$)/u.test(line)
     || /(?:必须先合入|需要先合并|[：:]\s*(?:待确认|待补充|尚未确定|待定)[。.]?$)/u.test(line))) return;
   const decisions = lines.filter(line => line !== scope && !/^不做什么[：:]/u.test(line)).join("\n");
-  if (conflictsWithShortcut(decisions)) return;
   for (const line of lines.slice(start)) {
     const match = criterion.exec(line);
     if (!match || Number(match[1]) !== validation.length + 1) return;
@@ -81,6 +80,7 @@ function directMaterial(text: string, issue: boolean): DirectMaterial | undefine
   }
   const instructions = prefix.filter(line => line !== scope && !/^验收(?:条件|标准|要求)?[：:]?$/u.test(line)).join("\n");
   if (!validation.length || !instructions.trim() || instructions.length > 2000) return;
+  if (conflictsWithShortcut(decisions)) return "needs-planning";
   return { instructions, paths: files, dependencies: published?.dependencies ?? [], validation };
 }
 
@@ -93,8 +93,11 @@ export function prepareDirectPlan(flow: Flow, planSha256: string, issue?: number
     || !sha256HexPattern.test(planSha256) || flow.source.kind !== "request" || flow.source.upstream.length
     || !flow.source.id || !Number.isSafeInteger(flow.source.version) || flow.source.version < 1) return;
   const depth = requestedDepth(flow.prompt);
-  if (depth === "research-only" || depth === "deep" || publicResearchHeader.test(flow.prompt.split(/\r?\n/u)[0]?.trim() ?? "")
-    || /(?:先调研|进行调研|补充调研|调研后|先研究|只是测试|仅供参考|请求示例|仅供示例|仅作示例|(?:不要|请勿|暂不|禁止|不需要)(?:实际|直接|继续|自动|再)*(?:开发|实现|执行|交付|派发))/u.test(flow.prompt)) return;
+  const directions = planningInstruction(flow.prompt).split(/\r?\n/u).filter(line =>
+    !/^\s*(?:AC-\d+|不做什么)[：:]/u.test(line));
+  if (depth === "research-only" || depth === "deep" || publicResearchHeader.test(directions[0]?.trim() ?? "")
+    || directions.some(line => /先调研|进行调研|补充调研|调研后|先研究|只是测试|仅供参考|示例|暂缓执行/u.test(line)
+      || /(?:不|不要|请勿|暂不|禁止|不需要|别|取消)(?:实际|直接|继续|自动|再)*(?:开发|实现|执行|交付|派发)/u.test(line))) return;
   const requested = flow.discoveredIssue ?? requestedIssueTarget(flow.prompt);
   if (requested?.number !== issue || (issue === undefined && /(?:[#＃]|\/issues\/)\d+/u.test(flow.prompt))) return;
   const direct: DirectPreparation = { ...repository, planSha256,
@@ -106,7 +109,7 @@ export function prepareDirectPlan(flow: Flow, planSha256: string, issue?: number
     const candidate = project.issueCandidates?.[0];
     // 普通工单仍可由原规划入口补齐资料。额外要求不能被工单正文覆盖。
     if (!candidate?.body || !/(?:^工单 |^AC-\d+[：:]|<!-- souflow-issue:)/mu.test(candidate.body)
-      || (!flow.discoveredIssue && !new RegExp(`(?:#|＃|/issues/|工单\\s*)${issue}[。.!！\\s]*$`, "u").test(flow.prompt))) return;
+      || (!flow.discoveredIssue && !/^[^#＃\r\n]*(?:#|\/issues\/)\d+\/?[。.!！\s]*$/u.test(flow.prompt))) return;
     if (flow.discoveredIssue && flow.discoveredIssue.repo.toLowerCase() !== repository.repo.toLowerCase()) {
       return blocked("指定工单的仓库与当前连接不符，请核对仓库后重新规划。");
     }
@@ -118,6 +121,7 @@ export function prepareDirectPlan(flow: Flow, planSha256: string, issue?: number
     text = candidate.body;
   }
   const material = directMaterial(text, issue !== undefined);
+  if (material === "needs-planning") return;
   if (!material) return issue === undefined ? undefined
     : blocked(`指定工单 #${issue} 的实施结果、修改路径、依赖或逐项验收无法核对，请补齐原工单后重新规划。`);
   if (material.dependencies.length) {

@@ -136,7 +136,8 @@ test("[AC-2] [Issue #562] 实际发布模板经正式队列和原选单校验进
 });
 
 test("[AC-2] [Issue #562] 用户附加的限制不能被工单原文覆盖", async () => {
-  for (const extra of ["仅允许修改 tests/orders.mts", "暂缓执行", "先调研再决定是否实施"]) {
+  for (const extra of ["仅允许修改 tests/orders.mts", "暂缓执行", "先调研再决定是否实施",
+    "仅允许修改 tests/orders.mts，目标仍是 #42", "暂缓执行 #42"]) {
     const fixture = await directIssueFixture(await directPublishedIssue());
     try {
       const flow = await fixture.submit(randomUUID(), `请开发工单 #42，${extra}`);
@@ -146,6 +147,18 @@ test("[AC-2] [Issue #562] 用户附加的限制不能被工单原文覆盖", asy
       assert.deepEqual(fixture.service.cards([flow], "member"), []);
     } finally { await fixture.close(); }
   }
+});
+
+test("[AC-2] [Issue #562] 高风险目标需要规划，不等于正文缺失", async () => {
+  const issue = await directPublishedIssue();
+  issue.body = issue.body.replace("按订单编号返回状态", "修改查询权限");
+  const fixture = await directIssueFixture(issue);
+  try {
+    const flow = await fixture.submit();
+    assert.equal(flow.direct, undefined);
+    assert.ok(fixture.counts.phase > 0);
+    assert.equal(fixture.counts.claim, 0);
+  } finally { await fixture.close(); }
 });
 
 for (const mode of ["目标变化", "正文截断", "版本不符", "缺少路径", "重复编号", "越界路径", "伪造引用", "缺失依赖"] as const) {
