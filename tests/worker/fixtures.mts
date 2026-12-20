@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import { EventEmitter, once } from "node:events";
 import { setImmediate } from "node:timers/promises";
 import { issueRevision, type DeliveryTracker, type IssueDetail, type IssuePull } from "../../src/connections/issue-tracker.mts";
-import { IssueDeviceUnavailable } from "../../src/delivery/execution-contracts.mts";
+import { IssueDeliveryFailed, IssueDeviceUnavailable } from "../../src/delivery/execution-contracts.mts";
+import { workerDeliveryFailure } from "../../src/execution/code-worker/attempt.mts";
 import { createCodeWorkerPool, type CodeWorkerPool, type WorkerAttempt } from "../../src/execution/code-worker/pool.mts";
 import { contentDigest, type CodeOffer, type CodeWork } from "../../src/execution/code-worker/protocol.mts";
 import { currentDevelopmentPlan } from "../../src/planning/conversation/flow.mts";
@@ -55,11 +56,12 @@ export function startOffer(workers: CodeWorkerPool, device: QueueDevice, offer: 
   return thread;
 }
 
-export function submitTestedOffer(workers: CodeWorkerPool, device: QueueDevice, offer: CodeOffer) {
+export function submitTestedOffer(workers: CodeWorkerPool, device: QueueDevice, offer: CodeOffer,
+  edits?: readonly { path: string; before: string; after: string }[]) {
   const receipt = { id: offer.id, digest: offer.digest };
   const [file] = offer.work.files;
   assert.ok(file);
-  const result = { report: "测试候选补丁", edits: [{ path: file.path, before: "false", after: "true" }] };
+  const result = { report: "测试候选补丁", edits: edits ?? [{ path: file.path, before: "false", after: "true" }] };
   const output = JSON.stringify(result);
   assert.equal(workers.receipt(device, { ...receipt, at: 3, phase: "tested", patch: contentDigest(output), output }), 200);
   return result;
@@ -70,9 +72,14 @@ export function finishOffer(workers: CodeWorkerPool, device: QueueDevice, offer:
   submitTestedOffer(workers, device, offer);
 }
 
+type QueueSource = { path: string; text: string };
+
 export async function queueFixture(numbers: number[], baseRevision = base,
-  files: ReadonlyMap<number, { path: string; text: string }> = new Map()) {
-  const sourceFor = (number: number) => files.get(number) ?? { path: fileFor(number), text: fileText };
+  files: ReadonlyMap<number, QueueSource & { additional?: readonly QueueSource[] }> = new Map()) {
+  const sourcesFor = (number: number): QueueSource[] => {
+    const source = files.get(number);
+    return source ? [{ path: source.path, text: source.text }, ...(source.additional ?? [])] : [{ path: fileFor(number), text: fileText }];
+  };
   const issueNumbers = [...new Set([1, 2, 3, ...numbers])];
   const flow = await readyQualityFlow();
   flow.project = { repository: { revision: baseRevision, commits: [] }, plan: { status: "read" }, github: { status: "read" } };
@@ -80,7 +87,7 @@ export async function queueFixture(numbers: number[], baseRevision = base,
   assert.ok(plan);
   const planVersion = plan.version;
   const drafts: QualityTicket[] = issueNumbers.map(number => ({ id: `T${number}`, title: `工单 ${number}`, instructions: `开发 ${number}`,
-    paths: [sourceFor(number).path], criteria: ["AC-1"], dependsOn: [], validation }));
+    paths: sourcesFor(number).map(file => file.path), criteria: ["AC-1"], dependsOn: [], validation }));
   const quality = await reviewQuality(qualityPacket(flow, baseRevision, id(1), drafts),
     { id: id(1), base: baseRevision, items: drafts }, passingQualityReview, new AbortController().signal);
   const binding = { policy: quality.policy, flowDigest: quality.flowDigest, batchDigest: quality.batchDigest };
@@ -95,7 +102,7 @@ export async function queueFixture(numbers: number[], baseRevision = base,
   };
   const claim = (number: number): Claim => ({ ...read(number), requestId: id(1), claimedBy: queueOwner, account: queueOwner, syncedAt: 0,
     phase: "waiting", approval: { flowId: flow.id, planId: plan.id, version: plan.version, quality: binding, issueRevision: issueRevision(read(number)) },
-    delivery: { baseRevision, files: [sourceFor(number).path], dependsOn: [], instructions: `开发 ${number}` } });
+    delivery: { baseRevision, files: sourcesFor(number).map(file => file.path), dependsOn: [], instructions: `开发 ${number}` } });
   const claims = new Map(numbers.map(number => [String(number), claim(number)]));
   const attempts = new Map<string, WorkerAttempt>();
   const accepted: string[] = [];
@@ -116,11 +123,11 @@ export async function queueFixture(numbers: number[], baseRevision = base,
         return pull;
       } } };
   function work(number: number, executionRevision = baseRevision, upstream: string[] = []): CodeWork {
-    const { path, text } = sourceFor(number);
+    const editableFiles = sourcesFor(number);
     return { repo: queueRepo, issue: number, issueRevision: issueRevision(read(number)), revision: executionRevision, upstream,
       plan: { flowId: flow.id, version: planVersion, flowDigest: binding.flowDigest, batchDigest: binding.batchDigest },
-      files: [{ path, sha256: contentDigest(text), bytes: Buffer.byteLength(text) }],
-      instructions: `开发 ${number}`, context: JSON.stringify({ editableFiles: [{ path, text }], readOnlySources: {} }) };
+      files: editableFiles.map(({ path, text }) => ({ path, sha256: contentDigest(text), bytes: Buffer.byteLength(text) })),
+      instructions: `开发 ${number}`, context: JSON.stringify({ editableFiles, readOnlySources: {} }) };
   }
   function open(options: { query?: boolean; delivery?: Partial<IssueDeliveryOptions>; beforeExecute?: (issue: number) => Promise<void>;
     beforeOffer?: (issue: number) => Promise<void>; retainedArtifactOnDeferral?: string; rejectCleanupAudit?: boolean;
@@ -171,6 +178,7 @@ export async function queueFixture(numbers: number[], baseRevision = base,
           }
           throw error;
         });
+        if (result.phase === "failed") throw new IssueDeliveryFailed(workerDeliveryFailure(result));
         assert.equal(result.phase, "tested");
         return { workspace: "fixture", branch, base: "main", head: options.headFor?.(number) ?? revision, executionRevision };
       }, ...options.delivery,
