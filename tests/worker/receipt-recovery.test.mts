@@ -411,7 +411,7 @@ test("AC-1 · 设备只从真实 Node 普通及嵌套断言中回传安全定位
 
 test("[AC-1] [Issue #415] 已获批但未改动的测试失败不能归因为候选断言", async t => {
   const otherBody = 'import assert from "node:assert/strict";\nimport test from "node:test";\ntest("未改动断言", () => assert.fail("fixture-private-unchanged"));\n';
-  for (const body of ["", ordinaryAssertion]) await t.test(body ? "混合候选及未改动失败" : "只有未改动文件失败", async child => {
+  for (const body of ["", ordinaryAssertion]) await t.test(`[AC-1] [Issue #415] ${body ? "混合候选及未改动失败" : "只有未改动文件失败"}`, async child => {
     const { attempt, trace } = await runDeviceTestFailure(child, diagnosticScope, { body, otherBody });
     assert.deepEqual(trace.map(({ step, status }) => [step, status]), [["install", 0], ["check", 1]]);
     assert.deepEqual(attempt.candidateFiles?.map(file => file.path), [testFiles[0]]);
@@ -431,7 +431,7 @@ test("[AC-1] [Issue #415] 未改动的获批文件仍保留类型及 Biome 诊�
     { name: "Biome", otherBody: "let reserve = 3;\n", lint: useConstLint(), qualityExitCode: 1 as const,
       diagnostic: `${testFiles[1]}:1:1 ${useConstCode}` },
   ];
-  for (const { name, diagnostic, ...fixture } of cases) await t.test(name, async child => {
+  for (const { name, diagnostic, ...fixture } of cases) await t.test(`[AC-1] [Issue #415] 未改动文件 ${name}`, async child => {
     const { attempt } = await runDeviceTestFailure(child, diagnosticScope, { body: "", ...fixture });
     assert.deepEqual(attempt.candidateFiles?.map(file => file.path), [testFiles[0]]);
     assert.deepEqual(attempt.isolation?.diagnostics, [diagnostic]);

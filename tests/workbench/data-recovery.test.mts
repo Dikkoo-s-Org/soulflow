@@ -276,7 +276,8 @@ test("旧认领和选单沿用原授权，损坏的版本引用拦截本区恢�
 });
 
 test("[AC-2] [AC-3] [AC-4] [Issue #408] 工作台启动恢复原认领与选单，坏行阻止本区补写及授权使用", async t => {
-  for (const damaged of [undefined, "claim", "proposal"] as const) await t.test(damaged ?? "合法旧记录", async child => {
+  for (const damaged of [undefined, "claim", "proposal"] as const) await t.test(
+    damaged ? `[AC-4] [Issue #408] 拦截损坏的 ${damaged}` : "[AC-2] [AC-3] [Issue #408] 合法旧记录", async child => {
     const root = await mkdtemp(join(tmpdir(), "souflow-checkpoint-http-"));
     child.after(() => rm(root, { recursive: true, force: true }));
     const database = join(root, "workbench.sqlite");
