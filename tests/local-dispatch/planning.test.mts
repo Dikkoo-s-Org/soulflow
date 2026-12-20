@@ -332,11 +332,6 @@ test("固定提交上的工单编辑范围", async t => {
       ["预期结果改变", request({ ...candidate, validation: checks.map(check => ({ ...check, expected: "待办已删除" })) })],
       ["存在前置依赖", request({ ...candidate, dependsOn: ["T2"], delivery: { ...candidate.delivery,
         prerequisites: [{ ticket: "T2", reason: "需要待办读取接口" }] } })],
-      ["冻结后新增路径", request({ ...candidate, editPaths: [later] })],
-      ["只读文件作为编辑路径", request({ ...candidate, editPaths: [guide] })],
-      ["符号链接", request({ ...candidate, editPaths: [linked] })],
-      ["路径越界", request({ ...candidate, editPaths: ["../outside.mts"] })],
-      ["编辑路径超限", request({ ...candidate, editPaths })],
       ["来源不在冻结提交", request({ ...candidate, sources: [later] })],
     ];
     for (const [name, prompt] of invalid) await suite.test(`[AC-2] [Issue #558] ${name}时回退一次并采用不同模拟响应`, async context => {
@@ -346,6 +341,26 @@ test("固定提交上的工单编辑范围", async t => {
       assert.deepEqual(batch.tickets.map(item => [item.id, item.paths]), [["T9", [firstPath]]]);
       noEffects(effects);
     });
+
+    // 计划与原文相同时，只有冻结文件权限和容量能拒绝这些编辑范围。
+    for (const [reason, paths] of [["冻结后新增", [later]], ["只读", [guide]], ["符号链接", [linked]],
+      ["越界", ["../outside.mts"]], ["超限", editPaths]] as const) {
+      await suite.test(`[AC-2] [Issue #558] 计划与原文一致也不能直接编辑${reason}路径`, async context => {
+        const invalidTicket = { ...candidate, editPaths: paths, sources: [] };
+        const replies = [generated, invalidTicket];
+        const { dispatch, calls, effects } = planningDispatch(repo, context, () => [replies.shift()]);
+        const flow = flowFor(request(invalidTicket));
+        const section = currentDevelopmentPlan(flow)?.sections[0];
+        assert.ok(section);
+        section.text = flow.prompt;
+        const batch = await dispatch.planGitHub(flow, "invalid-scope");
+        assert.equal(calls.length, 1);
+        assert.deepEqual(batch.tickets.map(t => [t.id, t.paths]), [["T9", [firstPath]]]);
+        await assert.rejects(dispatch.planGitHub(flow, "invalid-reply"), /编辑文件/);
+        assert.equal(calls.length, 2);
+        noEffects(effects);
+      });
+    }
 
     await suite.test("[AC-2] [Issue #558] 目标缺失、重复、多行或验收无法精确对应时使用模拟拆单", async context => {
       const combined = [outcome, second.delivery.outcome].join("\n");
