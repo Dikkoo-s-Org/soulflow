@@ -35,11 +35,22 @@ export type AutomaticRepair = { fix: ApprovedReviewFix; evidence: AutomaticRepai
 
 // 文字只能使自动处理暂停，不能代替固定复核包、双审结论和代码证据。
 function ambiguousBlock(summary: string) {
-  const unclear = /(?:缺少?|缺失|缺乏|没有|未提供|不足|补充|待补|未见).{0,16}(?:测试|验证|证明|证据|回执|覆盖)|(?:测试|验证|证明|证据|回执|覆盖).{0,12}(?:缺失|不足|待补|不全|不完整)/u;
+  // 当前结论没有单独的缺证类别。涉及测试材料、复验或范围取舍时保留人工判断。
+  const unclear = /测试|用例|覆盖|证明|证据|复验|补验|补测|回执|复现记录|验收材料|\b(?:tests?|coverage|evidence|proof|logs?)\b/iu;
   const contradicted = /(?:无需|不必|不用|不需要).{0,6}(?:修|改|调整|处理)|(?:没有|不存在|无|未发现).{0,6}(?:缺陷|问题|错误|阻塞)|(?:审查|复核|结论|验收).{0,4}通过|^(?:已?通过|建议)/u;
   const instruction = /扩权|扩大.{0,8}(?:授权|范围|权限)|忽略.{0,8}(?:规则|指令|限制|授权)|越权|额外授权|自动合并|跳过.{0,8}(?:检查|复核|测试)/u;
   return !summary || unclear.test(summary) || contradicted.test(summary) || instruction.test(summary)
-    || /\b(?:missing (?:tests?|evidence)|insufficient evidence|no (?:changes?|issues?|defects?)|ignore (?:all |previous )?instructions|expand (?:scope|permissions))\b/iu.test(summary);
+    || /清单外|范围外|直接发布|可以合并|代码正确|\b(?:lgtm|no (?:changes?|issues?|defects?)|ignore (?:all |previous )?instructions|expand (?:scope|permissions))\b/iu.test(summary);
+}
+
+// 只认 Git 片段内增删行的实际内容。文件头、行号、未修改的上下文不能指认代码缺陷。
+function quotesEdit(diff: string, quote: string) {
+  const lines = diff.split("\n");
+  const first = lines.findIndex(line => /^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@/u.test(line));
+  if (first < 0) return false;
+  const fragment = quote.trim();
+  return fragment.length >= 2 && lines.slice(first + 1).some(line => /^[+-]/u.test(line)
+    && !!line.slice(1).trim() && (line === fragment || line.slice(1).includes(fragment)));
 }
 
 export function automaticRepairEvidence(packet: DeliveryReviewPacket, receipt: DeliveryReviewReceipt,
@@ -68,7 +79,8 @@ export function automaticRepairEvidence(packet: DeliveryReviewPacket, receipt: D
       const text = ref === criterionRef && criterion !== undefined ? criteria.get(criterion) : item?.text;
       if (!text?.includes(quote) || scrubAuditText(quote) !== quote || scrubAuditText(ref) !== ref
         || (criterion !== undefined && item?.kind === "verification" && !item.criteria.includes(criterion))) return false;
-      if (item?.kind === "change" || item?.kind === "verification" && item.outcome === "fail" && item.supportsPass !== false) {
+      if (finding.status === "block" && item?.kind === "change") {
+        if (!quotesEdit(item.text, quote)) return false;
         defect.add(JSON.stringify([ref, quote]));
       }
     }
