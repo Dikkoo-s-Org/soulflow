@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import { auditDecisionAnswers, scrubAuditText } from "../../audit/redaction.mts";
 import { publicResearchQuery } from "../../planning/conversation/phases.mts";
 import type { Checkpoint, RecordEvents } from "../../audit/contracts.mts";
@@ -339,18 +340,21 @@ export function createCodexInbox(workspace: string, options: {
             }
             const origin = clarificationOrigin(step.flow, step.phase, step.targets);
             const questions = blockers.filter(question => {
-              // 模型可能在同一需求中复用 choice 等通用编号，编号相同不能证明问题已解决。
-              const answered = step.flow.clarifications?.some(answer => !!answer.answer.trim()
-                && answer.origin?.request.id === origin.request.id && answer.origin.request.version === origin.request.version
-                && answer.origin.revision === origin.revision
-                && answer.origin.requirements?.id === origin.requirements?.id
-                && answer.origin.requirements?.version === origin.requirements?.version
-                && answer.question.trim() === question.prompt);
+              // 同一需求里可能复用编号或题干。可回查原卡时还须确认选项与当时完全一致。
+              const matches = (card: DecisionCard) => card.flowId === step.flow.id
+                && isDeepStrictEqual(card.clarificationOrigin, origin)
+                && card.questions.some(item => item.id === question.id && item.title === question.title
+                  && item.prompt.trim() === question.prompt && isDeepStrictEqual(item.options, question.options));
+              const answered = step.flow.clarifications?.some(answer => {
+                if (!answer.answer.trim() || answer.questionId !== question.id || answer.question.trim() !== question.prompt
+                  || !isDeepStrictEqual(answer.origin, origin)) return false;
+                const card = requests.find(item => item.id === answer.cardId);
+                return !card || (matches(card) && card.status === "closed" && card.answers?.[question.id] === answer.answer);
+              });
               if (answered) return false;
               for (const card of nativeCards) {
-                const original = card.questions.find(item => item.prompt.trim() === question.prompt);
-                if (!original) continue;
-                if (card.status !== "closed" || !card.answers?.[original.id]?.trim()) unanswered = true;
+                if (!matches(card)) continue;
+                if (card.status !== "closed" || !card.answers?.[question.id]?.trim()) unanswered = true;
                 return false;
               }
               return true;

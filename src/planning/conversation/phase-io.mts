@@ -5,7 +5,7 @@ import { isDeepStrictEqual } from "node:util";
 import { sha256Hex, sha256HexPattern } from "../../integrity/sha256.mts";
 import { issueRevision } from "../../connections/issue-tracker.mts";
 import { requestedIssueTarget } from "../issue-references.mts";
-import { scrubAuditText } from "../../audit/redaction.mts";
+import { auditDecisionAnswers, scrubAuditText } from "../../audit/redaction.mts";
 import { isRecord } from "../../audit/checkpoint-validation.mts";
 
 type DirectMaterial = NonNullable<DirectPreparation["material"]>;
@@ -171,17 +171,18 @@ export function readBlockingQuestions(phase: Phase, output: string | undefined) 
     const field = envelope["阻塞问题"];
     if (typeof field !== "string" || field.length > maxArtifactTextLength) return;
     // 旧适配器可能为新增字段返回普通文本。声明了结构的结果必须完整可读。
-    if (!/^[\s]*[\[{]/u.test(field)) return [];
+    if (!/^\s*[\[{]/u.test(field)) return [];
     rows = JSON.parse(field);
   } catch { return; }
   if (!Array.isArray(rows)) return;
   const clean = (value: unknown, limit: number): value is string => typeof value === "string"
     && !!value.trim() && value.length <= limit && scrubAuditText(value) === value;
   const seen = new Set<string>();
-  const blockers = (rows as unknown[]).filter(row => isRecord(row) && row.status === "blocking"
-    && row.priority === "unresolved" && row.decision === "none");
+  const blockers = (rows as unknown[]).filter(row => !isRecord(row)
+    || (row.priority !== "resolved" && row.decision !== "confirmed"));
   const questions = blockers.flatMap(row => {
-    if (!isRecord(row) || typeof row.impact !== "string" || !["scope", "permission", "behavior", "acceptance"].includes(row.impact)
+    if (!isRecord(row) || row.status !== "blocking" || row.priority !== "unresolved" || row.decision !== "none"
+      || typeof row.impact !== "string" || !["scope", "permission", "behavior", "acceptance"].includes(row.impact)
       || !clean(row.id, 64) || !/^[a-z][a-z0-9_-]*$/u.test(row.id) || Object.hasOwn(Object.prototype, row.id)
       || seen.has(row.id) || !clean(row.title, 64) || !clean(row.prompt, 1000)
       || !Array.isArray(row.options) || row.options.length < 2 || row.options.length > 3) return [];
@@ -189,8 +190,11 @@ export function readBlockingQuestions(phase: Phase, output: string | undefined) 
       && clean(option.label, 100) && clean(option.description, 300)
       ? [{ label: option.label.trim(), description: option.description.trim() }] : []);
     if (options.length !== row.options.length || new Set(options.map(option => option.label)).size !== options.length) return [];
+    const question = { id: row.id, title: row.title.trim(), prompt: row.prompt.trim(), allowCustom: true, options };
+    // 审计强制隐藏整题答案时，不能展示一张永远无法安全接续的卡。
+    if (auditDecisionAnswers([question], { [question.id]: "" })[question.id] !== "") return [];
     seen.add(row.id);
-    return [{ id: row.id, title: row.title.trim(), prompt: row.prompt.trim(), allowCustom: true, options }];
+    return [question];
   });
   if (questions.length === blockers.length) return questions;
 }

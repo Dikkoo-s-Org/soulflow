@@ -224,6 +224,9 @@ test("[AC-1] [Issue #489] 同编号不同问题仍须询问，损坏的阻塞问
   });
   t.after(() => inbox.close());
   for (const bad of ["[", JSON.stringify([{ ...unresolvedChoice, impact: ["scope"] }]),
+    JSON.stringify([{ ...unresolvedChoice, priority: null }]),
+    JSON.stringify([{ ...unresolvedChoice, decision: undefined }]),
+    JSON.stringify([{ ...unresolvedChoice, title: "密码登录要求" }]),
     JSON.stringify([unresolvedChoice, unresolvedChoice])]) {
     field = bad;
     assert.equal(await inbox.runPhase(flow, phase, targets), "invalid-structure");
@@ -236,6 +239,34 @@ test("[AC-1] [Issue #489] 同编号不同问题仍须询问，损坏的阻塞问
   await inbox.close();
   assert.equal(await pending, "interrupted");
 });
+
+for (const change of [{ id: "deletion" }, { title: "删除权限" }, { options: [
+  { label: "仅主管可删", description: "集中审核" }, { label: "本人可删", description: "各自负责" },
+] }]) {
+  test(`[AC-2] [Issue #489] 相同题干的 ${Object.keys(change)[0]} 变化时原答复不适用`, async t => {
+    const flow = conflictFlow();
+    const { phase, targets } = conflictStage(flow, "requirements");
+    const body = Object.fromEntries(phase.fields.map(key => [key, "未交付的旧稿"]));
+    let question = unresolvedChoice;
+    const inbox = createCodexInbox(process.cwd(), { limit: 1, answerMaxLength: 100,
+      startAttempt() {
+        const output = JSON.stringify({ ...body, 阻塞问题: JSON.stringify([question]) });
+        return { ...completed(), output: () => output };
+      },
+    });
+    t.after(() => inbox.close());
+    const result = inbox.runPhase(flow, phase, targets);
+    await new Promise<void>(resolve => setImmediate(resolve));
+    const card = inbox.snapshot().requests[0];
+    assert.ok(card);
+    question = { ...unresolvedChoice, ...change };
+    assert.equal(inbox.submit(card.id, { visibility: "全部显示" }, "alice"), 200);
+    await new Promise<void>(resolve => setImmediate(resolve));
+    assert.deepEqual(inbox.snapshot().requests.map(card => card.status), ["closed", "pending"]);
+    await inbox.close();
+    assert.equal(await result, "interrupted");
+  });
+}
 
 for (const scenario of ["已答", "优先级已裁决", "普通实现", "纯调研", "正文关键词"] as const) {
   test(`[AC-1] [Issue #489] ${scenario}不产生多余补卡`, async t => {
