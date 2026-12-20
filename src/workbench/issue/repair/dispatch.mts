@@ -159,6 +159,8 @@ export function createIssueReviewRepairs({ delivery, claims, jobs, maxActive, si
     const reservation = `${fix.issue}:${fix.pull}:${fix.head}`;
     if (!delivery || repairPreflights.has(fix.issue) || uncertainReservations.has(reservation)) return;
     const c = claims.get(fix.issue);
+    // 切换启动配置不能撤销此提交已有的拒绝决定。
+    if (c?.reviewRepairs?.some(row => row.head === fix.head && row.decision === "declined")) return;
     if (c && !automatic && !integration && continuations.owns(c)) return;
     const submission = c && narrowClaim(c);
     if (!c || submission?.phase !== "submitted") return;
@@ -335,7 +337,22 @@ export function createIssueReviewRepairs({ delivery, claims, jobs, maxActive, si
           checkScope();
           return result;
         } } : remote;
+        let modelStart: string | undefined;
         const prepared = await delivery.prepare({
+          ...(once ? {
+            revalidateWorker: async () => { await verify(); checkScope(); },
+            startGuard: {
+              version: state.roundId,
+              reserve(id: string) {
+                checkScope();
+                if (modelStart !== undefined) throw Error("一次性续修已启动模型。");
+                modelStart = id;
+              },
+              confirm(id: string) {
+                if (modelStart !== id) throw Error("模型启动与本轮续修不符。");
+              },
+            },
+          } : {}),
           number: c.number, spec: { ...repairSpec, files: [...files],
             instructions: [`只处理本轮评审要求。\n${fix.instructions}`,
               ...(integration ? [`已核实的失败依据：${scrubAuditText(integration.note)}`] : []),
@@ -354,7 +371,10 @@ export function createIssueReviewRepairs({ delivery, claims, jobs, maxActive, si
           ...(replayDraft && fix.testFiles ? { failedReviewDraft: { ...replayDraft, testFiles: fix.testFiles,
             ...(replay ? { evidence: replay.candidate } : {}) } } : {}),
           ...(c.approval ? { flowId: c.approval.flowId, planVersion: c.approval.version } : {}),
-          repairing: diagnostic => save(current(), "patch-repair", diagnostic),
+          repairing: diagnostic => {
+            save(current(), "patch-repair", diagnostic);
+            if (once) throw Error("一次性续修补丁无效，保留诊断等待核对。");
+          },
         }, sessionId => save({ ...current(), sessionId }, "review-fix-connected"), signal,
         accountAssignment => save({ ...current(), accountAssignment }, "account-assigned"));
         if (prepared.base !== base || (baseRevision !== undefined || prepared.branch !== undefined) && prepared.branch !== target.branch

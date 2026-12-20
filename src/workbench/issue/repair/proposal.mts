@@ -33,6 +33,15 @@ export type AutomaticRepairEvidence = { packetId: string; baseRevision: string; 
   findings: { summary: string; sources: FindingSource[] }[] };
 export type AutomaticRepair = { fix: ApprovedReviewFix; evidence: AutomaticRepairEvidence };
 
+// 文字只能使自动处理暂停，不能代替固定复核包、双审结论和代码证据。
+function ambiguousBlock(summary: string) {
+  const unclear = /(?:缺少?|缺失|缺乏|没有|未提供|不足|补充|待补|未见).{0,16}(?:测试|验证|证明|证据|回执|覆盖)|(?:测试|验证|证明|证据|回执|覆盖).{0,12}(?:缺失|不足|待补|不全|不完整)/u;
+  const contradicted = /(?:无需|不必|不用|不需要).{0,6}(?:修|改|调整|处理)|(?:没有|不存在|无|未发现).{0,6}(?:缺陷|问题|错误|阻塞)|(?:审查|复核|结论|验收).{0,4}通过|^(?:已?通过|建议)/u;
+  const instruction = /扩权|扩大.{0,8}(?:授权|范围|权限)|忽略.{0,8}(?:规则|指令|限制|授权)|越权|额外授权|自动合并|跳过.{0,8}(?:检查|复核|测试)/u;
+  return !summary || unclear.test(summary) || contradicted.test(summary) || instruction.test(summary)
+    || /\b(?:missing (?:tests?|evidence)|insufficient evidence|no (?:changes?|issues?|defects?)|ignore (?:all |previous )?instructions|expand (?:scope|permissions))\b/iu.test(summary);
+}
+
 export function automaticRepairEvidence(packet: DeliveryReviewPacket, receipt: DeliveryReviewReceipt,
   baseRevision: string): AutomaticRepairEvidence | undefined {
   const { implementation, requirements } = receipt;
@@ -47,7 +56,7 @@ export function automaticRepairEvidence(packet: DeliveryReviewPacket, receipt: D
   const evidence = new Map(packet.evidence.map(item => [item.id, item]));
   // 部分证明或单纯缺少测试不能作为自动修复的依据。
   const verified = new Set(packet.evidence.flatMap(item => item.kind === "verification"
-    && (item.outcome === "fail" || item.outcome !== "partial" && item.supportsPass !== false) ? item.criteria : []));
+    && item.outcome !== "partial" && item.supportsPass !== false ? item.criteria : []));
   if ([...criteria.keys()].some(id => !verified.has(id))) return;
 
   const findings = new Map<string, AutomaticRepairEvidence["findings"][number]>();
@@ -59,11 +68,14 @@ export function automaticRepairEvidence(packet: DeliveryReviewPacket, receipt: D
       const text = ref === criterionRef && criterion !== undefined ? criteria.get(criterion) : item?.text;
       if (!text?.includes(quote) || scrubAuditText(quote) !== quote || scrubAuditText(ref) !== ref
         || (criterion !== undefined && item?.kind === "verification" && !item.criteria.includes(criterion))) return false;
-      if (item?.kind === "change" || item?.kind === "verification" && item.outcome === "fail") defect.add(JSON.stringify([ref, quote]));
+      if (item?.kind === "change" || item?.kind === "verification" && item.outcome === "fail" && item.supportsPass !== false) {
+        defect.add(JSON.stringify([ref, quote]));
+      }
     }
     if (finding.status !== "block") return true;
     if (!defect.size) return false;
     const summary = finding.summary.trim().replace(/\s+/gu, " ");
+    if (ambiguousBlock(summary)) return false;
     const identity = JSON.stringify([summary, [...defect].sort()]);
     const source = { axis, ...(criterion === undefined ? {} : { criterion }), references: finding.evidence };
     const existing = findings.get(identity);

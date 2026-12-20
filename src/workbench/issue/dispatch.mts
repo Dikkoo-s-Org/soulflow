@@ -171,9 +171,16 @@ export function createIssueDispatch(tracker: IssueTracker, store: Checkpoint<Sto
       } } : {}),
       async prepare(input, ...rest) {
         const claim = claims.get(input.number);
-        const startGuard = input.startGuard ?? (claim && guard(claim));
+        // 一次性启动限制和原工单的资料许可分别核对。不能用续修轮次替代资料版本。
+        const limit = input.reviewTarget && input.startGuard;
+        const startGuard = limit ? claim && guard(claim) : input.startGuard ?? (claim && guard(claim));
         if (input.reviewTarget && claim?.reviewFix && startGuard) repairs.set(claim.reviewFix, startGuard.version);
-        const prepared = await prepare(startGuard ? { ...input, startGuard } : input, ...rest);
+        const combined = limit && startGuard ? {
+          version: startGuard.version,
+          reserve(id: string) { limit.reserve(id); startGuard.reserve(id); },
+          confirm(id: string, thread: string) { limit.confirm(id, thread); startGuard.confirm(id, thread); },
+        } : startGuard ?? limit;
+        const prepared = await prepare(combined ? { ...input, startGuard: combined } : input, ...rest);
         if (claim && startGuard && version(claim) !== startGuard.version) throw new IssueDeliverySourcesChanged();
         return prepared;
       },
