@@ -2,9 +2,36 @@ import { gitSha1Pattern } from "../connections/git/object-id.mts";
 import { readCodeWorkerConfig } from "../config/runtime.mts";
 import { deliveryPath } from "../delivery/plan.mts";
 
-import type { IsolationEvidence } from "../delivery/execution-contracts.mts";
+import type { DiagnosticsIncompleteReason, IsolationEvidence } from "../delivery/execution-contracts.mts";
 
 export type { IsolationEvidence } from "../delivery/execution-contracts.mts";
+
+const reasonDescriptions = {
+  "count-limit": "诊断条数达到上限",
+  "byte-limit": "诊断超过字节预算",
+  "outside-scope": "文件不在许可范围",
+  "parse-failed": "诊断解析失败",
+  "no-location": "没有可披露位置",
+} satisfies Record<DiagnosticsIncompleteReason, string>;
+const reasonOrder = Object.keys(reasonDescriptions) as DiagnosticsIncompleteReason[];
+const diagnosticLimit = 16;
+
+function readIncompleteReasons(value: unknown, diagnostics: unknown, exitCode: unknown): DiagnosticsIncompleteReason[] | undefined {
+  if (!Array.isArray(value) || !value.length || value.length > reasonOrder.length || new Set(value).size !== value.length) return;
+  const reasons = reasonOrder.filter(reason => value.includes(reason));
+  if (reasons.length !== value.length) return;
+  // 查重报告超限或损坏时整体舍弃。能回读查重位置时，只有范围过滤可以造成缺失。
+  if (Array.isArray(diagnostics) && diagnostics.some(line => typeof line === "string" && line.includes(duplicateCode))) {
+    return reasons.length === 1 && reasons[0] === "outside-scope" ? reasons : undefined;
+  }
+  // 查重报告在筛选路径前整份限流，退出码为 1 时可能没有任何可回读的位置。
+  if (reasons.includes("count-limit")) {
+    if (diagnostics === undefined) {
+      if (exitCode !== 1) return;
+    } else if (!Array.isArray(diagnostics) || diagnostics.length !== diagnosticLimit) return;
+  }
+  return reasons;
+}
 
 const assertionCode = "TEST:ERR_ASSERTION";
 const duplicateCode = " JSCPD:NEW ";
@@ -33,26 +60,29 @@ export function validIsolationDiagnostics(evidence: IsolationEvidence, approvedF
   });
 }
 
-function duplicateDiagnostics(json: string, files: readonly string[]) {
-  if (Buffer.byteLength(json) > 16 * 1024) return;
+function duplicateDiagnostics(json: string, files: readonly string[], reasons: Set<DiagnosticsIncompleteReason>) {
+  if (Buffer.byteLength(json) > 16 * 1024) {
+    reasons.add("byte-limit");
+    return;
+  }
   try {
     const rows: unknown = JSON.parse(json);
-    if (!Array.isArray(rows) || !rows.length || rows.length > 16) return;
-    const lines = [];
-    let incomplete = false;
+    if (!Array.isArray(rows) || !rows.length) { reasons.add("parse-failed"); return; }
+    if (rows.length > diagnosticLimit) { reasons.add("count-limit"); return; }
+    const lines: string[] = [];
     for (const pair of rows) {
-      if (!Array.isArray(pair) || pair.length !== 2) return;
+      if (!Array.isArray(pair) || pair.length !== 2) { reasons.add("parse-failed"); return; }
       const visible: string[] = [];
       for (const endpoint of pair) {
         const path = duplicatePath(endpoint);
-        if (!path) return;
+        if (!path) { reasons.add("parse-failed"); return; }
         if (approvedDiagnosticPath(path, files)) visible.push(endpoint);
+        else reasons.add("outside-scope");
       }
-      if (visible.length !== 2) incomplete = true;
       if (visible.length) lines.push(`${visible[0]}${duplicateCode}${visible[1] ?? "?"}`);
     }
-    return { lines, incomplete };
-  } catch { return; }
+    return lines;
+  } catch { reasons.add("parse-failed"); return; }
 }
 
 const diagnosticCode = /^(src\/[^\s]+|tests\/[^\s]+):(\d+):(\d+) (TS\d{4,5}|BIOME:(?:error|warning|info):lint\/[a-zA-Z0-9/]+|TEST:ERR_ASSERTION)$/;
@@ -68,10 +98,10 @@ function approvedDiagnosticPath(path: string, approvedFiles?: readonly string[])
   return deliveryPath.test(path) && (approvedFiles === undefined || approvedFiles.includes(path));
 }
 
-function normalizedDiagnostic(value: string, approvedFiles?: readonly string[]) {
+function normalizedDiagnostic(value: string) {
   if (value.includes("\n") || value.includes("\r")) return;
   const match = /^((?:src|tests)\/[^\s(]+)\((\d+),(\d+)\): error (TS\d{4,5}):/.exec(value);
-  if (!match?.[1] || !match[2] || !match[3] || !match[4] || !approvedDiagnosticPath(match[1], approvedFiles)) return;
+  if (!match?.[1] || !match[2] || !match[3] || !match[4] || !approvedDiagnosticPath(match[1])) return;
   const line = Number(match[2]);
   const column = Number(match[3]);
   if (!Number.isSafeInteger(line) || line < 1 || !Number.isSafeInteger(column) || column < 1) return;
@@ -121,22 +151,26 @@ function readReviewCheckout(value: unknown): IsolationEvidence["reviewCheckout"]
 }
 
 export function readIsolationEvidence(value: unknown, maxBytes = readCodeWorkerConfig().diagnosticMaxBytes): IsolationEvidence | undefined {
-  const { step, outcome, exitCode, diagnostics, diagnosticsIncomplete, reviewCheckout } = record(value);
+  const { step, outcome, exitCode, diagnostics, diagnosticsIncomplete, diagnosticsIncompleteReasons, reviewCheckout } = record(value);
   const checkout = readReviewCheckout(reviewCheckout);
+  const reasons = readIncompleteReasons(diagnosticsIncompleteReasons, diagnostics, exitCode);
   if ((step !== "dependencies" && step !== "quality")
     || (outcome !== "exit" && outcome !== "timeout" && outcome !== "cancelled" && outcome !== "infrastructure")
     || (exitCode !== undefined && (typeof exitCode !== "number" || !Number.isInteger(exitCode) || exitCode < 1 || exitCode > 255))
     || (outcome === "exit" && (exitCode === undefined || exitCode >= 125))
     || (exitCode !== undefined && outcome !== "exit" && outcome !== "infrastructure")
     || (diagnosticsIncomplete !== undefined && diagnosticsIncomplete !== true)
+    || (diagnosticsIncompleteReasons !== undefined && (!reasons || diagnosticsIncomplete !== true
+      || step !== "quality" || outcome !== "exit"))
     || (reviewCheckout !== undefined && (step !== "quality" || !checkout))
     || (diagnostics !== undefined && (step !== "quality" || outcome !== "exit" || !Array.isArray(diagnostics)
-      || diagnostics.length < 1 || diagnostics.length > 16 || new Set(diagnostics).size !== diagnostics.length
+      || diagnostics.length < 1 || diagnostics.length > diagnosticLimit || new Set(diagnostics).size !== diagnostics.length
       || !diagnostics.every(line => typeof line === "string" && Buffer.byteLength(line) <= maxBytes)
       || exitCode === undefined || !validIsolationDiagnostics({ step, outcome, exitCode, diagnostics, ...(diagnosticsIncomplete ? { diagnosticsIncomplete } : {}) })
       || Buffer.byteLength(JSON.stringify(diagnostics)) > maxBytes))) return;
   return { step, outcome, ...(exitCode === undefined ? {} : { exitCode }), ...(diagnostics ? { diagnostics: [...diagnostics] as string[] } : {}),
-    ...(diagnosticsIncomplete ? { diagnosticsIncomplete: true } : {}), ...(checkout ? { reviewCheckout: checkout } : {}) };
+    ...(diagnosticsIncomplete ? { diagnosticsIncomplete: true } : {}),
+    ...(reasons ? { diagnosticsIncompleteReasons: reasons } : {}), ...(checkout ? { reviewCheckout: checkout } : {}) };
 }
 
 export function diagnoseIsolationFailure(error: unknown, install: boolean, signal: AbortSignal,
@@ -150,6 +184,7 @@ export function diagnoseIsolationFailure(error: unknown, install: boolean, signa
   }
   // 只提取受控的路径、位置和编译器编号，拒绝错误消息、源码行与命令参数。
   const lines = new Set<string>();
+  const reasons = new Set<DiagnosticsIncompleteReason>();
   let incomplete = false;
   let duplicates: string | undefined;
   let assertionReport = false;
@@ -163,40 +198,56 @@ export function diagnoseIsolationFailure(error: unknown, install: boolean, signa
         assertionReport = true;
       }
       if (raw.startsWith("SOUFLOW_JSCPD")) {
-        if (duplicates !== undefined || output !== stdout || !raw.startsWith(duplicatePrefix)) incomplete = true;
+        if (duplicates !== undefined || output !== stdout || !raw.startsWith(duplicatePrefix)) {
+          reasons.add("parse-failed");
+        }
         duplicates = raw.slice(duplicatePrefix.length);
         continue;
       }
       if (raw === "SOUFLOW_DIAGNOSTICS_INCOMPLETE") incomplete = true;
       const text = raw.trim();
-      const safe = normalizedDiagnostic(text, approvedFiles);
+      const safe = normalizedDiagnostic(text);
       const structured = raw.startsWith("SOUFLOW_DIAGNOSTIC ") ? raw.slice("SOUFLOW_DIAGNOSTIC ".length) : undefined;
-      const selected = safe ?? (structured && validDiagnostic(structured, approvedFiles) && !structured.includes(" BIOME:info:")
+      const selected = safe ?? (structured && validDiagnostic(structured) && !structured.includes(" BIOME:info:")
         && !structured.endsWith(` ${assertionCode}`) ? structured : undefined);
       if (!selected) {
-        // 全局类型错误和无法安全定位的诊断仍会影响检查结论。
-        if (structured !== undefined || /^(?:.+(?:\): | - ))?error TS\d{4,5}:/.test(text)) incomplete = true;
+        if (/^error TS\d{4,5}:/.test(text)) reasons.add("no-location");
+        else if (structured !== undefined || raw === "SOUFLOW_DIAGNOSTIC" || /^.+(?:\): | - )error TS\d{4,5}:/.test(text)) {
+          reasons.add("parse-failed");
+        }
         continue;
       }
+      // 先确认格式再核对授权，越界项和重复项都不占用诊断预算。
+      if (!validDiagnostic(selected, approvedFiles)) { reasons.add("outside-scope"); continue; }
       if (lines.has(selected)) continue;
-      if (lines.size >= 16 || Buffer.byteLength(JSON.stringify([...lines, selected])) > maxBytes) { incomplete = true; continue; }
-      lines.add(selected);
+      const countExceeded = lines.size >= diagnosticLimit;
+      const bytesExceeded = Buffer.byteLength(JSON.stringify([...lines, selected])) > maxBytes;
+      if (countExceeded) reasons.add("count-limit");
+      if (bytesExceeded) reasons.add("byte-limit");
+      if (!countExceeded && !bytesExceeded) lines.add(selected);
     }
   }
   if (duplicates !== undefined) {
-    const report = !incomplete && !mixedAssertions && !lines.size && exitCode === 1 && duplicateDiagnostics(duplicates, approvedFiles ?? []);
-    if (!report || Buffer.byteLength(JSON.stringify(report.lines)) > maxBytes) incomplete = true;
-    else {
-      incomplete = report.incomplete;
-      for (const line of report.lines) lines.add(line);
+    if (mixedAssertions || lines.size || exitCode !== 1) reasons.add("parse-failed");
+    else if (!reasons.has("parse-failed")) {
+      // 已知缺失时仍可判断查重报告是否损坏，但不能用它补充位置。
+      const disclose = !incomplete && !reasons.size;
+      const report = duplicateDiagnostics(duplicates, approvedFiles ?? [], reasons);
+      if (report && Buffer.byteLength(JSON.stringify(report)) > maxBytes) reasons.add("byte-limit");
+      else if (disclose && report) for (const line of report) lines.add(line);
     }
   }
   const diagnostics = [...lines];
-  return { step, outcome: "exit", exitCode, ...(diagnostics.length ? { diagnostics } : {}), ...(incomplete ? { diagnosticsIncomplete: true } : {}) };
+  const ordered = reasonOrder.filter(reason => reasons.has(reason));
+  return { step, outcome: "exit", exitCode, ...(diagnostics.length ? { diagnostics } : {}),
+    ...(incomplete || ordered.length ? { diagnosticsIncomplete: true } : {}),
+    ...(ordered.length ? { diagnosticsIncompleteReasons: ordered } : {}) };
 }
 
 export function describeIsolationEvidence(evidence: IsolationEvidence) {
   const step = evidence.step === "dependencies" ? "安装依赖" : "隔离质量检查";
   const outcome = { exit: "命令失败", timeout: "超时", cancelled: "已取消", infrastructure: "执行环境错误" }[evidence.outcome];
-  return [step, outcome, ...(evidence.exitCode ? [`退出码 ${evidence.exitCode}`] : []), ...(evidence.diagnostics ?? [])].join(" · ");
+  const reasons = reasonOrder.filter(reason => evidence.diagnosticsIncompleteReasons?.includes(reason));
+  return [step, outcome, ...(evidence.exitCode ? [`退出码 ${evidence.exitCode}`] : []),
+    ...reasons.map(reason => reasonDescriptions[reason]), ...(evidence.diagnostics ?? [])].join(" · ");
 }

@@ -52,7 +52,8 @@ test("[AC-1] [Issue #523] 固定头重建候选并核对真实 TS2322 的诊断�
   await writeFile(join(source, "untracked.mjs"), "throw Error('must never be copied');\n");
   await mkdir(join(source, "node_modules")); await writeFile(join(source, "node_modules/untrusted"), "untrusted");
   const tsc = fileURLToPath(new URL("../../node_modules/typescript/bin/tsc", import.meta.url));
-  const hidden = { step: "quality", outcome: "exit", exitCode: 2, diagnosticsIncomplete: true };
+  const hidden = { step: "quality", outcome: "exit", exitCode: 2, diagnosticsIncomplete: true,
+    diagnosticsIncompleteReasons: ["outside-scope"] };
   const located = { step: "quality", outcome: "exit", exitCode: 2, diagnostics: [`${file}:2:14 TS2322`] };
   let installs = 0, checks = 0;
   const inspector = createRepairCandidateInspector({ root, image: "fixture", timeoutMs: 15_000,

@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { readCodeWorkerConfig } from "../../src/config/runtime.mts";
-import { diagnoseIsolationFailure, readIsolationEvidence, validIsolationDiagnostics, type IsolationEvidence } from "../../src/execution/isolation-evidence.mts";
+import { describeIsolationEvidence, diagnoseIsolationFailure, readIsolationEvidence, validIsolationDiagnostics, type IsolationEvidence } from "../../src/execution/isolation-evidence.mts";
 import { createIssueDeveloper, IssueDeliveryFailed, IssueDeliverySourcesChanged } from "../../src/execution/issue/deliver.mts";
 import { focusedIssueCheckFailure, issueCheckFailure } from "../../src/execution/issue/isolation.mts";
 
@@ -21,7 +21,8 @@ test("[AC-1] [Issue #453] 混合诊断只披露精确获批的安全位置并保
   ];
   const read = (lines: string[], approved?: readonly string[]) =>
     diagnoseIsolationFailure({ code: 2, stdout: lines.join("\n") }, false, signal, 512, approved);
-  const hidden = { step: "quality", outcome: "exit", exitCode: 2, diagnosticsIncomplete: true };
+  const hidden = { step: "quality", outcome: "exit", exitCode: 2, diagnosticsIncomplete: true,
+    diagnosticsIncompleteReasons: ["outside-scope"] };
   const diagnostics = ["src/worker.mts:3:4 TS2322", "src/worker.mts:5:6 TS2345",
     "tests/worker.test.mts:7:8 BIOME:warning:lint/suspicious/noExplicitAny"];
   assert.deepEqual(read([...outside, raw, structured, biome, raw, structured,
@@ -38,7 +39,8 @@ test("[AC-1] [Issue #453] 混合诊断只披露精确获批的安全位置并保
     "SOUFLOW_DIAGNOSTIC src/worker.mts:9007199254740992:2 BIOME:error:lint/suspicious/noExplicitAny",
     "SOUFLOW_DIAGNOSTIC src/worker.mts:1:2 TS2322 private detail",
   ]) {
-    assert.deepEqual(read([invalid], [...files, "src/../private.mts"]), hidden);
+    assert.deepEqual(read([invalid], [...files, "src/../private.mts"]),
+      { ...hidden, diagnosticsIncompleteReasons: ["parse-failed"] });
   }
   const duplicate = 'SOUFLOW_JSCPD [["src/worker.mts:1-3","src/worker.mts:5-7"]]';
   assert.deepEqual(diagnoseIsolationFailure({ code: 1, stdout: duplicate }, false, signal, 512),
@@ -55,7 +57,7 @@ test("[AC-1] [Issue #453] 越界项不占用十六条或字节预算，合规项
     const error = { code: 1, stdout: [...prefix, allowed].join("\n") };
     const result = diagnoseIsolationFailure(error, false, signal, limit, [approved]);
     assert.deepEqual(result, { step: "quality", outcome: "exit", exitCode: 1, diagnosticsIncomplete: true,
-      diagnostics: ["src/worker.mts:21:2 TS2322"] });
+      diagnostics: ["src/worker.mts:21:2 TS2322"], diagnosticsIncompleteReasons: ["outside-scope"] });
     const bounded = diagnoseIsolationFailure(error, false, signal, limit, [approved, "src/other.mts"]);
     assert.equal(bounded.diagnosticsIncomplete, true);
     assert.equal(bounded.diagnostics?.length, prefix.length);
@@ -74,7 +76,8 @@ test("[AC-1] [Issue #453] 生产检查缺少范围时隐藏位置，专项诊断
   ].join("\n") };
   const missing = issueCheckFailure(error, false, signal).failure;
   assert.deepEqual(missing, { stage: "tests", reason: "check-failed",
-    isolation: { step: "quality", outcome: "exit", exitCode: 1, diagnosticsIncomplete: true } });
+    isolation: { step: "quality", outcome: "exit", exitCode: 1, diagnosticsIncomplete: true,
+      diagnosticsIncompleteReasons: ["outside-scope"] } });
   const focused = focusedIssueCheckFailure(error, signal, [path]).failure;
   assert.deepEqual(focused, { ...missing, isolation: { ...missing.isolation,
     diagnostics: [`${path}:5:6 BIOME:error:lint/suspicious/noExplicitAny`] } });
@@ -146,10 +149,11 @@ test("[AC-2] [Issue #523] 混合越界、显式不完整和仅退出码回执逐
   const signal = new AbortController().signal;
   const exit = { step: "quality", outcome: "exit", exitCode: 2 } as const;
   const incomplete = { ...exit, diagnosticsIncomplete: true } as const;
+  const hidden = { ...incomplete, diagnosticsIncompleteReasons: ["outside-scope"] };
   const located = { ...incomplete, diagnostics: [`${path}:2:14 TS2322`] };
   for (const [name, stdout, expected] of [
-    ["混合越界", `${outside}\n${approved}`, located],
-    ["全部越界", outside, incomplete],
+    ["混合越界", `${outside}\n${approved}`, { ...located, ...hidden }],
+    ["全部越界", outside, hidden],
     ["显式不完整", `${approved}\nSOUFLOW_DIAGNOSTICS_INCOMPLETE`, located],
     ["仅退出码", "", exit],
   ] as const) {
@@ -179,11 +183,12 @@ test("[AC-2] [Issue #451] 两端按授权独立筛选，越界位置在失败回
   for (const [file, expected] of [["src/code/a.mts", left], ["src/b.mts", right]] as const) {
     const evidence = read([file]);
     assert.deepEqual(evidence, { step: "quality", outcome: "exit", exitCode: 1, diagnosticsIncomplete: true,
-      diagnostics: [`${expected} JSCPD:NEW ?`] });
+      diagnostics: [`${expected} JSCPD:NEW ?`], diagnosticsIncompleteReasons: ["outside-scope"] });
     assert.deepEqual(readIsolationEvidence(evidence), evidence);
     assert.equal(readIsolationEvidence({ ...evidence, diagnosticsIncomplete: undefined }), undefined);
   }
-  assert.deepEqual(read([]), { step: "quality", outcome: "exit", exitCode: 1, diagnosticsIncomplete: true });
+  assert.deepEqual(read([]), { step: "quality", outcome: "exit", exitCode: 1, diagnosticsIncomplete: true,
+    diagnosticsIncompleteReasons: ["outside-scope"] });
   const full = read(["src/code/a.mts", "src/b.mts"]);
   for (const extension of ["tsx", "jsx", "cts", "cjs"]) {
     const stdout = `${report.replace("b.mts", `b.${extension}`)}\nSOUFLOW_ASSERTIONS null\n`;
@@ -208,8 +213,11 @@ test("[AC-2] [Issue #451] 损坏、混合、截断、重复或超限的查重报
     marker([]), marker(Array(17).fill(pair)), marker([[...pair, "extra"]]), marker([pair, null]),
     ...["src/../secret.mts:2-7", "src/file.mts:0-1", "src/file.mts:9-1", "src/file.mts:1-9007199254740992",
       "src/file.mts:1-6\nsecret", "tests/private.mts:1-6"].map(bad => marker([[pair[0], bad]]))]) {
+    const reasons = stdout.includes("SOUFLOW_DIAGNOSTICS_INCOMPLETE") ? undefined
+      : [stdout === marker(Array(17).fill(pair)) ? "count-limit" : "parse-failed"];
     assert.deepEqual(diagnoseIsolationFailure({ code: 1, stdout }, false, signal, 512, paths),
-      { step: "quality", outcome: "exit", exitCode: 1, diagnosticsIncomplete: true });
+      { step: "quality", outcome: "exit", exitCode: 1, diagnosticsIncomplete: true,
+        ...(reasons ? { diagnosticsIncompleteReasons: reasons } : {}) });
   }
   const fail = { code: 1, stdout: valid };
   assert.equal(diagnoseIsolationFailure(fail, false, signal, 20, paths).diagnosticsIncomplete, true);
@@ -219,6 +227,151 @@ test("[AC-2] [Issue #451] 损坏、混合、截断、重复或超限的查重报
   assert.equal(diagnoseIsolationFailure({ code: 1, stderr: valid }, false, signal, 512, paths).diagnostics, undefined);
   assert.equal(diagnoseIsolationFailure({ code: 1, stdout: `SOUFLOW_DIAGNOSTIC ${pair.join(" JSCPD:NEW ")}` },
     false, signal, 512, paths).diagnostics, undefined);
+});
+
+test("[AC-1] [Issue #546] 过滤去重后独立核对条数和字节预算，保留安全位置及有序原因", () => {
+  const path = "src/worker.mts";
+  const signal = new AbortController().signal;
+  const raw = (line: number, file = path) => `${file}(${line},1): error TS2322: PRIVATE_DETAIL`;
+  const read = (rows: string[], limit = 4096) => diagnoseIsolationFailure({ code: 2, stdout: rows.join("\n") },
+    false, signal, limit, [path]);
+  const rows = Array.from({ length: 17 }, (_, index) => raw(index + 1));
+  const retained = Array.from({ length: 16 }, (_, index) => `${path}:${index + 1}:1 TS2322`);
+  const bytes = Buffer.byteLength(JSON.stringify(retained));
+  const exit = { step: "quality", outcome: "exit", exitCode: 2 } as const;
+  const partial = { ...exit, diagnosticsIncomplete: true } as const;
+  assert.deepEqual(read(rows), { ...partial, diagnostics: retained, diagnosticsIncompleteReasons: ["count-limit"] });
+  assert.deepEqual(read([...rows.slice(0, 16), raw(1)], bytes), { ...exit, diagnostics: retained });
+  const outside = raw(3, "src/private.mts");
+  assert.deepEqual(read([raw(1), outside, raw(2), outside, raw(3)]), { ...partial,
+    diagnostics: retained.slice(0, 3), diagnosticsIncompleteReasons: ["outside-scope"] });
+  assert.deepEqual(read([...Array<string>(40).fill(outside), raw(1), raw(1)], 64), { ...partial,
+    diagnostics: retained.slice(0, 1), diagnosticsIncompleteReasons: ["outside-scope"] });
+  const small = Buffer.byteLength(JSON.stringify(retained.slice(0, 1)));
+  assert.deepEqual(read([raw(100000), raw(1)], small), { ...partial, diagnostics: retained.slice(0, 1),
+    diagnosticsIncompleteReasons: ["byte-limit"] });
+  const global = "error TS18003: PRIVATE_DETAIL";
+  const malformed = "SOUFLOW_DIAGNOSTIC src/worker.mts:bad:1 TS2322 PRIVATE_DETAIL";
+  assert.deepEqual(read([global]), { ...partial, diagnosticsIncompleteReasons: ["no-location"] });
+  assert.deepEqual(read([malformed]), { ...partial, diagnosticsIncompleteReasons: ["parse-failed"] });
+  const both = read(rows, bytes);
+  assert.equal(Buffer.byteLength(JSON.stringify(both.diagnostics)), bytes);
+  assert.deepEqual(both, { ...partial, diagnostics: retained, diagnosticsIncompleteReasons: ["count-limit", "byte-limit"] });
+  const mixed = read([global, malformed, outside, ...rows, ...rows, outside, global], bytes);
+  assert.deepEqual(mixed, { ...partial, diagnostics: retained,
+    diagnosticsIncompleteReasons: ["count-limit", "byte-limit", "outside-scope", "parse-failed", "no-location"] });
+  assert.deepEqual(readIsolationEvidence(mixed, bytes), mixed);
+  assert.doesNotMatch(JSON.stringify(mixed) + describeIsolationEvidence(mixed), /private\.mts|PRIVATE_DETAIL|error TS18003:/);
+});
+
+test("[AC-2] [Issue #546] 原因回读复制排序并拒绝矛盾，旧回执保持原有形状", () => {
+  const exit = { step: "quality", outcome: "exit", exitCode: 2 } as const;
+  const incomplete = { ...exit, diagnosticsIncomplete: true } as const;
+  const diagnostics = Array.from({ length: 16 }, (_, index) => `src/worker.mts:${index + 1}:1 TS2322`);
+  const reasons = ["count-limit", "byte-limit", "outside-scope", "parse-failed", "no-location"];
+  const input = { ...incomplete, diagnostics, diagnosticsIncompleteReasons: [...reasons].reverse() };
+  const restored = readIsolationEvidence(input, 4096);
+  assert.ok(restored);
+  assert.notEqual(restored.diagnosticsIncompleteReasons, input.diagnosticsIncompleteReasons);
+  assert.deepEqual(restored.diagnosticsIncompleteReasons, reasons);
+  assert.deepEqual(readIsolationEvidence(JSON.parse(JSON.stringify(restored)), 4096), restored);
+  assert.equal(describeIsolationEvidence(restored), ["隔离质量检查", "命令失败", "退出码 2", "诊断条数达到上限",
+    "诊断超过字节预算", "文件不在许可范围", "诊断解析失败", "没有可披露位置", ...diagnostics].join(" · "));
+  const legacy: IsolationEvidence[] = [exit, incomplete, { ...incomplete, diagnostics: diagnostics.slice(0, 1) }];
+  for (const old of legacy) {
+    const saved = readIsolationEvidence(JSON.parse(JSON.stringify(old)));
+    assert.ok(saved);
+    assert.equal(saved.diagnosticsIncompleteReasons, undefined);
+    assert.doesNotMatch(describeIsolationEvidence(saved), /诊断条数|字节预算|许可范围|解析失败|没有可披露/);
+    assert.deepEqual(saved, old);
+  }
+  for (const invalid of [null, false, "byte-limit", {}, [], [null], ["unknown"], ["PRIVATE_DETAIL"],
+    ["byte-limit", "byte-limit"], [...reasons, "extra"]]) {
+    assert.equal(readIsolationEvidence({ ...incomplete, diagnosticsIncompleteReasons: invalid }), undefined);
+  }
+  const valid = { ...incomplete, diagnosticsIncompleteReasons: ["byte-limit"] };
+  for (const change of [{ diagnosticsIncomplete: undefined }, { diagnosticsIncomplete: false }, { step: "dependencies" },
+    { outcome: "timeout", exitCode: undefined }, { outcome: "cancelled", exitCode: undefined }, { outcome: "infrastructure" },
+    { exitCode: undefined }, { exitCode: 0 }, { exitCode: 125 }, { exitCode: 1.5 },
+    { diagnosticsIncompleteReasons: ["count-limit"] },
+    { diagnosticsIncompleteReasons: ["count-limit"], diagnostics: diagnostics.slice(0, 15) }]) {
+    assert.equal(readIsolationEvidence({ ...valid, ...change }), undefined);
+  }
+});
+
+test("[AC-1] [Issue #546] 查重沿用整份报告条数和字节上限，正常报告保留成对位置", () => {
+  const signal = new AbortController().signal;
+  const pair = ["src/worker.mts:1-6", "src/worker.mts:8-13"];
+  const read = (json: string, limit: number) => diagnoseIsolationFailure({ code: 1, stdout: `SOUFLOW_JSCPD ${json}` },
+    false, signal, limit, ["src/worker.mts"]);
+  const exit = { step: "quality", outcome: "exit", exitCode: 1 } as const;
+  const diagnostics = [pair.join(" JSCPD:NEW ")];
+  const bytes = Buffer.byteLength(JSON.stringify(diagnostics));
+  assert.deepEqual(read(JSON.stringify([pair]), bytes), { ...exit, diagnostics });
+  for (const [json, limit, reason] of [
+    [JSON.stringify(Array(17).fill(pair)), 4096, "count-limit"],
+    [JSON.stringify([pair]), bytes - 1, "byte-limit"],
+    ["x".repeat(16 * 1024 + 1), 4096, "byte-limit"],
+  ] as const) {
+    const evidence = read(json, limit);
+    assert.deepEqual(evidence, { ...exit, diagnosticsIncomplete: true, diagnosticsIncompleteReasons: [reason] });
+    assert.deepEqual(readIsolationEvidence(JSON.parse(JSON.stringify(evidence)), limit), evidence);
+  }
+});
+
+test("[AC-2] [Issue #546] 查重隐藏越界端点并拒绝损坏和混合报告，说明只展示安全信息", () => {
+  const signal = new AbortController().signal;
+  const left = "src/worker.mts:1-6";
+  const right = "src/private.mts:7-12";
+  const pair = [left, right];
+  const marker = (data: unknown) => `SOUFLOW_JSCPD ${JSON.stringify(data)}`;
+  const report = marker([pair]);
+  const sensitive = "PRIVATE_DETAIL sourceText private-command";
+  const read = (stdout: string, files: readonly string[]) => diagnoseIsolationFailure({ code: 1, stdout }, false, signal, 512, files);
+  const partial = read(report, ["src/worker.mts"]);
+  for (const reasons of [["byte-limit"], ["outside-scope", "parse-failed"]]) {
+    assert.equal(readIsolationEvidence({ ...partial, diagnosticsIncompleteReasons: reasons }), undefined);
+  }
+  const broken = "SOUFLOW_JSCPD broken\n";
+  assert.deepEqual(read(broken + "error TS18003: hidden", []).diagnosticsIncompleteReasons, ["parse-failed", "no-location"]);
+  assert.deepEqual(read(broken + "SOUFLOW_DIAGNOSTICS_INCOMPLETE", []).diagnosticsIncompleteReasons, ["parse-failed"]);
+  const full = read(report, ["src/worker.mts", "src/private.mts"]);
+  assert.deepEqual(readIsolationEvidence(JSON.parse(JSON.stringify(full))), full);
+  assert.deepEqual(full.diagnostics, [`${left} JSCPD:NEW ${right}`]);
+  assert.equal(full.diagnosticsIncompleteReasons, undefined);
+  for (const [stdout, files, reason, visible] of [
+    [report, ["src/worker.mts"], "outside-scope", `${left} JSCPD:NEW ?`],
+    [report, [], "outside-scope", undefined],
+    [marker(Array(17).fill(pair)), [], "count-limit", undefined],
+    [marker([[left, sensitive]]), ["src/worker.mts"], "parse-failed", undefined],
+    [`${report}\n${report}`, [], "parse-failed", undefined],
+    [`${report}\nSOUFLOW_ASSERTIONS ${sensitive}`, [], "parse-failed", undefined],
+  ] as const) {
+    const evidence = read(stdout, files);
+    const saved = JSON.stringify(evidence);
+    const restored = readIsolationEvidence(JSON.parse(saved), 512);
+    assert.ok(restored);
+    for (const text of [saved, JSON.stringify(restored), describeIsolationEvidence(evidence), describeIsolationEvidence(restored)]) {
+      assert.doesNotMatch(text, /private\.mts|PRIVATE_DETAIL|sourceText|private-command|SOUFLOW_JSCPD/);
+    }
+    assert.deepEqual(restored, evidence);
+    assert.deepEqual(evidence, { step: "quality", outcome: "exit", exitCode: 1, diagnosticsIncomplete: true,
+      diagnosticsIncompleteReasons: [reason], ...(visible ? { diagnostics: [visible] } : {}) });
+  }
+});
+
+test("[AC-3] [Issue #546] 安装失败、超时、取消、基础设施错误及仅退出码均不新增诊断原因", () => {
+  const signal = new AbortController().signal;
+  const error = { code: 2, stdout: "error TS18003: PRIVATE_DETAIL" };
+  assert.deepEqual(diagnoseIsolationFailure(error, true, signal), { step: "dependencies", outcome: "exit", exitCode: 2 });
+  assert.deepEqual(diagnoseIsolationFailure({ code: 2 }, false, signal), { step: "quality", outcome: "exit", exitCode: 2 });
+  assert.deepEqual(diagnoseIsolationFailure({ ...error, code: 125 }, false, signal),
+    { step: "quality", outcome: "infrastructure", exitCode: 125 });
+  for (const [name, outcome] of [["TimeoutError", "timeout"], ["AbortError", "cancelled"]] as const) {
+    const controller = new AbortController();
+    controller.abort(Object.assign(new Error(), { name }));
+    assert.deepEqual(diagnoseIsolationFailure(error, false, controller.signal), { step: "quality", outcome });
+  }
 });
 
 test("AC-3 隔离失败仅保留限长、脱敏的检查诊断标题", () => {

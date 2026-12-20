@@ -12,12 +12,15 @@ export type WorkerProof = {
   plan: { flowId: string; version: number; flowDigest: string; batchDigest: string };
 };
 
+export type DiagnosticsIncompleteReason = "count-limit" | "byte-limit" | "outside-scope" | "parse-failed" | "no-location";
+
 export type IsolationEvidence = {
   step: "dependencies" | "quality";
   outcome: "exit" | "timeout" | "cancelled" | "infrastructure";
   exitCode?: number;
   diagnostics?: readonly string[];
   diagnosticsIncomplete?: true;
+  diagnosticsIncompleteReasons?: readonly DiagnosticsIncompleteReason[];
   reviewCheckout?: { head: string; base: string; tree: string; integrationRevision?: string; candidateHead?: string };
 };
 
