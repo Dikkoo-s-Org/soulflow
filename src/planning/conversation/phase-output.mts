@@ -420,10 +420,12 @@ export function expectsIssueSelection(flow: Flow) {
   if (flow.status !== "ready" || flow.planning?.route === "research-only") return false;
   if (flow.discoveredIssue) return true;
   const [first, ...body] = flow.prompt.split(/\r?\n/u);
-  const instruction = publicResearchHeader.test(first?.trim() ?? "") ? body.join("\n") : flow.prompt;
+  const instruction = planningInstruction(publicResearchHeader.test(first?.trim() ?? "") ? body.join("\n") : flow.prompt);
+  // “推进工单”仅用于展示意图，不能改变正式选单器对指定目标的解释。
+  const target = requestedIssueTarget(instruction.trim().replace(/^((?:请)?(?:继续)?\s*)推进/u, "$1执行"));
   return requestedDepth(instruction) !== "research-only"
     && !/(?:只|仅)(?:做)?(?:规划|讨论|分析)|(?:不|别|无需)(?:进行)?(?:选单|派发|交付)/u.test(instruction)
-    && (!!requestedIssueTarget(instruction) || hasDevelopmentAction(instruction, true));
+    && (!!target || hasDevelopmentAction(instruction, true));
 }
 
 export function selectPlanningRound(flow: Flow, researchVersion: number, text: string | undefined,

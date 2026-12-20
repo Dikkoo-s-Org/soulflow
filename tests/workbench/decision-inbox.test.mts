@@ -103,12 +103,13 @@ test("[Issue #483] [AC-2] 只为预期交付的新会话解释计划读取失败
   flow.project = { github: { status: "read", repo: "a/b" },
     plan: { status: "unavailable", path: "docs/plan.md", readFailure: "missing" } };
   const problem = () => page().flows[0]?.selectionPlanProblem;
-  for (const prompt of ["请实际开发。", "执行 #123", "修复导出按钮"]) {
+  for (const prompt of ["请实际开发。", "执行 #123", "修复导出按钮", "请推进工单 #1", "请开发一个按钮，按钮名是『只规划』。"]) {
     flow.prompt = prompt;
     assert.equal(problem(), "missing", prompt);
   }
   assert.equal(createWorkbenchSnapshot(sources)().flows[0]?.selectionPlanProblem, undefined);
-  for (const prompt of ["只规划，不开发。", "整理会议记录。", "只调研开发工具。", "介绍现有开发计划"]) {
+  for (const prompt of ["只规划，不开发。", "整理会议记录。", "只调研开发工具。", "介绍现有开发计划",
+    "请解释「请开发一个按钮」这句话。", "解释『请推进工单 #1』。", "请不要推进工单 #1。"]) {
     flow.prompt = prompt;
     assert.equal(problem(), undefined, prompt);
   }
