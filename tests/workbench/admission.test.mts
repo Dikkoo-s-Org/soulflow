@@ -17,6 +17,7 @@ import { start } from "./fixtures/demo.mts";
 
 test("[Issue #473] [AC-1] [AC-2] 冻结工单先校验证据，计划保存后才允许唯一一次正式选单", async t => {
   const manual: Record<string, string> = { wrong: "请只推进 #2", foreign: "推进 c/d#1", link: "推进 https://github.com/c/d/issues/1" };
+  manual["[AC-1] [Issue #529] 验收对照不影响正式选单与重放"] = "请实际开发。维护端补真实只调研对照、截图和耗时。";
   for (const mode of ["frozen", "changed", "missing", "no-create", "risk", "dependency", "pending", ...Object.keys(manual)]) await t.test(mode, async () => {
     const body: Record<string, string> = { risk: "修改成员权限", dependency: "依赖：#777", pending: "验收条件待定" };
     const issue = makeIssue(1, body[mode] ?? "校正按钮文案。无依赖。AC-1 显示确认提交。");

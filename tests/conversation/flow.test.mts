@@ -548,6 +548,15 @@ test("自适应规划使用首次调研结果", async t => {
       issue: 498, name: prompt, prompt, decision: planningDecision({ intent: "research-only" }), ac: 2,
       formal: true, steps: ["research"],
     })),
+    ...["请实际开发。维护端补真实只调研对照、截图和耗时。",
+      "请实际开发。维护端补真实「只调研」对照、截图和耗时。"].flatMap(prompt =>
+      ["", planningDecision({ intent: "research-only" })].map(decision => ({
+        issue: 529, name: `${prompt}（${decision ? "错误判断" : "无判断"}）`, prompt, decision, ac: 1, formal: false, steps: full,
+      }))),
+    ...["本次只调研，不开发。", "请实际开发。维护端补只调研对照。改为本轮只调研，不开发。",
+      "请开发入口。只调研对照实验。", "请开发按钮。现在请只调研对照组。",
+      "请开发。请先补只调研对照，不开发。", "维护端补真实只调研对照。"].map(prompt =>
+      ({ issue: 529, name: prompt, prompt, decision: planningDecision(), ac: 2, formal: false, steps: ["research"] })),
     { issue: 498, name: "否定一个动作不抵消后续开发请求", prompt: "不要新增功能，修复已有按钮。",
       decision: planningDecision({ intent: "research-only" }), ac: 1, formal: false, steps: full },
     { issue: 498, name: "并列否定不跨分句", prompt: "不要修复旧功能，但请修改提示或新增按钮。",

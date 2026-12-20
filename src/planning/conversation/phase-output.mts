@@ -371,6 +371,10 @@ export function requestedDepth(prompt: string) {
     // “比较 A 与深度规划”中的模式是讨论对象。独立的新指令仍可以改变本轮要求。
     const research = /调研|研究|research/iu.test(match[0]);
     const subject = clause.split(/[：:]/u).at(-1)?.trim() ?? "";
+    // 补交的对照材料可以提及另一种模式，独立的改口或不明确的限制仍按只调研处理。
+    if (research && /(?:维护端|维护者|验收方|测试端|我来)(?:负责)?(?:补充|补交|补做|补|附上|附)(?:真实|实际|一份|一个)?$/u.test(subject)
+      && hasDevelopmentAction(before)
+      && /^的?对照(?:组|实验|材料|结果)?(?:[、，,。；;！!？?\s]|$)/u.test(after)) continue;
     if (!directed && /(?:比较|对比|介绍|分析|解释|总结|了解|讨论|说明)(?:一下)?(?:[^。！？；，,;!?]*(?:与|和|跟|及))?$/u.test(subject)) continue;
     if (!research) {
       // 指定只调研后，提到另一种模式不改变授权范围。必须有明确的切换动作。
