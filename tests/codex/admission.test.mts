@@ -421,11 +421,12 @@ for (const personal of [false, true]) {
       const prompts: string[] = [];
       const blocker = controlledAttempt();
       let occupied = false;
-      const server = createWorkbenchServer(undefined, [workspace, options => {
+      const buildServer = () => createWorkbenchServer(undefined, [workspace, options => {
         if (options.prompt.includes("独立占位需求")) {
           occupied = true;
           void setImmediate().then(() => options.onThread?.(randomUUID()));
-          return { ...blocker, answerQuestions: () => false, output: () => undefined };
+          return { ...blocker, answerQuestions: () => false,
+            output: () => output489(options.outputSchema?.required, "独立产物", false) };
         }
         const fields = options.outputSchema?.required;
         const clarify = options.prompt.includes("阶段「需求澄清」");
@@ -438,18 +439,25 @@ for (const personal of [false, true]) {
         ...(personal ? {} : { members: { implementer: key(), reviewer: key(), additionalImplementers: users } }),
         limits: { codex: 1, demo: 1 }, dispatchConcurrency: 1,
       });
+      let server = buildServer();
       server.listen(0, "127.0.0.1");
       await once(server, "listening");
-      t.after(async () => {
-        blocker.close();
+      const stop = async () => {
         const stopped = once(server, "workbenchClosed");
         server.close();
         server.closeAllConnections();
         await stopped;
+      };
+      t.after(async () => {
+        blocker.close();
+        if (server.listening) await stop();
       });
-      const address = server.address();
-      assert.ok(address && typeof address === "object");
-      const origin = `http://127.0.0.1:${address.port}`;
+      function serverOrigin() {
+        const address = server.address();
+        assert.ok(address && typeof address === "object");
+        return `http://127.0.0.1:${address.port}`;
+      }
+      let origin = serverOrigin();
       const request = (actor: keyof typeof users, path: string, body?: object) => fetch(origin + path, {
         method: body ? "POST" : "GET",
         headers: { origin, "content-type": "application/json", ...(personal ? {} : {
@@ -505,8 +513,20 @@ for (const personal of [false, true]) {
       assert.equal(confirmed?.status, "closed");
       assert.deepEqual(confirmed?.answers, reply);
       assert.equal(prompts.length, 1);
-      blocker.finish("interrupted");
-      const ready = await until(snapshot => snapshot.flows.some(item => item.id === flowId && item.status === "ready"));
+      if (personal) {
+        blocker.finish("completed");
+      } else {
+        // 答复入库时执行位仍被占用。重启后无需再答或新建请求。
+        assert.equal((await page()).flows.find(item => item.id === flowId)?.status, "queued");
+        await stop();
+        server = buildServer();
+        server.listen(0, "127.0.0.1");
+        await once(server, "listening");
+        origin = serverOrigin();
+      }
+      const ready = await until(snapshot => snapshot.flows.some(item => item.id === flowId && item.status === "ready")
+        && (!personal || snapshot.flows.every(item => item.status === "ready")));
+      assert.equal(ready.flows.length, 2);
       const finished = ready.flows.find(item => item.id === flowId);
       assert.ok(finished);
       assert.equal(prompts.length, 2);

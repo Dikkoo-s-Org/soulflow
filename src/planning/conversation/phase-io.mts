@@ -172,8 +172,8 @@ export function readBlockingQuestions(phase: Phase, output: string | undefined) 
     if (typeof field !== "string" || field.length > maxArtifactTextLength) return;
     // 旧适配器可能为新增字段返回普通文本。声明了结构的结果必须完整可读。
     if (!/^\s*[\[{]/u.test(field)) return [];
-    rows = JSON.parse(field);
-  } catch { return; }
+    try { rows = JSON.parse(field); } catch { return; }
+  } catch { return []; }
   if (!Array.isArray(rows)) return;
   const clean = (value: unknown, limit: number): value is string => typeof value === "string"
     && !!value.trim() && value.length <= limit && scrubAuditText(value) === value;

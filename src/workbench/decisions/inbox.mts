@@ -24,13 +24,14 @@ type Attempt = ReturnType<typeof startCodexQuestionAttempt> & {
 type Start = (options: Parameters<typeof startCodexQuestionAttempt>[0]) => Attempt;
 type Answers = NonNullable<ReturnType<typeof readDecisionAnswers>>;
 type Confirmed = NonNullable<Flow["clarifications"]>;
-type RetryPhase = { confirmed: Confirmed; current(): boolean };
+type RetryPhase = { canRetry(): boolean };
 type PhaseStep = {
   flow: Flow;
   phase: Phase;
   targets: readonly PhaseTarget[];
   sourceInput?: string;
   current(): string | undefined;
+  reopen(confirmed: Confirmed): boolean;
   park(): void;
   complete(result: PhaseRunResult | RetryPhase): void;
 };
@@ -69,7 +70,7 @@ export function createCodexInbox(workspace: string, options: {
     card: DecisionCard;
     owner: string;
     current(): boolean;
-    confirm(answers: Record<string, string>): void;
+    confirm(answers: Record<string, string>): boolean;
     cancel(): void;
   }>();
   const unsavedTerminals = new Map<DecisionCard, { card: DecisionCard; event: CodexInboxEvent }>();
@@ -332,8 +333,9 @@ export function createCodexInbox(workspace: string, options: {
             values[1] = checkResearchReferences(values[1], researchReceipt) + "\n\n" + researchReceipt;
             if (values.some(value => value.length > maxArtifactTextLength)) return step.complete("output-too-long");
           }
-          if (Array.isArray(values)) {
-            const blockers = readBlockingQuestions(step.phase, output);
+          // 有效问题独立于草稿。等待裁决时允许正文暂缺，重做后仍须通过完整校验。
+          const blockers = readBlockingQuestions(step.phase, output);
+          if (!blockers || blockers.length) {
             if (!blockers) {
               if (handedOffPlanning) await planning?.finish();
               return step.complete("invalid-structure");
@@ -388,7 +390,15 @@ export function createCodexInbox(workspace: string, options: {
                 confirm(answers) {
                   const confirmed = questions.map(question => ({ cardId: id, questionId: question.id,
                     question: question.prompt, answer: answers[question.id] ?? "", origin }));
-                  step.complete({ confirmed, current });
+                  // 先保存原委托重新排队的状态。执行位被占用时重启也能从该阶段恢复。
+                  if (!step.reopen(confirmed)) {
+                    step.complete("interrupted");
+                    return false;
+                  }
+                  const status = step.flow.status;
+                  step.complete({ canRetry: () => status === step.flow.status && phaseBinding(step) === binding
+                    && cardBinding() === expected && card.status === "closed" && isDeepStrictEqual(card.answers, answers) });
+                  return true;
                 },
                 cancel() { step.complete("interrupted"); },
               });
@@ -482,29 +492,27 @@ export function createCodexInbox(workspace: string, options: {
           const result = await new Promise<PhaseRunResult | RetryPhase>(resolve => {
             const start = () => {
               try {
-                if (closed || (pending && !pending.current())) return resolve("interrupted");
-                if (pending) {
-                  // 校验、回读和再次准入之间不异步让出，防止等待期间换成另一轮委托。
-                  if (continuation) {
-                    if (!continuation.reopen(pending.confirmed)) return resolve("interrupted");
-                  } else {
-                    flow.clarifications = [...(flow.clarifications ?? []), ...pending.confirmed];
-                  }
-                }
+                if (closed || (pending && !pending.canRetry())) return resolve("interrupted");
                 parking(false);
                 const promptPhase = { ...executionPhase, fields: phaseResponseFields(executionPhase) };
                 const status = begin(makePhasePrompt(flow, promptPhase, targets, planText), {
                   flow, phase: executionPhase, targets, ...(sourceInput ? { sourceInput } : {}),
                   current: continuation?.current ?? (() => flow.status === "running" ? flow.id : undefined),
+                  reopen(confirmed) {
+                    if (continuation) return continuation.reopen(confirmed);
+                    flow.clarifications = [...(flow.clarifications ?? []), ...confirmed];
+                    return true;
+                  },
                   park: () => parking(true), complete: resolve,
                 });
                 if (status !== 200) resolve(status === 409 ? "interrupted" : "execution-failed");
               } catch { resolve("interrupted"); }
             };
-            if (pending && !closed && !canBegin()) retries.add(start);
+            // 已受理委托在阶段之间也要等待容量，不能因另一条答复恢复而中断。
+            if ((pending || continuation) && !closed && !canBegin()) retries.add(start);
             else start();
           });
-          if (!result || typeof result === "string" || !("confirmed" in result)) return result;
+          if (!result || typeof result === "string" || !("canRetry" in result)) return result;
           retry = result;
         }
       } finally { parking(false); }
@@ -533,8 +541,7 @@ export function createCodexInbox(workspace: string, options: {
             ...(request.clarificationOrigin ? { origin: request.clarificationOrigin } : {}) } })) return 503;
         Object.assign(request, confirmed);
         supplements.delete(id);
-        supplement.confirm(recordedAnswers);
-        return 200;
+        return supplement.confirm(recordedAnswers) ? 200 : 503;
       }
       if (!reply) return 409;
       const updated: DecisionCard = { ...request, status: "submitted", answers: recordedAnswers,

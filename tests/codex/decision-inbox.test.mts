@@ -167,7 +167,8 @@ for (const mode of ["requirements", "technology", "merged"] as const) {
           assert.match(options.prompt, /原生结构化提问/u);
           assert.ok(options.prompt.includes(JSON.stringify(flow.source.id)));
           assert.ok(options.prompt.includes('"version":3'));
-          const text = prompts.length === 1 ? scenario === "仅正文自述已询问" ? "我已经询问用户并获得确认。" : "未交付的旧稿" : "按答复重新准备";
+          const text = prompts.length === 1 ? scenario === "仅正文自述已询问" ? "我已经询问用户并获得确认。"
+            : scenario === "明确冲突" ? "" : "未交付的旧稿" : "按答复重新准备";
           return { ...completed(), output: () => JSON.stringify(Object.fromEntries(fields.map(field =>
             [field, field === "阻塞问题" ? JSON.stringify([unresolvedChoice]) : text]))) };
         },
