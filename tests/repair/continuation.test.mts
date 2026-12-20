@@ -100,7 +100,8 @@ process.exit(result.status ?? 125);
     ...exit, diagnostics: [`${testFile}:2:14 TS2322`],
   } });
   const hidden = await checkFailure(paths.filter(path => path !== testFile));
-  assert.deepEqual(hidden, { stage: "tests", reason: "check-failed", isolation: { ...exit, diagnosticsIncomplete: true } });
+  assert.deepEqual(hidden, { stage: "tests", reason: "check-failed", isolation: { ...exit, diagnosticsIncomplete: true,
+    diagnosticsIncompleteReasons: ["outside-scope"] } });
   const candidate = await readCandidateSnapshot(source, revision, paths, signal);
   assert.equal(candidate.version, 1);
   assert.equal(candidate.head, revision);
@@ -190,6 +191,8 @@ test("正常派发入口从原批准修复单自动检查候选，有限修正�
   const rejectedEvidence = new Map<string, IsolationEvidence | undefined>([
     ["越界位置", parseTypeFailure([outside])],
     ["混合越界", parseTypeFailure([outside, allowed])],
+    ["多因不完整", parseTypeFailure([outside, allowed, "error TS18003: SOUFLOW_PRIVATE_FIXTURE",
+      "SOUFLOW_DIAGNOSTIC broken SOUFLOW_PRIVATE_FIXTURE", outside])],
     ["空名单", parseTypeFailure([allowed], [])],
     ["缺失隔离回执", undefined],
     ["不完整回执", { ...typeEvidence, diagnosticsIncomplete: true }],
@@ -203,15 +206,18 @@ test("正常派发入口从原批准修复单自动检查候选，有限修正�
   const typeExit = { step: "quality", outcome: "exit", exitCode: 2 } as const;
   const incomplete = { ...typeExit, diagnosticsIncomplete: true } as const;
   const partial = { ...incomplete, diagnostics: ["tests/main.test.mts:2:14 TS2322"] };
+  const outsideReasons = ["outside-scope"] as const;
   const expectedRejectedEvidence = new Map<string, IsolationEvidence>([
-    ["越界位置", incomplete],
-    ["混合越界", partial],
-    ["空名单", incomplete],
+    ["越界位置", { ...incomplete, diagnosticsIncompleteReasons: outsideReasons }],
+    ["混合越界", { ...partial, diagnosticsIncompleteReasons: outsideReasons }],
+    ["多因不完整", { ...partial, diagnosticsIncompleteReasons: ["outside-scope", "parse-failed", "no-location"] }],
+    ["空名单", { ...incomplete, diagnosticsIncompleteReasons: outsideReasons }],
     ["不完整回执", partial],
     ["截断报告", partial],
     ["仅退出码", typeExit],
   ]);
   const names = new Map([
+    ["多因不完整", "[AC-3] [Issue #546] 多项缺失原因经派发入口重启后保留安全位置且零启动零轮次"],
     ["ts-location", "[AC-1] [Issue #523] 真实隔离检查的 TS2322 定位随同一候选回读并进入获准续修"],
     ["ts-repeat", "[AC-2] [Issue #523] 重启后同路径同错误码仅行列变化仍视为重复"],
     ["ts-budget", "[AC-2] [Issue #523] 不同类型诊断耗尽轮次后重启不会恢复预算"],
@@ -538,6 +544,14 @@ test("正常派发入口从原批准修复单自动检查候选，有限修正�
           }
         }
       } finally { await dispatch.close(); }
+      if (scenario === "多因不完整") {
+        assert.equal(starts, 0);
+        assert.equal(pushes, 0);
+        assert.deepEqual(stored.repairContinuation?.rounds, []);
+        assert.ok(stored.repairContinuation?.stopped);
+        assert.deepEqual(readIsolationEvidence(stored.failure?.isolation), expectedRejectedEvidence.get(scenario));
+        assert.doesNotMatch(JSON.stringify(events), /unapproved\.test\.mts|SOUFLOW_PRIVATE_FIXTURE|error TS18003:/);
+      }
       if (scenario === "ts-repeat") assert.equal(starts, 1);
       if (scenario === "ts-budget") assert.equal(starts, Math.min(restart + 1, 2));
     }
