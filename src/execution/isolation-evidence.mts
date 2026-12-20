@@ -120,24 +120,61 @@ function record(value: unknown): Record<string, unknown> {
   return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
 }
 
-export function readAssertionDiagnostics(output: string, approvedFiles: readonly string[],
-  maxBytes = readCodeWorkerConfig().diagnosticMaxBytes): string[] | undefined {
-  if (Buffer.byteLength(output) > maxBytes) return;
+function assertionDiagnostics(output: string, approvedFiles: readonly string[], maxBytes: number,
+  fullCheckFailures?: number): string[] | DiagnosticsIncompleteReason {
+  const fullCheck = fullCheckFailures !== undefined;
+  if (Buffer.byteLength(output) > maxBytes) return "byte-limit";
   let rows: unknown;
-  try { rows = JSON.parse(output); } catch { return; }
-  if (!Array.isArray(rows) || !rows.length || rows.length > 16) return;
+  try { rows = JSON.parse(output); } catch { return "parse-failed"; }
+  if (rows === null || (Array.isArray(rows) && !rows.length)) return "no-location";
+  if (!Array.isArray(rows)) return "parse-failed";
+  if (rows.length > diagnosticLimit) return "count-limit";
   const diagnostics = new Set<string>();
   for (const row of rows) {
-    const { path, line, column } = record(row);
-    if (typeof path !== "string" || !approvedFiles.includes(path)
-      || typeof line !== "number" || typeof column !== "number"
-      || !Number.isSafeInteger(line) || !Number.isSafeInteger(column)) return;
+    const location = record(row);
+    const { path, line, column } = location;
+    if (typeof path !== "string" || typeof line !== "number" || typeof column !== "number"
+      || !Number.isSafeInteger(line) || line < 1 || !Number.isSafeInteger(column) || column < 1
+      || (fullCheck && Object.keys(location).length !== 3)) return "parse-failed";
     const diagnostic = `${path}:${line}:${column} ${assertionCode}`;
-    if (blockingTestDiagnostic(diagnostic)?.path !== path) return;
+    if (blockingTestDiagnostic(diagnostic)?.path !== path) return "parse-failed";
+    if (!approvedFiles.includes(path)) return "outside-scope";
+    // 主机标准命令只运行 tests/**/*.test.mts，不能将其他测试类型归因到这次执行。
+    if (fullCheck && !path.endsWith(".test.mts")) return "no-location";
     diagnostics.add(diagnostic);
   }
+  // 失败数可能包含父测试，实际断言位置数只能作为下界。
+  if (fullCheck && rows.length > fullCheckFailures) return "parse-failed";
   const result = [...diagnostics];
-  if (Buffer.byteLength(JSON.stringify(result)) <= maxBytes) return result;
+  return Buffer.byteLength(JSON.stringify(result)) <= maxBytes ? result : "byte-limit";
+}
+
+export function readAssertionDiagnostics(output: string, approvedFiles: readonly string[],
+  maxBytes = readCodeWorkerConfig().diagnosticMaxBytes): string[] | undefined {
+  const result = assertionDiagnostics(output, approvedFiles, maxBytes);
+  return Array.isArray(result) ? result : undefined;
+}
+
+// 只有主机全检需要说明缺失原因。设备和专项仍通过原接口取得完整的位置数组。
+export function fullCheckAssertionEvidence(stdout: string, stderr: unknown,
+  summary: { afterSummary: string; consistent: boolean; failed: number; cancelled: number },
+  approvedFiles: readonly string[], maxBytes = readCodeWorkerConfig().diagnosticMaxBytes):
+  Pick<IsolationEvidence, "diagnostics" | "diagnosticsIncomplete" | "diagnosticsIncompleteReasons"> {
+  const incomplete = (reason: DiagnosticsIncompleteReason) => ({
+    diagnosticsIncomplete: true as const, diagnosticsIncompleteReasons: [reason],
+  });
+  if (!summary.consistent) return incomplete("parse-failed");
+  if (summary.cancelled) return incomplete("no-location");
+  const prefix = "SOUFLOW_ASSERTIONS ";
+  const reports = stdout.match(/^SOUFLOW_ASSERTIONS[^\r\n]*$/gm) ?? [];
+  if (typeof stderr === "string" && /^SOUFLOW_ASSERTIONS/m.test(stderr)) return incomplete("parse-failed");
+  if (!reports.length) return incomplete("no-location");
+  const report = reports[0];
+  if (reports.length !== 1 || !report?.startsWith(prefix)
+    || summary.afterSummary.trim() !== report.trimEnd()) return incomplete("parse-failed");
+  // 整份报告共同证明失败来源，任一位置不可信时都不能交给后续修复流程。
+  const result = assertionDiagnostics(report.slice(prefix.length), approvedFiles, maxBytes, summary.failed);
+  return Array.isArray(result) ? { diagnostics: result } : incomplete(result);
 }
 
 function readReviewCheckout(value: unknown): IsolationEvidence["reviewCheckout"] {
