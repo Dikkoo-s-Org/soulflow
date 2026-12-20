@@ -2,6 +2,12 @@
 
 [路线图与验收条件](automated-development-reliability-plan.md) · [效果报告](acceptance/automated-development-results.md) · [前八批交接记录](automated-development-reliability-plan.md#历史交接记录)
 
+## 2026-12-20 失败定位与一次续修
+
+[设备续修 #572](https://github.com/Dikkoo-s-Org/soulflow/pull/572) 识别新增测试中的两类组合诊断。授权仍有效且证据完整时，可按原基线续派一次。[主机全检 #573](https://github.com/Dikkoo-s-Org/soulflow/pull/573) 从本次测试取得断言位置，不能可靠定位时保留失败并说明原因。见[使用边界](architecture.md#主机向指定设备派发代码工单)和[运行对照](acceptance/automated-development-results.md#续修次数与主机失败定位)。
+
+两单都有 Codex 接手。主干检查见 [e57cb7b9](https://github.com/Dikkoo-s-Org/soulflow/actions/runs/50635125805) 和 [bf6e652e](https://github.com/Dikkoo-s-Org/soulflow/actions/runs/50636341776)。下轮优先验证设备遇到无法定位的失败时，能否说明原因，并将接手后新提交的专项回执自动交给复核。另跟踪归档身份切换测试的间歇失败。
+
 ## 2026-12-20 自动补证与重大冲突提问
 
 [全量统计 #567](https://github.com/Dikkoo-s-Org/soulflow/pull/567) 把当前提交的完整检查数字交给两路复核，保留按验收编号核对的要求。[冲突提问 #568](https://github.com/Dikkoo-s-Org/soulflow/pull/568) 在原生工具漏发时补发结构化问题，原委托人回答后重做当前阶段。见[补证边界](trusted-verification.md#先看复核已经收到的检查结果)、[核对规划提问](requirements-workflow.md#核对规划提问)和[本轮试验](acceptance/automated-development-results.md#补证与冲突提问对照)。
