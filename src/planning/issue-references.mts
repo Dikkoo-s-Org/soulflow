@@ -84,12 +84,13 @@ export function issueReferences(body: string, repositories: ReadonlySet<string>)
 }
 
 const requestAction = /^(?:请(?:帮我)?\s*)?(?:继续\s*)?(?:开发\s+[\w.-]+[，,]\s*(?:仅|只)选择并执行|(?:仅|只)?(?:开发|处理|实施|实现|修复|执行))\s*(?:已有\s*)?(?:GitHub\s*)?(?:(?:工单|issue)\s*)?/iu;
-const requestedIssue = /^(?:(?:([a-z\d][a-z\d-]{0,38}\/[a-z\d_.-]{1,100}))?#([1-9]\d*)|https:\/\/github\.com\/([a-z\d][a-z\d-]{0,38}\/[a-z\d_.-]{1,100})\/issues\/([1-9]\d*)\/?)(?=$|[「，,。！!.\n\r])/iu;
+const requestedIssue = /^(?:(?:([a-z\d][a-z\d-]{0,38}\/[a-z\d_.-]{1,100}))?#([1-9]\d*)|https:\/\/github\.com\/([a-z\d][a-z\d-]{0,38}\/[a-z\d_.-]{1,100})\/issues\/([1-9]\d*)\/?)(?=$|\.(?=\s|$)|[「，,。！!\n\r])/iu;
 
 // 标题和验收可以重复原编号，但不能从混有非法、跨仓、示例或其他目标的指令中挑一张执行。
 function unambiguousDetails(details: string, number: number) {
-  if (/示例|举例|例子|不要(?:执行|开发)|请勿|仅供|取消|暂停|暂不|不执行|不开发|https?:\/\/|\/(?:issues|pull)\/|[\w.-]+\/[\w.-]+#|(?:pr|pull request)\s*#/iu.test(details)) return false;
-  for (const match of details.matchAll(/(?:[#＃]|(?:工单|issue)\s*(?=\d))(\d*)/giu)) {
+  if (/示例|举例|例子|假设|不要|请勿|仅供|取消|暂停|暂不|不(?:执行|开发|处理|实施|修复)|只是测试/iu.test(details)) return false;
+  if (/https?:\/\/|\/(?:issues|pull)\/|[\w.-]{1,39}\/[\w.-]{1,100}#|(?:pr|pull request)\s*#/iu.test(details)) return false;
+  for (const match of details.matchAll(/(?:[#＃]|(?:工单|issue)\s*(?=\d))(\d*(?:\.\d+)?)/giu)) {
     if (match[1] !== String(number)) return false;
   }
   return true;
