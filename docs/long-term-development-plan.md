@@ -76,13 +76,13 @@
 
 实施顺序、依赖和退出条件见[本轮实施与验收](automated-development-reliability-plan.md#本轮实施与验收)。每次优先处理已有任务的未满足条件。只在开发和调研都出现相同的判断及失效规则后，再决定提取共享能力。保留现有模块化单体，首轮不建设通用流程引擎。
 
-2026-12-16，[调研引用](automated-development-progress.md#2026-12-16-经验参与调研的交付)、[兼容错误续修](https://github.com/Dikkoo-s-Org/soulflow/pull/532)和[开发计划引用](https://github.com/Dikkoo-s-Org/soulflow/pull/534)已合并。规划只在生成开发计划的步骤引用本人另行允许的公开文件。常驻经验库未扩表，真实经验授权为零。下一步核对真实新单能否自行续修，结合[实际采用与返工记录](acceptance/automated-development-results.md#设备续修与开发计划引用)判断后续范围。开发、修复和独立复核的经验许可仍待分别确认。
+2026-12-16，[调研引用](automated-development-progress.md#2026-12-16-经验参与调研的交付)、[兼容错误续修](https://github.com/Dikkoo-s-Org/soulflow/pull/532)和[开发计划引用](https://github.com/Dikkoo-s-Org/soulflow/pull/534)已合并。规划只在生成开发计划的步骤引用本人另行允许的公开文件。当时常驻经验库未扩表，真实经验授权为零。下一步核对真实新单能否自行续修，结合[实际采用与返工记录](acceptance/automated-development-results.md#设备续修与开发计划引用)判断后续范围。开发、修复和独立复核的经验许可仍待分别确认。
 
-失败记录用于追溯。只有经核实的解决办法才整理为[待审经验](project-knowledge.md)，沿用逐条审批，知识正文留在本机。经验不会授予执行、改码或合并权限。企业共享仍属后续规划。
+**2026-12-21 决定**　[日常经验由 Agent 核验](task-driven-architecture.md#经验由使用它的-agent-核验)。同项目内能验证的做法直接复用，不要求负责人逐条审核。沿用现有数据权限，维护正式条目、对外引用和改变项目规则分别处理。常驻库已启用引用表，原待审记录保留原状态。
 
 ### 企业知识库如何支持自进化
 
-[#576](https://github.com/Dikkoo-s-Org/soulflow/issues/576) 先做[交付事实回查](project-knowledge.md#三个入口)。从现有认领、审批和交付证据自动匹配文件相同的先例。下一步用真实后续单核对命中是否有用、是否省去查找和解释。验证修复方法的效果、自动执行和扩大模型可读范围各自独立验收。
+[#576](https://github.com/Dikkoo-s-Org/soulflow/issues/576) 已交付[事实回查](project-knowledge.md#三个入口)。[#580](https://github.com/Dikkoo-s-Org/soulflow/issues/580) 在[首次开发时自动核验先例](project-knowledge.md#开发时自动核验)，过滤只重合审批范围的候选，合并重复证据。下一步在真实任务中对照核验提示是否被采用、是否减少漏测、返工和负责人投入。无匹配、过期或相互矛盾时按当前任务重新判断，不把待审列表当作负责人待办。
 
 企业知识库帮助 souflow 少犯同类错误，也为改进自身提供真实使用数据。以一次任务为单位，把目标、适用条件、失败原因、接手过程、最终做法和验收结果关联起来。下一次遇到相似任务时，记录找到了哪一版经验、是否采用、为什么，以及采用后发生了什么。
 
