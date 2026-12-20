@@ -11,7 +11,7 @@ import { scrubAuditText } from "../../audit/redaction.mts";
 import { runtimeTimeout } from "../../config/runtime.mts";
 import { IssueDeliveryFailed } from "../../delivery/execution-contracts.mts";
 import { deliveryTestPath, type DeliveryValidation, type RepositoryJestCheck } from "../../delivery/validation.mts";
-import { diagnoseIsolationFailure, readAssertionDiagnostics } from "../isolation-evidence.mts";
+import { diagnoseIsolationFailure, fullCheckAssertionEvidence, readAssertionDiagnostics } from "../isolation-evidence.mts";
 import { readEditableFile } from "../local-code-changes.mts";
 import { readFocusedTests, readJestTests, readSkippedTests } from "./validation-output.mts";
 
@@ -67,10 +67,12 @@ export function issueCheckFailure(error: unknown, install: boolean, deadline: Ab
 type AssertionCheck = { revision: string; approvedFiles: readonly string[] };
 
 async function isolatedCheckOutput(workspace: string, image: string, timeoutMs: number, signal: AbortSignal, install: boolean,
-  hardcoding: boolean, assertions?: AssertionCheck, approvedFiles = assertions?.approvedFiles) {
+  hardcoding: boolean, assertions?: AssertionCheck, approvedFiles = assertions?.approvedFiles,
+  fullCheck?: { script: string }) {
   const deadline = AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]);
   const runner = fileURLToPath(new URL("./isolated-issue-check.sh", import.meta.url));
-  const standard = assertions && !install ? await standardIssueTest(workspace, assertions.revision, deadline) : undefined;
+  // 主机已在专项前核对固定提交与工作区脚本，沿用同一份识别结果。
+  const standard = fullCheck ?? (assertions && !install ? await standardIssueTest(workspace, assertions.revision, deadline) : undefined);
   try {
     const { stdout } = await runIssueContainer(workspace, image, deadline, install,
       install ? ["npm", "ci", "--ignore-scripts"] : ["sh", runnerPath, ...(hardcoding ? ["--hardcoding"] : []),
@@ -80,12 +82,21 @@ async function isolatedCheckOutput(workspace: string, image: string, timeoutMs: 
   } catch (error) {
     const failure = issueCheckFailure(error, install, deadline, approvedFiles);
     const isolation = failure.failure.isolation;
-    const stdout = (error as { stdout?: unknown } | null)?.stdout;
-    if (assertions && standard && !deadline.aborted && isolation?.step === "quality" && isolation.outcome === "exit" && isolation.exitCode === 1
+    const failed = error as { stdout?: unknown; stderr?: unknown; signal?: unknown } | null;
+    const stdout = failed?.stdout;
+    if (standard && !deadline.aborted && isolation?.step === "quality" && isolation.outcome === "exit" && isolation.exitCode === 1
       && !isolation.diagnostics?.length && !isolation.diagnosticsIncomplete && typeof stdout === "string") {
+      const observed = observedNodeTestFailure(stdout, standard.script);
+      if (!observed) throw failure;
+      if (fullCheck) {
+        if (failed?.signal != null) throw failure;
+        const evidence = fullCheckAssertionEvidence(stdout, failed?.stderr, observed.afterSummary, approvedFiles ?? []);
+        throw new IssueDeliveryFailed({ ...failure.failure, isolation: { ...isolation, ...evidence } });
+      }
+      if (!assertions) throw failure;
       const reports = stdout.match(/^SOUFLOW_ASSERTIONS [^\r\n]*$/gm);
       const report = reports?.length === 1 && reports[0];
-      const diagnostics = report && stdout.trimEnd().endsWith(report) && observedNodeTestFailure(stdout, standard.script)
+      const diagnostics = report && stdout.trimEnd().endsWith(report)
         && readAssertionDiagnostics(report.slice("SOUFLOW_ASSERTIONS ".length), assertions.approvedFiles);
       if (diagnostics) throw new IssueDeliveryFailed({ ...failure.failure, isolation: { ...isolation, diagnostics } });
     }
@@ -204,7 +215,7 @@ export async function isolatedDeliveryCheck(workspace: string, image: string, ti
     }
   }
   const hardcoding = !!standard?.hardcoding || legacyHardcoding;
-  const output = await isolatedCheckOutput(workspace, image, timeoutMs, deadline, false, hardcoding, undefined, approvedFiles);
+  const output = await isolatedCheckOutput(workspace, image, timeoutMs, deadline, false, hardcoding, undefined, approvedFiles, standard);
   if (hardcoding) commands.push({ step: "hardcoding", exitCode: 0 });
   commands.push({ step: "check", exitCode: 0 });
   return { passingTests: [], validation: { commands, testFiles, ...focused, ...readSkippedTests(output),
@@ -218,7 +229,10 @@ function observedNodeTestFailure(stdout: string, script: string) {
   if (start < 0) return false;
   // 先确认原检查已经进入测试并产生失败汇总，断言定位由专用 reporter 提取。
   const summary = /^1\.\.[1-9]\d*\n# tests \d+\n# suites \d+\n# pass \d+\n# fail [1-9]\d*\n# cancelled 0\n# skipped \d+\n# todo \d+\n# duration_ms \d+(?:\.\d+)?$/m;
-  return summary.test(output.slice(start + banner.length));
+  const tap = output.slice(start + banner.length);
+  const match = summary.exec(tap);
+  if (!match) return false;
+  return { afterSummary: tap.slice(match.index + match[0].length) };
 }
 
 export async function isolatedTestAssertionDiagnostics(workspace: string, image: string, timeoutMs: number,

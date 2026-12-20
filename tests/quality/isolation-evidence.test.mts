@@ -1,12 +1,221 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readdir, rm } from "node:fs/promises";
+import { execFileSync } from "node:child_process";
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import { readCodeWorkerConfig } from "../../src/config/runtime.mts";
 import { describeIsolationEvidence, diagnoseIsolationFailure, readIsolationEvidence, validIsolationDiagnostics, type IsolationEvidence } from "../../src/execution/isolation-evidence.mts";
 import { createIssueDeveloper, IssueDeliveryFailed, IssueDeliverySourcesChanged } from "../../src/execution/issue/deliver.mts";
-import { focusedIssueCheckFailure, issueCheckFailure } from "../../src/execution/issue/isolation.mts";
+import { focusedIssueCheckFailure, isolatedDeliveryCheck, isolatedIssueCheck, issueCheckFailure } from "../../src/execution/issue/isolation.mts";
+
+// 固定 0bbc39b7 的标准入口，浅克隆和隔离容器无需访问父仓库的 Git 对象。
+const issue571Scripts = {
+  check: "npm run typecheck && npm run lint && npm run check:quality-regressions && npm test",
+  test: 'node --experimental-strip-types --test --test-concurrency=2 "tests/**/*.test.mts"',
+  "check:hardcoding": "node scripts/check-hardcoding.mjs",
+};
+const issue571Focused = "tests/quality/focused.test.mts";
+const issue571Approved = "tests/quality/approved.test.mts";
+const issue571Name = "[AC-1] [Issue #571] 专项通过";
+
+// 仅替代 Docker 的挂载和进程启动，专项与全检使用真实 Node reporter。
+const issue571Docker = String.raw`#!/usr/bin/env node
+const { appendFileSync, existsSync, readFileSync } = require("node:fs");
+const { spawnSync } = require("node:child_process");
+const { join } = require("node:path");
+const args = process.argv.slice(2);
+if (args[0] === "rm") process.exit(0);
+if (args[0] !== "run") process.exit(125);
+const source = target => args.find(arg => arg.includes(",target=" + target + ",readonly"))
+  .split(",source=")[1].split(",target=")[0];
+const focused = args.some(arg => arg.startsWith("--test-reporter="));
+const assertions = args.includes("--assertions");
+appendFileSync(join(__dirname, "calls"), JSON.stringify({ focused, assertions }) + "\n");
+process.chdir(source("/workspace"));
+delete process.env.NODE_TEST_CONTEXT;
+const reply = join(__dirname, "reply");
+if (focused) {
+  const command = args.slice(args.indexOf("node") + 1).map(arg => arg.startsWith("--test-reporter=")
+    ? "--test-reporter=" + source(arg.slice("--test-reporter=".length)) : arg);
+  const run = spawnSync(process.execPath, command, { stdio: "inherit" });
+  process.exitCode = run.status ?? 125;
+} else if (existsSync(reply)) {
+  const result = JSON.parse(readFileSync(reply, "utf8"));
+  process.stdout.write(result.stdout);
+  process.stderr.write(result.stderr);
+  process.exitCode = result.code;
+} else {
+  const script = JSON.parse(readFileSync("package.json", "utf8")).scripts.test;
+  const command = script.split(" ").slice(1);
+  const glob = command.pop().slice(1, -1);
+  const report = join(__dirname, "assertions.json");
+  command.push("--test-reporter=tap", "--test-reporter-destination=stdout");
+  if (assertions) command.push("--test-reporter=" + source("/quality-diagnostics.mjs"),
+    "--test-reporter-destination=" + report);
+  const run = spawnSync(process.execPath, [...command, glob], { encoding: "utf8" });
+  process.stdout.write("\n> " + script + "\n\n" + run.stdout);
+  if (assertions) process.stdout.write("\nSOUFLOW_ASSERTIONS " + readFileSync(report, "utf8") + "\n");
+  process.exitCode = run.status ?? 125;
+}
+`;
+
+async function issue571Fixture(t: TestContext) {
+  const root = await mkdtemp(join(tmpdir(), "souflow-571-"));
+  const workspace = join(root, "workspace");
+  const previousPath = process.env.PATH;
+  t.after(async () => {
+    if (previousPath === undefined) delete process.env.PATH;
+    else process.env.PATH = previousPath;
+    await rm(root, { recursive: true, force: true });
+  });
+  const scripts = issue571Scripts;
+  const manifest = JSON.stringify({ scripts });
+  const script = scripts.test;
+  await mkdir(join(workspace, "tests/quality"), { recursive: true });
+  await writeFile(join(workspace, "package.json"), manifest);
+  await writeFile(join(workspace, issue571Focused), `import test from "node:test";\ntest(${JSON.stringify(issue571Name)}, () => {});\n`);
+  const git = (...args: string[]) => execFileSync("git", ["-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false",
+    "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", ...args], { cwd: workspace, encoding: "utf8" }).trim();
+  git("init", "-q");
+  git("add", "package.json");
+  git("commit", "-qm", "fixture");
+  const revision = git("rev-parse", "HEAD");
+  await writeFile(join(root, "docker"), issue571Docker, { mode: 0o700 });
+  process.env.PATH = `${root}:${previousPath ?? ""}`;
+  const signal = new AbortController().signal;
+  const approvedFiles = [issue571Focused, issue571Approved];
+  const run = (changed: string[] = []) => isolatedDeliveryCheck(workspace, "fixture", 30000, signal,
+    revision, changed, false, approvedFiles);
+  const device = () => isolatedIssueCheck(workspace, "fixture", 30000, signal, false, false, { revision, approvedFiles });
+  const inject = (stdout: string, code = 1, stderr = "") => writeFile(join(root, "reply"), JSON.stringify({ stdout, code, stderr }));
+  const calls = async () => (await readFile(join(root, "calls"), "utf8")).trim().split("\n").map(line => JSON.parse(line));
+  return { workspace, script, scripts, run, device, inject, calls, git };
+}
+
+async function issue571Failure(run: () => Promise<unknown>, expected: IsolationEvidence) {
+  await assert.rejects(run, error => {
+    assert.ok(error instanceof IssueDeliveryFailed);
+    assert.deepEqual(error.failure, { stage: "tests", reason: expected.outcome === "exit" ? "check-failed" : "unavailable",
+      isolation: expected });
+    const saved = JSON.stringify(error.failure);
+    assert.doesNotMatch(saved, /PRIVATE_DETAIL|private\.test\.mts|SOUFLOW_ASSERTIONS|TAP version|strictEqual\(/);
+    assert.deepEqual(readIsolationEvidence(JSON.parse(saved).isolation), expected);
+    return true;
+  });
+}
+
+for (const failing of [true, false]) {
+  test(`[AC-1] [Issue #571] 专项通过后全检${failing ? "从同次报告定位断言" : "成功保留检查统计"}`, async t => {
+    const fixture = await issue571Fixture(t);
+    await writeFile(join(fixture.workspace, issue571Approved), [
+      'import { strictEqual } from "node:assert/strict";',
+      'import test from "node:test";',
+      'test("[AC-1] [Issue #571] 全检断言", () => {',
+      `  strictEqual(1, ${failing ? 2 : 1}, "PRIVATE_DETAIL");`,
+      '});',
+      'test.skip("[AC-1] [Issue #571] 跳过统计", () => {});',
+    ].join("\n"));
+    const run = () => fixture.run([issue571Focused]);
+    if (failing) {
+      await issue571Failure(run, { step: "quality", outcome: "exit", exitCode: 1,
+        diagnostics: [`${issue571Approved}:4:3 TEST:ERR_ASSERTION`] });
+    } else {
+      const result = await run();
+      assert.deepEqual(result.passingTests, []);
+      assert.ok(result.validation);
+      assert.deepEqual(result.validation.commands, [
+        { step: "install", exitCode: 0 }, { step: "focused", exitCode: 0 },
+        { step: "hardcoding", exitCode: 0 },
+        { step: "check", exitCode: 0 },
+      ]);
+      assert.deepEqual(result.validation.testFiles, [issue571Focused]);
+      assert.deepEqual(result.validation.passed, [{ path: issue571Focused, name: issue571Name }]);
+      assert.equal(result.validation.skippedTotal, 1);
+      assert.equal(result.validation.skipped.length, 1);
+      assert.equal(result.validation.stripTypes, fixture.script.includes("--experimental-strip-types") ? true : undefined);
+    }
+    assert.deepEqual(await fixture.calls(), [{ focused: true, assertions: false }, { focused: false, assertions: true }]);
+  });
+}
+
+test("[AC-2] [Issue #571] 主机全检逐例拒绝不可靠的断言报告并保留缺失原因", async t => {
+  const fixture = await issue571Fixture(t);
+  const tap = `\n> ${fixture.script}\n\nTAP version 13\nnot ok 1 - PRIVATE_DETAIL\n`
+    + "1..1\n# tests 1\n# suites 0\n# pass 0\n# fail 1\n# cancelled 0\n# skipped 0\n# todo 0\n# duration_ms 10.5\n";
+  const location = { path: issue571Approved, line: 4, column: 3 };
+  const marker = (rows: unknown) => `SOUFLOW_ASSERTIONS ${JSON.stringify(rows)}`;
+  const valid = marker([location]);
+  const limit = readCodeWorkerConfig().diagnosticMaxBytes;
+  const exit = { step: "quality", outcome: "exit", exitCode: 1 } as const;
+  const cases = [
+    ["", "no-location"], [marker(null), "no-location"], [marker([]), "no-location"],
+    ["SOUFLOW_ASSERTIONS {", "parse-failed"], [marker({}), "parse-failed"],
+    [`${valid}\n${valid}`, "parse-failed"], [`${valid}\nPRIVATE_DETAIL`, "parse-failed"],
+    [marker([{ ...location, line: 0 }]), "parse-failed"],
+    [marker([{ ...location, column: 1.5 }]), "parse-failed"],
+    [marker([{ ...location, message: "PRIVATE_DETAIL" }]), "parse-failed"],
+    [marker([location, { ...location, path: "tests/private.test.mts" }]), "outside-scope"],
+    [marker(Array(17).fill(location)), "count-limit"],
+    [`SOUFLOW_ASSERTIONS ${" ".repeat(limit)}${JSON.stringify([location])}`, "byte-limit"],
+  ] as const;
+  for (const [report, reason] of cases) {
+    await fixture.inject(tap + report);
+    await issue571Failure(fixture.run, { ...exit, diagnosticsIncomplete: true, diagnosticsIncompleteReasons: [reason] });
+  }
+  await fixture.inject(tap + valid, 1, valid);
+  await issue571Failure(fixture.run, { ...exit, diagnosticsIncomplete: true, diagnosticsIncompleteReasons: ["parse-failed"] });
+  await fixture.inject(tap + valid);
+  await issue571Failure(fixture.run, { ...exit, diagnostics: [`${issue571Approved}:4:3 TEST:ERR_ASSERTION`] });
+  const calls = await fixture.calls();
+  assert.equal(calls.length, cases.length + 2);
+  assert.ok(calls.every(call => call.assertions && !call.focused));
+});
+
+test("[AC-2] [Issue #571] 前置失败、非标准脚本、设备和专项沿用原有诊断行为", async t => {
+  const fixture = await issue571Fixture(t);
+  const exit = { step: "quality", outcome: "exit", exitCode: 1 } as const;
+  const location = { path: issue571Approved, line: 8, column: 2 };
+  const report = `SOUFLOW_ASSERTIONS ${JSON.stringify([location])}`;
+  const tap = `\n> ${fixture.script}\n\nTAP version 13\n1..1\n# tests 1\n# suites 0\n# pass 0\n# fail 1\n`
+    + "# cancelled 0\n# skipped 0\n# todo 0\n# duration_ms 1\n";
+  await fixture.inject(`PRIVATE_DETAIL\n${report}`);
+  await issue571Failure(fixture.run, exit);
+  await fixture.inject(tap.replace("# fail 1", "# fail 0") + report);
+  await issue571Failure(fixture.run, exit);
+  await fixture.inject(tap + report, 125);
+  await issue571Failure(fixture.run, { step: "quality", outcome: "infrastructure", exitCode: 125 });
+  await fixture.inject(tap + report, 2);
+  await issue571Failure(fixture.run, { ...exit, exitCode: 2 });
+  await fixture.inject(`${issue571Approved}(3,4): error TS2322: PRIVATE_DETAIL${tap}${report}`);
+  await issue571Failure(fixture.run, { ...exit, diagnostics: [`${issue571Approved}:3:4 TS2322`] });
+  await fixture.inject(tap + "SOUFLOW_ASSERTIONS null");
+  await issue571Failure(fixture.device, exit);
+  await fixture.inject(tap + report);
+  const located = { ...exit, diagnostics: [`${issue571Approved}:8:2 TEST:ERR_ASSERTION`] };
+  await issue571Failure(fixture.device, located);
+  const signal = new AbortController().signal;
+  const focused = focusedIssueCheckFailure({ code: 1, stdout: JSON.stringify([location]) }, signal, [issue571Approved]);
+  assert.deepEqual(focused.failure.isolation, located);
+  assert.deepEqual(focusedIssueCheckFailure({ code: 1, stdout: "null" }, signal, [issue571Approved]).failure.isolation, exit);
+  for (const [name, outcome] of [["TimeoutError", "timeout"], ["AbortError", "cancelled"]] as const) {
+    const aborted = AbortSignal.abort(Object.assign(new Error(), { name }));
+    assert.deepEqual(issueCheckFailure({ code: 1, stdout: tap + report }, false, aborted).failure.isolation,
+      { step: "quality", outcome });
+  }
+  assert.deepEqual(readIsolationEvidence(exit), exit);
+  assert.deepEqual(readIsolationEvidence({ ...exit, diagnosticsIncomplete: true }), { ...exit, diagnosticsIncomplete: true });
+  await writeFile(join(fixture.workspace, "package.json"), JSON.stringify({ scripts: { ...fixture.scripts, test: "node other.mjs" } }));
+  await issue571Failure(fixture.run, exit);
+  fixture.git("add", "package.json");
+  fixture.git("commit", "-qm", "nonstandard");
+  const revision = fixture.git("rev-parse", "HEAD");
+  await issue571Failure(() => isolatedDeliveryCheck(fixture.workspace, "fixture", 30000, signal,
+    revision, [issue571Focused], false, [issue571Approved]), exit);
+  const calls = await fixture.calls();
+  assert.equal(calls.length, 9);
+  assert.deepEqual(calls.slice(-2), [{ focused: false, assertions: false }, { focused: false, assertions: false }]);
+});
 
 test("[AC-1] [Issue #453] 混合诊断只披露精确获批的安全位置并保留原退出分类", () => {
   const signal = new AbortController().signal;
