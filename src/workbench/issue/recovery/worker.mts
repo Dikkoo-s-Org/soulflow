@@ -97,10 +97,16 @@ function diagnosticNode(ts: typeof import("typescript"), source: SourceFile, nod
 function consumeSourceDiagnostics(revision: string, file: CandidateFile, hunks: readonly Hunk[], added: ReadonlySet<number>,
   code: SourceDiagnosticCode, pending: Map<string, Set<number>>) {
   if (![...added].some(line => pending.has(`${file.path}:${line}`))) return true;
+  // TypeScript 会将未知扩展名当作脚本，不能据此认领 HTML 或 CSS 里的文本。
+  if (code === useConstCode && !/\.m?[jt]s$/.test(file.path)) return false;
   try {
     const text = candidateSource(revision, file, hunks);
     if (!text) return false;
     const ts = createRequire(import.meta.url)("typescript") as typeof import("typescript");
+    // JS 中的类型注解能生成语法树，但不是合法的 JavaScript。只检查回执还原的单文件。
+    if (code === useConstCode && /\.m?js$/.test(file.path) && ts.transpileModule(text, {
+      fileName: file.path, reportDiagnostics: true, compilerOptions: { allowJs: true, target: ts.ScriptTarget.Latest },
+    }).diagnostics?.length !== 0) return false;
     const source = ts.createSourceFile(file.path, text, ts.ScriptTarget.Latest, true);
     const syntax = (source as typeof source & { parseDiagnostics?: readonly DiagnosticWithLocation[] }).parseDiagnostics;
     // Git 只按 LF 计行。若编译器还按单独的 CR、行分隔符或段落分隔符断行，不能用诊断行号认定新增行。

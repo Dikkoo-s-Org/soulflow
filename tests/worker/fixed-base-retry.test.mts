@@ -125,6 +125,11 @@ const promiseScenarios: Readonly<Record<string, {
 const useConstCode = "BIOME:warning:lint/style/useConst";
 const useConstScenarios: Readonly<Record<string, readonly [number, string] | undefined>> = {
   "const-calls": [1, "同一行及跨文件的 let 按实际列号匹配并只续派一次"],
+  "const-javascript": [1, "合法 JavaScript 声明按实际列号续派一次"],
+  "const-html": [2, "拒绝 HTML 中形似声明的纯文本"],
+  "const-css": [2, "拒绝 CSS 中形似声明的纯文本"],
+  "const-js-type": [2, "拒绝 JS 文件中的类型注解"],
+  "const-mjs-type": [2, "拒绝 MJS 文件中的类型注解"],
   "const-restart": [1, "续派记录写入前重启可在原提交续派一次"],
   "const-write-error": [1, "设备池写入后认领交接失败时重启不重复派发"],
   "const-second-failure": [1, "声明和赋值分开的续修复检失败时停止发布"],
@@ -165,6 +170,7 @@ function useConstSample(scenario: string, path: string) {
   const additions = [first, scenario === "const-second-failure" ? "\tlet volume: number;" : "\tlet",
     scenario === "const-second-failure" ? "volume = 2;" : "  volume = 2;", comment, quoted];
   if (scenario === "const-syntax") additions.push("let broken = ;");
+  if (scenario === "const-js-type" || scenario === "const-mjs-type") additions[2] = "  volume: number = 2;";
   const before = `${context}\n${fileText}`;
   const after = `${context}\n${additions.join("\n")}\n`;
   const extra = { path: "src/queue-extra.mts", before: "export {};\n", after: "  let reserve = 3;\n// second line\n" };
@@ -246,7 +252,10 @@ async function originalFailure(scenario: string, t: TestContext) {
   const assertion = scenario.startsWith("assertion");
   const typeMismatch = ["typescript", "not-authorized", "old-error"].includes(scenario);
   const oldError = scenario === "old-error" || scenario === "assertion-old-error";
-  const path = assertion ? "tests/queue.test.mts" : fileFor(1);
+  const extensions: Record<string, string> = { "const-html": "html", "const-css": "css", "const-js-type": "js",
+    "const-mjs-type": "mjs", "const-javascript": "js" };
+  const extension = extensions[scenario];
+  const path = assertion ? "tests/queue.test.mts" : extension ? `src/queue-1.${extension}` : fileFor(1);
   const above = assertion ? [
     'import assert from "node:assert/strict"; import test from "node:test";',
     `test("previous", () => assert.equal(1, ${oldError ? 2 : 1}));`,
@@ -406,7 +415,7 @@ test("原卡授权的设备工单自动续派", async t => {
         return session;
       };
       const expectedOffer = ["typescript", "syntax", "typo", "assertion", "second-failure", "promise-calls", "git-multi",
-        "const-calls", "const-restart", "const-second-failure", "const-git-multi"].includes(scenario);
+        "const-calls", "const-javascript", "const-restart", "const-second-failure", "const-git-multi"].includes(scenario);
       const originalAttempts = structuredClone(fixture.attempts);
       if (scenario === "const-restart") {
         const waiting = open();
