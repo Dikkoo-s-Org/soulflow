@@ -77,9 +77,12 @@ function candidateSource(revision: string, file: CandidateFile, hunks: readonly 
 }
 
 const useConstCode = "BIOME:warning:lint/style/useConst";
-type SourceDiagnosticCode = "TS2550" | typeof useConstCode;
+const nonNullCode = "BIOME:warning:lint/style/noNonNullAssertion";
+type SourceDiagnosticCode = "TS2550" | "TS18048" | typeof useConstCode | typeof nonNullCode;
 
 function diagnosticNode(ts: typeof import("typescript"), source: SourceFile, node: Node, code: SourceDiagnosticCode) {
+  if (code === "TS18048") return ts.isIdentifier(node) ? node : undefined;
+  if (code === nonNullCode) return ts.isNonNullExpression(node) ? node : undefined;
   if (code === useConstCode) {
     if (ts.isVariableDeclarationList(node) && (node.flags & ts.NodeFlags.Let)) {
       const keyword = node.getFirstToken(source);
@@ -95,15 +98,18 @@ function diagnosticNode(ts: typeof import("typescript"), source: SourceFile, nod
 }
 
 function consumeSourceDiagnostics(revision: string, file: CandidateFile, hunks: readonly Hunk[], added: ReadonlySet<number>,
-  code: SourceDiagnosticCode, pending: Map<string, Set<number>>) {
-  if (![...added].some(line => pending.has(`${file.path}:${line}`))) return true;
+  codes: ReadonlySet<SourceDiagnosticCode>, pending: Map<string, Set<number>>) {
+  const rules = [...codes];
+  if (![...added].some(line => rules.some(code => pending.has(`${file.path}:${line} ${code}`)))) return true;
+  const paired = codes.has(nonNullCode);
+  if (paired && !/^tests\/.+\.test\.mts$/.test(file.path)) return false;
   // TypeScript 会将未知扩展名当作脚本，不能据此认领 HTML 或 CSS 里的文本。
-  if (code === useConstCode && !/\.m?[jt]s$/.test(file.path)) return false;
+  if (codes.has(useConstCode) && !/\.m?[jt]s$/.test(file.path)) return false;
   try {
     const text = candidateSource(revision, file, hunks);
     if (!text) return false;
     const ts = createRequire(import.meta.url)("typescript") as typeof import("typescript");
-    if (code === useConstCode) {
+    if (paired || codes.has(useConstCode)) {
       // 语法树可能容忍重复声明或无语句块的条件声明。按仓库运行方式擦除类型后只解析，不执行候选。
       const input = file.path.endsWith(".ts") || file.path.endsWith(".mts") ? stripTypeScriptTypes(text) : text;
       execFileSync(process.execPath, ["--input-type=module", "--check"], {
@@ -115,15 +121,18 @@ function consumeSourceDiagnostics(revision: string, file: CandidateFile, hunks: 
     // Git 只按 LF 计行。若编译器还按单独的 CR、行分隔符或段落分隔符断行，不能用诊断行号认定新增行。
     if (syntax?.length !== 0 || source.getLineStarts().some(start => start > 0 && text[start - 1] !== "\n")) return false;
     function visit(node: Node) {
-      const diagnostic = diagnosticNode(ts, source, node, code);
-      if (diagnostic) {
+      for (const code of rules) {
+        const diagnostic = diagnosticNode(ts, source, node, code);
+        if (!diagnostic) continue;
         const start = diagnostic.getStart(source);
         const { line, character } = source.getLineAndCharacterOfPosition(start);
-        const location = `${file.path}:${line + 1}`;
+        // 同一位置可能同时是标识符和非空表达式的起点，必须分别核销对应规则。
+        const location = `${file.path}:${line + 1} ${code}`;
         const columns = pending.get(location);
         if (added.has(line + 1) && columns) {
           // Biome 按 Unicode 码点计列，TypeScript 按 UTF-16 代码单元计列。
-          const column = code === useConstCode ? [...source.text.slice(start - character, start)].length + 1 : character + 1;
+          const column = code === useConstCode || code === nonNullCode
+            ? [...source.text.slice(start - character, start)].length + 1 : character + 1;
           if (columns.delete(column) && !columns.size) pending.delete(location);
         }
       }
@@ -140,20 +149,25 @@ function consumeSourceDiagnostics(revision: string, file: CandidateFile, hunks: 
 function coversDiagnostics(patch: string, lines: readonly string[], revision: string, files: readonly CandidateFile[]) {
   const required = new Set<string>();
   const sourceLocations = new Map<string, Set<number>>();
-  let sourceCode: SourceDiagnosticCode | undefined;
+  const sourceCodes = new Set<SourceDiagnosticCode>();
+  // 只有非空断言警告与 TS18048 同时出现时才启用组合规则，单独的 TS18048 沿用原判断。
+  const paired = lines.some(line => line.endsWith(` ${nonNullCode}`));
+  if (paired && !lines.some(line => line.endsWith(" TS18048"))) return false;
   for (const line of lines) {
     const match = /^(.+):([1-9]\d*):(\d+) (\S+)$/.exec(line);
     if (!match) return false;
     const code = match[4];
     const location = `${match[1]}:${match[2]}`;
-    if (code === "TS2550" || code === useConstCode) {
-      if (sourceCode && sourceCode !== code) return false;
-      sourceCode = code;
+    if (paired && code !== "TS18048" && code !== nonNullCode) return false;
+    if (code === "TS2550" || code === useConstCode || code === nonNullCode || (paired && code === "TS18048")) {
+      if (!paired && sourceCodes.size && !sourceCodes.has(code)) return false;
+      sourceCodes.add(code);
       const column = Number(match[3]);
       if (!Number.isSafeInteger(column) || column < 1) return false;
-      const columns = sourceLocations.get(location) ?? new Set<number>();
+      const key = `${location} ${code}`;
+      const columns = sourceLocations.get(key) ?? new Set<number>();
       columns.add(column);
-      sourceLocations.set(location, columns);
+      sourceLocations.set(key, columns);
       continue;
     }
     // 仅处理能局部修复的语法、类型和专项断言问题。模块缺失、环境及未知错误保留给成员核对。
@@ -161,16 +175,17 @@ function coversDiagnostics(patch: string, lines: readonly string[], revision: st
       : !/^TS(?:1005|1109|1128|1136|2322|2339|2345|2352|2551|2554|2741|2769|7006|18048)$/.test(code ?? "")) return false;
     required.add(location);
   }
-  // 全文核验只能为同一规则下可逐项确认的诊断提供续派依据。
-  if (sourceCode && required.size) return false;
+  // 需要全文核验的诊断不能借用普通诊断的按行判断。
+  if (sourceCodes.size && required.size) return false;
+  if (paired && sourceCodes.size !== 2) return false;
   let path: string | undefined;
   let next = 0;
   const hunks: Hunk[] = [];
   const added = new Set<number>();
   function finishFile() {
-    if (path && sourceCode && sourceLocations.size) {
+    if (path && sourceLocations.size) {
       const file = files.find(item => item.path === path);
-      if (file && !consumeSourceDiagnostics(revision, file, hunks, added, sourceCode, sourceLocations)) return false;
+      if (file && !consumeSourceDiagnostics(revision, file, hunks, added, sourceCodes, sourceLocations)) return false;
     }
     hunks.length = 0;
     added.clear();
