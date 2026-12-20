@@ -1,4 +1,4 @@
-import { issueReferences } from "../issue-references.mts";
+import { issueReferences, requestedIssueTarget } from "../issue-references.mts";
 import { issueRevision } from "../../connections/issue-tracker.mts";
 import { gitSha1Pattern } from "../../connections/git/object-id.mts";
 import { scrubAuditText } from "../../audit/redaction.mts";
@@ -371,6 +371,10 @@ export function requestedDepth(prompt: string) {
     // “比较 A 与深度规划”中的模式是讨论对象。独立的新指令仍可以改变本轮要求。
     const research = /调研|研究|research/iu.test(match[0]);
     const subject = clause.split(/[：:]/u).at(-1)?.trim() ?? "";
+    // 补交的对照材料可以提及另一种模式，独立的改口或不明确的限制仍按只调研处理。
+    if (research && /(?:维护端|维护者|验收方|测试端|我来)(?:负责)?(?:补充|补交|补做|补|附上|附)(?:真实|实际|一份|一个)?$/u.test(subject)
+      && hasDevelopmentAction(before)
+      && /^的?对照(?:组|实验|材料|结果)?(?:[、，,。；;！!？?\s]|$)/u.test(after)) continue;
     if (!directed && /(?:比较|对比|介绍|分析|解释|总结|了解|讨论|说明)(?:一下)?(?:[^。！？；，,;!?]*(?:与|和|跟|及))?$/u.test(subject)) continue;
     if (!research) {
       // 指定只调研后，提到另一种模式不改变授权范围。必须有明确的切换动作。
@@ -394,7 +398,7 @@ export function requestedDepth(prompt: string) {
   return depth;
 }
 
-function hasDevelopmentAction(prompt: string) {
+function hasDevelopmentAction(prompt: string, deliveryOnly = false) {
   // 肯定与否定共用动作词表。逐项判断，避免“不新增，修复旧功能”被整体排除。
   const actions = /(?:(不需要|不要|无需|不用|禁止|不得|不|别)\s*)?(?:再|进行|自动)*(?:实现|开发|修改|交付|建单|派发|提交|规划|修复|新增|添加)/gu;
   let negatedEnd: number | undefined;
@@ -403,10 +407,25 @@ function hasDevelopmentAction(prompt: string) {
     const between = prompt.slice(negatedEnd ?? 0, action.index);
     const joined = negatedEnd !== undefined && !/[，,。！？；;!?\n]|但是|但请|不过|然而|改为|改成/u.test(between)
       && /(?:或(?:者)?|和|与|及|以及|、)\s*$/u.test(between);
+    if (deliveryOnly && (action[0].endsWith("规划") || (action[0].endsWith("开发")
+      && /^(?:计划|工具|文档|流程|环境|人员|阶段)/u.test(prompt.slice(action.index + action[0].length))))) continue;
     if (!action[1] && !joined) return true;
     negatedEnd = action.index + action[0].length;
   }
   return false;
+}
+
+// 仅供解释选单未开始的原因，不用于派发或授予权限。
+export function expectsIssueSelection(flow: Flow) {
+  if (flow.status !== "ready" || flow.planning?.route === "research-only") return false;
+  if (flow.discoveredIssue) return true;
+  const [first, ...body] = flow.prompt.split(/\r?\n/u);
+  const instruction = planningInstruction(publicResearchHeader.test(first?.trim() ?? "") ? body.join("\n") : flow.prompt);
+  // “推进工单”仅用于展示意图，不能改变正式选单器对指定目标的解释。
+  const target = requestedIssueTarget(instruction.trim().replace(/^((?:请)?(?:继续)?\s*)推进/u, "$1执行"));
+  return requestedDepth(instruction) !== "research-only"
+    && !/(?:只|仅)(?:做)?(?:规划|讨论|分析)|(?:不|别|无需)(?:进行)?(?:选单|派发|交付)/u.test(instruction)
+    && (!!target || hasDevelopmentAction(instruction, true));
 }
 
 export function selectPlanningRound(flow: Flow, researchVersion: number, text: string | undefined,

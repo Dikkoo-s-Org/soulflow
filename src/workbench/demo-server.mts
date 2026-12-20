@@ -323,6 +323,10 @@ function createSingleWorkbenchServer(receiptDelay?: number, live?: LiveOptions, 
               return issuePlanning?.automaticRepairAuthorized(claim,
                 flows.list().find(flow => flow.id === claim.approval?.flowId)) === true;
             },
+            confirmationBinding(claim): string | undefined {
+              return issuePlanning?.repairConfirmationBinding(claim,
+                flows.list().find(flow => flow.id === claim.approval?.flowId));
+            },
             attemptsForIssue: deliveryWorkers.attemptsForIssue,
           } } : {}),
           ...(remoteLink?.code ? { hasWorkerAttempt: remoteLink.code.hasAttempt } : {}),

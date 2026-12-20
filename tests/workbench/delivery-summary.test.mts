@@ -46,6 +46,25 @@ test("项目资料保留最近 PR、关联工单和合并提交的展示顺序�
   assert.ok(links.every(link => link.target === "_blank" && link.rel === "noreferrer"));
 });
 
+test("[Issue #483] [AC-1] 计划读取失败提示恢复方式，已有提案和调研优先", async () => {
+  const { select, createView } = await conversationFixture();
+  const node = () => element();
+  const view = createView(node, node, () => assert.fail("不得触发重试"), { available: false },
+    element(), element(), element(), () => {}, () => {});
+  const render = (selectionPlanProblem?: string, issuePlans: object[] = [], planning?: object) => {
+    view.render({ id: "flow", status: "ready", prompt: "", outputs: [], selectionPlanProblem, planning },
+      [], { issuePlans, deliveryReviews: [], requests: [] });
+    return select("#conversation-status").textContent;
+  };
+  assert.match(render("missing"), /尚未开始 GitHub 选单.*缺少项目计划.*重新发起需求/);
+  assert.match(render("too-long"), /超过读取上限.*16,000.*重新发起需求/);
+  assert.match(render("unreadable"), /无法读取项目计划.*访问权限/);
+  assert.doesNotMatch(render("/private/raw-error"), /超过|private|raw-error/);
+  assert.equal(render(), "项目文档已就绪。");
+  assert.match(render("missing", [{ flowId: "flow", status: "pending" }]), /已选好/);
+  assert.equal(render("missing", [], { route: "research-only", steps: [], completed: 0 }), "调研已完成。");
+});
+
 test("单条回执匹配提交后，整批汇总还要核对仓库和唯一性", async () => {
   const { matchesCurrentReview, summarizeDeliveryReviews } = await import(
     new URL("../../src/workbench/public/issue/reviews.mjs", import.meta.url).href);

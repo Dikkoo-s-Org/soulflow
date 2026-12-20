@@ -31,13 +31,21 @@ export function createPlanningRepositorySources(workspace: string, planPath?: st
     async planText(revision: string) {
       if (!planPath || !gitObjectIdPattern.test(revision)) return;
       const entry = await git("ls-tree", revision, "--", planPath);
+      if (!entry) return { unavailable: "missing" as const };
       const blob = /^100(?:644|755) blob ([a-f0-9]+)\t/.exec(entry)?.[1];
       if (!blob || !gitObjectIdPattern.test(blob)) return;
-      const { stdout: bytes } = await exec("git", ["-C", workspace, "cat-file", "blob", blob], { ...limits, encoding: "buffer" });
+      const bytes = await exec("git", ["-C", workspace, "cat-file", "blob", blob], { ...limits, encoding: "buffer" })
+        .then(result => result.stdout, (error: NodeJS.ErrnoException & { stdout?: Buffer }) => {
+          // 仅在正文触及缓冲区上限时判定超长，不能把 stderr 或超时当成超长。
+          if (error.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER" && error.stdout?.length === budget.bytes) return;
+          throw error;
+        });
+      if (!bytes) return { unavailable: "too-long" as const };
       // 先确认 UTF-8 完整，版本摘要才不会把不能解码的字节当成同一个替换字符。
       if (!isUtf8(bytes)) return;
       const text = bytes.toString("utf8");
-      if (text.length <= budget.planChars && !text.includes("\0") && text.trim()) return text;
+      if (text.length > budget.planChars) return { unavailable: "too-long" as const };
+      if (!text.includes("\0") && text.trim()) return text;
     },
     async recentCommits(revision: string, limit: number) {
       if (!gitObjectIdPattern.test(revision)) return [];

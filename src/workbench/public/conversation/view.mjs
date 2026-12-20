@@ -1,5 +1,14 @@
 import { summarizeDeliveryReviews } from "../issue/reviews.mjs";
 
+function readyMessage(flow) {
+  if (flow.planning?.route === "research-only") return "调研已完成。";
+  if (!flow.selectionPlanProblem) return "项目文档已就绪。";
+  const reason = flow.selectionPlanProblem === "missing" ? "当前提交缺少项目计划，请核对配置路径并提交文件。"
+    : flow.selectionPlanProblem === "too-long" ? "项目计划超过读取上限，请精简到 16,000 个 UTF-16 码元以内并提交。"
+      : "无法读取项目计划，请检查仓库访问权限和计划文件，确保是非空的 UTF-8 文本。";
+  return `规划已完成，尚未开始 GitHub 选单。${reason}修复后请按最新提交重新发起需求，核对选单后再授权。`;
+}
+
 export function workflowAction(flow, proposal) {
   if (flow?.canReplan) return { path: "replan", label: "按当前版本重新规划" };
   if (proposal?.status === "uncertain" && proposal.approved) {
@@ -68,7 +77,7 @@ export function createConversationView(node, actionButton, post, github, promptB
         ? (proposal.error ? "" : "本批次的派发结果待核对，可沿用原授权继续派发。")
         : "GitHub 工单状态待核对，请重新准备并校验工单。",
     };
-    const readyNote = flow.planning?.route === "research-only" ? "调研已完成。" : "项目文档已就绪。";
+    const readyNote = readyMessage(flow);
     const note = flow.status === "ready" ? [deliveryStatus[proposal?.status] ?? readyNote, proposal?.error, proposal?.sourceError].filter(Boolean).join(" ")
       : flow.status === "interrupted" ? "规划已中断，已完成的项目文档已保留。"
         : flow.status === "failed" ? "这项需求暂未完成。"

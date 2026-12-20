@@ -8,6 +8,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import test from "node:test";
 import type { createWorkbenchServer } from "../../src/workbench/demo-server.mts";
 import { openActivityStore } from "../../src/audit/store.mts";
+import { scrubAuditText } from "../../src/audit/redaction.mts";
 import { storedFlowField } from "../../src/planning/conversation/checkpoint.mts";
 import { createConversationFlows, type StoredFlow } from "../../src/planning/conversation/flow.mts";
 import { snapshotIssueCandidates, type ProjectEvidence } from "../../src/planning/project-context.mts";
@@ -17,6 +18,7 @@ import { start } from "./fixtures/demo.mts";
 
 test("[Issue #473] [AC-1] [AC-2] 冻结工单先校验证据，计划保存后才允许唯一一次正式选单", async t => {
   const manual: Record<string, string> = { wrong: "请只推进 #2", foreign: "推进 c/d#1", link: "推进 https://github.com/c/d/issues/1" };
+  manual["[AC-1] [Issue #529] 验收对照不影响正式选单与重放"] = "请实际开发。维护端补真实只调研对照、截图和耗时。";
   for (const mode of ["frozen", "changed", "missing", "no-create", "risk", "dependency", "pending", ...Object.keys(manual)]) await t.test(mode, async () => {
     const body: Record<string, string> = { risk: "修改成员权限", dependency: "依赖：#777", pending: "验收条件待定" };
     const issue = makeIssue(1, body[mode] ?? "校正按钮文案。无依赖。AC-1 显示确认提交。");
@@ -195,4 +197,22 @@ test("AC-1/4/6 三槽满载仍可受理，重启只推进未领取需求", { tim
   assert.equal(responseOther.status, 202);
   assert.notEqual((await responseOther.json()).flowId, a.flowId);
   assert.equal((await submit("旧请求")).status, 200);
+  await t.test("[AC-2] [Issue #421] 非法代理项不能占用受理键，合法替换字符可重放", async () => {
+    const id = randomUUID();
+    for (const invalid of ["\uD800", "\uDC00"]) assert.equal((await submit(invalid, id)).status, 422);
+    const accepted = await submit("🎯\uFFFD", id);
+    assert.equal(accepted.status, 202);
+    assert.equal((await submit("🎯\uD800", id)).status, 422);
+    assert.deepEqual(await (await submit("🎯\uFFFD", id)).json(), await accepted.json());
+  });
+  await t.test("[AC-2] [Issue #421] 两份脱敏后相同的请求仍按原文判定冲突", async () => {
+    const id = randomUUID();
+    const first = "密码=synthetic-first", other = "密码=synthetic-second";
+    assert.equal(scrubAuditText(first), scrubAuditText(other));
+    assert.doesNotMatch(scrubAuditText(first), /synthetic/);
+    const accepted = await submit(first, id);
+    assert.equal(accepted.status, 202);
+    assert.equal((await submit(other, id)).status, 409);
+    assert.deepEqual(await (await submit(first, id)).json(), await accepted.json());
+  });
 });

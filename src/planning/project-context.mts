@@ -18,7 +18,8 @@ export type PlanningSourceFile = { path: string } & (
 );
 export type ProjectEvidence = {
   repository?: { revision: string; commits: { revision: string; subject: string }[] };
-  plan: { status: "unconfigured" | "unavailable" | "read"; path?: string; sha256?: string };
+  plan: { status: "unconfigured" | "unavailable" | "read"; path?: string; sha256?: string;
+    readFailure?: "missing" | "too-long" | "unreadable" };
   issueCandidates?: IssueSource[];
   relatedIssues?: RelatedIssue[];
   relatedPullRequests?: RelatedPullRequest[];
@@ -96,7 +97,7 @@ export async function readRelatedIssues(tracker: Pick<IssueTracker, "repo" | "re
 
 type ProjectContextSources = {
   revision: () => Promise<string | undefined>;
-  planText: (revision: string) => Promise<string | undefined>;
+  planText: (revision: string) => Promise<string | { unavailable: "missing" | "too-long" } | undefined>;
   recentCommits: (revision: string, limit: number) => Promise<{ revision: string; subject: string }[]>;
   pullRequests: (limit: number) => Promise<PullRequest[] | undefined>;
 };
@@ -104,7 +105,7 @@ type ProjectContextSources = {
 export function createProjectContextReader({ planPath, githubRepo }: ProjectSettings, sources: ProjectContextSources) {
   return async (): Promise<ProjectContext> => {
     const evidence: ProjectEvidence = {
-      plan: planPath ? { status: "unavailable", path: planPath } : { status: "unconfigured" },
+      plan: planPath ? { status: "unavailable", path: planPath, readFailure: "unreadable" } : { status: "unconfigured" },
       github: githubRepo ? { status: "unavailable", repo: githubRepo } : { status: "unconfigured" },
     };
     const revision = await sources.revision().catch(() => undefined);
@@ -119,8 +120,12 @@ export function createProjectContextReader({ planPath, githubRepo }: ProjectSett
       evidence.github.status = "read";
       evidence.github.pullRequests = github.value.map(pr => ({ ...pr, title: concise(pr.title) }));
     }
-    const original = plan.status === "fulfilled" && plan.value?.trim() ? plan.value : undefined;
-    if (!original) return { evidence };
+    const original = plan.status === "fulfilled" ? plan.value : undefined;
+    if (typeof original !== "string" || !original.trim()) {
+      if (planPath && typeof original === "object") evidence.plan.readFailure = original.unavailable;
+      return { evidence };
+    }
+    delete evidence.plan.readFailure;
     evidence.plan.status = "read";
     // 后续审批按计划原文核对版本，脱敏处理的变化不会改变同一计划的摘要。
     if (planPath) evidence.plan.sha256 = sha256Hex(original);

@@ -775,7 +775,7 @@ test("continuing a project binds every stage to the same committed plan, with un
   }
   assert.doesNotMatch(JSON.stringify(flow), /已跟踪的首版计划/);
   const linked = await createWorkbenchProjectContext(repo, { planPath: "docs/link.md" })();
-  assert.deepEqual(linked.evidence.plan, { status: "unavailable", path: "docs/link.md" });
+  assert.deepEqual(linked.evidence.plan, { status: "unavailable", path: "docs/link.md", readFailure: "unreadable" });
   assert.equal(linked.planText, undefined);
   const invalidPaths = [
     "", "/docs/plan.md", "C:/docs/plan.md", "docs\\plan.md", "docs//plan.md", "docs/plan.md/",
@@ -832,18 +832,22 @@ process.stdout.write(readFileSync("fixture-pulls.json"));
   assert.notEqual(second.evidence.plan.sha256, digest(second.planText ?? ""));
 
   const unreadablePlans = [
-    ["docs/plan.md", Buffer.from([0xff, 0x0a])],
-    ["document/nul.md", "计划\0正文"],
-    ["document/long.md", "长".repeat(16001)],
+    ["docs/plan.md", Buffer.from([0xff, 0x0a]), "unreadable"],
+    ["document/nul.md", "计划\0正文", "unreadable"],
+    ["document/empty.md", "   ", "unreadable"],
+    ["document/long.md", "长".repeat(16001), "too-long"],
+    ["document/large.md", "x".repeat(65537), "too-long"],
   ] as const;
   for (const [planPath, content] of unreadablePlans) {
     await writeFile(join(repo, planPath), content);
     await git("add", planPath);
   }
   await git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "--no-gpg-sign", "-m", "Track unreadable plan fixtures");
-  for (const [planPath] of unreadablePlans) {
-    const unreadable = await createWorkbenchProjectContext(repo, { planPath })();
-    assert.deepEqual(unreadable.evidence.plan, { status: "unavailable", path: planPath });
-    assert.equal(unreadable.planText, undefined, planPath);
-  }
+  await t.test("[Issue #483] [AC-1] 固定版本只返回可确认的失败类型", async () => {
+    for (const [planPath, , readFailure] of [...unreadablePlans, ["document/missing.md", "", "missing"] as const]) {
+      const unreadable = await createWorkbenchProjectContext(repo, { planPath })();
+      assert.deepEqual(unreadable.evidence.plan, { status: "unavailable", path: planPath, readFailure });
+      assert.equal(unreadable.planText, undefined, planPath);
+    }
+  });
 });

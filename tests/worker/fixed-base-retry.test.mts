@@ -10,6 +10,7 @@ import { verifyCandidatePatch } from "../../src/execution/candidate/patch.mts";
 import { workerDeliveryFailure } from "../../src/execution/code-worker/attempt.mts";
 import { contentDigest, readCodeReceipt } from "../../src/execution/code-worker/protocol.mts";
 import { createCodeWorkerPool } from "../../src/execution/code-worker/pool.mts";
+import { testWorkerRepairDecision } from "./confirmation.mts";
 import { fileFor, fileText, memory, startOffer, acceptOffer, base, finishOffer, id, nextOffer, queueDevice, queueFixture, type QueuePrepare,
   queueRepo, revision, submitTestedOffer, workerTimeout } from "./fixtures.mts";
 
@@ -455,7 +456,7 @@ async function originalFailure(scenario: string, t: TestContext) {
     return { fixture, oldOffer: offer.id, device, work, failed, retryEdits, editable };
   } finally { pool.close(); }
 }
-
+testWorkerRepairDecision(originalFailure);
 test("原卡授权的设备工单自动续派", async t => {
   const acceptanceNames: Readonly<Record<string, string | undefined>> = {
     typescript: "[AC-1] [Issue #478] TS2322 在原批准提交续派一次并完成模拟发布",

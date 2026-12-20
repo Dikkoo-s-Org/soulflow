@@ -3,6 +3,7 @@ import { EventEmitter, once } from "node:events";
 import { setImmediate } from "node:timers/promises";
 import { issueRevision, type DeliveryTracker, type IssueDetail, type IssuePull } from "../../src/connections/issue-tracker.mts";
 import { IssueDeliveryFailed, IssueDeviceUnavailable } from "../../src/delivery/execution-contracts.mts";
+import type { GitHubIssueEvent } from "../../src/delivery/issue/events.mts";
 import { workerDeliveryFailure } from "../../src/execution/code-worker/attempt.mts";
 import { createCodeWorkerPool, type CodeWorkerPool, type WorkerAttempt } from "../../src/execution/code-worker/pool.mts";
 import { contentDigest, type CodeOffer, type CodeWork } from "../../src/execution/code-worker/protocol.mts";
@@ -143,9 +144,11 @@ export async function queueFixture(numbers: number[], baseRevision = base,
     const prepares: number[] = [];
     const starts: string[] = [];
     const cleanupFailures: { subject: string | undefined; artifact: string | undefined }[] = [];
+    const audit: GitHubIssueEvent[] = [];
     const dispatch = createIssueDispatch(tracker, { load: memory(claims).load, save(key, row, event) {
       if ((event?.details as { action?: string } | undefined)?.action === "waiting-device") waiting.push(row.number);
       const saved = memory(claims).save(key, row);
+      if (saved && event) audit.push(structuredClone(event));
       if (saved && row.pull) events.emit(`published:${row.number}`);
       return saved;
     } }, async () => assert.fail("已认领工单走交付流程"), event => {
@@ -183,7 +186,7 @@ export async function queueFixture(numbers: number[], baseRevision = base,
         return { workspace: "fixture", branch, base: "main", head: options.headFor?.(number) ?? revision, executionRevision };
       }, ...options.delivery,
     }, false, options.query === false ? undefined : workers.hasAvailableDevice);
-    return { workers, dispatch, prepares, starts, cleanupFailures,
+    return { workers, dispatch, prepares, starts, cleanupFailures, audit,
       async waitForStart(thread: string, signal: AbortSignal) {
         if (!starts.includes(thread)) await once(events, `started:${thread}`, { signal });
       },

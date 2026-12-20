@@ -27,6 +27,7 @@ import { issuePublicationKeys } from "./publication.mts";
 import { createPrePrAmendmentAuthorization } from "./amendment/authorization.mts";
 import { createIssueDeliveryReviews } from "./reviews.mts";
 import { queueWorkerRecovery, workerScope } from "./recovery/worker.mts";
+import { createWorkerRepairConfirmation } from "./recovery/confirmation.mts";
 import { createIssueAutoMerge, type AutoMergeDispatchOptions } from "./auto-merge.mts";
 import { projectExperienceDraft } from "../../planning/delivery-review.mts";
 
@@ -97,6 +98,7 @@ export function createIssueDispatch(tracker: IssueTracker, store: Checkpoint<Sto
       ...(!takeover && c.reviewFix ? { reviewFix: c.reviewFix } : {}),
       ...(!takeover && c.repairContinuation ? { repairContinuation: c.repairContinuation } : {}),
       ...(c.deviceWait ? { deviceWait: c.deviceWait } : {}),
+      ...(event.startsWith("worker-repair-") ? { workerRepairDecision: c.workerRepairDecision } : {}),
       ...(event?.startsWith("review-repair-") ? { repair: c.reviewRepairs?.at(-1) } : {}),
       ...(event?.startsWith("repair-acceptance-") ? { acceptance: c.repairAcceptance } : {}),
       ...(event === "account-assigned" ? { codexAccount: c.accountAssignment } : {}),
@@ -369,12 +371,17 @@ export function createIssueDispatch(tracker: IssueTracker, store: Checkpoint<Sto
     }
   }
   async function refreshClaim(prev: Claim, onlyChanges = false) {
-    const observed = observeRemoteIssue(await tracker.read(prev.number));
+    const issue = await tracker.read(prev.number);
+    const observed = observeRemoteIssue(issue);
     const current = claims.get(prev.number);
     if (!abort.signal.aborted && current && current.phase !== "claiming" && current.syncedAt <= prev.syncedAt) {
-      if (onlyChanges && current.state === observed.state && current.title === observed.title && current.url === observed.url
+      // 正文变化不会反映在工单摘要中。失败确认卡必须随本次读取失效。
+      const revision = current.phase === "deliveryFailed" && current.failure?.workerStage === "tests"
+        && delivery?.automaticWorkerRepair?.confirmationBinding ? issueRevision(issue) : current.observedIssueRevision;
+      if (onlyChanges && current.observedIssueRevision === revision
+        && current.state === observed.state && current.title === observed.title && current.url === observed.url
         && isDeepStrictEqual(current.assignees, observed.assignees) && isDeepStrictEqual(current.pulls, observed.pulls)) return;
-      save({ ...current, ...observed });
+      save({ ...current, ...observed, ...(revision ? { observedIssueRevision: revision } : {}) });
     }
   }
   async function reconcileClaims() {
@@ -455,6 +462,11 @@ export function createIssueDispatch(tracker: IssueTracker, store: Checkpoint<Sto
     const key = keys[0];
     return key === undefined || (keys.length === 1 && delivery?.isStageBackfillIssue?.(key, issue.number) === true);
   }
+  const confirmations = createWorkerRepairConfirmation({ repo: tracker.repo, claims, delivery, connectionFor, save,
+    available: c => !abort.signal.aborted && permits(c.claimedBy) && !deliveries.has(c.number)
+      && !takeoverWrites.has(c.number) && version(c) !== false,
+    dispatch: () => { void syncDelivery().catch(() => undefined); },
+  });
   const amendments = createPrePrAmendmentAuthorization({ claim: number => claims.get(number), save,
     connection: connectionFor, delivery, permits, busy: number => deliveries.has(number), dispatch: dispatchReady,
     latestFailure(c) { const scope = workerScope(tracker.repo, c); return scope && delivery?.failedWorkerAttempt?.(scope); } });
@@ -473,7 +485,10 @@ export function createIssueDispatch(tracker: IssueTracker, store: Checkpoint<Sto
     deviceRepair: delivery?.executionMode === "device" && !!delivery.automaticWorkerRepair,
     amendmentClaim(number: number) { const c = claims.get(number); return c && structuredClone(c); },
     amendmentCandidate: amendments.candidate, authorizeAmendment: amendments.authorize,
-    repairCards: reviews.repairCards, hasRepair: reviews.hasRepair, answerRepair: reviews.answerRepair,
+    repairCards: (actor: string) => [...reviews.repairCards(actor), ...confirmations.cards(actor)],
+    hasRepair: (id: string) => confirmations.has(id) || reviews.hasRepair(id),
+    answerRepair: (id: string, actor: string, value: unknown) => confirmations.has(id)
+      ? confirmations.answer(id, actor, value) : reviews.answerRepair(id, actor, value),
     acceptRepairs: reviews.acceptRepairs, reviewStatus: reviews.reviewStatus,
     experienceDrafts() {
       return [...claims.values()].flatMap(claim => {
@@ -533,7 +548,7 @@ export function createIssueDispatch(tracker: IssueTracker, store: Checkpoint<Sto
       abort.abort();
       clearInterval(timer);
       await Promise.allSettled([claiming.current(), refreshing, polling.current(), autoMerge?.current(), scanning, reconciling,
-        autoScanning, ...jobs, ...reviews.pending(), ...[...takeoverWrites.values()].map(write => write.pending), amendments.close()]);
+        autoScanning, ...jobs, ...reviews.pending(), ...[...takeoverWrites.values()].map(write => write.pending), amendments.close(), confirmations.close()]);
     },
   };
 }

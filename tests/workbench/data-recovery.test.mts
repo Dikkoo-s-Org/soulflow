@@ -13,6 +13,8 @@ import { createCodexInbox } from "../../src/workbench/decisions/inbox.mts";
 import { createConversationDelivery, type IssueProposal } from "../../src/workbench/conversation/delivery.mts";
 import type { DecisionCard } from "../../src/workbench/decisions/demo.mts";
 import { createIssueDispatch, type Claim } from "../../src/workbench/issue/dispatch.mts";
+import { createWorkbenchServer } from "../../src/workbench/demo-server.mts";
+import { start } from "./fixtures/demo.mts";
 
 test("生成版的仓库来源固定在产物本身并跨两次重规划和重启", async t => {
   const directory = await mkdtemp(join(tmpdir(), "souflow-artifact-provenance-"));
@@ -271,6 +273,108 @@ test("旧认领和选单沿用原授权，损坏的版本引用拦截本区恢�
     audit.close();
     await rm(directory, { recursive: true, force: true });
   }
+});
+
+test("[AC-2] [AC-3] [AC-4] [Issue #408] 工作台启动恢复原认领与选单，坏行阻止本区补写及授权使用", async t => {
+  for (const damaged of [undefined, "claim", "proposal"] as const) await t.test(damaged
+    ? `[AC-4] [Issue #408] ${damaged} 坏行在恢复补写前拦截`
+    : "[AC-2] [AC-3] [Issue #408] 合法旧认领与选单经 HTTP 回读", async child => {
+    const root = await mkdtemp(join(tmpdir(), "souflow-checkpoint-http-"));
+    child.after(() => rm(root, { recursive: true, force: true }));
+    const database = join(root, "workbench.sqlite");
+    const calls = { assign: 0, model: 0, verify: 0, account: 0, read: 0, candidates: 0 };
+    const tracker: IssueTracker = {
+      repo: "a/b",
+      async account() { calls.account++; return "owner"; },
+      async candidates() { calls.candidates++; return []; },
+      async read() { calls.read++; return assert.fail("恢复不能重新读取工单"); },
+      async assign() { calls.assign++; assert.fail("恢复不能新增认领"); },
+    };
+    const approval = { flowId: "flow", planId: "flow/development-plan", version: 3, issueRevision: "original-revision" };
+    const claims: Claim[] = (["claiming", "running", "developing", "publishing", "checkingSources"] as const)
+      .map((phase, index) => ({ number: index + 1, title: "原工单", url: `https://github.com/a/b/issues/${index + 1}`,
+        state: "OPEN", assignees: ["owner"], pulls: [], syncedAt: 0, requestId: "approved", phase,
+        claimedBy: "personal", account: "owner", approval }));
+    const approved: IssueProposal = { id: "approved", flowId: approval.flowId, actor: "personal", planId: approval.planId,
+      version: 3, base: "original-base", status: "authorizing", createdAt: 0, approvedAt: 1, items: [1, 3].map(number => ({
+        number, reason: "原范围", title: `原工单 ${number}`, revision: approval.issueRevision, files: ["src/example.mts"],
+        instructions: "原指令", dependsOn: [], issueText: "原正文", criteria: [], validation: [],
+      })) };
+    const unapproved: IssueProposal = { ...approved, id: "unapproved", flowId: "other", planId: "other/development-plan",
+      status: "pending", items: [] };
+    delete unapproved.approvedAt;
+    const proposals = [approved, unapproved];
+    const audit = openActivityStore(database);
+    try {
+      for (const claim of claims) assert.ok(audit.checkpoint<Claim>("github-issues:a/b").save(String(claim.number), claim));
+      for (const proposal of proposals) {
+        assert.ok(audit.checkpoint<IssueProposal>("github-proposals:a/b").save(proposal.id, proposal));
+        const flow: Flow = { id: proposal.flowId, title: "原对话", prompt: "原需求", requestedBy: "personal", status: "ready",
+          source: { kind: "request", id: `${proposal.flowId}/request`, version: 1, upstream: [] },
+          outputs: [{ title: "开发文档", artifacts: [{ kind: "development-plan", id: proposal.planId,
+            version: proposal.version, upstream: [], sections: [] }] }] };
+        assert.ok(audit.checkpoint<StoredFlow>("flows").save(flow.id, { flow }));
+      }
+    } finally { audit.close(); }
+    const options = {
+      issueTracker: tracker,
+      issueDelivery: { specs: new Map(), conversation: true, image: "unused", timeoutMs: 5000, pollMs: 60_000 },
+      verifyIssue: async () => { calls.verify++; return assert.fail("恢复不能启动核验"); },
+    };
+    const live: NonNullable<Parameters<typeof createWorkbenchServer>[1]> = [root, () => {
+      calls.model++; return assert.fail("恢复不能启动模型");
+    }];
+    const writer = new DatabaseSync(database);
+    const rows = (area: string) => writer.prepare("SELECT id, version, payload FROM workbench_checkpoints WHERE area = ? ORDER BY rowid").all(area);
+    try {
+      if (damaged) {
+        const area = damaged === "claim" ? "github-issues:a/b" : "github-proposals:a/b";
+        const bad = damaged === "claim" ? { ...claims[0], private: "fixture-private-restart" }
+          : { ...approved, id: "broken", version: 0, private: "fixture-private-restart" };
+        writer.prepare("INSERT INTO workbench_checkpoints (area, id, version, payload) VALUES (?, ?, ?, ?)")
+          .run(area, "broken", 1, JSON.stringify(bad));
+        const before = rows(area);
+        const logs: string[] = [];
+        child.mock.method(console, "error", (...values: unknown[]) => { logs.push(values.map(String).join(" ")); });
+        child.mock.method(console, "warn", (...values: unknown[]) => { logs.push(values.map(String).join(" ")); });
+        assert.throws(() => createWorkbenchServer(0, live, database, options), (error: Error) => {
+          assert.ok(error.message.includes(`area="${area}" id="broken" version=1`));
+          assert.ok(error.message.endsWith(`field=${damaged === "claim" ? "number" : "version"}`));
+          assert.doesNotMatch(error.message, /fixture-private-restart/);
+          return true;
+        });
+        assert.deepEqual(rows(area), before);
+        assert.doesNotMatch(logs.join("\n"), /fixture-private-restart/);
+      } else {
+        const server = await start(child, live, options, database);
+        try {
+          const response = await fetch(`${server.url}/api/github/issues`);
+          assert.equal(response.status, 200);
+          const snapshot = await response.json();
+          assert.equal(snapshot.repo, "a/b");
+          assert.deepEqual(snapshot.items.map((item: { number: number; claimedBy: string; progress: string }) =>
+            [item.number, item.claimedBy, item.progress]).sort(),
+            claims.map(claim => [claim.number, claim.claimedBy, claim.phase === "checkingSources" ? "等待上游 PR 合并" : "待核对"]).sort());
+          const page = await (await fetch(`${server.url}/api/decisions`)).json();
+          assert.deepEqual(page.issuePlans.map((item: { flowId: string; approved: boolean; issues: number[] }) =>
+            [item.flowId, item.approved, item.issues]), [["flow", true, [1, 3]], ["other", false, []]]);
+        } finally { await server.close(); }
+        const stored = openActivityStore(database);
+        try {
+          assert.deepEqual(stored.checkpoint<Claim>("github-issues:a/b").load(), claims.map(claim => ({ ...claim,
+            phase: claim.phase === "checkingSources" ? "waiting" : "uncertain",
+            ...(claim.phase === "claiming" ? { claimUncertain: true } : {}),
+            ...(claim.phase === "developing" ? { interruptedDevelopment: true } : {}),
+          })));
+          const recovered = stored.checkpoint<IssueProposal>("github-proposals:a/b").load();
+          assert.deepEqual(recovered, proposals.map(proposal => ({ ...proposal, status: "uncertain",
+            error: recovered.find(item => item.id === proposal.id)?.error })));
+          assert.deepEqual(rows("github-proposals:a/b").map(row => row.version), [1, 1]);
+        } finally { stored.close(); }
+      }
+      assert.deepEqual(calls, { assign: 0, model: 0, verify: 0, account: 0, read: 0, candidates: 0 });
+    } finally { writer.close(); }
+  });
 });
 
 test("扁平 v1 认领恢复保留交接证据与续修可选字段的缺失语义", async () => {
