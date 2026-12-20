@@ -1,6 +1,7 @@
 import { GitSourceError } from "../../connections/git/errors.mts";
 import { TicketValidationError, QualityReviewError } from "../tickets/errors.mts";
 import { issueRevision } from "../../connections/issue-tracker.mts";
+import { matchesPlanningIssue } from "../issue-references.mts";
 import { sha256Hex } from "../../integrity/sha256.mts";
 import type { SelectGitHubIssues, Selection } from "../github-selection.mts";
 import { planningDigest, qualityBlock, qualityPacket, reviewQuality, reviewTicketSources, withTicketSourceEvidence,
@@ -160,9 +161,10 @@ export type ConversationDeliveryPlanner = {
 
 export async function planConversationDelivery({
   proposal: p, flow, snapshot, planText, reuse, suggest, select, review, readSources, planned, signal,
-  publicationValidator, save, track,
+  publicationValidator, save, track, requested,
 }: {
   proposal: IssueProposal; flow: Flow; snapshot: Flow; planText: string; reuse: boolean;
+  requested?: { number: number; repo: string; repositories: ReadonlySet<string> };
   suggest: (number?: number) => Promise<Parameters<SelectGitHubIssues>[2]>;
   select: SelectGitHubIssues; review: QualityReviewer;
   readSources: (revision: string, paths: string[], signal: AbortSignal) => Promise<Record<string, string>>;
@@ -241,8 +243,23 @@ export async function planConversationDelivery({
   if (binding && snapshot.project?.github.repo?.toLowerCase() !== binding.repo.toLowerCase()) {
     throw new TicketValidationError("工单校验未通过：自动规划所绑定的 GitHub 仓库已变化。");
   }
-  const eligible = reuse ? [] : (await suggest(binding?.number)).filter(issue => !binding || issue.number === binding.number);
+  const explicit = binding ? undefined : requested;
+  const target = binding?.number ?? explicit?.number;
   const candidates = snapshot.project?.issueCandidates;
+  function blockTarget(message: string) {
+    if (!save({ ...p, items: [], status: "blocked", error: message })) throw Error("无法保存指定工单核对结果。");
+  }
+  if (explicit && (reuse || snapshot.project?.github.status !== "read"
+    || snapshot.project.github.repo?.toLowerCase() !== explicit.repo
+    || candidates?.length !== 1 || candidates[0]?.number !== explicit.number || !candidates[0].revision)) {
+    blockTarget("指定工单缺少同仓的冻结正文或版本，请从原对话重新读取项目资料。");
+    return;
+  }
+  const eligible = reuse ? [] : (await suggest(target)).filter(issue => target === undefined || issue.number === target);
+  if (explicit && (eligible.length !== 1 || !eligible.every(issue => matchesPlanningIssue(issue, explicit.number, explicit.repositories)))) {
+    blockTarget("指定工单已不可用或仓库不符，请从原对话重新读取项目资料。");
+    return;
+  }
   const frozen = candidates?.every(item => item.revision) ? new Map(candidates.map(item => [item.number, item.revision])) : undefined;
   const issues = frozen ? eligible.filter(issue => frozen.get(issue.number) === issueRevision(issue)) : eligible;
   if (binding && (!frozen?.has(binding.number) || !issues.length)) {
@@ -251,7 +268,19 @@ export async function planConversationDelivery({
     }
     return;
   }
-  const selection = reuse && p.drafts ? "new" : issues.length || (!binding && planned) ? await select(snapshot, planText, issues, signal) : [];
+  if (explicit && (issues.length !== 1 || !frozen?.has(explicit.number))) {
+    blockTarget("指定工单正文或版本已变化，请从原对话重新读取项目资料。");
+    return;
+  }
+  // 只向选单器提供临时的单工单约束，原对话和持久化受理记录保持不变。
+  const selectionFlow = explicit ? { ...snapshot, discoveredIssue: { repo: explicit.repo, number: explicit.number } } : snapshot;
+  const selection = reuse && p.drafts ? "new" : issues.length || (!binding && !explicit && planned)
+    ? await select(selectionFlow, planText, issues, signal) : [];
+  if (explicit && (selection === "new" || selection.length !== 1 || selection[0]?.number !== explicit.number
+    || selection[0].revision !== frozen?.get(explicit.number))) {
+    blockTarget("选单结果未唯一匹配指定工单及其冻结版本，未进入复核或建单。");
+    return;
+  }
   if (binding && (selection === "new" || selection.some(item => item.number !== binding.number))) {
     throw new TicketValidationError("工单校验未通过：自动规划只能选定发现时绑定的 Issue。");
   }

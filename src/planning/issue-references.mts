@@ -83,6 +83,35 @@ export function issueReferences(body: string, repositories: ReadonlySet<string>)
   return result;
 }
 
+// 只接受整条请求明确指向一张工单。不能先过滤非法或跨仓引用，再从剩余引用推断目标。
+const requestedIssue = /^(?:请(?:帮我)?\s*)?(?:继续\s*)?(?:开发|处理|实施|实现|修复)\s*(?:(?:工单|issue)\s*)?(?:(?:([a-z\d][a-z\d-]{0,38}\/[a-z\d_.-]{1,100}))?#([1-9]\d*)|https:\/\/github\.com\/([a-z\d][a-z\d-]{0,38}\/[a-z\d_.-]{1,100})\/issues\/([1-9]\d*)\/?)\s*[。！!.]?$/iu;
+
+export function requestedIssueNumber(prompt: string, repositories: ReadonlySet<string>) {
+  const input = prompt.trim();
+  // Markdown 缩进代码即使去除首尾空白后看似指令，也不能作为用户的开发目标。
+  if (/^(?: {4}|\t)/u.test(prompt) || /[\r\n]/u.test(input)) return;
+  const match = requestedIssue.exec(input);
+  if (!match) return;
+  const repo = (match[1] ?? match[3])?.toLowerCase();
+  if (repo && !repositories.has(repo)) return;
+  const number = Number(match[2] ?? match[4]);
+  if (Number.isSafeInteger(number) && number > 0 && number <= 2_147_483_647) return number;
+}
+
+export function planningRepositories(repo: string, remoteRepo?: string) {
+  return new Set([repo.toLowerCase(), ...(remoteRepo ? [remoteRepo.toLowerCase()] : [])]);
+}
+
+export function matchesPlanningIssue(issue: IssueDetail, number: number, repositories: ReadonlySet<string>) {
+  const target = githubTarget(issue.url);
+  if (!target || target.pull || target.number !== number || issue.number !== number || !repositories.has(target.repo)) return false;
+  if (issue.previousUrl) {
+    const previous = githubTarget(issue.previousUrl);
+    if (!previous || previous.pull || previous.number !== number || !repositories.has(previous.repo)) return false;
+  }
+  return true;
+}
+
 export function declaredDependencies(issue: IssueDetail) {
   const repositories = new Set<string>();
   for (const url of [issue.url, issue.previousUrl]) {
