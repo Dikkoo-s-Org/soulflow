@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { setTimeout as delay } from "node:timers/promises";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
+import type { WorkbenchSnapshot } from "../../src/workbench/http/options.mts";
+import { createWorkbenchSnapshot } from "../../src/workbench/snapshot/page.mts";
 import { start } from "./fixtures/demo.mts";
 
 test("the decision inbox routes answers to the selected session and records one receipt", async t => {
@@ -89,4 +91,151 @@ test("rejects a new workflow when existing Codex sessions have filled capacity",
   assert.equal(capacity.status, 409);
   assert.match((await capacity.json()).error, /已有 2 条会话进行中/);
   assert.deepEqual((await read()).flows, []);
+});
+
+async function startPlanningPair(t: TestContext) {
+  const { url, post } = await start(t);
+  const prompts = ["项目 A 的游戏", "项目 B 的导出"];
+  const created = await Promise.all(prompts.map(prompt => post("/api/workflows", { prompt })));
+  for (const response of created) assert.equal(response.status, 200);
+
+  async function read(): Promise<WorkbenchSnapshot> {
+    const response = await fetch(`${url}/api/decisions`);
+    assert.equal(response.status, 200);
+    return response.json();
+  }
+
+  const initial = await read();
+  assert.equal(initial.flows.length, 2);
+  const [a, b] = prompts.map(prompt => initial.flows.find(flow => flow.prompt === prompt));
+  assert.ok(a && b && a.id !== b.id);
+  const cardA = initial.requests.find(card => card.flowId === a.id);
+  const cardB = initial.requests.find(card => card.flowId === b.id);
+  assert.ok(cardA && cardB && cardA.id !== cardB.id);
+  return { initial, a, b, cardA, cardB, read, post };
+}
+
+function planningSources(page: WorkbenchSnapshot, requests = page.requests) {
+  // 去掉 HTTP 响应中的派生统计，确保再次调用生产入口时必须重新计算。
+  const flows = page.flows.map(({ planningQuestions: _counts, ...flow }) => flow);
+  let reads = 0;
+  const sources = {
+    flows: { list: () => flows },
+    inbox: { snapshot() {
+      reads += 1;
+      return { mode: "demo" as const, requests };
+    } },
+    replanFeedback: () => undefined,
+    inputLimits: page.inputLimits,
+    acceptanceNoteMaxLength: page.acceptanceNoteMaxLength,
+  } satisfies Parameters<typeof createWorkbenchSnapshot>[0];
+  return { sources, flows, reads: () => reads };
+}
+
+function assertPlanningCounts(page: WorkbenchSnapshot, flowId: string, cards: number, questions: number, pendingCards: number) {
+  const flow = page.flows.find(item => item.id === flowId);
+  assert.ok(flow);
+  assert.deepEqual(flow.planningQuestions, { cards, questions, pendingCards });
+  for (const count of Object.values(flow.planningQuestions)) {
+    assert.ok(Number.isInteger(count) && count >= 0);
+  }
+}
+
+test("[AC-1] [Issue #557] projects planning counts without changing flows, cards or request order", async t => {
+  const { initial, a, b } = await startPlanningPair(t);
+  const { sources, flows, reads } = planningSources(initial);
+  const original = structuredClone({ flows, requests: initial.requests });
+  const snapshot = createWorkbenchSnapshot(sources);
+  assert.equal(reads(), 0);
+  for (let call = 1; call <= 2; call += 1) {
+    const page: WorkbenchSnapshot = snapshot();
+    assert.equal(reads(), call);
+    assertPlanningCounts(page, a.id, 1, 1, 1);
+    assertPlanningCounts(page, b.id, 1, 1, 1);
+    assert.deepEqual(JSON.parse(JSON.stringify(page.flows)), initial.flows);
+    assert.deepEqual(page.requests, original.requests);
+    assert.deepEqual({ flows, requests: initial.requests }, original);
+  }
+});
+
+test("[AC-2] [Issue #557] answering B changes only its pending count across consecutive HTTP reads", { timeout: 5000 }, async t => {
+  const { initial, a, b, cardA, cardB, post, read } = await startPlanningPair(t);
+  assertPlanningCounts(initial, a.id, 1, 1, 1);
+  assertPlanningCounts(initial, b.id, 1, 1, 1);
+  assert.equal(cardA.status, "pending");
+  assert.equal(cardB.status, "pending");
+  const answer = { scope: "CSV 首版" };
+  assert.equal((await post(`/api/decisions/${cardB.id}/answer`, answer)).status, 200);
+  const deadline = Date.now() + 2000;
+  let page = await read();
+  while (page.requests.find(card => card.id === cardB.id)?.status !== "acknowledged") {
+    assert.ok(Date.now() < deadline, "等待 B 的答复回执超时");
+    await delay(30);
+    page = await read();
+  }
+  for (const current of [page, await read(), await read()]) {
+    assertPlanningCounts(current, a.id, 1, 1, 1);
+    assertPlanningCounts(current, b.id, 1, 1, 0);
+    assert.equal(current.requests.find(card => card.id === cardA.id)?.status, "pending");
+    const answered = current.requests.find(card => card.id === cardB.id);
+    assert.equal(answered?.status, "acknowledged");
+    assert.deepEqual(answered?.answers, answer);
+  }
+});
+
+test("[AC-2] [Issue #557] counts first occurrences per flow and excludes unrelated and appended cards", async t => {
+  const { initial, a, b, cardA } = await startPlanningPair(t);
+  assert.equal(cardA.clarificationOrigin, undefined);
+  const [question] = cardA.questions;
+  assert.ok(question);
+  const pair = { ...cardA, questions: [question, { ...question, id: "second" }] };
+  const { flowId: _flowId, ...unassigned } = cardA;
+  const approval = { ...cardA, id: "approval", kind: "github-authorization" as const };
+  const review = { ...cardA, id: "review", kind: "code-review" as const };
+  const requests: WorkbenchSnapshot["requests"] = [
+    pair, structuredClone(pair), { ...cardA, status: "closed" },
+    { ...unassigned, id: "unassigned" }, { ...cardA, id: "unknown", flowId: "missing-flow" },
+    { ...approval, id: "inbox-approval" }, { ...review, id: "inbox-review" },
+  ];
+  const { sources, flows, reads } = planningSources(initial, requests);
+  const original = structuredClone({ flows, requests });
+  const appended = [approval, review];
+  const snapshot = createWorkbenchSnapshot({
+    ...sources, issueAmendments: { cards: () => appended },
+  });
+  const first = snapshot();
+  assertPlanningCounts(first, a.id, 1, 2, 1);
+  assertPlanningCounts(first, b.id, 0, 0, 0);
+  assert.deepEqual(first.requests, [...original.requests, ...appended]);
+  assert.deepEqual(snapshot(), first);
+  assert.equal(reads(), 2);
+  assert.deepEqual({ flows, requests }, original);
+
+  requests.push({ ...cardA, id: "same-question-new-card" }, { ...cardA, flowId: b.id });
+  const next = snapshot();
+  assert.equal(reads(), 3);
+  assertPlanningCounts(next, a.id, 2, 3, 2);
+  assertPlanningCounts(next, b.id, 1, 1, 1);
+  assertPlanningCounts(first, a.id, 1, 2, 1);
+  assertPlanningCounts(first, b.id, 0, 0, 0);
+  assert.deepEqual(next.requests, [...requests, ...appended]);
+});
+
+test("[AC-2] [Issue #557] retains questions in every non-pending state without counting them as pending", async t => {
+  const { initial, a, b, cardA } = await startPlanningPair(t);
+  const requests: WorkbenchSnapshot["requests"] = [];
+  const { sources, reads } = planningSources(initial, requests);
+  const snapshot = createWorkbenchSnapshot(sources);
+  const empty = snapshot();
+  assertPlanningCounts(empty, a.id, 0, 0, 0);
+  assertPlanningCounts(empty, b.id, 0, 0, 0);
+  const statuses = ["closed", "expired", "submitted", "acknowledged", "uncertain"] as const;
+  for (const status of statuses) {
+    requests[0] = { ...cardA, status };
+    const page = snapshot();
+    assertPlanningCounts(page, a.id, 1, 1, 0);
+    assertPlanningCounts(page, b.id, 0, 0, 0);
+    assert.equal(page.requests[0]?.status, status);
+  }
+  assert.equal(reads(), statuses.length + 1);
 });

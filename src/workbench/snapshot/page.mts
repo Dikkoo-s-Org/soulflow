@@ -23,13 +23,17 @@ export function createWorkbenchSnapshot({ flows, dispatch, inbox, acceptance, gi
   replanFeedback, inputLimits, acceptanceNoteMaxLength }: PageSources) {
   return (member?: Member): WorkbenchSnapshot => {
     const conversations = flows.list();
+    const indexedFlows = conversations.map(flow => ({
+      flow, seen: new Set<string>(), planningQuestions: { cards: 0, questions: 0, pendingCards: 0 },
+    }));
+    const byFlow = new Map(indexedFlows.map(entry => [entry.flow.id, entry] as const));
     const actor = member?.login ?? member?.id ?? "personal";
     const reviewCards = dispatch?.reviews().filter(({ run }) => !run.intakeOwner || member?.id === "reviewer")
       .map(({ run, job, artifact, patchPath, successors }): DecisionCard => ({
       id: artifact.id,
       kind: "code-review",
       flowId: run.flowId,
-      title: `${job.id} ${job.title} · ${conversations.find(flow => flow.id === run.flowId)?.title ?? ""}`,
+      title: `${job.id} ${job.title} · ${byFlow.get(run.flowId)?.flow.title ?? ""}`,
       session: `代码产物验收 · 计划 v${run.plan.version}`,
       prompt: [job.report, `本地补丁 ${patchPath}`, `SHA-256 ${artifact.patchSha256}`].filter(Boolean).join("\n"),
       status: "pending",
@@ -42,6 +46,16 @@ export function createWorkbenchSnapshot({ flows, dispatch, inbox, acceptance, gi
       timeline: [{ label: "前置补丁已就绪", at: new Date(job.finishedAt ?? 0).toISOString() }],
     })) ?? [];
     const state = inbox.snapshot();
+    // 只统计原收件箱中的规划提问，兼容没有来源标记的旧卡。重放时以流程内首次出现的卡片为准。
+    for (const card of state.requests) {
+      if (card.kind !== undefined || card.flowId === undefined) continue;
+      const entry = byFlow.get(card.flowId);
+      if (!entry || entry.seen.has(card.id)) continue;
+      entry.seen.add(card.id);
+      entry.planningQuestions.cards += 1;
+      entry.planningQuestions.questions += card.questions.length;
+      if (card.status === "pending") entry.planningQuestions.pendingCards += 1;
+    }
     const issueCards = issuePlanning?.cards(conversations, actor) ?? [];
     const repairCards = github?.repairCards(actor) ?? [];
     const deliveryReviews = github ? conversations.flatMap(flow => {
@@ -52,8 +66,8 @@ export function createWorkbenchSnapshot({ flows, dispatch, inbox, acceptance, gi
       ...state, requests: [...state.requests, ...reviewCards, ...issueCards, ...repairCards, ...(issueAmendments?.cards(actor) ?? [])],
       ...(issuePlanning ? { issuePlans: issuePlanning.statuses(conversations, actor) } : {}),
       ...(deliveryReviews.length ? { deliveryReviews } : {}),
-      flows: conversations.map(flow => {
-        return { ...flow,
+      flows: indexedFlows.map(({ flow, planningQuestions }) => {
+        return { ...flow, planningQuestions,
           outputs: flow.outputs.map(output => ({ title: output.title, artifacts: output.artifacts.map(projectArtifact) })),
           ...(flow.planHistory ? { planHistory: flow.planHistory.map(projectArtifact) } : {}),
           ...(replanFeedback(flow, actor, member) ? { canReplan: true } : {}) };
