@@ -174,6 +174,27 @@ test("[AC-2] [Issue #426] 新建逐单仅附加已提议的路径信息，保留
   assert.equal(options.outputMaxBytes, baseline.calls[0]?.outputMaxBytes);
 });
 
+test("[AC-1] [Issue #577] 复用现有复核判断基线，已满足或只照抄缺陷自述不能开工", async () => {
+  const { packet, payload, flow, signal } = await fixture(true);
+  const original = batchFinding(packet);
+  const review = async (status: string, evidence = original.evidence.evidence) => {
+    const row = { ...original.evidence, status, evidence, summary: "逐项核对当前入口和验收步骤。" };
+    const capture = attempts([JSON.stringify({ ...original, evidence: row })]);
+    const reviewer = createCodexQualityReviewer(process.cwd(), undefined, 1000, capture.startAttempt, "github");
+    const receipt = await reviewQuality(packet, payload, reviewer, signal);
+    assert.equal(capture.calls.length, 1);
+    return receipt;
+  };
+  const satisfied = await review("satisfied");
+  assert.match(qualityBlock(satisfied), /已满足/);
+  assert.equal(qualityCurrent(satisfied, flow, payload), false);
+  assert.equal(qualityCurrent(await review("gap"), flow, payload), true);
+  assert.match(qualityBlock(await review("block", original.scope.evidence)), /逐项核对/);
+  await assert.rejects(review("pass"), /基线/);
+  await assert.rejects(review("gap", original.scope.evidence), /源码/);
+  await assert.rejects(review("satisfied", original.scope.evidence), /源码/);
+});
+
 test("[AC-2] [Issue #426] 多张已有 Issue 共用固定引用，独立区分每张工单的可编辑与只读路径", async () => {
   const existing = await fixture(true);
   const other = "tests/confirmation.test.mts";
@@ -196,7 +217,7 @@ test("[AC-2] [Issue #426] 多张已有 Issue 共用固定引用，独立区分�
       { path, purposes: ["source"], evidence: "available", lines: 1, hint: null },
     ] },
   ] });
-  assert.deepEqual(options.outputSchema, qualityReviewSchema(false));
+  assert.deepEqual(options.outputSchema, qualityReviewSchema(false, true));
   assert.equal(options.outputMaxBytes, qualityReviewOutputBytes(packet));
   assert.deepEqual(packet, original);
 });
@@ -259,7 +280,7 @@ test("[AC-3] [Issue #426] 真实复核入口传递就地修复通过与拆分越
     const existing = await fixture(true);
     const existingSnapshot = structuredClone(existing.packet);
     const output = batchFinding(existing.packet, status);
-    const batchCapture = attempts([JSON.stringify(output)]);
+    const batchCapture = attempts([JSON.stringify({ ...output, evidence: { ...output.evidence, status: status === "pass" ? "gap" : status } })]);
     const batchReceipt = await reviewQuality(existing.packet, existing.payload,
       createCodexQualityReviewer(process.cwd(), undefined, 1000, batchCapture.startAttempt, "github"), existing.signal);
     assert.deepEqual(batchReceipt.checks, output);
@@ -279,7 +300,8 @@ test("[AC-3] [Issue #426] GitHub 整单及逐单错误引文只纠正一次，�
   const fresh = await fixture();
   const existing = await fixture(true);
   const badSource = { ...sourceFinding(), evidence: [{ ref: `repo:${path}`, quote: wrongQuote }] };
-  const goodBatch = batchFinding(existing.packet);
+  const batch = batchFinding(existing.packet);
+  const goodBatch = { ...batch, evidence: { ...batch.evidence, status: "gap" } };
   const badBatch = { ...goodBatch, evidence: { ...goodBatch.evidence, evidence: [{ ref: `repo:${path}`, quote: wrongQuote }] } };
   const sourceSnapshot = structuredClone(fresh.sourcePacket);
   const batchSnapshot = structuredClone(existing.packet);

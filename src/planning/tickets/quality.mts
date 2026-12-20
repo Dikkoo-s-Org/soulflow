@@ -24,12 +24,29 @@ export type QualityReceipt = QualityBinding & {
   sourceChecks?: TicketSourceFinding[];
 };
 export type QualityReviewer = ((packet: QualityPacket, signal: AbortSignal, flowId?: string, correction?: string) =>
-  Promise<string | undefined>) & { readonly correctQuoteMismatch?: boolean };
+  Promise<string | undefined>) & { readonly correctQuoteMismatch?: boolean; readonly compareBaseline?: boolean };
 
-export function qualityReviewSchema(ticketBreakdown: boolean) {
+// 已有工单的源码随整单复核提供。计划正文同样以 repo: 标记，不能拿它代替工单源码。
+export function baselineSources(packet: QualityPacket) {
+  const refs = new Set<string>();
+  if (packet.sourceChecks || packet.tickets.some(ticket => !ticket.issue?.text.trim())) return refs;
+  for (const ticket of packet.tickets) {
+    for (const path of [...ticket.paths, ...(ticket.sources ?? [])]) {
+      const ref = `repo:${path}`;
+      if (path !== packet.planning.project?.plan.path && (packet.references[ref]?.trim().length ?? 0) >= qualityReviewLimits.quoteMinCharacters) {
+        refs.add(ref);
+      }
+    }
+  }
+  return refs;
+}
+
+export function qualityReviewSchema(ticketBreakdown: boolean, compareBaseline = false) {
   const finding = { type: "object", additionalProperties: false, required: Object.keys(findingFields), properties: findingFields };
   const properties = {
     ...Object.fromEntries(dimensions.map(key => [key, finding])),
+    ...(compareBaseline ? { evidence: { ...finding, properties: { ...findingFields,
+      status: { type: "string", enum: ["gap", "satisfied", "block"] } } } } : {}),
     ...(ticketBreakdown ? { breakdown: { type: "array", items: { ...finding,
       required: ["ticket", ...finding.required], properties: { ticket: { type: "string" }, ...findingFields } } } } : {}),
   };
@@ -62,7 +79,26 @@ function readBreakdown(raw: unknown, packet: QualityPacket) {
   });
 }
 
-function readQualityReceipt(output: string | undefined, packet: QualityPacket, flowDigest: string, batchDigest: string): QualityReceipt {
+function readBaseline(value: unknown, packet: QualityPacket, refs: ReadonlySet<string>): Finding {
+  const row = reviewObject(value);
+  if (row?.status === "block") return readFinding(row, packet, qualityReviewLimits.references.evidence, "evidence");
+  if (row?.status !== "gap" && row?.status !== "satisfied") {
+    throw new QualityReviewError("质量复核缺少基线判断，不能仅凭工单描述开工。");
+  }
+  // 对外沿用原有通过或阻断回执。已满足不代表测试已运行，更不能替代批准或关闭工单。
+  const status = row.status === "gap" ? "pass" : "block";
+  const finding = readFinding({ ...row, status }, packet, qualityReviewLimits.references.evidence, "evidence");
+  if (!finding.evidence.some(item => refs.has(item.ref))) {
+    throw new QualityReviewError("基线判断缺少工单固定源码或测试的逐字引用。");
+  }
+  if (status === "block") {
+    finding.summary = ("当前版本已满足目标，暂停重复开发。" + finding.summary).slice(0, qualityReviewLimits.summaryCharacters);
+  }
+  return finding;
+}
+
+function readQualityReceipt(output: string | undefined, packet: QualityPacket, flowDigest: string, batchDigest: string,
+  baseline: ReadonlySet<string>): QualityReceipt {
   const parsed = reviewObject(JSON.parse(output ?? "null"));
   const planned = packet.tickets.some(ticket => ticket.delivery);
   const required = planned ? [...dimensions, "breakdown"] : dimensions;
@@ -72,7 +108,8 @@ function readQualityReceipt(output: string | undefined, packet: QualityPacket, f
     throw new QualityReviewError("质量复核未返回完整结果，可以重试。");
   }
   const entries = dimensions.map(key => {
-    const finding = readFinding(parsed[key], packet, qualityReviewLimits.references[key], key);
+    const finding = key === "evidence" && baseline.size ? readBaseline(parsed[key], packet, baseline)
+      : readFinding(parsed[key], packet, qualityReviewLimits.references[key], key);
     if (finding.status === "pass" && key === "verification" && packet.planning.criteria.some(({ id }) =>
       !finding.evidence.some(item => item.ref === `batch-test:${id}` || item.ref.startsWith("test:") && item.ref.endsWith(`:${id}`)))) {
       throw new QualityReviewError("质量复核未给出每项验收的验证依据，可以重试。");
@@ -104,7 +141,8 @@ export async function reviewQuality(packet: QualityPacket, payload: unknown, rev
     signal.throwIfAborted();
     return output;
   };
-  const parse = (output: string | undefined) => readQualityReceipt(output, packet, flowDigest, batchDigest);
+  const baseline = reviewer.compareBaseline ? baselineSources(packet) : new Set<string>();
+  const parse = (output: string | undefined) => readQualityReceipt(output, packet, flowDigest, batchDigest, baseline);
   const initial = await generate();
   if (!reviewer.correctQuoteMismatch) return parse(initial);
   return prepareVerifiedDraft(correction => correction === undefined ? Promise.resolve(initial) : generate(correction),
