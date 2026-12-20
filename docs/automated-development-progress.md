@@ -2,6 +2,12 @@
 
 [路线图与验收条件](automated-development-reliability-plan.md) · [效果报告](acceptance/automated-development-results.md) · [前八批交接记录](automated-development-reliability-plan.md#历史交接记录)
 
+## 2026-12-20 自主决策与提问统计
+
+常驻工作台从两条独立委托生成 [#556](https://github.com/Dikkoo-s-Org/soulflow/issues/556) 和 [#557](https://github.com/Dikkoo-s-Org/soulflow/issues/557)，两份首轮设备补丁均通过隔离检查。维护端补齐了工作台需求复核缺少的旧版失败记录或同提交测试统计。经复审和 CI 验证，已合入[规划阶段自主选择](https://github.com/Dikkoo-s-Org/soulflow/pull/559)和[按委托统计提问](https://github.com/Dikkoo-s-Org/soulflow/pull/560)。详见[试用记录](acceptance/automated-development-results.md#自主决策与实际发卡)和[核对规划提问](requirements-workflow.md#核对规划提问)。
+
+下次先让复核能直接拿到对应提交、验收编号和完整检查结果，核对能否消除本批的人工补证。再用连续任务抽查哪些问题本可省去、哪些冲突应问却未发卡，分别统计返工和负责人实际投入。
+
 ## 2026-12-20 自动续修与复核证据
 
 三单已合并，GitHub 主干与常驻工作台均为 [7a3cdb4f](https://github.com/Dikkoo-s-Org/soulflow/commit/7a3cdb4fb90ea914ce42a0863bd6884b855e6983)。原地址和数据库未换。升级前备份工作台和设备数据库，升级后比对 232 个对话、20 个请求、195 个工单计划、51 份交付复核和 100 条派发记录的标识，产物目录未变。设备在线，5 个执行位空闲。三单均已关闭，各有一次已完成的 Codex 接手。
