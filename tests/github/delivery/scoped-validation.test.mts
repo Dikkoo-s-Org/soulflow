@@ -95,11 +95,14 @@ test("[AC-1] 专项统计与原生全局汇总一致，叶子记录独立去重�
       ...Array.from({ length: 46 }, (_, index) => ({ path, name: `[AC-10] 批量用例 ${index}` }))],
   });
   assert.deepEqual(readFocusedTests(report, ["tests/other.test.mjs"]), { passed: [] });
-  assert.deepEqual(readSkippedTests(run("tap")), { skipped: [
+  const tap = run("tap");
+  const tapCounts = Object.fromEntries([...tap.matchAll(/^# (tests|suites|pass|fail|cancelled|skipped|todo|duration_ms) (\d+(?:\.\d+)?)$/gm)]
+    .map(([, field, value]) => [field, Number(value)]));
+  assert.deepEqual(readSkippedTests(tap), { skipped: [
     { name: "[AC-5] 条件跳过", reason: "需要设备" },
     { name: "[AC-6] 未标原因", reason: "声明跳过，未提供原因" },
     { name: "[AC-8] 设备套件", reason: "设备未配置", suite: true },
-  ], skippedTotal: 2 });
+  ], skippedTotal: 2, fullCheckCounts: tapCounts });
 });
 
 test("[AC-1] 失败、取消及缺失全局汇总时不采信已通过的叶子记录", async t => {

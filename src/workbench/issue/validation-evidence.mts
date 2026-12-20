@@ -1,5 +1,5 @@
 import type { CheckedIssue } from "../../delivery/execution-contracts.mts";
-import { deliveryTestPath, readFocusedCounts, readFocusedRun, type DeliveryValidation } from "../../delivery/validation.mts";
+import { deliveryTestPath, readFocusedCounts, readFocusedRun, readFullCheckCounts, type DeliveryValidation } from "../../delivery/validation.mts";
 import type { DeliveryEvidence, DeliveryReviewScope } from "../../planning/delivery-review.mts";
 
 const commandText: Record<DeliveryValidation["commands"][number]["step"], string> = {
@@ -93,7 +93,12 @@ export function deliveryValidationEvidence(checked: CheckedIssue | undefined, he
 }
 
 function commandEvidence(validation: DeliveryValidation, changedFiles: ReadonlySet<string>, scope: DeliveryReviewScope): DeliveryEvidence {
-  // 全局统计无法按文件拆分，清单中有任何文件无法归属时应隐藏整组统计。
+  // 全检覆盖整个仓库，独立核对执行命令，不能借专项文件或 Jest 结果获得展示资格。
+  const checks = validation.commands.filter(command => command.step === "check");
+  const full = checks.length === 1 && checks[0]?.exitCode === 0 && !Object.hasOwn(validation, "repositoryJest")
+    && !validation.commands.some(command => command.step === "jest")
+    ? readFullCheckCounts(validation.fullCheckCounts, validation.skippedTotal) : undefined;
+  // 专项统计无法按文件拆分，清单中有任何文件无法归属时应隐藏整组统计。
   const focused = !validation.repositoryJest
     && validation.commands.some(command => command.step === "focused" && command.exitCode === 0)
     && !validation.commands.some(command => command.step === "jest")
@@ -105,6 +110,8 @@ function commandEvidence(validation: DeliveryValidation, changedFiles: ReadonlyS
     text: [
       ...(validation.nodeVersion ? [`专项使用 Node ${validation.nodeVersion}。`] : []),
       ...(focused ? [`Node 专项通过 ${focused.passed} 个，失败 ${focused.failed} 个，跳过 ${focused.skipped} 个，待办 ${focused.todo} 个。`] : []),
+      ...(full ? [`Node 全量通过 ${full.pass} 个，失败 ${full.fail} 个，取消 ${full.cancelled} 个，跳过 ${full.skipped} 个，待办 ${full.todo} 个，`
+        + `共 ${full.tests} 个测试用例，套件 ${full.suites} 个，耗时 ${full.duration_ms} ms。`] : []),
       ...(validation.repositoryJest ? [`在 ${validation.repositoryJest.packagePath} 执行 ${validation.repositoryJest.testFile}，${validation.repositoryJest.passed} 个用例通过。`] : []),
       ...validation.commands.map(command => {
         const flags = command.step === "focused" && validation.stripTypes ? " --experimental-strip-types" : "";

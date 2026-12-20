@@ -31,6 +31,23 @@ export function readFocusedCounts(raw: unknown, recorded: number): FocusedCounts
   return { passed, failed, skipped, todo };
 }
 
+export const fullCheckFields = ["tests", "suites", "pass", "fail", "cancelled", "skipped", "todo", "duration_ms"] as const;
+export type FullCheckCounts = Record<typeof fullCheckFields[number], number>;
+
+// 生成和回读都核对完整统计，避免损坏的回执与原有跳过总数相互矛盾。
+export function readFullCheckCounts(raw: unknown, skippedTotal: unknown): FullCheckCounts | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw) || Object.keys(raw).length !== fullCheckFields.length
+    || !fullCheckFields.every(field => Object.hasOwn(raw, field))) return;
+  const { tests, suites, pass, fail, cancelled, skipped, todo, duration_ms } = raw as Partial<FullCheckCounts>;
+  if (!isCount(tests) || !isCount(suites) || !isCount(pass) || fail !== 0 || cancelled !== 0
+    || !isCount(skipped) || skipped !== skippedTotal || !isCount(todo)
+    || typeof duration_ms !== "number" || !Number.isFinite(duration_ms) || duration_ms < 0) return;
+  // Node 的父测试计入测试总数，套件单独统计。
+  const total = pass + fail + cancelled + skipped + todo;
+  if (!Number.isSafeInteger(total) || total !== tests) return;
+  return { tests, suites, pass, fail, cancelled, skipped, todo, duration_ms };
+}
+
 type FocusedTestEvent = {
   path: string;
   line: number;
@@ -67,6 +84,7 @@ export function readFocusedRun(raw: unknown): FocusedRun | undefined {
 
 export type DeliveryValidation = {
   focusedCounts?: FocusedCounts;
+  fullCheckCounts?: FullCheckCounts;
   focusedRun?: FocusedRun;
   commands: { step: "install" | "focused" | "hardcoding" | "check" | "jest"; exitCode: 0 }[];
   testFiles: string[];
