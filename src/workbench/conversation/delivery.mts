@@ -1,4 +1,6 @@
 import { TicketValidationError } from "../../planning/tickets/errors.mts";
+import type { IssueTracker } from "../../connections/issue-tracker.mts";
+import { planningRepositories, requestedIssueTarget } from "../../planning/issue-references.mts";
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import type { Checkpoint } from "../../audit/contracts.mts";
@@ -39,8 +41,32 @@ export function createConversationDelivery(github: Pick<ReturnType<typeof create
   & { deviceRepair?: boolean }, store: Checkpoint<IssueProposal, ConversationDeliveryEvent>,
   select: SelectGitHubIssues, review: QualityReviewer,
   readSources: (revision: string, paths: string[], signal: AbortSignal) => Promise<Record<string, string>>,
-  planned?: PlannedPublication & ConversationDeliveryPlanner) {
+  planned?: PlannedPublication & ConversationDeliveryPlanner,
+  tracker?: Pick<IssueTracker, "repo" | "remoteRepo">) {
   const proposals = new Map<string, IssueProposal>();
+  const checkedTargets = new Set<string>();
+  function requestedTarget(flow: Flow) {
+    if (flow.discoveredIssue) return;
+    const target = requestedIssueTarget(flow.prompt);
+    if (!target) return;
+    // null 表示明确点名但连接无法核实，尤其是重启后旧仓库别名失效的情况。
+    const repo = (tracker?.repo ?? flow.project?.github.repo)?.toLowerCase();
+    if (!repo) return null;
+    const repositories = planningRepositories(repo, tracker?.remoteRepo);
+    if (target.repo && !repositories.has(target.repo)) return null;
+    return { number: target.number, repo, repositories };
+  }
+  function currentProposal(p: IssueProposal, flow: Flow | undefined) {
+    if (!flow || !validated(p, flow)) return false;
+    const requested = requestedTarget(flow);
+    if (requested === null) return false;
+    if (!requested) return true;
+    const candidates = flow.project?.issueCandidates;
+    return (p.approvedAt !== undefined || checkedTargets.has(p.id)) && !p.drafts && p.items.length === 1
+      && flow.project?.github.status === "read" && flow.project.github.repo?.toLowerCase() === requested.repo
+      && candidates?.length === 1 && candidates[0]?.number === requested.number && !!candidates[0].revision
+      && p.items[0]?.number === requested.number && p.items[0].revision === candidates[0].revision;
+  }
   const abort = new AbortController();
   const active = new Set<Promise<unknown>>();
   function save(p: IssueProposal, actor = p.actor) {
@@ -73,7 +99,7 @@ export function createConversationDelivery(github: Pick<ReturnType<typeof create
       || !creationPermitted(p, planned?.createFilesAllowed)
       || p.flowId !== bound.flowId || p.flowId !== flow.id || p.planId !== bound.planId || p.version !== bound.version
       || bound.quality.policy !== receipt.policy || bound.quality.flowDigest !== receipt.flowDigest
-      || bound.quality.batchDigest !== receipt.batchDigest || !validated(p, flow)) return;
+      || bound.quality.batchDigest !== receipt.batchDigest || !currentProposal(p, flow)) return;
     const draft = p.drafts?.[p.published?.indexOf(claim.number) ?? -1];
     const expected = draft?.createFiles ?? [];
     const actual = claim.delivery?.createFiles ?? [];
@@ -135,9 +161,21 @@ export function createConversationDelivery(github: Pick<ReturnType<typeof create
     const actor = flow.requestedBy;
     if (abort.signal.aborted || !plan || !base || !planText || !actor || !github.permits(actor)) return false;
     const prior = [...proposals.values()].reverse().find(p => p.flowId === flow.id && p.planId === plan.id && p.version === plan.version);
-    if (retry ? !prior || !["uncertain", "blocked"].includes(prior.status) || prior.approvedAt !== undefined : !!prior) return false;
+    const requested = requestedTarget(flow);
+    if (requested === null) {
+      if (prior && (prior.approvedAt !== undefined || !["pending", "uncertain", "blocked"].includes(prior.status))) return false;
+      if (prior?.status === "blocked") return false;
+      const blocked = prior ?? { id: randomUUID(), actor, flowId: flow.id, planId: plan.id, version: plan.version,
+        base, createdAt: Date.now(), items: [] };
+      return save({ ...blocked, status: "blocked", error: "无法核对指定工单所属的仓库，请检查仓库连接后重新规划。" });
+    }
+    // 重启时不能直接恢复旧审批卡。保留旧提案供追溯，重新读取目标并生成独立审批标识。
+    const restored = requested && prior?.status === "pending" && prior.approvedAt === undefined && !checkedTargets.has(prior.id);
+    if (restored && prior) {
+      if (!save({ ...prior, status: "blocked", error: "工作台恢复后需重新核对指定工单及其冻结版本。" })) return false;
+    } else if (retry ? !prior || !["uncertain", "blocked"].includes(prior.status) || prior.approvedAt !== undefined : !!prior) return false;
     const snapshot = structuredClone(flow);
-    const reuse = retry && planned?.sourceReview && prior?.actor === actor && prior.base === base
+    const reuse = !requested && retry && planned?.sourceReview && prior?.actor === actor && prior.base === base
       && prior.status === "uncertain" && (prior.failureReason === "missing-batch-sources" || prior.sourceReviewRequired)
       && prior.drafts?.length && creationProofCurrent(prior) ? prior : undefined;
     const p: IssueProposal = { id: reuse?.id ?? randomUUID(), flowId: flow.id, planId: plan.id, version: plan.version,
@@ -149,7 +187,13 @@ export function createConversationDelivery(github: Pick<ReturnType<typeof create
       let draft = p;
       try {
         await planConversationDelivery({ proposal: p, flow, snapshot, planText, reuse: !!reuse,
-          suggest: number => github.suggest(number), select, review, readSources, planned, signal: abort.signal, save,
+          suggest: number => github.suggest(number), select, review, readSources, planned, signal: abort.signal,
+          ...(requested ? { requested } : {}),
+          save(next) {
+            if (!save(next)) return false;
+            if (requested && next.status === "pending") checkedTargets.add(next.id);
+            return true;
+          },
           track(next) { draft = next; },
           publicationValidator(owner) {
             const connection = planned?.connection(owner);
@@ -175,17 +219,17 @@ export function createConversationDelivery(github: Pick<ReturnType<typeof create
   const acceptanceText = (item: BatchAcceptance) =>
     `${item.criterion} · ${item.owner === "batch" ? "整批验收" : `关联 Issue #${item.issue}`} · ${item.procedure} → ${item.expected}`;
 
-  const publication = createConversationPublication({ proposals, github, boundProposal, planned, valid, validated, save, holdPublication, signal: abort.signal, active });
+  const publication = createConversationPublication({ proposals, github, boundProposal, planned, valid, validated: currentProposal, save, holdPublication, signal: abort.signal, active });
   const taskEvidence = createEvidenceControl({ proposals, save, resume: publication.resumeEvidence,
     closed: () => abort.signal.aborted,
-    current: (p, flow) => !!validated(p, flow) && github.permits(p.actor) && !abort.signal.aborted,
+    current: (p, flow) => currentProposal(p, flow) && github.permits(p.actor) && !abort.signal.aborted,
     register: github.registerTaskEvidence });
   return {
     taskEvidence,
     begin: Object.assign(begin, { handlesTickets }),
     cards(flows: Flow[], actor: string): DecisionCard[] {
       return [...proposals.values()].filter(p => p.actor === actor && p.status === "pending"
-        && validated(p, flows.find(flow => flow.id === p.flowId))).map(p => ({
+        && currentProposal(p, flows.find(flow => flow.id === p.flowId))).map(p => ({
         id: p.id, kind: "github-authorization", flowId: p.flowId, title: "授权 GitHub 工单交付",
         session: `开发计划 v${p.version} · ${p.base.slice(0, 8)}`, status: "pending",
         prompt: p.drafts ? [...p.drafts.map(draft => [`${draft.id} · ${draft.title}`,
