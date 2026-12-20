@@ -36,6 +36,8 @@ import { startCodexQuestionAttempt } from "../execution/codex/attempt.mts";
 import { createRemoteWorkerIngress, } from "./device/ingress.mts";
 import { createConversationFlows, type Artifact, type Flow, type StoredFlow } from "../planning/conversation/flow.mts";
 import { readRelatedIssues, snapshotIssueCandidates } from "../planning/project-context.mts";
+import { matchesPlanningIssue, planningRepositories, requestedIssueNumber } from "../planning/issue-references.mts";
+import type { IssueTracker } from "../connections/issue-tracker.mts";
 import { createWorkbenchProjectContext } from "./project-sources.mts";
 import { createCodexInbox } from "./decisions/inbox.mts";
 import { createPlanningExperience, freezePlanningSources, publicPlanningFile, researchExperienceInput } from "./frozen-planning-sources.mts";
@@ -77,6 +79,19 @@ function archiveResearchNotice(artifact: Artifact): Artifact {
     return { ...section, title: `${section.title} · ${[...warnings].join("、")}` };
   });
   return { ...artifact, sections };
+}
+
+// 普通请求只改变本轮候选查询，不写入自动发现的受理键或绑定记录。
+export async function loadPlanningCandidates(flow: Pick<Flow, "prompt" | "discoveredIssue">,
+  tracker: Pick<IssueTracker, "repo" | "remoteRepo">, suggest: ReturnType<typeof createIssueDispatch>["suggest"]) {
+  const repositories = planningRepositories(tracker.repo, tracker.remoteRepo);
+  const number = flow.discoveredIssue?.number ?? requestedIssueNumber(flow.prompt, repositories);
+  if (number === undefined) return suggest().catch(() => undefined);
+  const issues = await suggest(number);
+  if (flow.discoveredIssue) return issues;
+  // 定向清单不得回退到默认候选，也不能信任连接返回的同号异仓正文。
+  const target = issues.filter(issue => matchesPlanningIssue(issue, number, repositories));
+  return target.length === 1 ? target : [];
 }
 
 export function createWorkbenchServer(receiptDelay?: number, live?: LiveOptions, auditPath?: string, options: WorkbenchOptions = {}) {
@@ -347,15 +362,17 @@ function createSingleWorkbenchServer(receiptDelay?: number, live?: LiveOptions, 
             ...(!qualityReviewer || ticketSourceReviewer ? { sourceReview: { concurrency: dispatchConcurrency,
               reviewer: ticketSourceReviewer ?? createCodexTicketSourceReviewer(live[0], qualityModel ?? issueDelivery.planningModel,
                 issueDelivery.timeoutMs, readOnly, "github") } } : {}),
-          } : undefined) : undefined;
+          } : undefined, issueTracker) : undefined;
       draftUsageKeys = issuePlanning?.draftUsageKeys;
       const projectContext = loadProject && live ? async (flow: Flow) => {
-        const suggestions = issuePlanning && github ? github.suggest(flow.discoveredIssue?.number) : Promise.resolve(undefined);
-        const [context, issues] = await Promise.all([
-          loadProject(), flow.discoveredIssue ? suggestions : suggestions.catch(() => undefined),
-        ]);
+        const suggestions = issuePlanning && github && issueTracker
+          ? loadPlanningCandidates(flow, issueTracker, github.suggest) : Promise.resolve(undefined);
+        const [context, issues] = await Promise.all([loadProject(), suggestions]);
         if (issuePlanning && issueTracker) {
-          context.evidence.issueCandidates = snapshotIssueCandidates(issues ?? []);
+          const requested = !flow.discoveredIssue && requestedIssueNumber(flow.prompt,
+            planningRepositories(issueTracker.repo, issueTracker.remoteRepo));
+          const connected = context.evidence.github.repo?.toLowerCase() === issueTracker.repo.toLowerCase();
+          context.evidence.issueCandidates = snapshotIssueCandidates(requested && !connected ? [] : issues ?? []);
           if (context.evidence.github.repo?.toLowerCase() === issueTracker.repo.toLowerCase()) {
             const related = await readRelatedIssues(issueTracker, issues ?? [], context.planText);
             context.evidence.relatedIssues = related.issues;
@@ -365,7 +382,9 @@ function createSingleWorkbenchServer(receiptDelay?: number, live?: LiveOptions, 
         }
         const revision = context.evidence.repository?.revision;
         if (revision) {
-          const bound = context.evidence.issueCandidates?.find(issue => issue.number === flow.discoveredIssue?.number);
+          const target = flow.discoveredIssue?.number ?? (issueTracker && requestedIssueNumber(flow.prompt,
+            planningRepositories(issueTracker.repo, issueTracker.remoteRepo)));
+          const bound = context.evidence.issueCandidates?.find(issue => issue.number === target);
           const sources = await freezePlanningSources(live[0], revision,
             [flow.replan?.findings ?? "", context.planText ?? "",
               ...(context.evidence.issueCandidates ?? []).map(issue => issue.body ?? ""),

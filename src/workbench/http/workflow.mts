@@ -57,7 +57,8 @@ export async function routeWorkflowPost(context: WorkbenchRequest, options: Work
           error: result.status === 409 ? "该请求标识已用于不同的需求内容。" : "暂时无法保存需求。",
         });
       }
-      const flow = !codex || codex.canBegin() ? flows.begin(prompt.trim(), codex ? githubActor : undefined) : undefined;
+      // 与带 requestId 的入口保持一致，保留能区分 Markdown 示例和开发请求的缩进。
+      const flow = !codex || codex.canBegin() ? flows.begin(prompt, codex ? githubActor : undefined) : undefined;
       if (flow === null) return send(503, { error: "暂时无法保存需求。" });
       return flow ? send(200, { ...state(), flowId: flow.id }) : send(409, {
         ...state(), error: "进行中的需求已达上限，请先处理待决策事项。",
