@@ -113,8 +113,10 @@ export async function doWork(offer: CodeOffer, root: string, image: string, time
     const applied = await applyCheckedCodeChanges(target, workspace, sources, checked);
     enter("tests");
     try {
+      // 断言只能归因于实际补丁；类型和 lint 诊断仍覆盖全部获批文件。
       await isolatedIssueCheck(workspace, image, timeoutMs, signal, false, false,
-        { revision: work.revision, approvedFiles: work.files.map(file => file.path) });
+        { revision: work.revision, approvedFiles: checked.changes.map(file => file.path) },
+        work.files.map(file => file.path));
     } catch (error) {
       if (error instanceof IssueDeliveryFailed && error.failure.isolation) {
         const candidateFiles = checked.changes.map(file => ({ path: file.path, before: file.before, after: file.after,

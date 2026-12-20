@@ -125,7 +125,7 @@ test("[AC-2] [Issue #513] 真实设备检出后首轮和补丁重试均在 start
 });
 
 type FailureScope = Parameters<ReturnType<typeof createCodeWorkerPool>["failedAttempt"]>[0];
-type FailureFixture = { body: string; testScript?: string; typecheck?: string; lint?: string; unapproved?: string;
+type FailureFixture = { body: string; otherBody?: string; testScript?: string; typecheck?: string; lint?: string; unapproved?: string;
   replacement?: string; otherReplacement?: string; qualityExitCode?: 1 | 2 };
 type CheckRun = { step: "install" | "check"; status: number; stdout: string };
 
@@ -182,7 +182,7 @@ async function runDeviceCheck(t: TestContext, scope: FailureScope, fixture: Fail
     'console.log("fixture-private-test-log");', fixture.body, "",
   ].join("\n");
   await writeFile(join(repository, path), sourceText);
-  await writeFile(join(repository, otherPath), "export {};\n");
+  await writeFile(join(repository, otherPath), fixture.otherBody ?? "export {};\n");
   for (const file of files) await writeFile(join(repository, file), "export {};\n");
   if (fixture.unapproved) await writeFile(join(repository, "tests/shared.test.mts"), fixture.unapproved);
   await writeFile(join(repository, "package.json"), JSON.stringify({ scripts: {
@@ -290,12 +290,12 @@ async function runDeviceTestFailure(t: TestContext, scope: FailureScope, fixture
 const diagnosticScope = { repo: "a/b", issue: 2, issueRevision: contentDigest("诊断测试工单"),
   plan: { flowId: id(1), version: 1, flowDigest: contentDigest("方案"), batchDigest: contentDigest("工单批次") } } satisfies FailureScope;
 
-function deviceTypecheck() {
+function deviceTypecheck(path = testFiles[0]) {
   const require = createRequire(import.meta.url);
   const tsc = require.resolve("typescript/bin/tsc");
   const types = dirname(dirname(require.resolve("@types/node/package.json")));
   const args = [tsc, "--pretty", "false", "--noEmit", "--target", "es2022", "--module", "nodenext", "--skipLibCheck",
-    "--typeRoots", types, "--types", "node", testFiles[0]];
+    "--typeRoots", types, "--types", "node", path];
   return `import { spawnSync } from "node:child_process";
 const result = spawnSync(process.execPath, ${JSON.stringify(args)}, { stdio: "inherit" });
 process.exitCode = result.status ?? 1;`;
@@ -407,6 +407,36 @@ test("AC-1 · 设备只从真实 Node 普通及嵌套断言中回传安全定位
     assert.ok(diagnostic?.endsWith(" TEST:ERR_ASSERTION"));
   }
   assert.doesNotMatch(trace[1]?.stdout.split("SOUFLOW_ASSERTIONS ")[1] ?? "", /fixture-private|普通断言|嵌套断言/);
+});
+
+test("[AC-1] [Issue #415] 已获批但未改动的测试失败不能归因为候选断言", async t => {
+  const otherBody = 'import assert from "node:assert/strict";\nimport test from "node:test";\ntest("未改动断言", () => assert.fail("fixture-private-unchanged"));\n';
+  for (const body of ["", ordinaryAssertion]) await t.test(body ? "混合候选及未改动失败" : "只有未改动文件失败", async child => {
+    const { attempt, trace } = await runDeviceTestFailure(child, diagnosticScope, { body, otherBody });
+    assert.deepEqual(trace.map(({ step, status }) => [step, status]), [["install", 0], ["check", 1]]);
+    assert.deepEqual(attempt.candidateFiles?.map(file => file.path), [testFiles[0]]);
+    assert.equal(attempt.isolation?.diagnostics, undefined);
+    const report = JSON.parse(trace[1]?.stdout.split("SOUFLOW_ASSERTIONS ")[1] ?? "");
+    assert.ok(Array.isArray(report));
+    assert.ok(report.some(row => row.path === testFiles[1]));
+    assert.equal(report.length, body ? 2 : 1);
+  });
+});
+
+test("[AC-1] [Issue #415] 未改动的获批文件仍保留类型及 Biome 诊断", async t => {
+  const cases = [
+    { name: "TypeScript", otherBody: "const reserve: number = 'fixture-private-type';\n",
+      typecheck: deviceTypecheck(testFiles[1]), qualityExitCode: 2 as const,
+      diagnostic: `${testFiles[1]}:1:7 TS2322` },
+    { name: "Biome", otherBody: "let reserve = 3;\n", lint: useConstLint(), qualityExitCode: 1 as const,
+      diagnostic: `${testFiles[1]}:1:1 ${useConstCode}` },
+  ];
+  for (const { name, diagnostic, ...fixture } of cases) await t.test(name, async child => {
+    const { attempt } = await runDeviceTestFailure(child, diagnosticScope, { body: "", ...fixture });
+    assert.deepEqual(attempt.candidateFiles?.map(file => file.path), [testFiles[0]]);
+    assert.deepEqual(attempt.isolation?.diagnostics, [diagnostic]);
+    assert.equal(attempt.isolation?.diagnosticsIncomplete, undefined);
+  });
 });
 
 test("AC-1 · 普通及嵌套混合失败和未授权测试不生成断言定位", async t => {
