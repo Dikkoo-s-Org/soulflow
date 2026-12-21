@@ -8,7 +8,7 @@ import test from "node:test";
 import { currentDevelopmentPlan, } from "../../src/planning/conversation/flow.mts";
 import { createPlanRevision } from "../../src/workbench/plan-revision.mts";
 import { qualityReviewOutput, validation } from "../fixtures/planning-quality.mts";
-import { type Snapshot, start, withAuditWriteBlocked } from "./fixtures/demo.mts";
+import { completedPlanning, type Snapshot, start, withAuditWriteBlocked } from "./fixtures/demo.mts";
 
 test("复核拦截后只有原发起者能在同一对话重规划，旧批次无法启动", { timeout: 10000 }, async t => {
   const repo = await mkdtemp(join(tmpdir(), "souflow-replan-"));
@@ -27,9 +27,8 @@ test("复核拦截后只有原发起者能在同一对话重规划，旧批次�
   const keys = { implementer: "a".repeat(32), reviewer: "b".repeat(32), second: "c".repeat(32) };
   const credential = (actor: keyof typeof keys) => `Basic ${Buffer.from(`${actor}:${keys[actor]}`).toString("base64")}`;
   const terminal = { finished: Promise.resolve("completed" as const), close() {}, answerQuestions: () => false };
-  const server = await start(t, [repo, options => ({ ...terminal,
-    output: () => JSON.stringify(Object.fromEntries(((options.outputSchema?.required ?? []) as string[]).map(field => [field, `正文 ${field}`]))),
-  })], { members: { implementer: keys.implementer, reviewer: keys.reviewer, additionalImplementers: { second: keys.second } },
+  const server = await start(t, [repo, completedPlanning("正文 ")], {
+    members: { implementer: keys.implementer, reviewer: keys.reviewer, additionalImplementers: { second: keys.second } },
     project: { planPath: file }, dispatchAdapters: {
       split: () => ({ ...terminal, output: () => JSON.stringify({ tickets: [{ id: "T1", title: "修改指引", instructions: "补齐测试",
         criteria: ["AC-1"], dependsOn: [], sources: [], editPaths: [file], validation }] }) }),
@@ -134,10 +133,7 @@ test("two authenticated members return a code delivery and accept only the revis
   const terminal = { finished: Promise.resolve("completed" as const), close() {}, answerQuestions: () => false };
   const members = { implementer: "a".repeat(32), reviewer: "b".repeat(32) };
   const credential = (member: keyof typeof members) => `Basic ${Buffer.from(`${member}:${members[member]}`).toString("base64")}`;
-  const launch = () => start(t, [repo, options => ({
-    ...terminal,
-    output: () => JSON.stringify(Object.fromEntries(((options.outputSchema?.required ?? []) as string[]).map(field => [field, `示例${field}`]))),
-  })], { members, dispatchAdapters: {
+  const launch = () => start(t, [repo, completedPlanning("示例")], { members, dispatchAdapters: {
     split(options) {
       const revised = options.prompt.includes("补齐验收步骤");
       return { ...terminal, output: () => JSON.stringify({ tickets: [{
@@ -250,10 +246,8 @@ test("两名成员不能覆盖同版 PRD，旧开发计划不可派发，改版�
   const credentials = { implementer: "a".repeat(32), reviewer: "b".repeat(32), second: "c".repeat(32) };
   const auth = (actor: keyof typeof credentials) => `Basic ${Buffer.from(`${actor}:${credentials[actor]}`).toString("base64")}`;
   const terminal = { finished: Promise.resolve("completed" as const), close() {}, answerQuestions: () => false };
-  const launch = () => start(t, [repo, options => ({ ...terminal,
-    output: () => JSON.stringify(Object.fromEntries(((options.outputSchema?.required ?? []) as string[])
-      .map(field => [field, `原版 ${field}`]))),
-  })], { members: { implementer: credentials.implementer, reviewer: credentials.reviewer,
+  const launch = () => start(t, [repo, completedPlanning("原版 ")], {
+    members: { implementer: credentials.implementer, reviewer: credentials.reviewer,
     additionalImplementers: { second: credentials.second } }, dispatchAdapters: {
     split: () => ({ ...terminal, output: () => JSON.stringify({ tickets: [{
       id: "T1", title: "核验接入说明", instructions: "核对引导内容", criteria: ["AC-1"], dependsOn: [], sources: [file],

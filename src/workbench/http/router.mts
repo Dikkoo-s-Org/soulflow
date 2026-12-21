@@ -109,6 +109,7 @@ export function createWorkbenchRequestHandler(options: WorkbenchHttpOptions, git
     }
     const state = () => ({
       ...snapshot(member),
+      ...(options.codex && options.flows.admissionOpen() ? { workflowAdmission: true } : {}),
       ...(member?.id === "implementer" && projectCandidates?.canRead(githubActor) ? { githubEnabled: true } : {}),
       ...(options.ticketDrafts && member?.id === "implementer" ? { ticketDraftsEnabled: true } : {}),
     });

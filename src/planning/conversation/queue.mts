@@ -4,8 +4,6 @@ export function createConversationQueue(flows: readonly Flow[], limit: number,
   run: (flow: Flow, admitted?: boolean) => Promise<void>, interruptUnclaimed: (flow: Flow) => void) {
   const running = new Set<Promise<void>>();
   const launching = new Set<string>();
-  // 受理同步落库，实际启动在微任务中进行。两者之间也必须占用同一个名额。
-  const reserved = new Set<string>();
   const parked = new Set<string>();
   const managedLaunches = new Set<string>();
   const retryCounts = new Map<string, number>();
@@ -20,8 +18,8 @@ export function createConversationQueue(flows: readonly Flow[], limit: number,
       drainScheduled = false;
       if (!allowQueuedLaunch) return;
       for (const flow of flows) {
-        if (atLimit() && !reserved.size) break;
-        if (flow.status !== "queued" || launching.has(flow.id) || retryTimers.has(flow.id) || atLimit(flow.id)) continue;
+        if (atLimit()) break;
+        if (flow.status !== "queued" || launching.has(flow.id) || retryTimers.has(flow.id)) continue;
         if (!allowQueuedLaunch()) break;
         launch(flow, true);
       }
@@ -45,7 +43,6 @@ export function createConversationQueue(flows: readonly Flow[], limit: number,
   }
 
   function launch(flow: Flow, admitted = false) {
-    reserved.delete(flow.id);
     launching.add(flow.id);
     if (admitted) managedLaunches.add(flow.id);
     const operation = run(flow, admitted);
@@ -63,17 +60,15 @@ export function createConversationQueue(flows: readonly Flow[], limit: number,
     void operation.then(settled, settled);
   }
 
-  function atLimit(flowId?: string) {
-    // 预留任务启动时扣除自己的占位，其他任务仍须遵守执行上限和暂停任务总上限。
-    const total = launching.size + reserved.size - (flowId && reserved.has(flowId) ? 1 : 0);
-    return total - parked.size >= limit || total >= limit * 2;
+  function atLimit() {
+    // 暂停的对话让出执行位，仍计入同时保留的对话总数。
+    return launching.size - parked.size >= limit || launching.size >= limit * 2;
   }
 
   return {
     atLimit,
-    canAdmitNow: () => allowQueuedLaunch && !atLimit() && allowQueuedLaunch(),
-    reserve(flowId: string) { reserved.add(flowId); },
-    clearReservations: () => reserved.clear(),
+    // 回调存在表示队列开放，回调结果只决定当前能否启动。
+    isOpen: () => allowQueuedLaunch !== undefined,
     launch,
     managesAdmission: (id: string) => managedLaunches.has(id),
     wakeQueued,
@@ -90,7 +85,6 @@ export function createConversationQueue(flows: readonly Flow[], limit: number,
     },
     closeQueue() {
       allowQueuedLaunch = undefined;
-      reserved.clear();
       for (const timer of retryTimers.values()) clearTimeout(timer);
       retryTimers.clear();
       retryCounts.clear();

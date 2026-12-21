@@ -192,7 +192,9 @@ test("retains terminal audit records when a Codex planning run is shut down", { 
   try {
     const events = audit.report(1).recent.filter(row => row.flowId === flowId);
     assert.equal(events[0]?.kind, "flow.finished");
-    assert.deepEqual(events[0]?.details, { status: "interrupted", phase: "调研" });
+    assert.deepEqual(events[0]?.details, { status: "interrupted", phase: "调研", reconciliation: "start-unconfirmed" });
+    assert.ok(events[0]?.attemptId);
+    assert.equal(events[0]?.attemptId, events.find(row => row.kind === "flow.resumed")?.attemptId);
     assert.equal(events.find(row => row.kind === "attempt.finished")?.attemptId, events.find(row => row.kind === "attempt.started")?.attemptId);
   } finally {
     audit.close();

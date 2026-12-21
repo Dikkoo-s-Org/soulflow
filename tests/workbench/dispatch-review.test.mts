@@ -10,7 +10,7 @@ import { fileURLToPath } from "node:url";
 import test from "node:test";
 import { currentDevelopmentPlan, maxArtifactTextLength } from "../../src/planning/conversation/flow.mts";
 import { passingQualityReview, qualityReviewOutput, validation } from "../fixtures/planning-quality.mts";
-import { type Snapshot, start, withAuditWriteBlocked } from "./fixtures/demo.mts";
+import { completedPlanning, type Snapshot, start, withAuditWriteBlocked } from "./fixtures/demo.mts";
 
 test("revises a plan without reusing the old dispatch confirmation or changing an active code run", { timeout: 10000 }, async t => {
   const repo = await mkdtemp(join(tmpdir(), "souflow-code-workbench-"));
@@ -157,10 +157,7 @@ for (const outcome of ["approved", "rejected", "tampered-before", "tampered-afte
     const identity = (actor: "implementer" | "reviewer") => members
       ? `Basic ${Buffer.from(`${actor}:${members[actor]}`).toString("base64")}` : undefined;
     const reviewer = identity("reviewer");
-    const launch = () => start(t, [repo, options => ({
-      ...terminal, answerQuestions: () => false,
-      output: () => JSON.stringify(Object.fromEntries(((options.outputSchema?.required ?? []) as string[]).map(field => [field, `示例${field}`]))),
-    })], { ...(members ? { members } : {}), dispatchAdapters: {
+    const launch = () => start(t, [repo, completedPlanning("示例")], { ...(members ? { members } : {}), dispatchAdapters: {
       split() {
         return { ...terminal, answerQuestions: () => false, output: () => JSON.stringify({
           tickets: [steps[3], steps[2], steps[1], steps[0]].map(step => ({

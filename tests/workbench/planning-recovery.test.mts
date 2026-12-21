@@ -667,6 +667,7 @@ test("restores interrupted planning and receipt state without redelivering a sta
     const publish = (kind: "question-cleared" | "question-expired" | "question-uncertain") => options.onEvent({ kind, requestId });
     phases.push(clarify ? "clarify" : "output");
     queueMicrotask(() => {
+      options.onThread?.(randomUUID());
       if (!clarify) return finish("completed");
       const event: CodexAttemptEvent = { kind: "question-requested", requestId, questions: [
         { id: "scope", title: "范围", prompt: "请选择范围。", allowCustom: true, options: [] },

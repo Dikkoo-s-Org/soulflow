@@ -1,5 +1,5 @@
+import { randomUUID } from "node:crypto";
 import { isWorkflowRequestId, maxArtifactTextLength, readPlanRevision } from "../../planning/conversation/flow.mts";
-import { requestedIssueTarget } from "../../planning/issue-references.mts";
 import type { WorkbenchHttpOptions } from "./options.mts";
 import { isRevision, isTicketId } from "../ticket-drafts/service.mts";
 import { jsonMetadataBudget, readJson, type WorkbenchRequest } from "./request.mts";
@@ -51,25 +51,21 @@ export async function routeWorkflowPost(context: WorkbenchRequest, options: Work
     if (path === "/api/workflows") {
       // 在保存或计算摘要前拒绝孤立代理项，防止后续编码把它替换成另一个合法字符。
       if (/[\uD800-\uDFFF]/u.test(prompt)) return send(422, { error: "需求中含有无效字符，请检查后重试。" });
-      if (input && Object.hasOwn(input, "requestId")) {
-        if (!isWorkflowRequestId(input.requestId)) return send(422, { error: "请提交有效的请求标识。" });
-        if (!member) return send(403, { error: "请以工作台成员身份登录。" });
-        const result = flows.admit(prompt, githubActor, input.requestId);
-        if (result.status === 202) return send(202, result.receipt);
+      const explicit = input && Object.hasOwn(input, "requestId");
+      const admitting = codex && flows.admissionOpen();
+      if (explicit || admitting) {
+        // 旧客户端每次提交都是独立请求。内部标识只用于持久化，不进入返回快照。
+        const requestId = explicit ? input?.requestId : randomUUID();
+        if (!isWorkflowRequestId(requestId)) return send(422, { error: "请提交有效的请求标识。" });
+        if (!admitting && !member) return send(403, { error: "请以工作台成员身份登录。" });
+        const result = flows.admit(prompt, githubActor, requestId);
+        if (result.status === 202) return explicit ? send(202, result.receipt)
+          : send(200, { ...state(), flowId: result.receipt.flowId });
         return send(result.status, {
           error: result.status === 409 ? "该请求标识已用于不同的需求内容。" : "暂时无法保存需求。",
         });
       }
-      // 成员模式的未认证请求已由路由拒绝。登录名可能恰好是 personal，不能据此判断身份。
-      if (!member && codex && input && Object.keys(input).length === 1 && requestedIssueTarget(prompt)) {
-        const result = flows.admitPersonal(prompt, githubActor);
-        if (result) {
-          if (result.status === 202) return send(200, { ...state(), flowId: result.receipt.flowId });
-          if (result.status === 503) return send(503, { error: "暂时无法保存需求。" });
-          return send(409, { ...state(), error: "进行中的需求已达上限，请先处理待决策事项。" });
-        }
-      }
-      // 与带 requestId 的入口保持一致，保留能区分 Markdown 示例和开发请求的缩进。
+      // 演示、非持久化及未开放队列的工作台沿用即时启动入口，并保留原文缩进。
       const flow = !codex || codex.canBegin() ? flows.begin(prompt, codex ? githubActor : undefined) : undefined;
       if (flow === null) return send(503, { error: "暂时无法保存需求。" });
       return flow ? send(200, { ...state(), flowId: flow.id }) : send(409, {
