@@ -15,6 +15,7 @@ import { projectArtifact, readDocumentEvidence } from "../../src/planning/conver
 import { evaluateResearchReport, isStoredResearchEvaluation } from "../../src/planning/conversation/research-evaluation.mts";
 import { createCodexInbox } from "../../src/workbench/decisions/inbox.mts";
 import { createDispatchMonitor } from "../../src/execution/dispatch-monitor.mts";
+import { createLocalCodexRuntime } from "../../src/workbench/local-codex-runtime.mts";
 
 const controlledResearchRun: ResearchRun = { kind: "controlled", model: null, budget: null,
   elapsedMs: null, timeoutMs: null, usage: null, cost: null };
@@ -155,6 +156,30 @@ test("[AC-1] [AC-2] [Issue #610] 调研评价按目标独立登记，启动失�
   assert.equal(sessions().active.length, 0);
   assert.deepEqual(sessions().recent.map(row => [row.flowId, row.status]),
     [["a", "completed"], ["b", "interrupted"], ["failed", "failed"]]);
+});
+
+test("[AC-2] [Issue #610] 关闭返回时运行中和排队的调研评价均不再占用监控", async () => {
+  const monitor = createDispatchMonitor("host");
+  const runtime = createLocalCodexRuntime(1);
+  const inbox = createCodexInbox(".", { limit: 1, answerMaxLength: 100, monitor, researchTimeoutMs: 2000,
+    startResearchEvaluation: runtime.readOnly(options => {
+      options.onThread?.("first");
+      let stop!: () => void;
+      const finished = new Promise<"interrupted">(resolve => { stop = () => resolve("interrupted"); });
+      return { finished, close: stop, output: () => undefined };
+    }),
+  });
+  const evaluations = ["a", "b"].map(flowId => inbox.researchEvaluator.evaluate({
+    flowId, rules: "research-content-v1", question: { id: "request", text: "需求" }, sources: [],
+    report: { id: "report", version: 1, sha256: "a".repeat(64), sections: [] },
+  }));
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.equal(runtime.snapshot().queued, 1);
+  await inbox.close();
+  const host = present(monitor.snapshot().hosts[0]);
+  assert.equal(host.active.length, 0);
+  assert.deepEqual(host.recent.map(row => row.flowId).sort(), ["a", "b"]);
+  await Promise.all(evaluations);
 });
 
 test("独立调研评价的受控调用链与内容反例", async t => {

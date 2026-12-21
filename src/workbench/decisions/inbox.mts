@@ -5,7 +5,7 @@ import { publicResearchQuery } from "../../planning/conversation/phases.mts";
 import type { Checkpoint, RecordEvents } from "../../audit/contracts.mts";
 import type { CodexInboxEvent } from "../events.mts";
 import { maxQuestionsPerDecision, readDecisionAnswers } from "../../decisions/questions.mts";
-import { startCodexQuestionAttempt, startCodexReadOnlyTask, type CodexAttemptEvent, type CodexOutcome } from "../../execution/codex/attempt.mts";
+import { startCodexQuestionAttempt, startCodexReadOnlyTask, type CodexAttemptEvent } from "../../execution/codex/attempt.mts";
 import { finishCodexTask } from "../../execution/codex/admission.mts";
 import { runtimeTimeout } from "../../config/runtime.mts";
 import { researchEvaluationPrompt } from "../../planning/conversation/research-evaluation.mts";
@@ -442,7 +442,6 @@ export function createCodexInbox(workspace: string, options: {
           elapsedMs: Date.now() - startedAt, timeoutMs, usage, cost: null });
         if (closed) return { receipt: undefined, run: run(), failed: true };
         const session = monitor?.begin({ flowId: input.flowId, title: "独立评价调研报告", task: "调研评价" });
-        let status: CodexOutcome = "failed";
         try {
           const start = options.startResearchEvaluation ?? startCodexReadOnlyTask;
           const attempt = start({ workspace, prompt: researchEvaluationPrompt(input),
@@ -456,8 +455,8 @@ export function createCodexInbox(workspace: string, options: {
           });
           evaluations.add(attempt);
           const output = await finishCodexTask(attempt, new AbortController().signal, timeoutMs, outcome => {
-            // 调度记录说明会话是否执行完成，评价内容是否可信由独立的回执校验决定。
-            status = outcome;
+            // close 等待执行器结束，须在同一轮结算监控。后续回执校验独立判断内容是否可信。
+            session?.finish(outcome);
             if (outcome !== "completed") throw Error("独立调研评价未完成。");
             return attempt.output();
           }).finally(() => evaluations.delete(attempt));
@@ -466,9 +465,9 @@ export function createCodexInbox(workspace: string, options: {
             && typeof envelope.receipt === "string" ? JSON.parse(envelope.receipt) : undefined;
           return { receipt, run: run() };
         } catch {
+          // 兜底处理启动或执行器异常。已结算的会话不会被重复关闭或改写。
+          session?.finish("failed");
           return { receipt: undefined, run: run(), failed: true };
-        } finally {
-          session?.finish(status);
         }
       },
     } satisfies ResearchEvaluator,
