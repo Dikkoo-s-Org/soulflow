@@ -56,6 +56,39 @@ function disconnectWarning(reason: string) {
 const scriptedModel = "fixture-executor";
 const probeHost = "127.0.0.1";
 
+test("[#616 AC-1、AC-2] 拆单仅允许当前轮读取指定路径，拒绝伪造、命令和重放", async t => {
+  const calls: string[] = [];
+  const command = scriptedServer(`
+    if (method === "config/read") send({ id, result: { config: {} } });
+    if (method === "thread/start") {
+      if (params.sandbox !== "read-only" || params.config.features.shell_tool !== false ||
+          params.dynamicTools?.length !== 1 || params.dynamicTools[0].name !== "read_source") process.exit(1);
+    }
+    if (method === "turn/start") {
+      send({ id, result: { turn: { id: "t" } } });
+      const call = (id, extra) => send({ id, method: "item/tool/call", params: { threadId: "fixture-thread",
+        turnId: "t", tool: "read_source", callId: "id"+id, arguments: { path: "src/a.mts" }, ...extra } });
+      call(30, { turnId: "wrong" });
+      call(31, { arguments: { path: "src/a.mts", revision: "HEAD" } });
+      call(32, { tool: "workspace_shell", arguments: { command: "x" } });
+      call(35, { arguments: { path: "in-flight" } });
+      call(36, { arguments: { path: "queued" } });
+      for (const requestId of [36, 35]) send({ method: "serverRequest/resolved", params: { threadId: "fixture-thread", requestId } });
+      call(33, {});
+      call(34, { callId: "id33" });
+    }
+    if (id === 35 || id === 36) process.exit(1);
+    if (id === 33 && JSON.parse(line).result?.contentItems?.[0]?.text === "frozen")
+      send({ method: "turn/completed", params: { threadId: "fixture-thread", turn: { id: "t", status: "completed" } } });
+  `);
+  const attempt = startCodexQuestionAttempt({ workspace: await workspace(t), command, prompt: "拆单", model: scriptedModel,
+    onEvent() {}, issueUsage: { stage: "drafting", flowId: "trial" },
+    readDraftSource: async (path, signal) => { if (path === "in-flight") await delay(50, null, { signal }); calls.push(path); return "frozen"; } });
+  t.after(attempt.close);
+  assert.equal(await attempt.finished, "completed");
+  assert.deepEqual(calls, ["src/a.mts"]);
+});
+
 test("[AC-1][AC-2] [Issue #604] 只在已确认的当前轮响应容器命令，重复调用不重放", async t => {
   const calls: string[] = [];
   const command = scriptedServer(`

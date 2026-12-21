@@ -72,9 +72,9 @@ export function readBatchAcceptance(raw: unknown, flow: Flow, criteria: readonly
 }
 
 export async function prepareVerifiedDraft<T>(generate: (feedback?: string) => Promise<string | undefined>,
-  parse: (output: string | undefined) => T, extraFeedback?: (error: unknown) => string | undefined): Promise<T> {
+  parse: (output: string | undefined) => T | Promise<T>, extraFeedback?: (error: unknown) => string | undefined): Promise<T> {
   try {
-    return parse(await generate());
+    return await parse(await generate());
   } catch (error) {
     const feedback = error instanceof VerificationMappingError ? error.message : extraFeedback?.(error);
     if (feedback === undefined) throw error;

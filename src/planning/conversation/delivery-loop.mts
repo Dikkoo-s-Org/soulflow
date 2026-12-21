@@ -348,6 +348,13 @@ export async function planConversationDelivery({
     const corrected = await planned.draft(snapshot, draft.id, {
       findings: error, tickets: draft.drafts ?? [], batchAcceptance: draft.batchAcceptance ?? [],
     });
+    signal.throwIfAborted();
+    // 复核对象没有变化，原阻断仍然有效。保留逐单证据和新建路径证明。
+    if (isDeepStrictEqual(corrected.tickets, draft.drafts)
+      && isDeepStrictEqual(corrected.batchAcceptance, draft.batchAcceptance ?? [])) {
+      if (!save({ ...draft, status: "blocked", error })) throw Error("无法保存质量复核结果。");
+      break;
+    }
     const { quality: _prior, creationProof: _priorProof, batchAcceptance: _priorAcceptance,
       sourceFindings: _priorFindings, sourceError: _priorError, ...proposal } = draft;
     update({ ...proposal, drafts: corrected.tickets, ...(corrected.batchAcceptance.length ? { batchAcceptance: corrected.batchAcceptance } : {}) });
