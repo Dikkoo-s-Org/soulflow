@@ -87,7 +87,7 @@ export async function loadPlanningCandidates(flow: Pick<Flow, "prompt" | "discov
   const repositories = planningRepositories(tracker.repo, tracker.remoteRepo);
   const number = flow.discoveredIssue?.number ?? requestedIssueNumber(flow.prompt, repositories);
   if (number === undefined) return suggest().catch(() => undefined);
-  const issues = await suggest(number);
+  const issues = await suggest(number, "freeze");
   if (flow.discoveredIssue) return issues;
   // 定向清单不得回退到默认候选，也不能信任连接返回的同号异仓正文。
   const target = issues.filter(issue => matchesPlanningIssue(issue, number, repositories));
