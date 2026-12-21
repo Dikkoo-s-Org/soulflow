@@ -49,7 +49,8 @@ export function validateKnowledge(database: string, repository: string) {
 }
 
 export function openKnowledge(database: string, repository: string, candidates: () => readonly Draft[],
-  verifyReference?: (reference: ResearchPath) => Promise<string | undefined>) {
+  verifyReference?: (reference: ResearchPath) => Promise<string | undefined>,
+  canReview: () => Promise<boolean> = async () => false) {
   validateKnowledge(database, repository);
   const repo = repository.toLowerCase();
   const db = postgres(database, { max: 3, connect_timeout: 4, idle_timeout: 20,
@@ -85,7 +86,10 @@ export function openKnowledge(database: string, repository: string, candidates: 
         await lockPermissions(sql);
         const [current] = await sql<Entry[]>`SELECT id, version, title, category, body, source, status, author, reason, at
           FROM public.souflow_experience WHERE repo = ${repo} AND id = ${id} ORDER BY version DESC LIMIT 1`;
-        if ((action === "approve" || action === "authorize") && !isCurrent(id, new Set(sources().keys()))) return;
+        // 等待锁期间可能已经撤销委托或切换仓库。即使是退回，代审也不能处置失效来源。
+        if (action === "agent-review" && !await canReview()) return;
+        if ((action === "approve" || action === "authorize" || action === "agent-review")
+          && !isCurrent(id, new Set(sources().keys()))) return;
         const next = nextEntry(command, current);
         if (!next) return;
         if (action === "revoke") {
@@ -298,7 +302,7 @@ export function openKnowledge(database: string, repository: string, candidates: 
     return rankResearchPaths<PlanningPermission>(question, signal, () => planningPaths(revision, null), similarity, note);
   }
 
-  return { repo, refresh, change, history, list, researchPathAvailable, researchPermissions, currentResearchPaths,
+  return { repo, refresh, change, history, list, canReview, researchPathAvailable, researchPermissions, currentResearchPaths,
     recommendResearchPaths, sendCurrent, planningAvailable, planningPermissions, planningUsage, recordPlanningUsage,
     recommendPlanningPaths, sendPlanning, close: () => db.end() };
 }

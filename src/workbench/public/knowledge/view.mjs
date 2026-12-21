@@ -439,7 +439,7 @@ async function load(approved, note, facts = false) {
     byId("new").disabled = false;
     render();
     if (facts) return;
-    feedback(note || (search ? "只显示当前可复用的批准版本。" : "请逐条核对内容与来源。交付复核通过后仍需本人批准。"));
+    feedback(note || (search ? "只显示当前可复用的批准版本。" : "待审经验可由本人或受委托的 Agent 核对。批准后仅在本机生效。"));
   } catch (error) {
     if (current === generation) feedback(error.message, true);
   }

@@ -39,6 +39,16 @@ export async function routeKnowledge({ request, path, member, send }: WorkbenchR
       return send(409, { error: "项目已更换，请重新打开项目经验。" });
     }
     const { repo: _repo, ...data } = input;
+    if ("action" in data && (data.action === "agent-queue" || data.action === "agent-review")) {
+      if (!await store.canReview()) return send(403, { error: "本仓库未委托 Agent 审核经验。" });
+      if (data.action === "agent-queue" && Object.keys(data).length === 1) {
+        await store.refresh();
+        const entries = await store.list(false);
+        if (!await store.canReview()) return send(403, { error: "请重新核对本仓库的代审委托。" });
+        return send(200, { repo, items: entries.filter(row => row.status === "pending")
+          .map(({ id, version, available }) => ({ id, version, available })) });
+      }
+    }
     if ("action" in data && data.action === "refresh" && Object.keys(data).length === 1) {
       await store.refresh();
       return send(200, { repo, items: await store.list(false) });
@@ -46,6 +56,10 @@ export async function routeKnowledge({ request, path, member, send }: WorkbenchR
     const command = parseCommand(data);
     if (!command) return send(422, { error: "请核对经验内容、修订原因和版本。" });
     const entry = await store.change(command);
+    if (entry && command.action === "agent-review") {
+      const { id, version, status, author, reason } = entry;
+      return send(200, { repo, entry: { id, version, status, author, reason } });
+    }
     return entry ? send(200, { repo, entry })
       : send(409, { error: "版本或来源已变化，请核对最新记录。" });
   } catch {
