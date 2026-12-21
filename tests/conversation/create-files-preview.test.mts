@@ -216,6 +216,28 @@ test("冻结查询缺失或失败时停止复核，重试重新验证整张工�
   });
 });
 
+test("[#616 AC-3] 修订原样返回时保留阻断和首轮证据，不重复送审", async t => {
+  const reviewSource = t.mock.fn(passFrozenSources);
+  const generate = t.mock.fn(async () => ({ tickets: [structuredClone(preview)], batchAcceptance: [] }));
+  const { service, flow, checkpoint, review, write } = await proofHarness(t, "a".repeat(40), {
+    draft: generate, sourceReview: { concurrency: 1, reviewer: reviewSource },
+    async verifyCreatePath() {},
+  }, async packet => {
+    const initial = qualityReviewOutput(packet);
+    return JSON.stringify({ ...initial, verification: { ...initial.verification, status: "block", summary: "缺少恢复验证" } });
+  });
+  assert.equal(service.begin(flow, "项目计划"), true);
+  const blocked = await settledProposal(checkpoint);
+  assert.equal(blocked.status, "blocked");
+  assert.match(blocked.error ?? "", /缺少恢复验证/);
+  assert.equal(blocked.quality?.sourceChecks?.length, 1);
+  assert.ok(blocked.creationProof);
+  assert.equal(generate.mock.callCount(), 2);
+  assert.equal(reviewSource.mock.callCount(), 1);
+  assert.equal(review.mock.callCount(), 1);
+  assert.equal(write.mock.callCount(), 0);
+});
+
 test("修订清单中的目标在冻结 Git 提交已存在时，丢弃旧证明并拦截第二轮复核", async t => {
   const directory = await mkdtemp(join(tmpdir(), "souflow-correct-new-files-"));
   t.after(() => rm(directory, { recursive: true, force: true }));

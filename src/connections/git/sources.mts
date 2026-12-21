@@ -93,7 +93,8 @@ export async function qualitySources(workspace: string, revision: string, paths:
   const candidates = [...new Set(paths)].filter(qualitySourcePath);
   const timeout = qualitySourceGitTimeoutMs();
   const git = (args: string[]) => exec("git", ["-C", workspace, ...args], {
-    signal, timeout, maxBuffer: Math.max(96_000, fileMaxBytes), env: { ...process.env, GIT_NO_REPLACE_OBJECTS: "1" },
+    signal, timeout, maxBuffer: Math.max(96_000, fileMaxBytes),
+    env: { ...process.env, GIT_NO_REPLACE_OBJECTS: "1", GIT_NO_LAZY_FETCH: "1", GIT_LITERAL_PATHSPECS: "1" },
   });
   let remaining = inputMaxBytes;
   const selected: Record<string, string> = {};

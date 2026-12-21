@@ -85,7 +85,9 @@ test("GitHub 拆单按固定提交校验来源与编辑范围，草稿错误只�
   assert.equal(new Map(snapshot.availableSources).get(large), largeBytes);
   assert.equal(snapshot.sourceBudgetBytes, sourceInputMaxBytes);
   assert.match(prompts[0] ?? "", /由本工单实现的测试环境、日志及交付回执应进入验证步骤和预期/);
-  assert.deepEqual(snapshot.availableEditPaths, [editable, secondEditable]);
+  assert.equal(snapshot.availableEditPaths, undefined);
+  assert.deepEqual(snapshot.availableSources.filter((row: unknown[]) => row[2] === true)
+    .map((row: unknown[]) => row[0]), [editable, secondEditable]);
   assert.ok(prompts[1]?.startsWith(prompts[0] ?? ""));
   assert.match(prompts[1] ?? "", /T1 的 sources/);
   assert.equal(prompts.length, 2);
@@ -529,7 +531,7 @@ test("固定提交上的工单编辑范围", async t => {
     const { dispatch, calls, effects } = controlledDispatch(context, [ticket(paths)]);
     const batch = await dispatch.planGitHub(await frozenFlow(), "five-edit-paths");
     assert.equal(calls.length, 1);
-    assertEditRange(calls[0], /从 availableEditPaths 选择 1 到 32 个路径/, 32);
+    assertEditRange(calls[0], /从 availableSources 中可编辑的行选择 1 到 32 个路径/, 32);
     assert.deepEqual(batch.tickets.map(({ id, dependsOn, paths }) => ({ id, dependsOn, paths })),
       [{ id: "T1", dependsOn: [], paths }]);
     assert.equal(network.mock.callCount(), 0);

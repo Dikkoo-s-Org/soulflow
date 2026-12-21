@@ -27,7 +27,7 @@ import { createLocalDispatch, type Run } from "../local-dispatch/batch.mts";
 import { createDispatchMonitor } from "../execution/dispatch-monitor.mts";
 import { createRemoteHandoff, type RemoteDevice, type RemoteJob } from "../execution/remote/handoff.mts";
 import { createCodeWorkerPool, type WorkerAttempt } from "../execution/code-worker/pool.mts";
-import { readCodeWorkerConfig, runtimeInteger, runtimeTimeout, workbenchLoopback as address } from "../config/runtime.mts";
+import { qualitySourceMaxFiles, readCodeWorkerConfig, runtimeInteger, runtimeTimeout, workbenchLoopback as address } from "../config/runtime.mts";
 import { dispatchConcurrency as readDispatchConcurrency,
   githubExecutionMode as readGitHubExecutionMode, inputLimits as readInputLimits, workbenchLimits } from "../config/workbench.mts";
 import { createLocalCodexRuntime, createResearchPlanner } from "./local-codex-runtime.mts";
@@ -362,7 +362,9 @@ function createSingleWorkbenchServer(receiptDelay?: number, live?: LiveOptions, 
           }), qualityReviewer ?? createCodexQualityReviewer(live[0], qualityModel ?? issueDelivery.planningModel, undefined, readOnly, "github"),
           (revision, paths, signal) => qualitySources(live[0], revision, paths, signal),
           dispatch && publishIssues ? {
-            draft: (flow, id, correction) => dispatch.planGitHub(flow, id, correction, createFilesAllowed),
+            draft: (flow, id, correction) => dispatch.planGitHub(flow, id, correction, createFilesAllowed, {
+              reviewFiles: qualitySourceMaxFiles(), ...(deliveryWorkers ? { deviceFiles: readCodeWorkerConfig().maxFiles } : {}),
+            }),
             ...(createFilesAllowed ? { createFilesAllowed } : {}),
             verifyCreatePath: (revision, path, signal) => assertGitPathMissing(live[0], revision, path, signal),
             publish: publishIssues,

@@ -147,7 +147,11 @@ GitHub 选单可引用同一提交中直接相关的只读源码，例如承接�
 
 获批后，本机在隔离工作区重新验证路径，重试也执行相同检查。同名文件或非目录父级会阻止开工，普通文本文件以独占方式新建。工作台在隔离检查前固定暂存树，提交及草稿 PR 使用同一棵受检树。设备模式和无新建清单的旧授权沿用已有编辑范围。同一 PR 的后续评审续修按原批准的编辑范围处理。
 
-复核资料默认每次最多 320 KiB，可通过 `SOULFLOW_QUALITY_SOURCE_INPUT_MAX_BYTES` 调整到 8 MiB。普通复核默认单文件最多 128 KiB、每次最多读取 20 个文件、每条 Git 读取命令最多等待 10 秒。对应配置为 `SOULFLOW_QUALITY_SOURCE_FILE_MAX_BYTES`、`SOULFLOW_QUALITY_SOURCE_MAX_FILES` 和 `SOULFLOW_QUALITY_SOURCE_GIT_TIMEOUT_MS`，上限分别为 8 MiB、32 个和 120,000 毫秒。文件内容来自固定提交，脱敏后按实际字节再次计入预算。固定集成续修的单个只读文件可以使用总预算。
+从冻结提交新拟 GitHub 工单时，原生 Codex 可以在拆单会话内用 `read_source` 读取目录中确切路径的实现、调用方或测试。已有充分依据可直接出稿。此工具不读工作区，不提供命令执行，也不扩大编辑权限。单次起草与格式纠正共享取材预算，已尝试的文件不重复读取。独立复核后若技术修订原样返回整批工单和验收安排，保留原阻断与证据。内容改变仍须重新复核。
+
+工作台在拆单时告知每张工单实际可复核的文件数和字节数，编辑和只读路径去重计算。交给设备执行时，编辑范围还须满足 `SOULFLOW_CODE_WORKER_MAX_FILES`。超限可以纠正一次。结构允许的 32 个编辑路径不保证当前设备或复核器能接收。
+
+拆单查阅与复核资料各默认最多 320 KiB，可通过 `SOULFLOW_QUALITY_SOURCE_INPUT_MAX_BYTES` 调整到 8 MiB。普通复核默认单文件最多 128 KiB、每次最多读取 20 个文件、每条 Git 读取命令最多等待 10 秒。对应配置为 `SOULFLOW_QUALITY_SOURCE_FILE_MAX_BYTES`、`SOULFLOW_QUALITY_SOURCE_MAX_FILES` 和 `SOULFLOW_QUALITY_SOURCE_GIT_TIMEOUT_MS`，上限分别为 8 MiB、64 个和 120,000 毫秒。文件内容来自固定提交，脱敏后按实际字节再次计入预算。固定集成续修的单个只读文件可以使用总预算。
 
 GitHub PR 差异按 UTF-8 字节计量，默认最多 320 KiB，可通过 `SOULFLOW_GITHUB_PR_DIFF_MAX_BYTES` 调整到最高 2 MiB。超过预算时停止复核并报告原因。
 
