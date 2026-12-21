@@ -37,7 +37,14 @@ export type ReplayPair = { id: string; eligible: boolean; reasons: string[]; bas
 
 export function replayStatistics(pairs: readonly ReplayPair[], aborted: boolean) {
   const groups = pairs.flatMap(pair => [pair.baseline, pair.experiment]);
-  const valid = pairs.filter(pair => pair.eligible && [pair.baseline, pair.experiment].every(group =>
+  // 先统计全部副本，避免未准入、失败或缺证的同号样本被提前排除。
+  const idCounts = new Map<string, number>();
+  for (const { id } of pairs) idCounts.set(id, (idCounts.get(id) ?? 0) + 1);
+  function idProblem(id: string) {
+    if (id.trim().length === 0) return "会话编号为空白";
+    return idCounts.get(id) === 1 ? null : "本批会话编号重复";
+  }
+  const valid = pairs.filter(pair => idProblem(pair.id) === null && pair.eligible && [pair.baseline, pair.experiment].every(group =>
     group.completed && group.missing.length === 0 && group.elapsedMs !== null && group.usage.totalTokens !== null));
   const comparison = replayComparison(valid);
   const withoutFallback = replayComparison(valid.filter(pair => !pair.experiment.fallback));
@@ -45,8 +52,13 @@ export function replayStatistics(pairs: readonly ReplayPair[], aborted: boolean)
   const failures = pairs.flatMap(pair => (["baseline", "experiment"] as const).flatMap(arm =>
     pair[arm].attempts.flatMap((attempt, index) => attempt.failure
       ? [{ id: pair.id, arm, attempt: index + 1, reason: attempt.failure }] : [])));
-  const missing = pairs.flatMap(pair => (["baseline", "experiment"] as const).flatMap(arm =>
-    pair[arm].missing.map(reason => ({ id: pair.id, arm, reason }))));
+  const missing = pairs.flatMap(pair => {
+    const problem = idProblem(pair.id);
+    return (["baseline", "experiment"] as const).flatMap(arm => {
+      const reasons = problem === null ? pair[arm].missing : [...pair[arm].missing, problem];
+      return reasons.map(reason => ({ id: pair.id, arm, reason }));
+    });
+  });
   const fallbackAttempts = pairs.flatMap(pair => pair.experiment.attempts.slice(1));
   const qualityMaintained = comparison.experimentQuality.passed > 0
     && comparison.experimentQuality.passed >= comparison.baselineQuality.passed

@@ -96,6 +96,13 @@ export function createDispatchMonitor(host: string, now = Date.now, store?: Chec
         id: randomUUID(), status: "connecting", startedAt: now() };
       active.set(session.id, session);
       changed();
+      function updateIdentity(field: "model" | "accountRef", value: string) {
+        if (!active.has(session.id)) return;
+        // 同值也可能是上次保存失败后的首次重报，交给共享的脏标记决定是否重试。
+        if (session[field] === value) return flush();
+        session[field] = value;
+        changed();
+      }
       return {
         connected(threadId: string) {
           if (!active.has(session.id)) return;
@@ -104,16 +111,8 @@ export function createDispatchMonitor(host: string, now = Date.now, store?: Chec
           session.status = "running";
           changed();
         },
-        model(model: string) {
-          if (!active.has(session.id)) return;
-          session.model = model;
-          changed();
-        },
-        account(accountRef: string) {
-          if (!active.has(session.id)) return;
-          session.accountRef = accountRef;
-          changed();
-        },
+        model(model: string) { updateIdentity("model", model); },
+        account(accountRef: string) { updateIdentity("accountRef", accountRef); },
         assignAccount(assignment: AccountAssignment) {
           if (!active.has(session.id)) return;
           session.accountAssignment = assignment;

@@ -23,6 +23,8 @@ const replayProbe = `
   import dns from "node:dns";
   import dgram from "node:dgram";
   import { syncBuiltinESMExports } from "node:module";
+  import fs from "node:fs";
+  import fsPromises from "node:fs/promises";
   const checking = process.argv.includes("--check-replay");
   const forbidden = action => () => {
     process.stderr.write("unexpected: " + action + "\\n");
@@ -38,6 +40,16 @@ const replayProbe = `
     syncBuiltinESMExports();
   }
   const { runWorkbenchCli } = await import(process.argv[1]);
+  // 源码模块加载完成后，回放检查只能消费标准输入，不能再打开或读取产物文件。
+  if (checking) {
+    for (const method of ["readFile", "readFileSync", "open", "openSync", "createReadStream", "readdir", "readdirSync"]) {
+      fs[method] = forbidden("fs." + method);
+    }
+    for (const method of ["readFile", "open", "readdir"]) {
+      fsPromises[method] = forbidden("fs.promises." + method);
+    }
+    syncBuiltinESMExports();
+  }
   const start = checking ? forbidden("start") : (unused, roots, auditPath) => {
     if (roots !== undefined || auditPath !== ":memory:") throw Error("unexpected demo configuration");
     const server = createServer();
@@ -244,4 +256,84 @@ test("[AC-2] [Issue #369] 双开关要求真实候选变化并累计其他失败
     { code: "unchanged-output", path: "/outputDigest" },
     { code: "out-of-scope", path: "/settings/retries" },
   ], options);
+});
+
+test("[AC-1] [Issue #586] 等值模式仅接受相同的合法输出摘要并逐侧报告缺失和非法值", async t => {
+  const { check } = await replayRunner(t);
+  const options = ["--require-same-output"];
+  const valid = replayOutputManifest;
+  const missing = replayManifest;
+  const invalid = { ...valid, outputDigest: null };
+  const missingA = { code: "missing", path: "/a/outputDigest" };
+  const missingB = { code: "missing", path: "/b/outputDigest" };
+  const invalidA = { code: "invalid-value", path: "/a/outputDigest" };
+  const invalidB = { code: "invalid-value", path: "/b/outputDigest" };
+  const checkPair = (a: typeof replayManifest, b: typeof replayManifest, expected: { code: string; path: string }[] = []) =>
+    check({ a, b, candidate: "strategy" }, expected, options);
+
+  checkPair(valid, valid);
+  const changed = { ...valid, outputDigest: changedOutputDigest };
+  checkPair(valid, changed, [{ code: "different", path: "/outputDigest" }]);
+  checkPair(missing, valid, [missingA]);
+  checkPair(valid, missing, [missingB]);
+  checkPair(missing, missing, [missingA, missingB]);
+  checkPair(invalid, valid, [invalidA]);
+  checkPair(valid, invalid, [invalidB]);
+  checkPair(invalid, invalid, [invalidA, invalidB]);
+  checkPair(missing, invalid, [missingA, invalidB]);
+  checkPair(invalid, missing, [invalidA, missingB]);
+  for (const outputDigest of ["E".repeat(64), "e".repeat(63), "e".repeat(65), "g".repeat(64), 123]) {
+    const malformed = { ...valid, outputDigest };
+    checkPair(valid, malformed, [invalidB]);
+  }
+  check({ a: valid, b: changed, candidate: "outputDigest" }, [
+    { code: "invalid-candidate", path: "/candidate" },
+    { code: "different", path: "/outputDigest" },
+  ], options);
+});
+
+test("[AC-1] [Issue #586] 等值模式累计候选、预算和越界错误且摘要差异只报告一次", async t => {
+  const { check } = await replayRunner(t);
+  const a = replayOutputManifest;
+  const b = { ...a, budget: a.budget + 1, outputDigest: changedOutputDigest,
+    settings: { ...a.settings, retries: 3 } };
+  check({ a, b, candidate: "strategy" }, [
+    { code: "unchanged-candidate", path: "/strategy" },
+    { code: "different", path: "/budget" },
+    { code: "different", path: "/outputDigest" },
+    { code: "out-of-scope", path: "/settings/retries" },
+  ], ["--require-same-output", "--require-candidate-change"]);
+});
+
+test("[AC-2] [Issue #586] 两种输出开关顺序均在解析非法 JSON 前返回唯一冲突原因", async t => {
+  const { check } = await replayRunner(t);
+  const same = "--require-same-output";
+  const changed = "--require-output-change";
+  for (const options of [[same, changed], [changed, same]]) {
+    check("{", [{ code: "conflicting-output-options", path: "" }], options);
+  }
+});
+
+test("[AC-2] [Issue #586] 等值模式独立要求候选真实变化并忽略对象键顺序", async t => {
+  const { check } = await replayRunner(t);
+  const options = ["--require-same-output", "--require-candidate-change"];
+  const a = { ...replayOutputManifest, strategy: { retries: 1, checklist: ["review", "test"] } };
+  const reordered = { checklist: ["review", "test"], retries: 1 };
+  const unchanged = [{ code: "unchanged-candidate", path: "/strategy" }];
+  check({ a, b: { ...a, strategy: { ...reordered, retries: 2 } }, candidate: "strategy" }, [], options);
+  check({ a, b: a, candidate: "strategy" }, unchanged, options);
+  check({ a, b: { ...a, strategy: reordered }, candidate: "strategy" }, unchanged, options);
+});
+
+test("[AC-2] [Issue #586] 空目录离线检查保持默认模式和输出变化模式的原有回执", async t => {
+  const { check } = await replayRunner(t);
+  const a = replayOutputManifest;
+  const b = { ...a, outputDigest: changedOutputDigest };
+  const changed = ["--require-output-change"];
+  check({ a: replayManifest, b: replayManifest, candidate: "strategy" });
+  check({ a, b: a, candidate: "strategy" });
+  check({ a, b, candidate: "strategy" }, [{ code: "out-of-scope", path: "/outputDigest" }]);
+  check({ a, b, candidate: "strategy" }, [], changed);
+  check({ a, b: a, candidate: "strategy" }, [{ code: "unchanged-output", path: "/outputDigest" }], changed);
+  check({ a, b: replayManifest, candidate: "strategy" }, [{ code: "missing", path: "/b/outputDigest" }], changed);
 });

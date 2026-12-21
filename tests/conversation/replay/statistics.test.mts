@@ -1,7 +1,82 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { replayPlanning } from "../../../src/planning/conversation/artifacts.mts";
+import { replayStatistics } from "../../../src/planning/conversation/replay/statistics.mts";
 import { replaySample, replayEvidence, replayCallbacks } from "./fixtures.mts";
+
+// 模拟预检凭据和耗时，仅验证统计规则，不作为真实收益证据。
+async function replayNumberedSamples(ids: readonly string[], advance: (ms: number) => void, fallback = false) {
+  const sample = await replaySample();
+  const samples = ids.map(id => ({ ...sample, flow: { ...sample.flow, id } }));
+  const callbacks = replayCallbacks();
+  const result = await replayPlanning(samples, async (input, signal) => {
+    const unit = input.flow.id === "B" ? 10 : 20;
+    advance(input.stages.length === 3 ? unit / 2 : unit);
+    const answer = await callbacks.run(input, signal);
+    assert.ok(answer.receipt);
+    return { ...answer, receipt: { ...answer.receipt, source: "real" } };
+  }, async (input, signal) => {
+    const answer = await callbacks.review(input, signal);
+    assert.ok(answer.receipt);
+    const scope = replayEvidence(sample);
+    const changed = fallback && callbacks.counts().reviews === 4;
+    return { ...answer, verdict: "pass", receipt: { ...answer.receipt, source: "real" },
+      scope: changed ? { ...scope, paths: ["tests/other.test.mts"] } : scope };
+  });
+  return { ...result, counts: callbacks.counts() };
+}
+
+test("[AC-1] [AC-2] [Issue #587] 仅独立会话进入对照，重复及空白编号仍计全部调用成本", async t => {
+  let elapsed = 0;
+  t.mock.method(performance, "now", () => elapsed);
+  for (const [id, reason] of [["C", null], ["A", "本批会话编号重复"], ["", "会话编号为空白"], [" \t ", "会话编号为空白"]] as const) {
+    const ids = ["A", id, "B"];
+    const { pairs, statistics, counts } = await replayNumberedSamples(ids, ms => { elapsed += ms; });
+    assert.deepEqual(pairs.map(pair => pair.id), ids);
+    assert.deepEqual(counts, { planning: 24, reviews: 6 });
+    assert.equal(statistics.usage.total.uniqueCalls, 30);
+    assert.equal(statistics.usage.total.totalTokens, 300);
+    const expected = id === "A" ? 1 : reason ? 2 : 3;
+    assert.equal(statistics.validPairs, expected);
+    assert.equal(statistics.recommendExpansion, reason === null);
+    assert.equal(statistics.missing.length, (3 - expected) * 2);
+    assert.ok(statistics.missing.every(item => item.id === id && item.reason === reason));
+    for (const comparison of [statistics.comparison, statistics.withoutFallback]) {
+      assert.equal(comparison.count, expected);
+      assert.equal(comparison.usage.baseline.total.totalTokens, expected * 60);
+      assert.equal(comparison.usage.experiment.total.totalTokens, expected * 40);
+      assert.equal(comparison.reduction, 0.5);
+      if (id === "A") {
+        assert.equal(comparison.baselineMs, pairs[2]?.baseline.elapsedMs);
+        assert.equal(comparison.experimentMs, pairs[2]?.experiment.elapsedMs);
+      }
+    }
+  }
+});
+
+test("[AC-1] [Issue #587] 未准入的副本仍参与查重，保留首次复核和回退两次失败", async t => {
+  let elapsed = 0;
+  t.mock.method(performance, "now", () => elapsed);
+  const { pairs, statistics: control } = await replayNumberedSamples(["A", "A", "B"], ms => { elapsed += ms; }, true);
+  const second = pairs[1];
+  const retry = second?.experiment.attempts[1];
+  assert.ok(second && retry);
+  assert.equal(control.failures.length, 1);
+  assert.equal(control.failures[0]?.attempt, 1);
+  retry.failure = "回退失败";
+  second.experiment.completed = false;
+  second.eligible = false;
+  const statistics = replayStatistics(pairs, false);
+  assert.equal(statistics.validPairs, 1);
+  assert.equal(statistics.missing.length, 4);
+  assert.equal(statistics.failed, 1);
+  assert.deepEqual(statistics.failures, [...control.failures,
+    { id: "A", arm: "experiment", attempt: 2, reason: "回退失败" }]);
+  assert.equal(statistics.fallbackCount, 1);
+  assert.equal(statistics.fallbackElapsedMs, retry.elapsedMs);
+  assert.deepEqual(statistics.usage, control.usage);
+  assert.equal(statistics.usage.total.totalTokens, 360);
+});
 
 test("AC-2 合并调用只计一次，替身、缺失用量、重复凭据与零分母不能形成实测结论", async () => {
   const sample = await replaySample();
