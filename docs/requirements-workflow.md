@@ -201,25 +201,7 @@ GitHub PR 差异按 UTF-8 字节计量，默认最多 320 KiB，可通过 `SOULF
 
 复盘时先核对质量和预算，再看人工介入、返工、交付耗时和模型用量。把实际省下的步骤、增加的工作和适用条件写回项目知识库。缺少可比样本时保留观察，继续收集证据。下一轮规划用这些结果决定继续复用、调整接口，还是把精力转向更迫切的需求。
 
-**A/B 回放可比性检查。** 在仓库根目录运行 `node --experimental-strip-types src/workbench/demo-server.mts --check-replay < pair.json`，命令离线核对输入并退出。输入为 JSON `{a,b,candidate}`。`a` 和 `b` 均须包含 `repository`、`repoCommit`（40 或 64 位小写十六进制完整提交哈希）、`acceptanceVersion`、`inputDigest`（64 位小写十六进制 SHA-256 摘要）、`model` 和 `budget`（正数或非空对象）。`candidate` 指定双方共有的一个字段名，其余字段必须相同，六个固定字段始终参与核对。命令向标准输出写入 JSON `{comparable,reasons}`，自动化读取 `comparable` 判定是否可比。真实回放的运行证据随实验记录归档。
-
-准备试用一种改进方法时，在 `--check-replay` 后加 `--require-candidate-change`。两侧候选值相同或只调整对象键顺序时，返回 `unchanged-candidate`。默认模式仍允许同配置校准。判断能否采用候选方法需要实际回放结果和独立复验。
-
-若两种配置可能生成相同内容，先对两侧实际产物分别计算 SHA-256，写入 `a.outputDigest` 和 `b.outputDigest`。用以下命令同时检查配置和输出是否变化。
-
-```sh
-node --experimental-strip-types src/workbench/demo-server.mts --check-replay --require-candidate-change --require-output-change < pair.json
-```
-
-`--require-output-change` 可单独配合 `--check-replay` 使用。两侧摘要都须为 64 位小写十六进制字符串。摘要相同时返回 `unchanged-output`，缺失或无效时返回 `missing` 或 `invalid-value` 并指出对应路径，如 `/b/outputDigest`。仅启用该选项时允许摘要不同，其他固定条件仍须一致。`outputDigest` 始终不能作为 `candidate`。命令只核对清单，不读取产物或启动回放。
-
-等价重构可以要求策略改变且输出摘要相同。两侧要用相同的输入、采样点和规范化方法生成摘要。
-
-```sh
-node --experimental-strip-types src/workbench/demo-server.mts --check-replay --require-candidate-change --require-same-output < pair.json
-```
-
-`--require-same-output` 沿用上述摘要格式和缺失检查。值不同返回 `different` 和 `/outputDigest`。与 `--require-output-change` 同用时返回 `comparable: false` 和 `conflicting-output-options`。摘要一致只能说明所采集的输出相同，仍需验证失败恢复和未采集的副作用。
+比较两种方案时，先做[回放可比性检查](engineering-quality.md#回放可比性检查)，固定仓库版本、输入、验收、模型和预算。等价重构用 `--require-same-output` 核对输出摘要，采用前仍需实际回放和独立复验。
 
 ## 同一条需求经过各阶段的样子
 

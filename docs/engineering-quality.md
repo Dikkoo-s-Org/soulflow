@@ -31,6 +31,28 @@
 | 权限、决策路由、审计 | 从应用入口验证越权拒绝、相同请求编号的会话隔离和重复提交；核对审计记录可追踪结果且没有凭据。 |
 | 自然语言生成 PRD 与工单 | 保留脱敏输入及人工确认的验收要点。用固定样本比较规则通过率、验收项遗漏和人工修订；模型生成、工单结构校验和人的批准分别留证。 |
 
+## 回放可比性检查
+
+在仓库根目录运行 `node --experimental-strip-types src/workbench/demo-server.mts --check-replay < pair.json`，命令离线核对输入并退出。输入为 JSON `{a,b,candidate}`。`a` 和 `b` 均须包含 `repository`、`repoCommit`（40 或 64 位小写十六进制完整提交哈希）、`acceptanceVersion`、`inputDigest`（64 位小写十六进制 SHA-256 摘要）、`model` 和 `budget`（正数或非空对象）。`candidate` 指定双方共有的一个字段名，其余字段必须相同，六个固定字段始终参与核对。命令向标准输出写入 JSON `{comparable,reasons}`，自动化读取 `comparable` 判定是否可比。真实回放的运行证据随实验记录归档。
+
+准备试用一种改进方法时，在 `--check-replay` 后加 `--require-candidate-change`。两侧候选值相同或只调整对象键顺序时，返回 `unchanged-candidate`。默认模式仍允许同配置校准。判断能否采用候选方法需要实际回放结果和独立复验。
+
+若两种配置可能生成相同内容，先对两侧实际产物分别计算 SHA-256，写入 `a.outputDigest` 和 `b.outputDigest`。用以下命令同时检查配置和输出是否变化。
+
+```sh
+node --experimental-strip-types src/workbench/demo-server.mts --check-replay --require-candidate-change --require-output-change < pair.json
+```
+
+`--require-output-change` 可单独配合 `--check-replay` 使用。两侧摘要都须为 64 位小写十六进制字符串。摘要相同时返回 `unchanged-output`，缺失或无效时返回 `missing` 或 `invalid-value` 并指出对应路径，如 `/b/outputDigest`。仅启用该选项时允许摘要不同，其他固定条件仍须一致。`outputDigest` 始终不能作为 `candidate`。命令只核对清单，不读取产物或启动回放。
+
+等价重构可以要求策略改变且输出摘要相同。两侧要用相同的输入、采样点和规范化方法生成摘要。
+
+```sh
+node --experimental-strip-types src/workbench/demo-server.mts --check-replay --require-candidate-change --require-same-output < pair.json
+```
+
+`--require-same-output` 沿用上述摘要格式和缺失检查。值不同返回 `different` 和 `/outputDigest`。与 `--require-output-change` 同用时返回 `comparable: false` 和 `conflicting-output-options`。摘要一致只能说明所采集的输出相同，仍需验证失败恢复和未采集的副作用。
+
 ## 附上验收截图
 
 - 界面、交互、报表和其他可视化验收，从实际运行中截取关键步骤和结果。验收条件涉及错误、拒绝或不同屏幕尺寸时，附对应画面，每张图保留足够辨认页面和结果的上下文。
