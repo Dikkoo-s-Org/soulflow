@@ -14,6 +14,8 @@ import type { ResearchConclusion, ResearchEvaluationInput, ResearchEvaluator, Re
 import { projectArtifact, readDocumentEvidence } from "../../src/planning/conversation/phase-output.mts";
 import { evaluateResearchReport, isStoredResearchEvaluation } from "../../src/planning/conversation/research-evaluation.mts";
 import { createCodexInbox } from "../../src/workbench/decisions/inbox.mts";
+import { createDispatchMonitor } from "../../src/execution/dispatch-monitor.mts";
+import { createLocalCodexRuntime } from "../../src/workbench/local-codex-runtime.mts";
 
 const controlledResearchRun: ResearchRun = { kind: "controlled", model: null, budget: null,
   elapsedMs: null, timeoutMs: null, usage: null, cost: null };
@@ -117,6 +119,68 @@ async function researchFlowCase(t: TestContext, sample: { report: string; judgme
   assert.equal(flow.discoveredIssue, undefined);
   return { evaluation: present(artifact.researchEvaluation), inputs, prompts, revision };
 }
+
+test("[AC-1] [AC-2] [Issue #610] 调研评价按目标独立登记，启动失败和超时不留下忙碌记录", async t => {
+  const monitor = createDispatchMonitor("host");
+  const sessions = () => present(monitor.snapshot().hosts[0]);
+  const run = (flowId: string, timeoutMs = 2000) => {
+    let settle!: (status: "completed" | "interrupted") => void;
+    const inbox = createCodexInbox(".", { limit: 1, answerMaxLength: 100, monitor, researchTimeoutMs: timeoutMs,
+      startResearchEvaluation(options) {
+        if (flowId === "failed") throw Error("启动失败");
+        options.onThread?.(`thread-${flowId}`);
+        options.onAccount?.("account");
+        options.onModel?.("model");
+        return { finished: new Promise<"completed" | "interrupted">(resolve => { settle = resolve; }),
+          close: () => settle("interrupted"), output: () => JSON.stringify({ receipt: "{}" }) };
+      },
+    });
+    t.after(() => inbox.close());
+    const result = inbox.researchEvaluator.evaluate({ flowId, rules: "research-content-v1",
+      question: { id: "request", text: "不可展示的完整需求" }, sources: [],
+      report: { id: "report", version: 1, sha256: "a".repeat(64), sections: [] } });
+    return { result, complete: () => settle("completed") };
+  };
+  const first = run("a");
+  const second = run("b", 10);
+  assert.deepEqual(sessions().active.map(row => row.flowId), ["a", "b"]);
+  const active = present(sessions().active[0]);
+  assert.deepEqual([active.task, active.threadId, active.model, active.accountRef, active.status],
+    ["调研评价", "thread-a", "model", "account", "running"]);
+  assert.doesNotMatch(JSON.stringify(sessions()), /不可展示/);
+  assert.ok((await run("failed").result).failed);
+  assert.ok((await second.result).failed);
+  assert.deepEqual(sessions().active.map(row => row.flowId), ["a"]);
+  first.complete();
+  assert.deepEqual((await first.result).receipt, {});
+  assert.equal(sessions().active.length, 0);
+  assert.deepEqual(sessions().recent.map(row => [row.flowId, row.status]),
+    [["a", "completed"], ["b", "interrupted"], ["failed", "failed"]]);
+});
+
+test("[AC-2] [Issue #610] 关闭返回时运行中和排队的调研评价均不再占用监控", async () => {
+  const monitor = createDispatchMonitor("host");
+  const runtime = createLocalCodexRuntime(1);
+  const inbox = createCodexInbox(".", { limit: 1, answerMaxLength: 100, monitor, researchTimeoutMs: 2000,
+    startResearchEvaluation: runtime.readOnly(options => {
+      options.onThread?.("first");
+      let stop!: () => void;
+      const finished = new Promise<"interrupted">(resolve => { stop = () => resolve("interrupted"); });
+      return { finished, close: stop, output: () => undefined };
+    }),
+  });
+  const evaluations = ["a", "b"].map(flowId => inbox.researchEvaluator.evaluate({
+    flowId, rules: "research-content-v1", question: { id: "request", text: "需求" }, sources: [],
+    report: { id: "report", version: 1, sha256: "a".repeat(64), sections: [] },
+  }));
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.equal(runtime.snapshot().queued, 1);
+  await inbox.close();
+  const host = present(monitor.snapshot().hosts[0]);
+  assert.equal(host.active.length, 0);
+  assert.deepEqual(host.recent.map(row => row.flowId).sort(), ["a", "b"]);
+  await Promise.all(evaluations);
+});
 
 test("独立调研评价的受控调用链与内容反例", async t => {
   for (const selection of [false, true]) await t.test(`[AC-1] [Issue #512] ${selection ? "选型逐结论保留五项检查" : "简短正确答案进入独立模型适配接口"}`, async child => {

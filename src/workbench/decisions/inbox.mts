@@ -440,19 +440,23 @@ export function createCodexInbox(workspace: string, options: {
         let usage: ResearchRun["usage"] = null;
         const run = (): ResearchRun => ({ kind: "model", model, budget: `timeoutMs=${timeoutMs}`,
           elapsedMs: Date.now() - startedAt, timeoutMs, usage, cost: null });
+        if (closed) return { receipt: undefined, run: run(), failed: true };
+        const session = monitor?.begin({ flowId: input.flowId, title: "独立评价调研报告", task: "调研评价" });
         try {
-          if (closed) return { receipt: undefined, run: run(), failed: true };
           const start = options.startResearchEvaluation ?? startCodexReadOnlyTask;
           const attempt = start({ workspace, prompt: researchEvaluationPrompt(input),
             admissionGroup: input.flowId, issueUsage: { stage: "planning", flowId: input.flowId },
             ...(options.researchModel ? { model: options.researchModel } : {}),
             localLoginOnly: true, disableWebSearch: true, untrustedContext: JSON.stringify(input), onEvent() {},
-            onModel: value => { model = value; }, onTokenUsage: value => { usage = value; },
+            ...(session ? { onThread: session.connected, onAccount: session.account } : {}),
+            onModel: value => { model = value; session?.model(value); }, onTokenUsage: value => { usage = value; },
             outputSchema: { type: "object", additionalProperties: false, required: ["receipt"],
               properties: { receipt: { type: "string" } } },
           });
           evaluations.add(attempt);
           const output = await finishCodexTask(attempt, new AbortController().signal, timeoutMs, outcome => {
+            // close 等待执行器结束，须在同一轮结算监控。后续回执校验独立判断内容是否可信。
+            session?.finish(outcome);
             if (outcome !== "completed") throw Error("独立调研评价未完成。");
             return attempt.output();
           }).finally(() => evaluations.delete(attempt));
@@ -461,6 +465,8 @@ export function createCodexInbox(workspace: string, options: {
             && typeof envelope.receipt === "string" ? JSON.parse(envelope.receipt) : undefined;
           return { receipt, run: run() };
         } catch {
+          // 兜底处理启动或执行器异常。已结算的会话不会被重复关闭或改写。
+          session?.finish("failed");
           return { receipt: undefined, run: run(), failed: true };
         }
       },
