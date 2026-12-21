@@ -47,6 +47,81 @@ test("AC-4：派发看板显示本地工单的等待原因并优先显示批次�
   assert.equal(stageLabel(stage, running), "正在整理产物");
 });
 
+function monitoredWrites() {
+  type Store = NonNullable<Parameters<typeof createDispatchMonitor>[2]>;
+  const writes: Parameters<Store["save"]>[1][] = [];
+  let attempts = 0;
+  let fail = false;
+  const monitor = createDispatchMonitor("本机", Date.now, {
+    load: () => [],
+    save(_, value) {
+      attempts++;
+      if (fail) { fail = false; return false; }
+      writes.push(value);
+      return true;
+    },
+  });
+  const session = monitor.begin({ title: "调度", task: "测试" });
+  return { monitor, session, writes, attempts: () => attempts, failNext() { fail = true; } };
+}
+
+test("[Issue #585] [AC-1] 相同模型和账号只保存一次，字段变化独立落盘且保留快照隔离", () => {
+  const { monitor, session, writes, attempts } = monitoredWrites();
+  for (let i = 0; i < 5; i++) {
+    session.model("first");
+    session.account("one");
+  }
+  assert.equal(attempts(), 3);
+  assert.deepEqual(writes.map(w => [w.active[0]?.model, w.active[0]?.accountRef]),
+    [[undefined, undefined], ["first", undefined], ["first", "one"]]);
+  const before = monitor.snapshot().hosts[0]?.active[0];
+  assert.ok(before);
+  before.model = "外部修改";
+  assert.equal(monitor.snapshot().hosts[0]?.active[0]?.model, "first");
+  session.model("密码：示例甲");
+  session.account("密码：示例乙");
+  assert.equal(attempts(), 5);
+  assert.equal(writes[3]?.active[0]?.accountRef, "one");
+  assert.doesNotMatch(JSON.stringify(writes), /示例[甲乙]/);
+  assert.equal(writes[2]?.active[0]?.model, "first");
+  assert.equal(before.accountRef, "one");
+  session.finish("completed");
+  const finished = monitor.snapshot().hosts[0]?.recent;
+  session.model("late");
+  session.account("late");
+  assert.equal(attempts(), 6);
+  assert.deepEqual(monitor.snapshot().hosts[0]?.recent, finished);
+});
+
+test("[Issue #585] [AC-2] 同值回调和快照可重试保存失败，结束后的回调不重试", () => {
+  for (const field of ["model", "account"] as const) {
+    const { session, monitor, attempts, writes, failNext } = monitoredWrites();
+    const key = field === "model" ? "model" : "accountRef";
+    failNext();
+    session[field]("first");
+    assert.equal(writes.length, 1);
+    session[field]("first");
+    session[field]("first");
+    assert.equal(attempts(), 3);
+    assert.equal(writes[1]?.active[0]?.[key], "first");
+    failNext();
+    session[field]("second");
+    monitor.snapshot();
+    monitor.snapshot();
+    assert.equal(attempts(), 5);
+    assert.equal(writes[2]?.active[0]?.[key], "second");
+    failNext();
+    session.finish("completed");
+    session[field]("late");
+    assert.equal(attempts(), 6);
+    monitor.snapshot();
+    assert.equal(attempts(), 7);
+    assert.deepEqual(writes[3]?.active, []);
+    assert.equal(writes[3]?.recent[0]?.status, "completed");
+    assert.equal(writes[3]?.recent[0]?.[key], "second");
+  }
+});
+
 test("保存的调度快照不随连接和结束而变化", () => {
   const monitor = createDispatchMonitor("本机");
   const session = monitor.begin({ title: "工单", task: "核对快照" });
