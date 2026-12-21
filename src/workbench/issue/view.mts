@@ -98,6 +98,11 @@ export function resolutionEvidence(repo: string, claim: Claim, takeovers: readon
 // 只投影本次认领的事实，避免将工作区、报告或其他尝试的内容带入对话。
 export function goalIssueProgress(claim: Readonly<Claim>, full = false) {
   const { phase, failure, reviewFix, pull } = claim;
+  // 对话队列跳过已关闭的工单。保留排队历史，不再提示等待依赖或自动接续。
+  if (claim.state === "CLOSED" && !reviewFix && (phase === "waiting" || phase === "waitingDevice")) {
+    const stage = phase === "waitingDevice" ? "曾等待设备" : claim.retryCount ? "曾等待重试" : "曾排队";
+    return { owner: claim.claimedBy, stage, closed: true, next: undefined, waiting: undefined };
+  }
   const stage = reviewFix?.state === "running" ? "Codex 正在续修 PR"
     : reviewFix?.state === "publishing" ? "正在核对续修发布"
     : reviewFix?.state === "failed" ? "PR 续修失败"

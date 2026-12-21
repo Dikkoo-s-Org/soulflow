@@ -4,6 +4,7 @@ import { setImmediate } from "node:timers/promises";
 import type { CodeWorkerPool, } from "../../src/execution/code-worker/pool.mts";
 import { contentDigest, type CodeWork } from "../../src/execution/code-worker/protocol.mts";
 import { deviceWaitBinding } from "../../src/delivery/device-wait.mts";
+import { goalIssueProgress } from "../../src/workbench/issue/view.mts";
 import { queueRepo, workerTimeout, fileFor, fileText, type QueueDevice, queueDevice, nextOffer, acceptOffer, startOffer, submitTestedOffer, finishOffer, queueFixture } from "./fixtures.mts";
 
 async function occupyWorker(workers: CodeWorkerPool, device: QueueDevice, work: CodeWork) {
@@ -14,6 +15,41 @@ async function occupyWorker(workers: CodeWorkerPool, device: QueueDevice, work: 
   assert.equal(await acceptOffer(workers, device, offer), 200);
   return { offer, result };
 }
+
+test("AC-1、AC-2 已关闭的排队工单只显示历史阶段，恢复后不再派发", async () => {
+  const fixture = await queueFixture([1]);
+  const claim = fixture.claim(1);
+  assert.ok(claim.delivery);
+  const closed = { ...claim, state: "CLOSED" as const };
+  const issue = fixture.issues.get(1);
+  assert.ok(issue);
+  fixture.issues.set(1, { ...issue, state: "CLOSED" });
+  fixture.claims.set("1", closed);
+  for (const full of [false, true]) {
+    for (const phase of ["waiting", "waitingDevice"] as const) {
+      for (const retryCount of [0, 1]) {
+        const row = goalIssueProgress({ ...closed, phase, retryCount, delivery: { ...claim.delivery, dependsOn: [2] } }, full);
+        assert.equal(row.closed, true);
+        assert.equal(row.stage, phase === "waitingDevice" ? "曾等待设备" : retryCount ? "曾等待重试" : "曾排队");
+        assert.equal(row.waiting, undefined);
+        assert.equal(row.next, undefined);
+      }
+    }
+  }
+  assert.equal(goalIssueProgress(claim).next, "系统接续");
+  assert.equal(goalIssueProgress({ ...closed, phase: "developing" }).stage, "Codex 正在开发与测试");
+  assert.equal(goalIssueProgress({ ...closed, phase: "submitted" }).next, "核对 PR、CI 与验收");
+  for (let i = 0; i < 2; i++) {
+    const session = fixture.open();
+    try {
+      await session.dispatch.refresh();
+      assert.deepEqual(session.prepares, []);
+      assert.equal(fixture.claims.get("1")?.phase, "waiting");
+      assert.equal(fixture.attempts.size, 0);
+      assert.deepEqual(fixture.writes, []);
+    } finally { await session.close(); }
+  }
+});
 
 test("AC-1、AC-2 单执行位跳过等待中的 A，重启及回执重放保留 A 的一次派发", async t => {
   for (const numbers of [[2], [1, 2]]) {
