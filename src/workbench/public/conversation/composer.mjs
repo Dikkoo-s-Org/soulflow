@@ -2,7 +2,14 @@ function newComposerState() {
   return { version: 0, drafts: new Map(), histories: new Map() };
 }
 
-export function createWorkflowComposer(node, actionButton, start, promptBox, { post, refresh, rejectAuthentication, nextRequest, currentMember, canSubmit, visibleFlow }) {
+function sameMember(left, right) {
+  if (!left || !right) return !left && !right;
+  return left.id === right.id && left.login === right.login;
+}
+
+export function createWorkflowComposer(node, actionButton, start, promptBox, {
+  post, refresh, rejectAuthentication, nextRequest, currentMember, canSubmit, visibleFlow, workflowAdmission = () => false,
+}) {
   const submissions = document.querySelector("#workflow-submissions");
   const conversationActivity = document.querySelector("#conversation-activity");
   let composer = newComposerState();
@@ -15,7 +22,7 @@ export function createWorkflowComposer(node, actionButton, start, promptBox, { p
       start.requestSubmit();
     }
   });
-  function createSubmission(scope) {
+  function createSubmission(scope, member) {
     const row = node("li");
     const status = node("p");
     status.setAttribute("role", "status");
@@ -24,7 +31,10 @@ export function createWorkflowComposer(node, actionButton, start, promptBox, { p
     history.hidden = true;
     history.append(node("summary", "", "活动与等待时间"), node("div"));
     history.addEventListener("toggle", updateWorkflowHistories);
-    const draft = { prompt: promptBox.value, version: scope.version, requestId: crypto.randomUUID(), status, history };
+    const draft = {
+      prompt: promptBox.value, version: scope.version, requestId: crypto.randomUUID(), status, history,
+      actor: member ? { id: member.id, login: member.login } : undefined,
+    };
     const retry = actionButton("重试", "", () => void sendSubmission(scope, draft));
     retry.setAttribute("aria-label", `重试发送：${draft.prompt.slice(0, 48)}`);
     retry.hidden = true;
@@ -37,8 +47,13 @@ export function createWorkflowComposer(node, actionButton, start, promptBox, { p
   }
 
   async function sendSubmission(scope, draft) {
-    const actor = currentMember();
-    if (scope !== composer || !actor || actor.id === "reviewer" || draft.sending || draft.flowId) return;
+    const actor = draft.actor;
+    const current = () => scope === composer && sameMember(actor, currentMember());
+    if (!current() || actor?.id === "reviewer" || draft.sending || draft.flowId) return;
+    if (!actor && (!canSubmit() || !workflowAdmission())) {
+      draft.status.textContent = `「${draft.prompt.slice(0, 48)}」暂时无法重试。受理服务恢复后可重试原请求。`;
+      return;
+    }
     const requestId = nextRequest();
     draft.sending = true;
     draft.retry.setAttribute("aria-disabled", "true");
@@ -50,31 +65,31 @@ export function createWorkflowComposer(node, actionButton, start, promptBox, { p
         body: JSON.stringify({ prompt: draft.prompt, requestId: draft.requestId }),
         signal: AbortSignal.timeout(10_000),
       });
-      if (scope !== composer) return;
+      if (!current()) return;
       if (response.status === 401) {
         rejectAuthentication(requestId);
-        if (scope !== composer) return;
+        if (!current()) return;
       }
       const receipt = await response.json();
-      if (scope !== composer) return;
+      if (!current()) return;
       if (![200, 202].includes(response.status)) throw Error(receipt.error);
       if (typeof receipt.flowId !== "string" || !receipt.flowId
         || (receipt.requestId !== undefined && receipt.requestId !== draft.requestId)
-        || (receipt.member && (receipt.member.id !== actor.id || receipt.member.login !== actor.login))) throw Error();
+        || (receipt.member && !sameMember(receipt.member, actor))) throw Error();
 
       // 旧版成功响应可能带整页快照。只取回执 ID，轮询负责更新工作台数据。
       draft.flowId = receipt.flowId;
       draft.status.textContent = `已受理 · ${draft.flowId}`;
       if (document.activeElement === draft.retry) draft.status.focus({ preventScroll: true });
       draft.retry.hidden = true;
-      showWorkflowHistory(draft.history, draft.flowId, draft.status);
+      if (actor) showWorkflowHistory(draft.history, draft.flowId, draft.status);
       if (scope.version === draft.version && promptBox.value === draft.prompt) {
         promptBox.value = "";
         scope.version += 1;
       }
       void refresh();
     } catch (error) {
-      if (scope !== composer) return;
+      if (!current()) return;
       const reason = error instanceof Error && error.message && !["TimeoutError", "AbortError", "TypeError", "SyntaxError"].includes(error.name)
         ? error.message : "未能确认受理回执。";
       draft.status.textContent = `「${draft.prompt.slice(0, 48)}」${reason}可重试原请求。`;
@@ -86,9 +101,11 @@ export function createWorkflowComposer(node, actionButton, start, promptBox, { p
   }
 
   function updateWorkflowHistories() {
-    showWorkflowHistory(conversationActivity, visibleFlow());
+    const member = currentMember();
+    showWorkflowHistory(conversationActivity, member ? visibleFlow() : undefined);
+    if (!member) return;
     for (const draft of composer.drafts.values()) {
-      if (draft.flowId) showWorkflowHistory(draft.history, draft.flowId, draft.status);
+      if (draft.flowId && sameMember(draft.actor, member)) showWorkflowHistory(draft.history, draft.flowId, draft.status);
     }
   }
 
@@ -241,13 +258,18 @@ export function createWorkflowComposer(node, actionButton, start, promptBox, { p
     event.preventDefault();
     const member = currentMember();
     if (!canSubmit() || member?.id === "reviewer") return;
-    if (!member || !globalThis.crypto?.randomUUID) {
+    const scope = composer;
+    const draft = scope.drafts.get(scope.version);
+    if (draft) {
+      await sendSubmission(scope, draft);
+      return;
+    }
+    if ((!member && !workflowAdmission()) || !globalThis.crypto?.randomUUID) {
       if (await post("/api/workflows", { prompt: promptBox.value })) start.reset();
       return;
     }
     if (!promptBox.value.trim()) return;
-    const scope = composer;
-    await sendSubmission(scope, scope.drafts.get(scope.version) ?? createSubmission(scope));
+    await sendSubmission(scope, createSubmission(scope, member));
   });
 
   return {
