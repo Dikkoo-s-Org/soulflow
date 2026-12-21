@@ -1,7 +1,7 @@
 import { gitObjectIdPattern } from "../connections/git/object-id.mts";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { codeEditFileBytes, qualitySourceFileBytes } from "../config/runtime.mts";
+import { codeEditFileBytes, qualitySourceFileBytes, qualitySourceGitTimeoutMs } from "../config/runtime.mts";
 import { qualitySourcePath, qualitySources } from "../connections/git/sources.mts";
 import { deliveryPath } from "../delivery/plan.mts";
 
@@ -9,8 +9,12 @@ const exec = promisify(execFile);
 
 export async function evidenceCatalog(workspace: string, revision: string, github = false) {
   const fileLimit = github ? qualitySourceFileBytes() : undefined;
-  const entries = (await exec("git", ["-C", workspace, "ls-tree", "-r", "-z", "-l", revision, "--", "docs", "src", "tests"],
-    { env: { ...process.env, GIT_NO_REPLACE_OBJECTS: "1", GIT_NO_LAZY_FETCH: "1" } })).stdout;
+  const options = { timeout: qualitySourceGitTimeoutMs(), env: { ...process.env, GIT_NO_REPLACE_OBJECTS: "1", GIT_NO_LAZY_FETCH: "1" } };
+  if (github && (!gitObjectIdPattern.test(revision)
+    || (await exec("git", ["-C", workspace, "cat-file", "-t", revision], options)).stdout.trim() !== "commit")) {
+    throw Error("无法确认目录来自固定提交。");
+  }
+  const entries = (await exec("git", ["-C", workspace, "ls-tree", "-r", "-z", "-l", revision, "--", "docs", "src", "tests"], options)).stdout;
   const catalog = new Map<string, { blob: string; bytes: number; editable: boolean }>();
   const editLimit = codeEditFileBytes();
   for (const entry of entries.split("\0")) {

@@ -17,6 +17,8 @@
 
 纠正试验暴露新会话看不到先前的工具结果。现将未授权草稿连同错误交回模型，同次起草内可重取已缓存的定版资料。末轮未触发纠正，该分支另用 `tests/local-dispatch/draft-sources.test.mts` 强制触发。用 `tests/codex/attempt.test.mts` 验证工具身份与调用重放，用 `tests/conversation/create-files-preview.test.mts` 对照原样修订和更改新建路径的复核次数。
 
+以上四轮均在拆单器首次送审前完成。独立复核另发现取消与资料上限反例。复验覆盖单独撤销在途及排队取材、拒绝 Git 树对象、短文本脱敏膨胀触发草稿纠正。原目标末轮 20 个路径在固定提交按实际复核规则均可读取，原始 287,309 字节、脱敏后 287,366 字节。复核不依赖重新调用模型得到相同拆单。
+
 ## 升级后回读
 
 `c291d54f` 读取 103 个已提交批次、117 张工单，其中 #191、#192、#193、#194、#196 已关闭，仍提示等待前置和系统接续。[#614](https://github.com/Dikkoo-s-Org/soulflow/issues/614) 仅修正对话进度。关闭后保留排队历史，不推定已通过验收。就绪队列在刷新和重建后均未重新派发。macOS Chrome 受控数据的[桌面 1360×880](goal-coordination/closed-desktop.png)和[手机 390×844](goal-coordination/closed-mobile.png)对照了执行中、待设备和已关闭三种状态。

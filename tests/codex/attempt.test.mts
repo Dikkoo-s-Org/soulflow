@@ -71,15 +71,19 @@ test("[#616 AC-1、AC-2] 拆单仅允许当前轮读取指定路径，拒绝伪�
       call(30, { turnId: "wrong" });
       call(31, { arguments: { path: "src/a.mts", revision: "HEAD" } });
       call(32, { tool: "workspace_shell", arguments: { command: "x" } });
+      call(35, { arguments: { path: "in-flight" } });
+      call(36, { arguments: { path: "queued" } });
+      for (const requestId of [36, 35]) send({ method: "serverRequest/resolved", params: { threadId: "fixture-thread", requestId } });
       call(33, {});
       call(34, { callId: "id33" });
     }
+    if (id === 35 || id === 36) process.exit(1);
     if (id === 33 && JSON.parse(line).result?.contentItems?.[0]?.text === "frozen")
       send({ method: "turn/completed", params: { threadId: "fixture-thread", turn: { id: "t", status: "completed" } } });
   `);
   const attempt = startCodexQuestionAttempt({ workspace: await workspace(t), command, prompt: "拆单", model: scriptedModel,
     onEvent() {}, issueUsage: { stage: "drafting", flowId: "trial" },
-    readDraftSource: async path => { calls.push(path); return "frozen"; } });
+    readDraftSource: async (path, signal) => { if (path === "in-flight") await delay(50, null, { signal }); calls.push(path); return "frozen"; } });
   t.after(attempt.close);
   assert.equal(await attempt.finished, "completed");
   assert.deepEqual(calls, ["src/a.mts"]);

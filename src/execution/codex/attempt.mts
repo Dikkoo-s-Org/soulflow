@@ -167,7 +167,10 @@ function startAttempt(options: Options, mode: "commands" | "questions" | "local-
         options.onOutputOverflow?.(exceeds ? bytes : undefined);
       }
     }
-    if (method === "serverRequest/resolved" && isRequestId(params.requestId)) decisions.resolve(params.requestId);
+    if (method === "serverRequest/resolved" && isRequestId(params.requestId)) {
+      tools?.resolve(params.requestId);
+      decisions.resolve(params.requestId);
+    }
     if (method === "turn/completed" && turnId && turn?.id === turnId) {
       const status = turn.status;
       observeLimit(turn.error);

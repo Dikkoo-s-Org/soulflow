@@ -18,10 +18,12 @@ export function workspaceRequests(run: WorkspaceCommand, send: (value: Record<st
   fail: () => void, tool: typeof workspaceTool | typeof sourceTool = workspaceTool) {
   const controller = new AbortController();
   const requests = new Set<RequestId>();
+  const reads = new Map<RequestId, AbortController>();
   const calls = new Set<string>();
   let pending = Promise.resolve();
   let active = 0;
   return {
+    resolve(id: RequestId) { reads.get(id)?.abort(); },
     handle(id: RequestId, params: Record<string, unknown>, thread: string | undefined, turn: string | undefined) {
       if (requests.has(id)) return;
       requests.add(id);
@@ -35,13 +37,25 @@ export function workspaceRequests(run: WorkspaceCommand, send: (value: Record<st
         return;
       }
       calls.add(params.callId);
+      // App Server 可单独结束某次取材。排队与在途读取均不能再把内容送回。
+      const read = tool === sourceTool ? new AbortController() : undefined;
+      if (read) reads.set(id, read);
+      const signal = read ? AbortSignal.any([controller.signal, read.signal]) : controller.signal;
       active++;
       // 同一工作区串行执行，关闭后禁止启动排队命令或从仍在写入的文件取证。
       pending = pending.then(async () => {
-        controller.signal.throwIfAborted();
-        const text = await run(value, controller.signal);
+        try {
+          if (!signal.aborted) {
+            const text = await run(value, signal);
+            if (!signal.aborted) send({ id, result: { success: true, contentItems: [{ type: "inputText", text }] } });
+          }
+        } catch (error) {
+          if (!read?.signal.aborted) throw error;
+        } finally {
+          reads.delete(id);
+        }
+        // 未知结果的命令保留在途标记，沿用关闭时的待核对语义。
         active--;
-        if (!controller.signal.aborted) send({ id, result: { success: true, contentItems: [{ type: "inputText", text }] } });
       }).catch(fail);
     },
     close() {

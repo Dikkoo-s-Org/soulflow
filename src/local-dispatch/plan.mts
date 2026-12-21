@@ -104,7 +104,7 @@ export function createLocalDispatchPlanner({ workspace, split, routing, monitor,
     ].join("\n\n");
     const criterionIds = criteria.map(item => item.id);
     let priorDraft: string | undefined;
-    const parseDraft = (output: string | undefined) => {
+    const parseDraft = async (output: string | undefined) => {
       if (output) assertTicketOutputSize(Buffer.byteLength(output), ticketOutputMaxBytes);
       if (sourceReader) priorDraft = output;
       const batchAcceptance = github ? readBatchAcceptance(readDispatchReply(output)?.batchAcceptance, flow, criterionIds) : [];
@@ -119,10 +119,16 @@ export function createLocalDispatchPlanner({ workspace, split, routing, monitor,
         const bytes = paths.reduce((total, path) => total + (catalog.get(path)?.bytes ?? 0), 0);
         if (bytes > sourceInputMaxBytes) throw new RetryableTicketDraftError(
           `工单校验未通过：${ticket.id} 的编辑文件和只读资料合计 ${bytes} 字节，超过 ${sourceInputMaxBytes}。保留交付所需文件，缩减或替换非必要只读资料。`);
+        // 短值脱敏后可能变长。只核对最终候选，不把复核用的原文发给拆单会话。
+        if (limits) {
+          const evidence = await qualitySources(workspace, revision, paths, signal, sourceInputMaxBytes);
+          if (paths.some(path => !Object.hasOwn(evidence, path))) throw new RetryableTicketDraftError(
+            `工单校验未通过：${ticket.id} 的源码脱敏后未能完整装入复核资料，请调整文件范围并保留全部验收条件。`);
+        }
       }
       return { tickets, batchAcceptance };
     };
-    const reusableDraft = () => {
+    const reusableDraft = async () => {
       if (!github || correction !== undefined || !flow.project?.repository?.revision || !criteria.length
         || Buffer.byteLength(flow.prompt) > ticketOutputMaxBytes) return;
       let raw: unknown;
@@ -135,9 +141,9 @@ export function createLocalDispatchPlanner({ workspace, split, routing, monitor,
       if (!raw || typeof raw !== "object" || !("tickets" in raw) || !Array.isArray(raw.tickets)
         || raw.tickets.length !== 1 || !("batchAcceptance" in raw)
         || !Array.isArray(raw.batchAcceptance) || raw.batchAcceptance.length) return;
-      let parsed: ReturnType<typeof parseDraft>;
+      let parsed: Awaited<ReturnType<typeof parseDraft>>;
       try {
-        parsed = parseDraft(flow.prompt);
+        parsed = await parseDraft(flow.prompt);
       } catch (error) {
         if (error instanceof TicketValidationError) return;
         throw error;
@@ -171,7 +177,7 @@ export function createLocalDispatchPlanner({ workspace, split, routing, monitor,
       return parsed;
     };
     signal.throwIfAborted();
-    const { tickets, batchAcceptance } = reusableDraft() ?? await prepareVerifiedDraft(async feedback => {
+    const { tickets, batchAcceptance } = await reusableDraft() ?? await prepareVerifiedDraft(async feedback => {
       signal.throwIfAborted();
       const session = monitor?.begin({ flowId: run.flowId, batchId: run.id, planVersion: run.plan.version,
         title: flow.title, task: feedback ? "纠正工单引用" : correction ? "按复核意见修订工单" : "拆分工单" });

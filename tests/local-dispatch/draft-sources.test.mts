@@ -19,6 +19,7 @@ test("[#616 AC-1、AC-2] 同轮按需读取冻结源码，修稿沿用总预算�
   await writeFile(join(repo, entry), "frozen");
   await writeFile(join(repo, other), "other");
   await writeFile(join(repo, guide), "guide");
+  await writeFile(join(repo, "src/config.mts"), "pin: 0");
   await symlink("feature.mts", join(repo, "src/link.mts"));
   await git("add", ".");
   await git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "--no-gpg-sign", "-qm", "freeze");
@@ -80,4 +81,8 @@ test("[#616 AC-1、AC-2] 同轮按需读取冻结源码，修稿沿用总预算�
   assert.deepEqual((await plan()).tickets[0]?.paths, [entry]);
   assert.equal(replies.length, 0);
   assert.match(prompts.at(-1) ?? "", /超过设备上限 1/);
+  replies.push({ ...ticket, editPaths: ["src/config.mts"] }, ticket);
+  assert.deepEqual((await plan()).tickets[0]?.paths, [entry]);
+  assert.match(prompts.at(-1) ?? "", /脱敏/);
+  await assert.rejects(evidenceCatalog(repo, await git("rev-parse", "HEAD^{tree}"), true), /固定提交/);
 });
