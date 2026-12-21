@@ -14,7 +14,8 @@ type Sources = Awaited<ReturnType<typeof readEditableFiles>>;
 
 export function nativeEnabled(work: Pick<CodeWork, "repo" | "issue" | "revision">, env = process.env) {
   // 设备所有者明确允许读取指定公开源码。工单正文与模型输出无权开启命令执行。
-  return env.SOULFLOW_NATIVE_CODEX_TARGET === `${work.repo}#${work.issue}@${work.revision}`;
+  const target = `${work.repo}#${work.issue}@${work.revision}`;
+  return env.SOULFLOW_NATIVE_CODEX_TARGET?.split(",").includes(target) ?? false;
 }
 
 export async function openNativeWorkspace(target: string, workspace: string, image: string, sources: Sources) {

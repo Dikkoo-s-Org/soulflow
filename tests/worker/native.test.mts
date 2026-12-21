@@ -9,6 +9,7 @@ import { startCodexWorkspaceTask } from "../../src/execution/codex/attempt.mts";
 import { readEditableFiles, prepareCodeProposal } from "../../src/execution/local-code-changes.mts";
 import { nativeEnabled, openNativeWorkspace } from "../../src/execution/code-worker/workspace.mts";
 import { isolatedIssueCheck } from "../../src/execution/issue/isolation.mts";
+import { deviceModelContext } from "../../src/workbench/device/proposal.mts";
 
 test("[AC-2] [Issue #604] 设备按仓库、工单和固定提交选择原生模式", () => {
   const work = { repo: "org/name", issue: 9, revision: "a".repeat(40) };
@@ -17,6 +18,42 @@ test("[AC-2] [Issue #604] 设备按仓库、工单和固定提交选择原生模
   assert.equal(nativeEnabled(work, { SOULFLOW_NATIVE_CODEX_TARGET: selected }), true);
   for (const other of [`${selected}0`, "org/name#9@*", selected.slice(0, -1), selected.replace("9", "8"), selected.replace("org", "other")]) {
     assert.equal(nativeEnabled(work, { SOULFLOW_NATIVE_CODEX_TARGET: other }), false);
+  }
+});
+
+test("[AC-1] [Issue #606] 同一设备可接多张原生工单，仓库、编号、提交不可交叉匹配", () => {
+  const first = { repo: "org/project", issue: 9, revision: "a".repeat(40) };
+  const next = { ...first, issue: 12, revision: "b".repeat(40) };
+  const env = { SOULFLOW_NATIVE_CODEX_TARGET: `org/project#9@${first.revision},org/project#12@${next.revision}` };
+  assert.equal(nativeEnabled(first, env), true);
+  assert.equal(nativeEnabled(next, env), true);
+  for (const wrong of [{ ...first, revision: next.revision }, { ...next, issue: 9 }, { ...first, issue: 19 },
+    { ...first, repo: "other/project" }, { ...next, repo: "Org/project" }]) {
+    assert.equal(nativeEnabled(wrong, env), false);
+  }
+  assert.equal(nativeEnabled(next, { SOULFLOW_NATIVE_CODEX_TARGET: `org/project#9@${first.revision},org/project#*@*` }), false);
+});
+
+test("[AC-2] [Issue #606] 仅省去已挂载的同版源码，保留参考、续修和未知字段，补丁仍用完整上下文", () => {
+  const path = "src/sample.mts", text = "export const value = 42;\n";
+  const sources = new Map([[path, { content: text, mode: 0o644 }]]);
+  const evidence = { readOnlySources: { "README.md": "contract" }, sourceHandoff: { version: 1 },
+    previousFailureDiagnostics: [{ line: 4 }], regressionCheck: { issue: 5 }, extra: "保留" };
+  const context = JSON.stringify({ editableFiles: [{ path, text }], ...evidence });
+  const previousCandidatePatch = { patch: "diff --git a/src/sample.mts b/src/sample.mts", sha256: "a".repeat(64) };
+  assert.equal(deviceModelContext({ context }), context);
+  assert.deepEqual(JSON.parse(deviceModelContext({ context }, sources)), evidence);
+  const embedded = JSON.stringify({ ...JSON.parse(context), previousCandidatePatch });
+  assert.deepEqual(JSON.parse(deviceModelContext({ context: embedded }, sources)),
+    { ...evidence, previousCandidatePatch });
+  assert.deepEqual(JSON.parse(deviceModelContext({ context, previousCandidatePatch }, sources)),
+    { ...evidence, previousCandidatePatch });
+  assert.deepEqual(JSON.parse(deviceModelContext({ context, previousCandidatePatch })),
+    { ...JSON.parse(context), previousCandidatePatch });
+  assert.throws(() => deviceModelContext({ context: "无效", previousCandidatePatch }), /上次候选补丁/);
+  for (const raw of ["资料", "null", "[]", context.replace("42", "43"), context.replace(path, "src/other.mts"),
+    JSON.stringify({ editableFiles: [{ path, text, note: "不同来源" }] }), context.replace("{", '{"editableFiles":[],')]) {
+    assert.equal(deviceModelContext({ context: raw }, sources), raw);
   }
 });
 
