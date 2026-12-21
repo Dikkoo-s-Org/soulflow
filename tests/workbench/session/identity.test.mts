@@ -2,6 +2,48 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { loadWorkbenchPage, memberSnapshot } from "./fixtures.mts";
 
+function twoGoals() {
+  const snapshot = memberSnapshot("alice", "aa");
+  const flows = ["aa", "bb"].map((id, i) => ({
+    id, title: id, prompt: id, status: "interrupted", outputs: [], requestedBy: "alice",
+    project: { plan: { status: "unconfigured" }, github: { repo: "a/b" } },
+    preparationUsage: { totalTokens: i ? 280 : 170, cachedInputTokens: 10, recorded: 1, missing: 0, running: 0, saving: 0 },
+  }));
+  return { ...snapshot, flows };
+}
+
+test("[AC-4] [Issue #620] 恢复请求未返回时改看另一对话，保留新选择且仍接收最新用量", async () => {
+  const page = await loadWorkbenchPage();
+  await page.take()(200, twoGoals());
+  page.get("#resume-workflow").click();
+  const resume = page.take("/api/workflows/aa/resume");
+  const other = page.get("#recent-conversations").querySelectorAll("button").find(button => button.dataset.subject === "bb");
+  assert.ok(other);
+  other.click();
+  const text = () => page.get("#goal-progress").querySelectorAll("p").map(row => row.textContent).join(" ");
+  assert.match(text(), /280 Token/);
+  const refreshed = twoGoals();
+  const second = refreshed.flows[1];
+  assert.ok(second);
+  second.preparationUsage.totalTokens = 310;
+  await resume(200, refreshed);
+  assert.match(text(), /310 Token/);
+  assert.doesNotMatch(text(), /170 Token/);
+});
+
+test("[AC-4] [Issue #620] 提交被拒立即清除用量，仍有读取权限时可从新快照恢复", async () => {
+  const page = await loadWorkbenchPage();
+  await page.take()(200, twoGoals());
+  const goal = page.get("#goal-progress");
+  assert.match(goal.dataset.key ?? "", /170 Token/);
+  page.get("#resume-workflow").click();
+  await page.take("/api/workflows/aa/resume")(403, { error: "无权访问" });
+  assert.doesNotMatch(goal.dataset.key ?? "", /170 Token/);
+  assert.equal(page.get("#conversation").hidden, false);
+  await page.poll()(200, { ...twoGoals(), flowId: undefined });
+  assert.match(goal.dataset.key ?? "", /170 Token/);
+});
+
 test("[AC-4] [Issue #620] 同名目录切换登录、失权及迟到的轮询不能恢复上一成员的准备摘要", async () => {
   const page = await loadWorkbenchPage();
   const snapshot = (login: string, total?: number) => {

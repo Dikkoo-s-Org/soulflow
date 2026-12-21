@@ -77,6 +77,7 @@ const workflowComposer = createWorkflowComposer(node, actionButton, start, promp
 });
 const ticketDrafts = createTicketDraftView(node, { state, refresh, rejectAuthentication, nextRequest });
 let selectedFlow;
+let followPostTarget;
 let selected;
 let auditOpen = false;
 let selectedBoardTab;
@@ -220,6 +221,8 @@ function showSidebar(visible) {
 }
 
 function selectFlow(id) {
+  // 提交仍可更新快照，但用户的新选择优先于响应建议打开的对话。
+  if (followPostTarget) followPostTarget = false;
   selectedFlow = id;
   if (compactLayout.matches) showSidebar(false);
   showAudit(false);
@@ -309,7 +312,7 @@ function showSnapshot(snapshot) {
   workflowAdmission = snapshot.workflowAdmission === true;
   ticketDrafts.update(snapshot);
   promptBox.maxLength = snapshot.inputLimits.promptMaxLength;
-  if (snapshot.flowId) selectedFlow = snapshot.flowId;
+  if (snapshot.flowId && followPostTarget !== false) selectedFlow = snapshot.flowId;
   if (selectedFlow && !state.flows.some(flow => flow.id === selectedFlow)) selectedFlow = undefined;
   github.setAvailable(snapshot.githubEnabled === true);
   modeLabel.textContent = state.live ? "Codex · 自动规划" : "本地演示";
@@ -320,12 +323,14 @@ function showSnapshot(snapshot) {
 }
 
 function beginPost() {
+  followPostTarget = true;
   reset.disabled = true;
   start.querySelector("button").disabled = true;
   detail.inert = true;
 }
 
 function finishPost() {
+  followPostTarget = undefined;
   reset.disabled = false;
   start.querySelector("button").disabled = false;
   render();

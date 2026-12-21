@@ -113,6 +113,15 @@ export function createWorkbenchSession({ clearMemberState, showSnapshot, showUna
         rejectAuthentication(requestId);
         return false;
       }
+      // 403 可能只拒绝写操作。先撤下旧用量，由下次获准的读取恢复，保留当前会话。
+      if (response.status === 403) {
+        if (!acceptResponse(requestId)) return false;
+        state.flows = state.flows.map(({ preparationUsage: _usage, ...flow }) => flow);
+        render();
+        const denied = await response.json().catch(() => undefined);
+        if (requestId === latestResponse && owns()) setError(denied?.error || "当前操作未获授权。", true);
+        return false;
+      }
       const snapshot = await response.json();
       if (!acceptResponse(requestId)) return false;
       applySnapshot(snapshot);
