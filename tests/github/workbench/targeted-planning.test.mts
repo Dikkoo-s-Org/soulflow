@@ -388,10 +388,29 @@ test("[AC-2] [Issue #600] 读取失败清理在途记录，审批取证不复用
   assert.equal(count, 1);
   const prefetch = load();
   await reading;
-  const [early, fresh] = await Promise.all([prefetch, dispatch.suggest(123)]);
+  const [early, fresh, another] = await Promise.all([prefetch, dispatch.suggest(123), dispatch.suggest(123)]);
   assert.equal(early?.[0]?.body, "2");
   assert.equal(fresh[0]?.body, "3");
+  assert.equal(another[0]?.body, "4");
   assert.deepEqual(queries, []);
+});
+
+test("[AC-2] [Issue #600] 读取中途关闭连接后不再交付冻结资料或发起新请求", async t => {
+  const fixture = requestedFixture();
+  t.after(fixture.close);
+  const { tracker, reads } = fixture;
+  const controller = new AbortController();
+  const { suggest } = createIssueCandidates(tracker, new Map(), controller.signal, { conversation: true });
+  const read = tracker.read;
+  tracker.read = async number => {
+    const response = await read(number);
+    controller.abort();
+    return response;
+  };
+  const load = () => suggest(123, "freeze");
+  assert.deepEqual(await Promise.all([load(), load(), suggest(123)]), [[], [], []]);
+  assert.deepEqual(await load(), []);
+  assert.deepEqual(reads, [123, 123]);
 });
 
 test("[AC-2] [Issue #600] 共享读取期间工单已被认领，所有等待者都排除该工单", async t => {

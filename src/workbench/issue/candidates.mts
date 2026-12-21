@@ -36,26 +36,32 @@ export class GitHubCandidateReadError extends Error {
  * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
  * SOFTWARE.
  */
-function createPreload(tracker: IssueTracker) {
-  const entries = new Map<number, Promise<IssueDetail>>();
-  return (number: number) => {
-    const existing = entries.get(number);
-    if (existing) return existing;
+class InFlightPromiseDedupe<T> {
+  private readonly entries = new Map<number, { promise: Promise<T> }>();
+
+  run(retainedKey: number, load: () => Promise<T>): Promise<T> {
+    const existing = this.entries.get(retainedKey);
+    if (existing) {
+      return existing.promise;
+    }
 
     // 只共享本次读取。失败和成功都不缓存，后续请求必须重新核对远端。
     const promise = Promise.resolve()
-      .then(() => tracker.read(number))
+      .then(load)
       .finally(() => {
-        if (entries.get(number) === promise) entries.delete(number);
+        const entry = this.entries.get(retainedKey);
+        if (entry?.promise === promise) {
+          this.entries.delete(retainedKey);
+        }
       });
-    entries.set(number, promise);
+    this.entries.set(retainedKey, { promise });
     return promise;
-  };
+  }
 }
 
 export function createIssueCandidates(tracker: IssueTracker, claims: ClaimedIssueNumbers, signal: AbortSignal,
   delivery?: Pick<IssueDeliveryOptions, "conversation" | "isStageBackfillIssue">) {
-  const preload = createPreload(tracker);
+  const preload = new InFlightPromiseDedupe<IssueDetail>();
   const repositories = planningRepositories(tracker.repo, tracker.remoteRepo);
 
   function planningEligible(issue: IssueDetail) {
@@ -86,7 +92,8 @@ export function createIssueCandidates(tracker: IssueTracker, claims: ClaimedIssu
         let issue: IssueDetail;
         try {
           // 只有冻结资料时允许共享，交付和审批时必须发起新的读取。
-          issue = await (purpose === "freeze" ? preload(number) : tracker.read(number));
+          const read = () => tracker.read(number);
+          issue = await (purpose === "freeze" ? preload.run(number, read) : read());
         } catch {
           throw new GitHubCandidateReadError("body");
         }
