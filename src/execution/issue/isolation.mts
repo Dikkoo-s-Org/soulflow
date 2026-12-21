@@ -86,19 +86,13 @@ async function isolatedCheckOutput(workspace: string, image: string, timeoutMs: 
     const stdout = failed?.stdout;
     if (standard && !deadline.aborted && isolation?.step === "quality" && isolation.outcome === "exit" && isolation.exitCode === 1
       && !isolation.diagnostics?.length && !isolation.diagnosticsIncomplete && typeof stdout === "string") {
+      // 设备断言只能归因于实际改动文件，不能回退到类型和 lint 使用的通用名单。
+      const assertionFiles = fullCheck ? approvedFiles ?? [] : assertions?.approvedFiles;
+      if (!assertionFiles || failed?.signal != null) throw failure;
       const observed = observedNodeTestFailure(stdout, standard.script);
       if (!observed) throw failure;
-      if (fullCheck) {
-        if (failed?.signal != null) throw failure;
-        const evidence = fullCheckAssertionEvidence(stdout, failed?.stderr, observed, approvedFiles ?? []);
-        throw new IssueDeliveryFailed({ ...failure.failure, isolation: { ...isolation, ...evidence } });
-      }
-      if (!assertions || observed.cancelled || !observed.failed) throw failure;
-      const reports = stdout.match(/^SOUFLOW_ASSERTIONS [^\r\n]*$/gm);
-      const report = reports?.length === 1 && reports[0];
-      const diagnostics = report && stdout.trimEnd().endsWith(report)
-        && readAssertionDiagnostics(report.slice("SOUFLOW_ASSERTIONS ".length), assertions.approvedFiles);
-      if (diagnostics) throw new IssueDeliveryFailed({ ...failure.failure, isolation: { ...isolation, diagnostics } });
+      const evidence = fullCheckAssertionEvidence(stdout, failed?.stderr, observed, assertionFiles);
+      throw new IssueDeliveryFailed({ ...failure.failure, isolation: { ...isolation, ...evidence } });
     }
     throw failure;
   }

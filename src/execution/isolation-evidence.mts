@@ -24,7 +24,7 @@ function readIncompleteReasons(value: unknown, diagnostics: unknown, exitCode: u
   if (Array.isArray(diagnostics) && diagnostics.some(line => typeof line === "string" && line.includes(duplicateCode))) {
     return reasons.length === 1 && reasons[0] === "outside-scope" ? reasons : undefined;
   }
-  // 查重报告在筛选路径前整份限流，退出码为 1 时可能没有任何可回读的位置。
+  // 查重和全检断言报告都在筛选路径前整份限流，退出码为 1 时可能没有可回读的位置。
   if (reasons.includes("count-limit")) {
     if (diagnostics === undefined) {
       if (exitCode !== 1) return;
@@ -139,7 +139,7 @@ function assertionDiagnostics(output: string, approvedFiles: readonly string[], 
     const diagnostic = `${path}:${line}:${column} ${assertionCode}`;
     if (blockingTestDiagnostic(diagnostic)?.path !== path) return "parse-failed";
     if (!approvedFiles.includes(path)) return "outside-scope";
-    // 主机标准命令只运行 tests/**/*.test.mts，不能将其他测试类型归因到这次执行。
+    // 双端标准全检只运行 tests/**/*.test.mts，不能将其他测试类型归因到这次执行。
     if (fullCheck && !path.endsWith(".test.mts")) return "no-location";
     diagnostics.add(diagnostic);
   }
@@ -155,7 +155,7 @@ export function readAssertionDiagnostics(output: string, approvedFiles: readonly
   return Array.isArray(result) ? result : undefined;
 }
 
-// 只有主机全检需要说明缺失原因。设备和专项仍通过原接口取得完整的位置数组。
+// 主机和设备全检共用同次执行的失败证据，专项检查仍通过原接口取得完整的位置数组。
 export function fullCheckAssertionEvidence(stdout: string, stderr: unknown,
   summary: { afterSummary: string; consistent: boolean; failed: number; cancelled: number },
   approvedFiles: readonly string[], maxBytes = readCodeWorkerConfig().diagnosticMaxBytes):

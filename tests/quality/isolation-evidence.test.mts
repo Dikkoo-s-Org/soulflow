@@ -5,6 +5,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { readCodeWorkerConfig } from "../../src/config/runtime.mts";
+import { canRetryWorkerFailure } from "../../src/delivery/issue/recovery.mts";
+import { workerDeliveryFailure } from "../../src/execution/code-worker/attempt.mts";
 import { describeIsolationEvidence, diagnoseIsolationFailure, readIsolationEvidence, validIsolationDiagnostics, type IsolationEvidence } from "../../src/execution/isolation-evidence.mts";
 import { createIssueDeveloper, IssueDeliveryFailed, IssueDeliverySourcesChanged } from "../../src/execution/issue/deliver.mts";
 import { focusedIssueCheckFailure, isolatedDeliveryCheck, isolatedIssueCheck, issueCheckFailure } from "../../src/execution/issue/isolation.mts";
@@ -87,22 +89,49 @@ async function issue571Fixture(t: TestContext) {
   const approvedFiles = [issue571Focused, issue571Approved];
   const run = (changed: string[] = []) => isolatedDeliveryCheck(workspace, "fixture", 30000, signal,
     revision, changed, false, approvedFiles);
-  const device = () => isolatedIssueCheck(workspace, "fixture", 30000, signal, false, false, { revision, approvedFiles });
+  // 设备只改动一个测试文件，通用诊断名单还包含未改动文件和主机未许可的文件。
+  const changedFiles = [issue571Approved];
+  const generalFiles = [...approvedFiles, "tests/general.test.mts"];
+  const device = (base = revision) => isolatedIssueCheck(workspace, "fixture", 30000, signal, false, false,
+    { revision: base, approvedFiles: changedFiles }, generalFiles);
   const inject = (stdout: string, code = 1, stderr = "") => writeFile(join(root, "reply"), JSON.stringify({ stdout, code, stderr }));
-  const calls = async () => (await readFile(join(root, "calls"), "utf8")).trim().split("\n").map(line => JSON.parse(line));
-  return { workspace, script, scripts, run, device, inject, calls, git };
+  await writeFile(join(root, "calls"), "");
+  const calls = async () => (await readFile(join(root, "calls"), "utf8")).trim().split("\n").filter(Boolean).map(line => JSON.parse(line));
+  const compare = async (stdout: string, host: IsolationEvidence, worker = host, stderr = "") => {
+    const before = (await calls()).length;
+    const full = { focused: false, assertions: true };
+    await inject(stdout, host.exitCode ?? 1, stderr);
+    const hostReceipt = await issue571Failure(run, host);
+    assert.deepEqual((await calls()).slice(before), [full]);
+    await inject(stdout, host.exitCode ?? 1, stderr);
+    const deviceReceipt = await issue571Failure(device, worker);
+    const added = (await calls()).slice(before);
+    assert.deepEqual(added, [full, full]);
+    // 记录既有重试资格判定，完整调度还取决于派发侧的许可条件。
+    const failure = workerDeliveryFailure({ failureStage: "tests", isolation: deviceReceipt });
+    t.diagnostic(JSON.stringify({ host: hostReceipt, device: deviceReceipt, calls: added.length,
+      ...(deviceReceipt.diagnosticsIncomplete ? { canRetryWorkerFailure: canRetryWorkerFailure(failure) } : {}) }));
+  };
+  return { workspace, script, scripts, run, device, inject, calls, git, compare };
 }
 
 async function issue571Failure(run: () => Promise<unknown>, expected: IsolationEvidence) {
+  let restored: IsolationEvidence | undefined;
   await assert.rejects(run, error => {
     assert.ok(error instanceof IssueDeliveryFailed);
     assert.deepEqual(error.failure, { stage: "tests", reason: expected.outcome === "exit" ? "check-failed" : "unavailable",
       isolation: expected });
     const saved = JSON.stringify(error.failure);
     assert.doesNotMatch(saved, /PRIVATE_DETAIL|private\.test\.mts|SOUFLOW_ASSERTIONS|TAP version|strictEqual\(/);
-    assert.deepEqual(readIsolationEvidence(JSON.parse(saved).isolation), expected);
+    const parsed = JSON.parse(saved);
+    assert.deepEqual(parsed, error.failure);
+    restored = readIsolationEvidence(parsed.isolation);
+    assert.deepEqual(restored, expected);
+    assert.doesNotMatch(JSON.stringify(restored), /PRIVATE_DETAIL|private\.test\.mts|general\.test\.mts|SOUFLOW_ASSERTIONS|TAP version|strictEqual\(/);
     return true;
   });
+  assert.ok(restored);
+  return restored;
 }
 
 for (const failing of [true, false]) {
@@ -143,25 +172,61 @@ for (const failing of [true, false]) {
   });
 }
 
-test("[AC-2] [Issue #571] Node 部分取消不补跑，设备保留原行为", async t => {
+test("[AC-2] [Issue #590] Node 部分取消时双端保留缺失原因且不补跑", async t => {
   const fixture = await issue571Fixture(t);
   const tap = `\n> ${fixture.script}\n\nTAP version 13\n1..2\n# tests 2\n# suites 0\n# pass 0\n# fail 1\n`
     + "# cancelled 1\n# skipped 0\n# todo 0\n# duration_ms 10\n";
   const exit = { step: "quality", outcome: "exit", exitCode: 1 } as const;
-  await fixture.inject(tap + "SOUFLOW_ASSERTIONS null");
-  await issue571Failure(fixture.run, { ...exit, diagnosticsIncomplete: true, diagnosticsIncompleteReasons: ["no-location"] });
-  await issue571Failure(fixture.device, exit);
-  assert.equal((await fixture.calls()).length, 2);
+  const missing = { ...exit, diagnosticsIncomplete: true, diagnosticsIncompleteReasons: ["no-location"] } as const;
+  await fixture.compare(tap + "SOUFLOW_ASSERTIONS null", missing);
+  const report = `SOUFLOW_ASSERTIONS ${JSON.stringify([{ path: issue571Approved, line: 4, column: 3 }])}`;
+  await fixture.compare(tap + report, missing);
+  const before = (await fixture.calls()).length;
+  await fixture.inject(tap + report);
+  await issue571Failure(() => fixture.run([issue571Focused]), missing);
+  assert.deepEqual((await fixture.calls()).slice(before), [
+    { focused: true, assertions: false }, { focused: false, assertions: true },
+  ]);
 });
 
-test("[AC-2] [Issue #571] 主机全检逐例拒绝不可靠的断言报告并保留缺失原因", async t => {
-  const fixture = await issue571Fixture(t);
-  const tap = `\n> ${fixture.script}\n\nTAP version 13\nnot ok 1 - PRIVATE_DETAIL\n`
+function issue590Report(script: string) {
+  const tap = `\n> ${script}\n\nTAP version 13\nnot ok 1 - PRIVATE_DETAIL\n`
     + "1..1\n# tests 1\n# suites 0\n# pass 0\n# fail 1\n# cancelled 0\n# skipped 0\n# todo 0\n# duration_ms 10.5\n";
   const location = { path: issue571Approved, line: 4, column: 3 };
   const marker = (rows: unknown) => `SOUFLOW_ASSERTIONS ${JSON.stringify(rows)}`;
   const valid = marker([location]);
+  const nested = tap.replace("# tests 1", "# tests 2").replace("# fail 1", "# fail 2");
+  return { tap, nested, location, marker, valid };
+}
+
+test("[AC-1] [Issue #590] 双端定位同次断言并按实际改动和主机许可分别拒绝越界报告", async t => {
+  const fixture = await issue571Fixture(t);
+  const { tap, nested, location, marker, valid } = issue590Report(fixture.script);
+  const exit = { step: "quality", outcome: "exit", exitCode: 1 } as const;
+  const approved = `${issue571Approved}:4:3 TEST:ERR_ASSERTION`;
+  const focused = `${issue571Focused}:4:3 TEST:ERR_ASSERTION`;
+  const located = { ...exit, diagnostics: [approved] };
+  const hidden = { ...exit, diagnosticsIncomplete: true, diagnosticsIncompleteReasons: ["outside-scope"] } as const;
+  await fixture.compare(tap + valid, located);
+  // 父项与子项都计为失败时，实际断言位置可以只有子项。
+  await fixture.compare(nested + valid, located);
+  const unchanged = { ...location, path: issue571Focused };
+  await fixture.compare(tap + marker([unchanged]), { ...exit, diagnostics: [focused] }, hidden);
+  await fixture.compare(nested + marker([location, unchanged]), { ...exit, diagnostics: [approved, focused] }, hidden);
+  for (const path of ["tests/private.test.mts", "tests/general.test.mts"]) {
+    const outside = { ...location, path };
+    await fixture.compare(tap + marker([outside]), hidden);
+    await fixture.compare(nested + marker([location, outside]), hidden);
+    await fixture.compare(nested + marker([outside, location]), hidden);
+  }
+});
+
+test("[AC-2] [Issue #590] 双端逐例拒绝不可靠的同次报告并保留缺失原因和调用次数", async t => {
+  const fixture = await issue571Fixture(t);
+  const { tap, location, marker, valid } = issue590Report(fixture.script);
   const limit = readCodeWorkerConfig().diagnosticMaxBytes;
+  const many = Array.from({ length: 17 }, (_, index) => ({ ...location, line: index + 1 }));
+  assert.ok(Buffer.byteLength(JSON.stringify(many)) <= limit);
   const exit = { step: "quality", outcome: "exit", exitCode: 1 } as const;
   const cases = [
     ["", "no-location"], [marker(null), "no-location"], [marker([]), "no-location"],
@@ -170,51 +235,41 @@ test("[AC-2] [Issue #571] 主机全检逐例拒绝不可靠的断言报告并保
     [marker([{ ...location, line: 0 }]), "parse-failed"],
     [marker([{ ...location, column: 1.5 }]), "parse-failed"],
     [marker([{ ...location, message: "PRIVATE_DETAIL" }]), "parse-failed"],
-    [marker([location, { ...location, path: "tests/private.test.mts" }]), "outside-scope"],
-    [marker([location, { ...location, path: issue571Focused }]), "parse-failed"],
-    [marker(Array(17).fill(location)), "count-limit"],
+    [marker([location, { ...location, line: 5 }]), "parse-failed"],
+    [marker(many), "count-limit"],
     [`SOUFLOW_ASSERTIONS ${" ".repeat(limit)}${JSON.stringify([location])}`, "byte-limit"],
   ] as const;
   for (const [report, reason] of cases) {
-    await fixture.inject(tap + report);
-    await issue571Failure(fixture.run, { ...exit, diagnosticsIncomplete: true, diagnosticsIncompleteReasons: [reason] });
+    await fixture.compare(tap + report, { ...exit, diagnosticsIncomplete: true, diagnosticsIncompleteReasons: [reason] });
   }
-  await fixture.inject(tap + valid, 1, valid);
-  await issue571Failure(fixture.run, { ...exit, diagnosticsIncomplete: true, diagnosticsIncompleteReasons: ["parse-failed"] });
-  await fixture.inject(tap.replace("# fail 1", "# fail 2") + valid);
-  await issue571Failure(fixture.run, { ...exit, diagnosticsIncomplete: true, diagnosticsIncompleteReasons: ["parse-failed"] });
-  // 父项与子项都计为失败时，允许只定位子项的断言。
-  await fixture.inject(tap.replace("# tests 1", "# tests 2").replace("# fail 1", "# fail 2") + valid);
-  await issue571Failure(fixture.run, { ...exit, diagnostics: [`${issue571Approved}:4:3 TEST:ERR_ASSERTION`] });
-  await fixture.inject(tap + valid);
-  await issue571Failure(fixture.run, { ...exit, diagnostics: [`${issue571Approved}:4:3 TEST:ERR_ASSERTION`] });
+  const invalid = { ...exit, diagnosticsIncomplete: true, diagnosticsIncompleteReasons: ["parse-failed"] } as const;
+  await fixture.compare(tap + valid, invalid, invalid, valid);
+  await fixture.compare(tap, invalid, invalid, valid);
+  await fixture.compare(tap.replace("# fail 1", "# fail 2") + valid, invalid);
   const calls = await fixture.calls();
-  assert.equal(calls.length, cases.length + 4);
+  assert.equal(calls.length, (cases.length + 3) * 2);
   assert.ok(calls.every(call => call.assertions && !call.focused));
 });
 
-test("[AC-2] [Issue #571] 前置失败、非标准脚本、设备和专项沿用原有诊断行为", async t => {
+test("[AC-2] [Issue #590] 前置失败、非标准脚本、已有诊断和专项保留原分类", async t => {
   const fixture = await issue571Fixture(t);
   const exit = { step: "quality", outcome: "exit", exitCode: 1 } as const;
   const location = { path: issue571Approved, line: 8, column: 2 };
   const report = `SOUFLOW_ASSERTIONS ${JSON.stringify([location])}`;
   const tap = `\n> ${fixture.script}\n\nTAP version 13\n1..1\n# tests 1\n# suites 0\n# pass 0\n# fail 1\n`
     + "# cancelled 0\n# skipped 0\n# todo 0\n# duration_ms 1\n";
-  await fixture.inject(`PRIVATE_DETAIL\n${report}`);
-  await issue571Failure(fixture.run, exit);
-  await fixture.inject(tap.replace("# fail 1", "# fail 0") + report);
-  await issue571Failure(fixture.run, exit);
-  await fixture.inject(tap + report, 125);
-  await issue571Failure(fixture.run, { step: "quality", outcome: "infrastructure", exitCode: 125 });
-  await fixture.inject(tap + report, 2);
-  await issue571Failure(fixture.run, { ...exit, exitCode: 2 });
-  await fixture.inject(`${issue571Approved}(3,4): error TS2322: PRIVATE_DETAIL${tap}${report}`);
-  await issue571Failure(fixture.run, { ...exit, diagnostics: [`${issue571Approved}:3:4 TS2322`] });
-  await fixture.inject(tap + "SOUFLOW_ASSERTIONS null");
-  await issue571Failure(fixture.device, exit);
-  await fixture.inject(tap + report);
+  await fixture.compare(`PRIVATE_DETAIL\n${report}`, exit);
+  await fixture.compare(tap.replace("# fail 1", "# fail 0") + report, exit);
+  await fixture.compare(tap + report, { step: "quality", outcome: "infrastructure", exitCode: 125 });
+  await fixture.compare(tap + report, { ...exit, exitCode: 2 });
+  // 类型诊断仍可使用较宽的通用名单，不能被断言报告覆盖。
+  await fixture.compare(`${issue571Focused}(3,4): error TS2322: PRIVATE_DETAIL${tap}${report}`,
+    { ...exit, diagnostics: [`${issue571Focused}:3:4 TS2322`] });
+  await fixture.compare(`SOUFLOW_DIAGNOSTICS_INCOMPLETE${tap}${report}`, { ...exit, diagnosticsIncomplete: true });
+  await fixture.compare(tap + "SOUFLOW_ASSERTIONS null",
+    { ...exit, diagnosticsIncomplete: true, diagnosticsIncompleteReasons: ["no-location"] });
   const located = { ...exit, diagnostics: [`${issue571Approved}:8:2 TEST:ERR_ASSERTION`] };
-  await issue571Failure(fixture.device, located);
+  await fixture.compare(tap + report, located);
   const signal = new AbortController().signal;
   const focused = focusedIssueCheckFailure({ code: 1, stdout: JSON.stringify([location]) }, signal, [issue571Approved]);
   assert.deepEqual(focused.failure.isolation, located);
@@ -226,16 +281,18 @@ test("[AC-2] [Issue #571] 前置失败、非标准脚本、设备和专项沿用
   }
   assert.deepEqual(readIsolationEvidence(exit), exit);
   assert.deepEqual(readIsolationEvidence({ ...exit, diagnosticsIncomplete: true }), { ...exit, diagnosticsIncomplete: true });
+  const before = (await fixture.calls()).length;
   await writeFile(join(fixture.workspace, "package.json"), JSON.stringify({ scripts: { ...fixture.scripts, test: "node other.mjs" } }));
   await issue571Failure(fixture.run, exit);
+  await issue571Failure(fixture.device, exit);
   fixture.git("add", "package.json");
   fixture.git("commit", "-qm", "nonstandard");
   const revision = fixture.git("rev-parse", "HEAD");
   await issue571Failure(() => isolatedDeliveryCheck(fixture.workspace, "fixture", 30000, signal,
     revision, [issue571Focused], false, [issue571Approved]), exit);
+  await issue571Failure(() => fixture.device(revision), exit);
   const calls = await fixture.calls();
-  assert.equal(calls.length, 9);
-  assert.deepEqual(calls.slice(-2), [{ focused: false, assertions: false }, { focused: false, assertions: false }]);
+  assert.deepEqual(calls.slice(before), Array(4).fill({ focused: false, assertions: false }));
 });
 
 test("[AC-1] [Issue #453] 混合诊断只披露精确获批的安全位置并保留原退出分类", () => {
