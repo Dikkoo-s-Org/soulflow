@@ -65,7 +65,7 @@ export function createCodexInbox(workspace: string, options: {
 }) {
   const { limit, answerMaxLength, startAttempt = startCodexQuestionAttempt, record, monitor, store, onParkingChange } = options;
   const requests = store?.load() ?? [];
-  const routes = new Map<string, (answers: Answers) => boolean>();
+  const routes = new Map<string, { owner: string | undefined; current(): boolean; send(answers: Answers): boolean }>();
   const supplements = new Map<string, {
     card: DecisionCard;
     owner: string;
@@ -238,7 +238,13 @@ export function createCodexInbox(workspace: string, options: {
         asked = true;
         nativeCards.push(request);
         waiting.set(request.id, request);
-        routes.set(request.id, answers => routeAnswer(request, answers));
+        // 原生提问与补卡遵守同一阶段边界。失效答复不能先落库再由模型拒绝。
+        const claim = step?.current();
+        routes.set(request.id, {
+          owner: step && (step.flow.requestedBy ?? "personal"),
+          current: () => !step || (!!claim && step.current() === claim && phaseBinding(step) === binding),
+          send: answers => routeAnswer(request, answers),
+        });
         requests.push(request);
         // 原卡落库后才让位，连接继续等待答复。
         parkWhileWaiting();
@@ -529,6 +535,8 @@ export function createCodexInbox(workspace: string, options: {
       const supplement = supplements.get(id);
       const reply = routes.get(id);
       if (closed || request.status !== "pending" || (!supplement && !reply)) return 409;
+      if (reply?.owner && reply.owner !== (githubActor ?? "personal")) return 403;
+      if (reply && !reply.current()) return 409;
       if (supplement) {
         if ((githubActor ?? "personal") !== supplement.owner) return 403;
         if (supplement.card !== request || !supplement.current()) return 409;
@@ -556,7 +564,7 @@ export function createCodexInbox(workspace: string, options: {
       if (!save(updated, { kind: "decision.answered", flowId: request.flowId, attemptId: request.attemptId,
         subject: id, details: { answers: recordedAnswers, ...(request.clarificationOrigin ? { origin: request.clarificationOrigin } : {}) } })) return 503;
       Object.assign(request, updated);
-      return reply(answers) ? 200 : 409;
+      return reply.send(answers) ? 200 : 409;
     },
     close() {
       closed = true;

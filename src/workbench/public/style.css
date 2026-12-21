@@ -186,6 +186,11 @@ h1 { font-size: clamp(32px, 4.1vw, 54px); font-weight: 750; letter-spacing: -.04
 .project-context { margin-bottom: 12px; font-size: 14px; overflow-wrap: anywhere; }
 .project-context ul { padding-inline-start: 20px; line-height: 1.6; color: var(--muted); }
 .project-context a { color: var(--accent-dark); }
+#goal-progress { display: grid; gap: 8px; margin-block: 14px; }
+#goal-progress[hidden] { display: none; }
+.project-context:where(#goal-progress) p { margin: 0; white-space: pre-line; line-height: 1.65; }
+#goal-progress .goal-issue { padding: 8px 12px; border-left: 3px solid var(--accent); background: var(--accent-light); }
+:where(#goal-progress) .button { justify-self: start; text-align: left; }
 .archive-entry {
   display: inline-flex;
   align-items: center;
@@ -393,6 +398,6 @@ dialog::backdrop { background: #24183860; }
   .audit-event { grid-template-columns: minmax(0, 1fr); gap: 3px; }
 }
 
-@media (max-width: 360px) {
+@media (max-width: 420px) {
   .brand > span:last-child { display: none; }
 }

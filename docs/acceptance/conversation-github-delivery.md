@@ -1,5 +1,7 @@
 # 对话选单与 GitHub 交付验收
 
+当前原对话的逐单进度、决策与验收证据见[多会话协调实测](goal-coordination.md)。下文保留历次验收环境和结果。
+
 2026-11-22，在 macOS 和本机已登录的 Codex 上读取 souflow 首版计划 `docs/requirements-workflow.md`，规划基线为 `06e1c4a`。启用对话选单，未配置 Issue 编号、文件或依赖的静态计划。规划使用 GPT-6.2 Astra，计划授权后的代码执行使用 GPT-6.2 Sol。
 
 | 验收 | 结果 |

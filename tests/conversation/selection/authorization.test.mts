@@ -11,6 +11,8 @@ import { type Claim, createIssueDispatch } from "../../../src/workbench/issue/di
 import { passingQualityReview, qualityReviewOutput, readyQualityFlow, validation } from "../../fixtures/planning-quality.mts";
 import { makeIssue, up, down } from "../fixtures/batch.mts";
 import { existingIssueBatch } from "./fixtures.mts";
+import type { DeliveryReviewReceipt } from "../../../src/planning/delivery-review.mts";
+import type { ReadGoalAcceptance } from "../../../src/workbench/conversation/acceptance.mts";
 
 test("Issue 正文在规划后变化时不进入选单或授权", async () => {
   const flow = await readyQualityFlow();
@@ -44,8 +46,11 @@ test("原 GitHub 卡的同范围修复授权", async t => {
       const saved = new Map<string, IssueProposal>();
       const audit: unknown[] = [];
       let claim: Claim | undefined;
+      let review: DeliveryReviewReceipt | undefined;
+      let report: ReturnType<ReadGoalAcceptance>;
       const github = {
         deviceRepair: scenario !== "ineligible",
+        progressClaim: () => claim && { claim, full: true, review },
         permits: () => true,
         suggest: async () => issues,
         async claimApproved(...[requestId, actor, specs, approval]: Parameters<ReturnType<typeof createIssueDispatch>["claimApproved"]>) {
@@ -59,7 +64,8 @@ test("原 GitHub 卡的同范围修复授权", async t => {
         save(id, proposal, event) { saved.set(id, structuredClone(proposal)); audit.push(structuredClone(event)); return true; },
       }, async () => rows.map(row => ({ ...row, title: issue.title, reason: "覆盖本轮验收条件",
         revision: issueRevision(issue), issueText: issue.body })), passingQualityReview,
-      async (_revision, paths) => Object.fromEntries(paths.map(path => [path, `固定源码 ${path}`])));
+      async (_revision, paths) => Object.fromEntries(paths.map(path => [path, `固定源码 ${path}`])),
+      undefined, undefined, () => report);
       const service = open();
       child.after(service.close);
       assert.equal(service.begin(flow, "推进既有工单交付"), true);
@@ -112,6 +118,49 @@ test("原 GitHub 卡的同范围修复授权", async t => {
         assert.equal(restored.automaticRepairAuthorized(claim, flow), granted);
         assert.equal(!!restored.repairConfirmationBinding(claim, flow), !granted && scenario !== "stale-base");
         assert.equal(restored.repairConfirmationBinding({ ...claim, claimedBy: "another" }, flow), undefined);
+        assert.ok(claim.delivery && claim.approval);
+        if (scenario === "opt-in") {
+          const progress = () => restored.statuses([flow], "member")[0]?.progress?.[0];
+          assert.equal(progress()?.owner, "member");
+          assert.deepEqual(progress()?.criteria, ["AC-1"]);
+          assert.equal(progress()?.session, undefined);
+          assert.equal(progress()?.stage, "等待空闲执行位");
+          assert.deepEqual(restored.statuses([flow], "other"), []);
+          const original = claim;
+          const approval = claim.approval;
+          claim = { ...original, sessionId: "old", phase: "submitted", reviewFix: { state: "running", from: "base" } };
+          assert.equal(progress()?.session, undefined);
+          assert.equal(progress()?.stage, "Codex 正在续修 PR");
+          claim = { ...original, requestId: "another" };
+          assert.equal(progress()?.owner, undefined);
+          claim = { ...original, claimedBy: "other" };
+          assert.equal(progress()?.owner, undefined);
+          claim = { ...original, approval: { ...approval, version: 8 } };
+          assert.equal(progress()?.owner, undefined);
+          const requirements = flow.outputs.flatMap(item => item.artifacts).find(item => item.kind === "requirements");
+          assert.ok(requirements && approval.quality);
+          const head = "c".repeat(40);
+          const merge = "d".repeat(40);
+          const pull = { number: 3, head, state: "MERGED", ci: "SUCCESS", mergeCommit: merge, url: "/pull/3" };
+          claim = { ...original, target: { branch: "task", head }, phase: "submitted", pull, pulls: [pull] };
+          const finding = { status: "pass" as const, summary: "通过独立复核", evidence: [] };
+          const { planId, version, quality } = approval;
+          review = { key: { repo: "a/b", issue: issue.number, issueRevision: approval.issueRevision, pull: 3, head, mergeBase: "a".repeat(40),
+            plan: { id: planId, version, quality } }, packetId: "review", implementation: finding, status: "pass",
+            requirements: { criteria: [{ ...finding, criterion: "AC-1" }] } };
+          const receipt = () => restored.statuses([flow], "member")[0]?.goalReceipt;
+          assert.equal(receipt(), undefined);
+          report = { id: "integration", goal: { repo: "a/b", flowId: flow.id, batchId: card.id, planId, planVersion: version,
+            requirementsId: requirements.id, requirementsVersion: requirements.version },
+            revisions: [{ issue: issue.number, pull: 3, head, merge, packetId: "review" }],
+            checks: [{ criterion: "AC-1", passed: true, evidence: "integration-run" }] };
+          assert.equal(receipt(), "integration");
+          claim = { ...claim, pulls: [{ ...pull, head: "e".repeat(40) }] };
+          assert.equal(receipt(), undefined);
+          review = undefined;
+          report = undefined;
+          claim = original;
+        }
         assert.ok(claim.delivery && claim.approval);
         assert.equal(restored.repairConfirmationBinding({ ...claim, delivery: { ...claim.delivery, files: ["src/other.mts"] } }, flow), undefined);
         assert.equal(restored.automaticRepairAuthorized({ ...claim, delivery: { ...claim.delivery, files: ["src/other.mts"] } }, flow), false);

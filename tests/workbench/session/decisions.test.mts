@@ -2,6 +2,26 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { loadWorkbenchPage, decisionCard, decisionSnapshot } from "./fixtures.mts";
 
+test("[Issue #612] [AC-2] 原卡失效后不会自动打开另一目标或同目标的下一张卡", async () => {
+  const page = await loadWorkbenchPage("", { decisions: true });
+  const other = { ...decisionCard("other"), flowId: "two" };
+  const first = { ...decisionCard("first"), flowId: "one" };
+  const next = { ...decisionCard("next"), flowId: "one" };
+  const snapshot = (cards: typeof first[]) => ({ ...decisionSnapshot(cards), flowId: "one",
+    flows: [{ id: "one", title: "目标", prompt: "目标", status: "ready", outputs: [] }] });
+  await page.take()(200, snapshot([other, first, next]));
+  const buttons = page.get("#goal-progress").querySelectorAll("button");
+  assert.equal(buttons.length, 2);
+  buttons[0]?.click();
+  assert.equal(page.dialog.open, true);
+  const stale = page.decision();
+  await page.poll()(200, snapshot([other, next]));
+  assert.equal(page.detail.querySelectorAll("form").length, 0);
+  stale.enter();
+  assert.deepEqual(page.calls, []);
+  assert.equal(page.get("#count").textContent, "2");
+});
+
 for (const [kind, label] of [
   ["github-authorization", "确认交付决定"], ["clarification", "发送回答"], ["code-review", "提交验收"],
 ] as const) {

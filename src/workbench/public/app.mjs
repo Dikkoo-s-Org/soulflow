@@ -67,7 +67,7 @@ const decisionView = createDecisionView(node, actionButton, post, { detail, feed
   render();
 } });
 const conversationView = createConversationView(node, actionButton, post, github, promptBox, resumeWorkflow, openArchive,
-  renderQualityDetails, renderDeliveryReviews);
+  renderQualityDetails, renderDeliveryReviews, (flowId, id) => openDecisions(undefined, { flowId, id }));
 let workflowAdmission = false;
 const workflowComposer = createWorkflowComposer(node, actionButton, start, promptBox, {
   post, refresh, rejectAuthentication, nextRequest,
@@ -186,10 +186,13 @@ function renderPage() {
   ticketDrafts.render();
 }
 
-function openDecisions(kind) {
+let pinnedDecision;
+function openDecisions(kind, target) {
   const { requests, member } = state;
   const pending = pendingDecisions(requests, member, selectedFlow);
-  selected = (pending.find(item => item.kind === kind && item.flowId === selectedFlow) ?? pending[0])?.id;
+  if (target && (target.flowId !== selectedFlow || !pending.some(card => card.flowId === target.flowId && card.id === target.id))) return;
+  pinnedDecision = target;
+  selected = target?.id ?? (pending.find(item => item.kind === kind && item.flowId === selectedFlow) ?? pending[0])?.id;
   decisionView.leave();
   setError();
   render();
@@ -226,7 +229,7 @@ function selectFlow(id) {
 
 function renderRecent() {
   const { flows } = state;
-  const ids = flows.map(flow => flow.id).join(",");
+  const ids = JSON.stringify(flows.map(flow => [flow.id, flow.title]));
   if (recent.dataset.ids !== ids) {
     recent.dataset.ids = ids;
     recentEmpty.hidden = flows.length > 0;
@@ -258,9 +261,12 @@ function render() {
   reportView();
   decisionSaveWarning.hidden = !requests.some(card => card.terminalSavePending);
   const pending = pendingDecisions(requests, member, selectedFlow);
-  const current = pending.find(request => request.id === selected) ?? pending[0];
+  // 原卡消失时不能让下一张卡接管当前表单。全局收件箱仍可在卡片间切换。
+  const visible = pinnedDecision ? pending.filter(card => card.flowId === selectedFlow
+    && card.flowId === pinnedDecision.flowId && card.id === pinnedDecision.id) : pending;
+  const current = visible.find(request => request.id === selected) ?? visible[0];
   selected = current?.id;
-  decisionView.renderQueue(pending, selected);
+  decisionView.renderQueue(visible, selected, pending.length);
   renderRecent();
   const flow = flows.find(entry => entry.id === selectedFlow);
   conversationView.render(flow, pending, { issuePlans, deliveryReviews, requests, live, member });
@@ -271,12 +277,14 @@ function render() {
   archiveReferences.render(reference);
   dispatch.update(flow, dispatches, live, pending.some(item => item.kind === "code-review" && item.flowId === flow?.id),
     member, acceptanceNoteMaxLength);
-  decisionView.renderDetail(current, live, answerMaxLength);
+  decisionView.renderDetail(current, live, answerMaxLength, !!pinnedDecision);
 }
 
 function clearMemberState() {
+  pinnedDecision = undefined;
   setError();
   ticketDrafts.clear();
+  archive.clearMemberState?.();
   archiveReferences.clearMemberState();
   audit.invalidate?.();
   monitor.setActive?.(false);
@@ -374,7 +382,10 @@ document.querySelector("#open-decisions").addEventListener("click", () => {
 document.querySelector("#close-decision").addEventListener("click", () => dialog.close());
 dialog.addEventListener("close", () => {
   // 浏览器可能在弹窗重新打开后才派发上一次的关闭事件。
-  if (!dialog.open) decisionView.leave();
+  if (!dialog.open) {
+    pinnedDecision = undefined;
+    decisionView.leave();
+  }
   reportView();
   if (visibleBoardTab === "optimize") void audit.refresh();
 });

@@ -89,8 +89,8 @@ export async function routeWorkflowPost(context: WorkbenchRequest, options: Work
     if (!allowed("implementer", "flow.resume", resumeFlow)) return true;
     const flow = flows.list().find(item => item.id === resumeFlow);
     if (!flow) return send(404, { error: "需求对话不存在。" });
-    const ownsReplan = !flow.replan || flow.requestedBy === githubActor;
-    const status = ownsReplan && codex.canBegin() ? flows.resume(flow, githubActor) : 409;
+    const ownsFlow = flow.requestedBy ? flow.requestedBy === githubActor : !flow.replan;
+    const status = ownsFlow && codex.canBegin() ? flows.resume(flow, githubActor) : 409;
     return status === 200 ? send(200, { ...state(), flowId: flow.id }) : send(status, {
       ...state(), error: status === 503 ? "暂时无法保存规划状态。" : "需求当前不可恢复，或进行中的会话已达上限。",
     });

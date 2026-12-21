@@ -4,6 +4,57 @@ import test, { type TestContext } from "node:test";
 import type { WorkbenchSnapshot } from "../../src/workbench/http/options.mts";
 import { createWorkbenchSnapshot } from "../../src/workbench/snapshot/page.mts";
 import { start } from "./fixtures/demo.mts";
+import { randomUUID } from "node:crypto";
+import { createDispatchStatus } from "../../src/workbench/snapshot/dispatch.mts";
+import { createDispatchMonitor } from "../../src/execution/dispatch-monitor.mts";
+
+test("[Issue #612] [AC-2] [AC-6] 共享工作台隔离原卡，只有原成员并发答复一次", async t => {
+  const keys = { implementer: "a".repeat(32), second: "b".repeat(32) };
+  const login = (name: keyof typeof keys) => "Basic " + Buffer.from(name + ":" + keys[name]).toString("base64");
+  const id = randomUUID();
+  let delivered = 0;
+  let interrupt!: () => void;
+  let starts = 0;
+  const { read, post, url } = await start(t, [process.cwd(), options => {
+    starts++;
+    let stop!: () => void;
+    const finished = new Promise<"interrupted">(resolve => { stop = () => resolve("interrupted"); });
+    interrupt = stop;
+    queueMicrotask(() => options.onEvent({ kind: "question-requested", requestId: id,
+      questions: [{ id: "scope", title: "范围", prompt: "请选择范围", allowCustom: true, options: [] }] }));
+    return { finished, close: stop, answerQuestions() { delivered++; return true; }, output: () => undefined };
+  }], { members: { implementer: keys.implementer, reviewer: "c".repeat(32), additionalImplementers: { second: keys.second } } });
+  const owner = login("implementer");
+  const other = login("second");
+  assert.ok((await post("/api/workflows", { prompt: "开发导出功能" }, url, owner)).ok);
+  for (let i = 0; i < 100 && !(await read(owner)).requests.length; i++) await delay(10);
+  assert.equal((await read(owner)).requests[0]?.id, id);
+  assert.deepEqual((await read(other)).requests, []);
+  const answer = (auth: string, value = "当前页") => post(`/api/decisions/${id}/answer`, { scope: value }, url, auth);
+  assert.equal((await answer(other)).status, 403);
+  assert.equal((await answer(owner, "")).status, 422);
+  assert.equal(delivered, 0);
+  assert.deepEqual((await Promise.all([answer(owner), answer(owner)])).map(response => response.status).sort(), [200, 409]);
+  assert.equal(delivered, 1);
+  assert.deepEqual((await read(other)).requests, []);
+  const flow = (await read(owner)).flows[0];
+  assert.ok(flow);
+  const route = "/api/workflows/" + flow.id;
+  const history = async (path: string, authorization: string) => {
+    const response = await fetch(url + path, { headers: { authorization } });
+    assert.ok(response.ok);
+    return response.text();
+  };
+  for (const path of [route + "/history", "/api/audit"]) {
+    assert.match(await history(path, owner), /当前页/);
+    assert.doesNotMatch(await history(path, other), /当前页/);
+  }
+  interrupt();
+  for (let i = 0; i < 100 && (await read(owner)).flows[0]?.status !== "interrupted"; i++) await delay(10);
+  assert.equal((await read(owner)).flows[0]?.status, "interrupted");
+  assert.equal((await post(route + "/resume", {}, url, other)).status, 409);
+  assert.equal(starts, 1);
+});
 
 test("the decision inbox routes answers to the selected session and records one receipt", async t => {
   const { url, post, read } = await start(t);
@@ -156,6 +207,31 @@ function planningSources(page: WorkbenchSnapshot, requests = page.requests) {
   } satisfies Parameters<typeof createWorkbenchSnapshot>[0];
   return { sources, flows, reads: () => reads };
 }
+
+test("[Issue #612] [AC-6] 共享目录不带出其他实施成员的答复副本和历史卡号", async t => {
+  const { initial, cardA } = await startPlanningPair(t);
+  const { sources, flows } = planningSources(initial);
+  const flow = flows.find(item => item.id === cardA.flowId);
+  assert.ok(flow);
+  flow.requestedBy = "alice";
+  flow.clarifications = [{ question: "范围", answer: "原成员答复", cardId: cardA.id, questionId: "scope" }];
+  const page = createWorkbenchSnapshot(sources);
+  const read = (login: string) => JSON.stringify(page({ id: "implementer", label: login, login }));
+  assert.match(read("alice"), /原成员答复/);
+  assert.doesNotMatch(read("bob"), /原成员答复/);
+  assert.equal(read("bob").includes(cardA.id), false);
+  const monitor = createDispatchMonitor("本机");
+  const status = createDispatchStatus({ flows: sources.flows, monitor, dispatch: { reviews: () => [], list: () => [] },
+    localCodex: { snapshot: () => ({ capacity: 1, queued: 0, active: 0 }) } });
+  const session = monitor.begin({ title: "原目标", task: "调研", flowId: flow.id });
+  session.connected("private-thread");
+  const sessions = (login: string) => JSON.stringify(status({ id: "implementer", label: login, login }));
+  assert.match(sessions("alice"), /private-thread/);
+  assert.doesNotMatch(sessions("bob"), /原目标|private-thread/);
+  session.finish("completed");
+  assert.match(sessions("alice"), /private-thread/);
+  assert.doesNotMatch(sessions("bob"), /原目标|private-thread/);
+});
 
 function assertPlanningCounts(page: WorkbenchSnapshot, flowId: string, cards: number, questions: number, pendingCards: number) {
   const flow = page.flows.find(item => item.id === flowId);

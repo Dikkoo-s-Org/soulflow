@@ -476,6 +476,10 @@ export function createIssueDispatch(tracker: IssueTracker, store: Checkpoint<Sto
     permits,
     deviceRepair: delivery?.executionMode === "device" && !!delivery.automaticWorkerRepair,
     amendmentClaim(number: number) { const c = claims.get(number); return c && structuredClone(c); },
+    progressClaim(number: number) {
+      const claim = claims.get(number);
+      return claim && { claim, full: jobs.size >= maxActive, review: claim.pull && reviews.currentDeliveryReview(claim) };
+    },
     amendmentCandidate: amendments.candidate, authorizeAmendment: amendments.authorize,
     repairCards: (actor: string) => [...reviews.repairCards(actor), ...confirmations.cards(actor)],
     hasRepair: (id: string) => confirmations.has(id) || reviews.hasRepair(id),

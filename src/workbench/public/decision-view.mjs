@@ -150,11 +150,11 @@ export function createDecisionView(node, actionButton, post, { detail, feedback,
     }
   }
 
-  function renderQueue(pending, selected) {
+  function renderQueue(pending, selected, total = pending.length) {
+    if (count.textContent !== String(total)) count.textContent = String(total);
     const queueKey = JSON.stringify(pending.map(request => request.id));
     if (queueKey !== renderedQueue) {
       renderedQueue = queueKey;
-      if (count.textContent !== String(pending.length)) count.textContent = String(pending.length);
       queue.hidden = !pending.length;
       const focused = list.contains(document.activeElement) ? document.activeElement.dataset.subject : undefined;
       list.replaceChildren(...pending.map(decisionRow));
@@ -187,13 +187,13 @@ export function createDecisionView(node, actionButton, post, { detail, feedback,
     }
   }
 
-  function updateDetail(current, live, answerMaxLength) {
+  function updateDetail(current, live, answerMaxLength, pinned = false) {
     // 另一会话收到回执时，保留当前会话表单的焦点及正在输入的文字。
-    const detailKey = current ? `${current.id}:${current.timeline.length}` : "empty";
+    const detailKey = current ? `${current.id}:${current.timeline.length}` : pinned ? "inactive" : "empty";
     if (detailKey === renderedDetail) return;
     renderedDetail = detailKey;
     if (!current) {
-      const empty = node("p", "muted", "目前没有待决策事项。");
+      const empty = node("p", "muted", pinned ? "这张卡已不再等待答复，请回原对话核对结果。" : "目前没有待决策事项。");
       empty.tabIndex = -1;
       detail.replaceChildren(empty);
       return;

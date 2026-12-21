@@ -155,7 +155,7 @@ export function createWorkbenchRequestHandler(options: WorkbenchHttpOptions, git
         const status = dispatchStatus(member);
         if (status) return send(200, status);
       }
-      if (routeAuditReport(context, audit)) return;
+      if (routeAuditReport(context, options)) return;
       const asset = path === "/" ? candidatePage ?? page : assets.get(path);
       if (asset) {
         response.writeHead(200, { "Content-Type": `${asset.mime}; charset=utf-8` });
