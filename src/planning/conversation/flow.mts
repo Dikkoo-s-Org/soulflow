@@ -415,7 +415,7 @@ export function createConversationFlows(runPhase: RunPhase, limit: number, recor
     };
   }
 
-  return {
+  const service = {
     list: () => flows,
     async evaluateSupplement(flow: Flow, artifact: Artifact) {
       if (!researchEvaluator || !flows.includes(flow) || flow.status !== "ready") return;
@@ -439,6 +439,16 @@ export function createConversationFlows(runPhase: RunPhase, limit: number, recor
       flows.push(flow);
       launch(flow);
       return flow;
+    },
+    admitPersonal(input: string, actor: string) {
+      if (!store) return;
+      const available = queue.canAdmitNow();
+      if (available === undefined) return;
+      if (!available) return { status: 409 } as const;
+      // admit 同步保存并安排微任务。成功后在同一调用栈预留，失败时没有待清理的占位。
+      const result = service.admit(input, actor, randomUUID());
+      if (result.status === 202) queue.reserve(result.receipt.flowId);
+      return result;
     },
     admit(input: string, memberId: string, requestId: string, discoveredIssue?: DiscoveredIssue):
       { status: 202; receipt: { flowId: string; status: Flow["status"] } } | { status: 409 | 503 } {
@@ -547,10 +557,12 @@ export function createConversationFlows(runPhase: RunPhase, limit: number, recor
       for (const flow of flows) {
         if (flow.status === "running") record?.({ kind: "flow.finished", flowId: flow.id, details: { status: "reset" } });
       }
+      queue.clearReservations();
       flows.length = 0;
       admissions.clear();
       planTexts.clear();
     },
     settled: queue.settled,
   };
+  return service;
 }
