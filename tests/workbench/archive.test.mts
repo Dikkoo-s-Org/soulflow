@@ -314,6 +314,68 @@ test("[AC-1] [Issue #595] 个人丢失回执后重试原请求，保留发送中
   assert.deepEqual(view.requests, ["POST /api/workflows", "POST /api/workflows"]);
 });
 
+test("[AC-2] [Issue #595] 个人请求发送中跨快照重复提交只受理一次", async t => {
+  const view = await historyWorkbench(t, false, { workflowAdmission: true });
+  const release = view.holdReceipt();
+  const { status, retry } = await view.send();
+  const original = view.posts[0];
+  assert.ok(original);
+
+  delete view.session.workflowAdmission;
+  view.refresh();
+  view.submit();
+  await delay(0);
+  assert.deepEqual(view.legacyPosts, []);
+  assert.deepEqual(view.posts, [original]);
+  assert.equal(view.prompt.value, original.prompt);
+  assert.match(status.textContent, /正在发送/);
+
+  view.session.workflowAdmission = true;
+  view.refresh();
+  view.submit();
+  assert.deepEqual(view.posts, [original]);
+  release(Response.json({ flowId: view.sent, requestId: original.requestId }, { status: 202 }));
+  await delay(0);
+  assert.equal(status.textContent, `已受理 · ${view.sent}`);
+  assert.equal(retry.hidden, true);
+  assert.equal(view.prompt.value, "");
+  assert.equal(view.submissions.childElementCount, 1);
+  assert.deepEqual(view.requests, ["POST /api/workflows"]);
+});
+
+test("[AC-1] [Issue #595] 个人丢失回执后等待受理能力恢复并复用原请求", async t => {
+  const view = await historyWorkbench(t, true, { workflowAdmission: true });
+  const { status, retry } = await view.send();
+  const original = view.posts[0];
+  assert.ok(original);
+  assert.match(status.textContent, /可重试原请求/);
+
+  delete view.session.workflowAdmission;
+  view.refresh();
+  retry.dispatchEvent(new Event("click"));
+  view.submit();
+  await delay(0);
+  assert.deepEqual(view.legacyPosts, []);
+  assert.deepEqual(view.posts, [original]);
+  assert.match(status.textContent, /受理服务恢复后可重试原请求/);
+  assert.equal(retry.hidden, false);
+  assert.equal(view.prompt.value, original.prompt);
+
+  view.session.workflowAdmission = true;
+  view.refresh();
+  const release = view.holdReceipt();
+  retry.dispatchEvent(new Event("click"));
+  view.submit();
+  assert.deepEqual(view.posts, [original, original]);
+  release(Response.json({ flowId: view.sent, requestId: original.requestId }, { status: 202 }));
+  await delay(0);
+  assert.equal(status.textContent, `已受理 · ${view.sent}`);
+  assert.equal(retry.hidden, true);
+  assert.equal(view.prompt.value, "");
+  assert.equal(view.submissions.childElementCount, 1);
+  assert.deepEqual(view.requests, ["POST /api/workflows", "POST /api/workflows"]);
+});
+
 test("[AC-2] [Issue #595] 无能力字段的个人继续走旧提交并在成功后清空输入", async t => {
   const view = await historyWorkbench(t, false, {});
   view.edit("旧版个人需求");

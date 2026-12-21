@@ -50,7 +50,10 @@ export function createWorkflowComposer(node, actionButton, start, promptBox, {
     const actor = draft.actor;
     const current = () => scope === composer && sameMember(actor, currentMember());
     if (!current() || actor?.id === "reviewer" || draft.sending || draft.flowId) return;
-    if (!actor && (!canSubmit() || !workflowAdmission())) return;
+    if (!actor && (!canSubmit() || !workflowAdmission())) {
+      draft.status.textContent = `「${draft.prompt.slice(0, 48)}」暂时无法重试。受理服务恢复后可重试原请求。`;
+      return;
+    }
     const requestId = nextRequest();
     draft.sending = true;
     draft.retry.setAttribute("aria-disabled", "true");
@@ -255,13 +258,18 @@ export function createWorkflowComposer(node, actionButton, start, promptBox, {
     event.preventDefault();
     const member = currentMember();
     if (!canSubmit() || member?.id === "reviewer") return;
+    const scope = composer;
+    const draft = scope.drafts.get(scope.version);
+    if (draft) {
+      await sendSubmission(scope, draft);
+      return;
+    }
     if ((!member && !workflowAdmission()) || !globalThis.crypto?.randomUUID) {
       if (await post("/api/workflows", { prompt: promptBox.value })) start.reset();
       return;
     }
     if (!promptBox.value.trim()) return;
-    const scope = composer;
-    await sendSubmission(scope, scope.drafts.get(scope.version) ?? createSubmission(scope, member));
+    await sendSubmission(scope, createSubmission(scope, member));
   });
 
   return {
