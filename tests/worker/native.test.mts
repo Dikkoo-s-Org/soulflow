@@ -1,11 +1,14 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { execFileSync } from "node:child_process";
+import { setTimeout as sleep } from "node:timers/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { startCodexWorkspaceTask } from "../../src/execution/codex/attempt.mts";
 import { readEditableFiles, prepareCodeProposal } from "../../src/execution/local-code-changes.mts";
 import { nativeEnabled, openNativeWorkspace } from "../../src/execution/code-worker/workspace.mts";
+import { isolatedIssueCheck } from "../../src/execution/issue/isolation.mts";
 
 test("[AC-2] [Issue #604] 设备按仓库、工单和固定提交选择原生模式", () => {
   const work = { repo: "org/name", issue: 9, revision: "a".repeat(40) };
@@ -27,7 +30,10 @@ test("[AC-1][AC-2] [Issue #604] 仅授权文件副本跨命令保留，失败后
     await mkdir(join(root, ".git"), { recursive: true });
     await mkdir(join(root, "src"));
     await writeFile(join(root, ".git", "config"), "private");
-    await writeFile(join(root, "package.json"), "{}");
+    await writeFile(join(root, "package.json"), JSON.stringify({ scripts: { check: "node proxies.js" } }));
+    await writeFile(join(root, "proxies.js"),
+      "process.exit(Object.entries(process.env).some(([k,v]) => /^(https?|ftp|all|no)_proxy$/i.test(k) && v) ? 1 : 0);");
+    await isolatedIssueCheck(root, image, 30_000, t.signal, false);
     const path = "src/sample.js";
     await writeFile(join(root, path), "process.exit(1);");
     const sources = await readEditableFiles(root, [path]);
@@ -36,6 +42,7 @@ test("[AC-1][AC-2] [Issue #604] 仅授权文件副本跨命令保留，失败后
     assert.match(await workspace.run("node src/sample.js", t.signal), /exit=1/);
     assert.match(await workspace.run("echo bad > package.json", t.signal), /exit=[1-9]/);
     const isolated = "test ! -r .git/config && test ! -S /var/run/docker.sock && "
+      + "node proxies.js && "
       + "node -e 'process.exit(Object.values(require(\"node:os\").networkInterfaces()).flat().some(a => !a.internal) ? 1 : 0)'";
     assert.match(await workspace.run(isolated, t.signal), /exit=0/);
     assert.match(await workspace.run("echo 'process.exit(0);' > src/sample.js", t.signal), /exit=0/);
@@ -44,9 +51,22 @@ test("[AC-1][AC-2] [Issue #604] 仅授权文件副本跨命令保留，失败后
     assert.deepEqual(checked.changes.map(c => c.path), [path]);
     assert.equal(await readFile(join(root, path), "utf8"), "process.exit(1);");
     const controller = new AbortController();
-    const running = workspace.run("sleep 30", controller.signal);
-    controller.abort();
-    await assert.rejects(running);
+    const running = assert.rejects(workspace.run("hostname > src/sample.js && sleep 30", controller.signal));
+    const dir = (await readdir(target)).find(entry => entry.startsWith("native-"));
+    assert.ok(dir);
+    let id = "";
+    try {
+      for (let i = 0; i < 100; i++) {
+        id = (await readFile(join(target, dir, path), "utf8")).trim();
+        if (/^[a-f0-9]{12}$/.test(id)) break;
+        await sleep(50);
+      }
+      assert.match(id, /^[a-f0-9]{12}$/);
+    } finally {
+      controller.abort();
+      await running;
+    }
+    assert.equal(execFileSync("docker", ["ps", "-aq", "--filter", `id=${id}`], { encoding: "utf8" }).trim(), "");
   });
 
 test("[AC-1] [Issue #604] 真机 Codex 在同一会话看到失败、修改副本并重新运行", {

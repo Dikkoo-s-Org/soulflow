@@ -7,6 +7,7 @@ import { scrubAuditText } from "../../audit/redaction.mts";
 import { codeEditFileHardLimit, runtimeTimeout } from "../../config/runtime.mts";
 import { deliveryPath, readEditableFile, type readEditableFiles } from "../local-code-changes.mts";
 import type { CodeWork } from "./protocol.mts";
+import { offlineContainerArgs } from "../offline-container.mts";
 
 const exec = promisify(execFile);
 type Sources = Awaited<ReturnType<typeof readEditableFiles>>;
@@ -17,6 +18,8 @@ export function nativeEnabled(work: Pick<CodeWork, "repo" | "issue" | "revision"
 }
 
 export async function openNativeWorkspace(target: string, workspace: string, image: string, sources: Sources) {
+  const uid = process.getuid?.();
+  if (!uid) throw Error("原生开发需要非 root 用户运行设备。");
   const root = await realpath(workspace);
   const scratch = await realpath(await mkdtemp(join(target, "native-")));
   if ([root, scratch].some(path => /[,"\r\n]/.test(path)) || !image || image.startsWith("-")) {
@@ -30,24 +33,29 @@ export async function openNativeWorkspace(target: string, workspace: string, ima
     await writeFile(file, source.content, { flag: "wx", mode: 0o600 });
     mounts.push("--mount", `type=bind,source=${file},target=/workspace/${path}`);
   }
-  const uid = process.getuid?.() || 65534;
   const cleanup = runtimeTimeout("SOULFLOW_DOCKER_CLEANUP_TIMEOUT_MS");
   // 不给模型宿主终端。每条命令在新容器运行，不保留后台进程、临时文件或修改过的工具。
   async function run(command: string, signal: AbortSignal) {
     signal.throwIfAborted();
     const name = `souflow-native-${randomUUID()}`;
-    const args = ["run", "--rm", "--name", name, "--pull=never", "--network=none", "--read-only",
+    const args = ["create", "--rm", "--name", name, "--pull=never", ...offlineContainerArgs, "--read-only",
       "--user", String(uid), "--cap-drop=ALL", "--security-opt=no-new-privileges", "--pids-limit=128",
       "--memory=2g", "--cpus=2", "--ulimit", `fsize=${codeEditFileHardLimit}`,
       "--tmpfs", "/tmp:exec,size=128m", "--tmpfs", "/workspace/.git:ro,size=1m", "--workdir", "/workspace",
       "-e", "HOME=/tmp", "-e", "npm_config_cache=/tmp/npm-cache", ...mounts, "--entrypoint", "/bin/sh", image, "-c", command];
     try {
-      const { stdout, stderr } = await exec("docker", args, { signal, maxBuffer: 512 * 1024 });
+      // 创建期间还没有用户进程。等容器注册完再响应取消，避免清理先于创建、迟到的命令仍会启动。
+      await exec("docker", args, { timeout: cleanup }).catch(() => { throw Error("无法创建隔离容器。"); });
+      signal.throwIfAborted();
+      const { stdout, stderr } = await exec("docker", ["start", "-a", name], { signal, maxBuffer: 512 * 1024 });
       return feedback(0, stdout, stderr);
     } catch (error) {
       const failed = error as { code?: number | string; stdout?: string; stderr?: string };
       if (signal.aborted || typeof failed.code !== "number" || failed.code === 125) {
-        await exec("docker", ["rm", "-f", name], { timeout: cleanup }).catch(() => undefined);
+        await exec("docker", ["rm", "-f", name], { timeout: cleanup }).catch(async () => {
+          const { stdout } = await exec("docker", ["ps", "-aq", "--filter", `name=^/${name}$`], { timeout: cleanup });
+          if (stdout.trim()) throw Error("隔离容器清理失败，请检查设备。");
+        });
         throw Error("隔离命令中断，未接受工作区变更。");
       }
       return feedback(failed.code, failed.stdout ?? "", failed.stderr ?? "");

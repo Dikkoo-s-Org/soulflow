@@ -14,6 +14,7 @@ import { deliveryTestPath, type DeliveryValidation, type RepositoryJestCheck } f
 import { diagnoseIsolationFailure, fullCheckAssertionEvidence, readAssertionDiagnostics } from "../isolation-evidence.mts";
 import { readEditableFile } from "../local-code-changes.mts";
 import { readFocusedTests, readJestTests, readSkippedTests } from "./validation-output.mts";
+import { offlineContainerArgs } from "../offline-container.mts";
 
 const exec = promisify(execFile);
 const runnerPath = "/souflow-issue-check.sh";
@@ -50,7 +51,7 @@ async function runIssueContainer(workspace: string, image: string, signal: Abort
       "--security-opt=no-new-privileges", "--pids-limit=256", "--tmpfs", "/tmp:exec",
       "--mount", `type=bind,source=${workspace},target=/workspace${install ? "" : ",readonly"}`,
       "--workdir", "/workspace", "-e", "npm_config_cache=/tmp/npm-cache",
-      ...(!install ? ["--network=none", "--mount", `type=bind,source=${diagnostics},target=${diagnosticsPath},readonly`, ...mounts] : []),
+      ...(!install ? [...offlineContainerArgs, "--mount", `type=bind,source=${diagnostics},target=${diagnosticsPath},readonly`, ...mounts] : []),
       image, ...command], { maxBuffer: 2 * 1024 * 1024, signal });
   } finally { await exec("docker", ["rm", "-f", name], { timeout: cleanupTimeout }).catch(() => undefined); }
 }
