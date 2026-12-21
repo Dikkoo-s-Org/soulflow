@@ -424,8 +424,12 @@ for (const personal of [false, true]) {
       const buildServer = () => createWorkbenchServer(undefined, [workspace, options => {
         if (options.prompt.includes("独立占位需求")) {
           occupied = true;
-          void setImmediate().then(() => options.onThread?.(randomUUID()));
-          return { ...blocker, answerQuestions: () => false,
+          // 后续阶段复用已释放的占位器时，也必须先确认本次启动再报告完成。
+          const finished = setImmediate().then(() => {
+            options.onThread?.(randomUUID());
+            return blocker.finished;
+          });
+          return { finished, close: blocker.close, answerQuestions: () => false,
             output: () => output489(options.outputSchema?.required, "独立产物", false) };
         }
         const fields = options.outputSchema?.required;

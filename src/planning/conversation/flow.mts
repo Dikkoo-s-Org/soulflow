@@ -262,10 +262,20 @@ export function createConversationFlows(runPhase: RunPhase, limit: number, recor
     return true;
   }
 
+  // 阶段结束与释放领取记录必须同时落库。保存失败或启动未确认时仍由原尝试占有。
+  function saveSettledPhase(flow: Flow, event: ConversationEvent, entry?: { admission: WorkflowAdmission }) {
+    if (!entry) return save(flow, event);
+    const { memberId, requestId, promptSha256 } = entry.admission;
+    const admission = { memberId, requestId, promptSha256 };
+    if (!save(flow, event, admission)) return false;
+    entry.admission = admission;
+    return true;
+  }
+
   async function run(flow: Flow, admitted = false) {
     let phaseTitle: string | undefined;
     let failureReason: PhaseFailureReason | undefined;
-    let readySaved = false;
+    let terminalSaved = false;
     try {
       if (loadProject && !flow.project) {
         const context = await loadProject(flow);
@@ -284,7 +294,7 @@ export function createConversationFlows(runPhase: RunPhase, limit: number, recor
           const next: Flow = { ...flow, ...prepared, status: "ready" };
           if (!save(next, { kind: "flow.finished", flowId: flow.id, details: { status: "ready" } })) return;
           Object.assign(flow, next);
-          readySaved = true;
+          terminalSaved = true;
           return;
         }
       }
@@ -321,11 +331,8 @@ export function createConversationFlows(runPhase: RunPhase, limit: number, recor
             const next: Flow = { ...flow, clarifications: answers, status: entry ? "queued" : "running" };
             if (entry) {
               // 保留原受理键及当前调度任务。下一次取得共享执行位时重新领取同一阶段。
-              const { memberId, requestId, promptSha256 } = entry.admission;
-              const admission = { memberId, requestId, promptSha256 };
-              if (!save(next, { kind: "flow.resumed", flowId: flow.id,
-                details: { completedPhases: ordinal } }, admission)) return false;
-              entry.admission = admission;
+              if (!saveSettledPhase(next, { kind: "flow.resumed", flowId: flow.id,
+                details: { completedPhases: ordinal } }, entry)) return false;
             } else if (!save(next, { kind: "phase.started", flowId: flow.id, subject: phase.title })) return false;
             Object.assign(flow, next);
             return true;
@@ -335,6 +342,12 @@ export function createConversationFlows(runPhase: RunPhase, limit: number, recor
         const attempt = entry?.admission.attempt;
         if (admitted && !attempt) return;
         if ((attempt && !attempt.started) || result === "interrupted") {
+          if (attempt?.started && current() === attempt.id) {
+            terminalSaved = saveSettledPhase({ ...flow, status: "interrupted" }, {
+              kind: "flow.finished", flowId: flow.id, attemptId: attempt.id,
+              details: { status: "interrupted", phase: phaseTitle },
+            }, entry);
+          }
           flow.status = "interrupted";
           return;
         }
@@ -364,17 +377,12 @@ export function createConversationFlows(runPhase: RunPhase, limit: number, recor
         }
         // 报告与对应版本的评价通过同一次检查点保存，不先发布未绑定的通过状态。
         const next = { ...flow, outputs: [...flow.outputs, output], ...(planning ? { planning } : {}) };
-        const admission = entry?.admission;
-        if (admission) next.status = "queued";
-        const savedAdmission = admission && {
-          memberId: admission.memberId, requestId: admission.requestId, promptSha256: admission.promptSha256,
-        };
-        if (!save(next, {
+        if (entry) next.status = "queued";
+        if (!saveSettledPhase(next, {
           kind: "phase.completed", flowId: flow.id, attemptId: attempt?.id, subject: phase.title,
           details: { artifacts: targets, ...(clarificationInputs.length ? { clarificationInputs } : {}),
             ...(research && planning ? { planning } : {}) },
-        }, savedAdmission)) throw Error();
-        if (entry && savedAdmission) entry.admission = savedAdmission;
+        }, entry)) throw Error();
         Object.assign(flow, next);
       }
       const clarifications = readClarifications?.(flow.id);
@@ -384,7 +392,7 @@ export function createConversationFlows(runPhase: RunPhase, limit: number, recor
       if (!admitted || flow.status !== "queued") flow.status = "interrupted";
     } finally {
       const attempt = admitted ? admissions.get(flow.id)?.admission.attempt : undefined;
-      if (!readySaved && flows.includes(flow) && flow.status !== "queued" && !save(flow, {
+      if (!terminalSaved && flows.includes(flow) && flow.status !== "queued" && !save(flow, {
         kind: "flow.finished", flowId: flow.id, attemptId: attempt?.id,
         details: { status: flow.status, phase: phaseTitle,
           ...(failureReason ? { reason: failureReason } : {}),
@@ -421,6 +429,7 @@ export function createConversationFlows(runPhase: RunPhase, limit: number, recor
       if (!researchEvaluator || !flows.includes(flow) || flow.status !== "ready") return;
       return evaluateResearchReport(flow, artifact, researchEvaluator);
     },
+    admissionOpen: () => !!store && queue.isOpen(),
     managesAdmission: queue.managesAdmission,
     claimAdmission,
     confirmAdmissionStart,
@@ -439,16 +448,6 @@ export function createConversationFlows(runPhase: RunPhase, limit: number, recor
       flows.push(flow);
       launch(flow);
       return flow;
-    },
-    admitPersonal(input: string, actor: string) {
-      if (!store) return;
-      const available = queue.canAdmitNow();
-      if (available === undefined) return;
-      if (!available) return { status: 409 } as const;
-      // admit 同步保存并安排微任务。成功后在同一调用栈预留，失败时没有待清理的占位。
-      const result = service.admit(input, actor, randomUUID());
-      if (result.status === 202) queue.reserve(result.receipt.flowId);
-      return result;
     },
     admit(input: string, memberId: string, requestId: string, discoveredIssue?: DiscoveredIssue):
       { status: 202; receipt: { flowId: string; status: Flow["status"] } } | { status: 409 | 503 } {
@@ -557,7 +556,6 @@ export function createConversationFlows(runPhase: RunPhase, limit: number, recor
       for (const flow of flows) {
         if (flow.status === "running") record?.({ kind: "flow.finished", flowId: flow.id, details: { status: "reset" } });
       }
-      queue.clearReservations();
       flows.length = 0;
       admissions.clear();
       planTexts.clear();

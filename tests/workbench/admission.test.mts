@@ -32,7 +32,7 @@ const issue592 = { ...makeIssue(42, issue592Body), title: "校正提交按钮文
 const revision592 = "a".repeat(40);
 
 type Admission592Mode = "normal" | "missing" | "stale" | "risk" | "closed" | "volatile" | "busy"
-  | "hold" | "reject" | "retry" | "unclaimed" | "claimed";
+  | "hold" | "reject" | "retry" | "unclaimed" | "claimed" | "unsaved";
 
 async function wait592(check: () => boolean) {
   for (let index = 0; index < 200; index += 1) {
@@ -48,6 +48,7 @@ async function admission592(t: TestContext, database: string, member: boolean, m
   const proposals = audit.checkpoint<IssueProposal>("github-proposals:a/b");
   const events: string[] = [];
   const order: string[] = [];
+  const starts: string[] = [];
   const calls = { planning: 0, evaluation: 0, selection: 0, catalog: 0, sources: 0, review: 0, claim: 0, ready: 0 };
   const issue = mode === "risk" ? { ...issue592, body: issue592Body.replace("将提交按钮的文字改为确认提交", "修改成员权限") } : issue592;
   const candidates = snapshotIssueCandidates([issue]);
@@ -104,7 +105,8 @@ async function admission592(t: TestContext, database: string, member: boolean, m
       if (mode !== "claimed") assert.ok(service.confirmAdmissionStart(flow.id, attempt));
     }
     return "interrupted";
-  }, 1, audit.record, async () => {
+  }, 1, audit.record, async flow => {
+    starts.push(flow.id);
     if (mode === "hold") await gate;
     return { evidence: structuredClone(evidence), planText: "固定项目计划" };
   }, mode === "volatile" ? undefined : {
@@ -119,7 +121,7 @@ async function admission592(t: TestContext, database: string, member: boolean, m
         if (mode === "unclaimed" || (mode === "retry" && calls.ready === 1)) return false;
       }
       // 模拟进程在领取落库之后、最终中断回执落库之前退出。
-      if (mode === "claimed" && value.flow.status === "interrupted") return false;
+      if ((mode === "claimed" || mode === "unsaved") && value.flow.status === "interrupted") return false;
       const saved = stored.save(id, value, event);
       if (saved && event) events.push(event.kind);
       if (saved && value.flow.status === "ready") order.push("ready");
@@ -147,12 +149,16 @@ async function admission592(t: TestContext, database: string, member: boolean, m
   const address = server.address();
   assert.ok(address && typeof address !== "string");
   const origin = `http://${workbenchLoopback}:${address.port}`;
-  async function post(body: object, login: keyof typeof keys = "implementer") {
+  async function request(path: string, body?: object, login: keyof typeof keys | null = "implementer") {
     const headers = new Headers({ origin, "content-type": "application/json" });
-    if (member) headers.set("Authorization", `Basic ${Buffer.from(`${login}:${keys[login]}`).toString("base64")}`);
-    const response = await fetch(`${origin}/api/workflows`, { method: "POST", headers, body: JSON.stringify(body) });
+    if (member && login !== null) headers.set("Authorization", `Basic ${Buffer.from(`${login}:${keys[login]}`).toString("base64")}`);
+    const response = await fetch(`${origin}${path}`, {
+      headers, ...(body ? { method: "POST", body: JSON.stringify(body) } : {}),
+    });
     return { status: response.status, body: await response.json() };
   }
+  const post = (body: object, login?: keyof typeof keys | null) => request("/api/workflows", body, login);
+  const snapshot = () => request("/api/decisions");
   let closed = false;
   async function close() {
     if (closed) return;
@@ -165,7 +171,7 @@ async function admission592(t: TestContext, database: string, member: boolean, m
     audit.close();
   }
   t.after(close);
-  return { post, service, calls, events, order, close, release,
+  return { post, snapshot, service, calls, events, order, starts, close, release,
     setAvailable(value: boolean) { available = value; service.wakeQueued(); },
     rows: () => stored.load(storedFlowField), proposals: () => proposals.load() };
 }
@@ -176,22 +182,37 @@ async function database592(t: TestContext) {
   return join(directory, "audit.sqlite");
 }
 
-for (const member of [false, true]) {
-  test(`[AC-1] [Issue #592] ${member ? "成员正式受理" : "个人仅提交原文"}直接复用冻结工单并在重启后保留交付记录`, async t => {
+for (const member of [false, true]) for (const explicit of [false, true]) {
+  test(`[AC-1] [Issue #594] ${member ? "实施成员" : "个人"}${explicit ? "显式标识" : "仅提交原文"}满载排队后复用冻结工单并保留交付记录`, async t => {
     const database = await database592(t);
     const server = await admission592(t, database, member);
     const requestId = randomUUID();
-    const response = await server.post({ prompt: "开发 #42", ...(member ? { requestId } : {}) });
-    assert.equal(response.status, member ? 202 : 200);
+    server.setAvailable(false);
+    const input = { prompt: "开发 #42", ...(explicit ? { requestId } : {}) };
+    const response = await server.post(input);
+    assert.equal(response.status, explicit ? 202 : 200);
+    assert.equal(server.rows().length, 1);
+    assert.equal(server.rows()[0]?.flow.status, "queued");
+    assert.deepEqual(server.starts, []);
+    assert.deepEqual(server.events, ["request.submitted"]);
+    assert.deepEqual(server.proposals(), []);
     const { flowId } = response.body;
     assert.equal(typeof flowId, "string");
-    if (member) assert.deepEqual(response.body, { flowId, status: "queued" });
-    else {
+    if (explicit) {
+      assert.deepEqual(response.body, { flowId, status: "queued" });
+      assert.deepEqual(await server.post(input), response);
+      assert.equal((await server.post({ prompt: "开发 #43", requestId })).status, 409);
+    } else {
+      assert.equal(response.body.workflowAdmission, true);
       assert.deepEqual(response.body.flows.map((flow: { id: string }) => flow.id), [flowId]);
       assert.equal(Object.hasOwn(response.body, "requestId"), false);
       assert.equal(Object.hasOwn(response.body.flows[0], "admission"), false);
     }
+    assert.equal(server.rows().length, 1);
+    server.setAvailable(true);
+    await wait592(() => server.calls.ready === 1);
     await server.service.settled();
+    assert.deepEqual(server.starts, [flowId]);
     assert.equal(server.calls.planning, 0, "旧 begin 路径会错误启动模型规划");
     const row = server.rows().find(item => item.flow.id === flowId);
     assert.ok(row?.admission);
@@ -201,7 +222,7 @@ for (const member of [false, true]) {
     assert.equal(row.admission.memberId, row.flow.requestedBy);
     assert.equal(row.admission.attempt, undefined);
     assert.equal(row.flow.discoveredIssue, undefined);
-    if (member) assert.equal(row.admission.requestId, requestId);
+    if (explicit) assert.equal(row.admission.requestId, requestId);
     else {
       assert.match(row.admission.requestId, /^[a-f0-9-]{36}$/);
       assert.equal(JSON.stringify(response.body).includes(row.admission.requestId), false);
@@ -234,6 +255,14 @@ for (const member of [false, true]) {
     assert.equal(saved[0]?.items[0]?.issueText, issue592Body);
     assert.deepEqual(saved[0]?.items[0]?.files, ["src/button.mts"]);
     assert.deepEqual(saved[0]?.items[0]?.validation, validation);
+    assert.deepEqual(saved[0]?.items[0]?.dependsOn, []);
+    assert.deepEqual(saved[0]?.items[0]?.criteria, ["AC-1"]);
+    if (explicit) {
+      assert.deepEqual(await server.post(input), { status: 202, body: { flowId, status: "ready" } });
+      assert.deepEqual(server.starts, [flowId]);
+      assert.deepEqual(server.events, ["request.submitted", "flow.finished"]);
+      assert.deepEqual(server.proposals(), saved);
+    }
     await server.close();
     const restored = await admission592(t, database, member);
     await delay(0);
@@ -245,11 +274,20 @@ for (const member of [false, true]) {
 }
 
 for (const mode of ["missing", "stale", "risk", "extra", "closed", "volatile"] as const) {
-  test(`[AC-2] [Issue #592] ${mode} 保留原规划或阻断规则`, async t => {
+  test(`[AC-2] [Issue #594] ${mode} 保留原规划、阻断及兼容受理规则`, async t => {
     const server = await admission592(t, await database592(t), false, mode === "extra" ? "normal" : mode);
     const prompt = mode === "extra" ? "开发 #42，保留原按钮布局" : "开发 #42";
+    const compatible = mode === "closed" || mode === "volatile";
+    const snapshot = await server.snapshot();
+    assert.equal(snapshot.status, 200);
+    assert.equal(Object.hasOwn(snapshot.body, "workflowAdmission"), !compatible);
+    if (compatible) {
+      assert.equal((await server.post({ prompt, requestId: randomUUID() })).status, 403);
+      assert.equal(server.rows().length, 0);
+    } else assert.equal(snapshot.body.workflowAdmission, true);
     const response = await server.post({ prompt });
     assert.equal(response.status, 200);
+    assert.equal(Object.hasOwn(response.body, "workflowAdmission"), !compatible);
     await server.service.settled();
     const flow = server.service.list().find(item => item.id === response.body.flowId);
     assert.ok(flow);
@@ -269,28 +307,38 @@ for (const mode of ["missing", "stale", "risk", "extra", "closed", "volatile"] a
   });
 }
 
-test("[AC-2] [Issue #592] 显式标识、成员身份和普通请求保持原契约", async t => {
+test("[AC-2] [Issue #594] 非法标识和未授权身份不受理，登录名 personal 仍按实施成员处理", async t => {
   const personal = await admission592(t, await database592(t), false);
-  assert.equal((await personal.post({ prompt: "开发 #42", requestId: randomUUID() })).status, 403);
   assert.equal((await personal.post({ prompt: "开发 #42", requestId: "invalid" })).status, 422);
   assert.equal((await personal.post({ prompt: "\uD800" })).status, 422);
+  for (const requestId of [null, "", 42, false, {}, []]) {
+    assert.equal((await personal.post({ prompt: "普通需求", requestId })).status, 422);
+  }
   assert.equal(personal.rows().length, 0);
+  assert.deepEqual(personal.starts, []);
   for (const body of [{ prompt: "普通需求" }, { prompt: "开发 #42", extra: true }, { prompt: "    开发 #42" }]) {
     const response = await personal.post(body);
     assert.equal(response.status, 200);
     await personal.service.settled();
     const row = personal.rows().find(item => item.flow.id === response.body.flowId);
     assert.ok(row);
-    assert.equal(row.admission, undefined);
+    assert.equal(row.admission?.memberId, "personal");
     assert.equal(row.flow.prompt, body.prompt);
+    assert.equal(response.body.workflowAdmission, true);
   }
   const members = await admission592(t, await database592(t), true);
+  assert.equal((await members.post({ prompt: "开发 #42" }, null)).status, 401);
+  assert.equal((await members.post({ prompt: "普通需求", requestId: randomUUID() }, "reviewer")).status, 403);
+  assert.equal((await members.post({ prompt: "普通需求", requestId: "invalid" }, "personal")).status, 422);
+  assert.equal(members.rows().length, 0);
+  assert.deepEqual(members.starts, []);
   const plain = await members.post({ prompt: "开发 #42" }, "personal");
   assert.equal(plain.status, 200);
   await members.service.settled();
   assert.equal(members.rows()[0]?.flow.requestedBy, "personal");
-  assert.equal(members.rows()[0]?.admission, undefined);
-  assert.equal(members.calls.planning, 1);
+  assert.equal(members.rows()[0]?.admission?.memberId, "personal");
+  assert.equal(members.rows()[0]?.flow.direct?.issue, 42);
+  assert.equal(members.calls.planning, 0);
   assert.equal((await members.post({ prompt: "开发 #42" }, "reviewer")).status, 403);
   members.setAvailable(false);
   const requestId = randomUUID();
@@ -300,71 +348,137 @@ test("[AC-2] [Issue #592] 显式标识、成员身份和普通请求保持原契
   assert.equal(queued.body.status, "queued");
   assert.deepEqual(await submit("开发 #42"), queued);
   assert.equal((await submit("开发 #43")).status, 409);
-  assert.equal(members.rows().length, 2);
+  const other = await members.post({ prompt: "开发 #42", requestId }, "personal");
+  assert.equal(other.status, 202);
+  assert.notEqual(other.body.flowId, queued.body.flowId);
+  assert.deepEqual(await members.post({ prompt: "开发 #42", requestId }, "personal"), other);
+  assert.equal(members.rows().length, 3);
+  assert.equal(members.rows().find(row => row.flow.id === other.body.flowId)?.admission?.memberId, "personal");
+  assert.equal(members.rows().find(row => row.flow.id === queued.body.flowId)?.admission?.memberId, "implementer");
   assert.equal(members.calls.claim, 0);
 });
 
-test("[AC-2] [Issue #592] 满载拒绝且并发请求只能取得最后一个名额，结束后释放", async t => {
-  const server = await admission592(t, await database592(t), false, "hold");
+for (const member of [false, true]) test(`[AC-1] [Issue #594] ${member ? "实施成员" : "个人"}普通需求满载受理、幂等重放及单槽顺序启动`, async t => {
+  const server = await admission592(t, await database592(t), member, "hold");
   server.setAvailable(false);
-  assert.equal((await server.post({ prompt: "开发 #42" })).status, 409);
+  const prompt = "  普通需求\n保留原文  ";
+  const requestId = randomUUID();
+  const input = { prompt, requestId };
+  const [first, replay] = await Promise.all([server.post(input), server.post(input)]);
+  assert.equal(first.status, 202);
+  assert.deepEqual(first.body, { flowId: first.body.flowId, status: "queued" });
+  assert.deepEqual(replay, first);
+  assert.equal((await server.post({ prompt: prompt.trim(), requestId })).status, 409);
+  assert.equal(server.rows().length, 1);
+  assert.equal(server.rows()[0]?.flow.prompt, prompt);
+  assert.equal(server.rows()[0]?.admission?.requestId, requestId);
+  assert.equal(server.rows()[0]?.admission?.memberId, member ? "implementer" : "personal");
+  const legacy = await server.post({ prompt });
+  const repeated = await server.post({ prompt });
+  const ids = [first.body.flowId, legacy.body.flowId, repeated.body.flowId];
+  assert.equal(new Set(ids).size, 3);
+  const rows = server.rows();
+  assert.equal(rows.length, 3);
+  assert.equal(new Set(rows.map(row => row.admission?.requestId)).size, 3);
+  for (const response of [legacy, repeated]) {
+    assert.equal(response.status, 200);
+    assert.equal(response.body.workflowAdmission, true);
+    const row = rows.find(item => item.flow.id === response.body.flowId);
+    assert.ok(row?.admission);
+    assert.match(row.admission.requestId, /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/);
+    assert.equal(row.flow.prompt, prompt);
+    assert.equal(row.flow.status, "queued");
+    assert.equal(JSON.stringify(response.body).includes(row.admission.requestId), false);
+    assert.equal(Object.hasOwn(response.body, "requestId"), false);
+  }
+  assert.deepEqual(server.starts, []);
+  assert.equal(server.calls.planning, 0);
+  assert.equal((await server.snapshot()).body.workflowAdmission, true);
+  server.setAvailable(true);
+  await wait592(() => server.starts.length > 0);
+  assert.deepEqual(server.starts, [first.body.flowId]);
+  assert.deepEqual(await server.post(input), first);
+  assert.deepEqual(server.starts, [first.body.flowId]);
+  server.release();
+  await wait592(() => server.service.list().every(flow => flow.status === "interrupted"));
+  await server.service.settled();
+  assert.deepEqual(server.starts, ids);
+  assert.equal(server.calls.planning, 3);
+  assert.equal(server.events.filter(kind => kind === "request.submitted").length, 3);
+  assert.equal(server.events.filter(kind => kind === "phase.started").length, 3);
+  assert.deepEqual(await server.post(input), {
+    status: 202, body: { flowId: first.body.flowId, status: "interrupted" },
+  });
+  assert.equal(server.rows().length, 3);
+  assert.deepEqual(server.starts, ids);
+  assert.equal(server.calls.claim, 0);
+});
+
+test("[AC-2] [Issue #594] 快照动态反映队列开放状态，兼容入口的旧记录重启后不补造标识", async t => {
+  const database = await database592(t);
+  const server = await admission592(t, database, true);
+  const { service } = server;
+  const checkAdmission = async (enabled: boolean) => {
+    const snapshot = await server.snapshot();
+    assert.equal(snapshot.status, 200);
+    assert.equal(Object.hasOwn(snapshot.body, "workflowAdmission"), enabled);
+    if (enabled) assert.equal(snapshot.body.workflowAdmission, true);
+  };
+  await checkAdmission(true);
+  server.setAvailable(false);
+  await checkAdmission(true);
+  service.closeQueue();
+  await checkAdmission(false);
+  assert.equal((await server.post({ prompt: "旧请求" })).status, 409);
   assert.equal(server.rows().length, 0);
   server.setAvailable(true);
-  const submit = () => server.post({ prompt: "开发 #42" });
-  const results = await Promise.all([submit(), submit(), submit()]);
-  assert.deepEqual(results.map(item => item.status).sort(), [200, 409, 409]);
-  assert.equal(server.rows().length, 1);
-  assert.equal(server.rows()[0]?.flow.id, results.find(item => item.status === 200)?.body.flowId);
-  assert.equal((await server.post({ prompt: "普通需求" })).status, 409);
-  server.release();
-  await server.service.settled();
-  assert.equal((await submit()).status, 200);
-  await server.service.settled();
-  assert.equal(server.rows().length, 2);
-  assert.equal(new Set(server.rows().map(row => row.admission?.requestId)).size, 2);
-  assert.equal(server.calls.planning + server.calls.claim, 0);
-});
-
-test("[AC-2] [Issue #592] 同步预留先于队列微任务，启动不重复计数，关闭和重置释放预留", async t => {
-  const server = await admission592(t, await database592(t), false, "hold");
-  const { service } = server;
-  const submit = () => service.admitPersonal("开发 #42", "personal");
-  assert.equal(submit()?.status, 202);
-  assert.equal(submit()?.status, 409);
-  assert.equal(service.begin("普通需求", "personal"), undefined);
-  assert.equal(service.list().length, 1);
-  service.closeQueue();
-  assert.equal(submit(), undefined);
-  service.reset();
-  service.openQueue(() => true);
-  assert.equal(submit()?.status, 202);
-  service.reset();
-  assert.equal(submit()?.status, 202);
-  await delay(0);
-  const flow = service.list()[0];
-  assert.ok(flow && service.managesAdmission(flow.id));
-  assert.equal(submit()?.status, 409);
-  server.release();
+  const legacy = await server.post({ prompt: "旧请求" });
+  assert.equal(legacy.status, 200);
+  assert.equal(Object.hasOwn(legacy.body, "workflowAdmission"), false);
   await service.settled();
-  assert.equal(flow.status, "ready");
-  assert.equal(submit()?.status, 202);
+  const row = server.rows()[0];
+  assert.ok(row);
+  assert.equal(row.flow.id, legacy.body.flowId);
+  assert.equal(row.flow.status, "interrupted");
+  assert.equal(row.admission, undefined);
+  service.openQueue(() => true);
+  await checkAdmission(true);
+  await server.close();
+  const restored = await admission592(t, database, true);
+  await delay(0);
+  assert.deepEqual(restored.rows(), [row]);
+  assert.deepEqual(restored.starts, []);
+  const flow = restored.service.list()[0];
+  assert.ok(flow);
+  assert.equal(restored.service.resume(flow, "implementer"), 200);
+  await restored.service.settled();
+  assert.equal(restored.rows()[0]?.admission, undefined);
+  assert.equal(restored.calls.planning, 1);
 });
 
-test("[AC-2] [Issue #592] 受理保存失败返回 503，不回退启动且下一次可受理", async t => {
+for (const explicit of [false, true]) test(`[AC-2] [Issue #594] ${explicit ? "原键重试" : "缺省标识重试"}受理保存失败不回退启动`, async t => {
   const server = await admission592(t, await database592(t), false, "reject");
-  assert.equal((await server.post({ prompt: "开发 #42" })).status, 503);
+  const requestId = randomUUID();
+  const input = { prompt: "开发 #42", ...(explicit ? { requestId } : {}) };
+  assert.equal((await server.post(input)).status, 503);
   await delay(0);
   assert.deepEqual(server.rows(), []);
   assert.deepEqual(server.service.list(), []);
   assert.deepEqual(server.events, []);
   assert.deepEqual(server.order, []);
+  assert.deepEqual(server.starts, []);
+  assert.deepEqual(server.proposals(), []);
   assert.equal(server.calls.planning + server.calls.claim, 0);
-  assert.equal((await server.post({ prompt: "开发 #42" })).status, 200);
+  const retried = await server.post(input);
+  assert.equal(retried.status, explicit ? 202 : 200);
+  assert.equal(server.rows().length, 1);
+  assert.equal(server.rows()[0]?.flow.id, retried.body.flowId);
+  if (explicit) assert.equal(server.rows()[0]?.admission?.requestId, requestId);
   await server.service.settled();
   assert.equal(server.rows()[0]?.flow.status, "ready");
 });
 
-test("[AC-2] [Issue #592] 就绪保存失败先重试，成功前禁止交付", async t => {
+test("[AC-2] [Issue #594] 就绪保存失败先重试，成功前禁止交付", async t => {
   const server = await admission592(t, await database592(t), false, "retry");
   const response = await server.post({ prompt: "开发 #42" });
   assert.equal(response.status, 200);
@@ -380,12 +494,39 @@ test("[AC-2] [Issue #592] 就绪保存失败先重试，成功前禁止交付", 
   assert.equal(server.calls.planning + server.calls.claim, 0);
 });
 
+for (const mode of ["normal", "unsaved"] as const) {
+  test(`[AC-2] [Issue #594] ${mode} 开工后只允许原提交人继续已保存中断回执的阶段`, async t => {
+    const database = await database592(t);
+    const server = await admission592(t, database, true, mode);
+    const input = { prompt: "普通需求", requestId: randomUUID() };
+    const { body: { flowId } } = await server.post(input);
+    await server.service.settled();
+    assert.equal(server.calls.planning, 1);
+    const saved = server.rows()[0];
+    assert.equal(saved?.flow.status, mode === "normal" ? "interrupted" : "running");
+    assert.equal(saved?.admission?.attempt?.started, mode === "normal" ? undefined : true);
+    await server.close();
+    const restored = await admission592(t, database, true);
+    const [flow] = restored.service.list();
+    assert.ok(flow);
+    assert.deepEqual(await restored.post(input), { status: 202, body: { flowId, status: "interrupted" } });
+    assert.equal(restored.calls.planning, 0);
+    assert.equal(restored.service.resume(flow, "personal"), 409);
+    assert.equal(restored.service.resume(flow, "implementer"), mode === "normal" ? 200 : 409);
+    assert.equal(restored.service.resume(flow, "implementer"), 409);
+    await restored.service.settled();
+    assert.equal(restored.calls.planning, mode === "normal" ? 1 : 0);
+    assert.equal(restored.rows()[0]?.admission?.requestId, input.requestId);
+  });
+}
+
 for (const mode of ["unclaimed", "claimed"] as const) {
-  test(`[AC-2] [Issue #592] ${mode} 重启只推进未领取请求，保留原尝试及中断回执`, async t => {
+  test(`[AC-2] [Issue #594] ${mode} 重启只推进未领取请求，保留原尝试及中断回执`, async t => {
     const database = await database592(t);
     const server = await admission592(t, database, false, mode);
-    const response = await server.post({ prompt: "开发 #42" });
-    assert.equal(response.status, 200);
+    const input = { prompt: "开发 #42", requestId: randomUUID() };
+    const response = await server.post(input);
+    assert.equal(response.status, 202);
     await server.service.settled();
     const before = server.rows()[0];
     assert.ok(before?.admission);
@@ -401,7 +542,13 @@ for (const mode of ["unclaimed", "claimed"] as const) {
     assert.ok(after?.admission);
     assert.equal(after.flow.id, before.flow.id);
     assert.equal(after.admission.requestId, before.admission.requestId);
+    assert.equal(after.admission.requestId, input.requestId);
+    assert.deepEqual(await restored.post(input), {
+      status: 202, body: { flowId: after.flow.id, status: after.flow.status },
+    });
+    assert.equal(restored.rows().length, 1);
     if (mode === "claimed") {
+      assert.deepEqual(restored.starts, []);
       assert.equal(after.flow.status, "interrupted");
       assert.deepEqual(after.admission.attempt, before.admission.attempt);
       assert.equal(after.admission.attempt?.started, false);
@@ -484,7 +631,7 @@ test("[Issue #473] [AC-1] [AC-2] 冻结工单先校验证据，计划保存后�
   });
 });
 
-test("AC-2 演示决策快照返回配置的输入限制和空列表，省略成员身份", async t => {
+test("[AC-2] [Issue #594] 演示快照省略正式受理能力并保留原提交行为", async t => {
   const inputLimits = { promptMaxLength: 512, answerMaxLength: 256 };
   const server = await start(t, undefined, { inputLimits }, ":memory:");
   const response = await fetch(new URL("/api/decisions", server.url));
@@ -497,6 +644,11 @@ test("AC-2 演示决策快照返回配置的输入限制和空列表，省略成
   assert.deepEqual(snapshot.dispatches, []);
   assert.equal(Object.hasOwn(snapshot, "issuePlans"), false);
   assert.equal(Object.hasOwn(snapshot, "deliveryReviews"), false);
+  assert.equal(Object.hasOwn(snapshot, "workflowAdmission"), false);
+  assert.equal((await server.post("/api/workflows", { prompt: "演示需求", requestId: randomUUID() }, server.url)).status, 403);
+  const legacy = await server.post("/api/workflows", { prompt: "演示需求" }, server.url);
+  assert.equal(legacy.status, 200);
+  assert.equal(Object.hasOwn(await legacy.json(), "workflowAdmission"), false);
 });
 
 test("AC-1/4/6 三槽满载仍可受理，重启只推进未领取需求", { timeout: 15_000 }, async t => {
@@ -533,7 +685,6 @@ test("AC-1/4/6 三槽满载仍可受理，重启只推进未领取需求", { tim
     const response = await server.post("/api/sessions", { prompt: "合成占位" }, server.url, owner);
     assert.equal(response.status, index < 3 ? 200 : 409);
   }
-  assert.equal((await submit("旧请求")).status, 409);
   const key = randomUUID();
   const responseA = await submit("合成 A", key);
   const responseB = await submit("合成 B", randomUUID());
@@ -544,13 +695,27 @@ test("AC-1/4/6 三槽满载仍可受理，重启只推进未领取需求", { tim
   assert.equal(a.status, "queued");
   assert.equal(b.status, "queued");
   assert.notEqual(a.flowId, b.flowId);
+  const legacy = await submit("旧请求");
+  const legacyBody = await legacy.json();
+  await t.test("[AC-1] [Issue #594] 三个真实会话占满执行位时旧请求仍进入正式队列", async () => {
+    assert.equal(legacy.status, 200);
+    assert.equal(legacyBody.workflowAdmission, true);
+    assert.equal(typeof legacyBody.flowId, "string");
+    assert.equal(Object.hasOwn(legacyBody, "requestId"), false);
+    assert.equal(legacyBody.flows.find((flow: { id: string }) => flow.id === legacyBody.flowId)?.status, "queued");
+    assert.equal(attempts.length, 3);
+    assert.equal((await server.post("/api/sessions", { prompt: "仍然满载" }, server.url, owner)).status, 409);
+  });
   assert.deepEqual(await (await submit("合成 A", key)).json(), a);
   assert.equal((await submit("改文", key)).status, 409);
-  assert.equal((await history(a.flowId)).status, 401);
-  for (const login of ["reviewer", "second"] as const) {
-    assert.equal((await history(a.flowId, credential(login))).status, 200);
-  }
-  assert.equal((await history(randomUUID(), owner)).status, 404);
+  await t.test("[AC-2] [Issue #594] 正式受理沿用成员登录和历史读取权限", async () => {
+    assert.equal((await history(a.flowId)).status, 401);
+    for (const login of ["reviewer", "second"] as const) {
+      assert.equal((await history(a.flowId, credential(login))).status, 200);
+      assert.equal((await history(legacyBody.flowId, credential(login))).status, 200);
+    }
+    assert.equal((await history(randomUUID(), owner)).status, 404);
+  });
   const busy = new DatabaseSync(database);
   try {
     busy.exec("BEGIN IMMEDIATE");
@@ -564,7 +729,8 @@ test("AC-1/4/6 三槽满载仍可受理，重启只推进未领取需求", { tim
   assert.equal(decisions.status, 200);
   const snapshot = await decisions.json();
   assert.deepEqual(snapshot.member, { id: "implementer", label: "second", login: "second" });
-  assert.deepEqual(snapshot.flows.map((flow: { id: string }) => flow.id).sort(), [a.flowId, b.flowId].sort());
+  assert.equal(snapshot.workflowAdmission, true);
+  assert.deepEqual(snapshot.flows.map((flow: { id: string }) => flow.id).sort(), [a.flowId, b.flowId, legacyBody.flowId].sort());
   assert.deepEqual(snapshot.dispatches, []);
   assert.equal(attempts.length, 3);
 
@@ -590,17 +756,26 @@ test("AC-1/4/6 三槽满载仍可受理，重启只推进未领取需求", { tim
   assert.equal(startEvents.length, 1);
   assert.equal(startEvents[0].attemptId, started[1].attemptId);
   assert.ok(startEvents[0].at >= started[1].at);
-  const { events: interrupted } = await (await history(a.flowId, owner)).json();
-  assert.ok(interrupted.some((event: { attemptId: string; details?: { reconciliation?: string } }) =>
-    event.attemptId === claim.attemptId && event.details?.reconciliation === "start-unconfirmed"));
-  for (let index = 0; index < 2; index += 1) {
-    assert.equal((await server.post(`/api/workflows/${a.flowId}/resume`, {}, server.url, owner)).status, 409);
-  }
-  assert.equal(attempts.filter(attempt => attempt.flow === a.flowId).length, 1);
-  const responseOther = await server.post("/api/workflows", { prompt: "合成 A", requestId: key }, server.url, credential("second"));
-  assert.equal(responseOther.status, 202);
-  assert.notEqual((await responseOther.json()).flowId, a.flowId);
-  assert.equal((await submit("旧请求")).status, 200);
+  await t.test("[AC-2] [Issue #594] 重启保留未确认启动的原领取标识且不重复领取", async () => {
+    const { events: interrupted } = await (await history(a.flowId, owner)).json();
+    assert.ok(interrupted.some((event: { attemptId: string; details?: { reconciliation?: string } }) =>
+      event.attemptId === claim.attemptId && event.details?.reconciliation === "start-unconfirmed"));
+    assert.deepEqual(await (await submit("合成 A", key)).json(), { flowId: a.flowId, status: "interrupted" });
+    for (let index = 0; index < 2; index += 1) {
+      assert.equal((await server.post(`/api/workflows/${a.flowId}/resume`, {}, server.url, owner)).status, 409);
+    }
+    assert.equal(attempts.filter(attempt => attempt.flow === a.flowId).length, 1);
+    await waitFor(legacyBody.flowId);
+    assert.equal(attempts.filter(attempt => attempt.flow === legacyBody.flowId).length, 1);
+  });
+  await t.test("[AC-1] [Issue #594] 不同实施成员的同键请求相互独立，重复旧请求各自受理", async () => {
+    const responseOther = await server.post("/api/workflows", { prompt: "合成 A", requestId: key }, server.url, credential("second"));
+    assert.equal(responseOther.status, 202);
+    assert.notEqual((await responseOther.json()).flowId, a.flowId);
+    const repeated = await submit("旧请求");
+    assert.equal(repeated.status, 200);
+    assert.notEqual((await repeated.json()).flowId, legacyBody.flowId);
+  });
   await t.test("[AC-2] [Issue #421] 非法代理项不能占用受理键，合法替换字符可重放", async () => {
     const id = randomUUID();
     for (const invalid of ["\uD800", "\uDC00"]) assert.equal((await submit(invalid, id)).status, 422);

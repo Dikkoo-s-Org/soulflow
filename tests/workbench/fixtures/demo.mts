@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { DatabaseSync } from "node:sqlite";
 import type { TestContext } from "node:test";
@@ -15,6 +16,15 @@ export type Snapshot = ReturnType<ReturnType<typeof createDecisionDemo>["snapsho
   })[];
   inputLimits: { promptMaxLength: number; answerMaxLength: number };
 };
+
+export function completedPlanning(prefix: string): NonNullable<NonNullable<Parameters<typeof createWorkbenchServer>[1]>[1]> {
+  return options => {
+    queueMicrotask(() => options.onThread?.(randomUUID()));
+    const fields = (options.outputSchema?.required ?? []) as string[];
+    return { finished: Promise.resolve("completed"), close() {}, answerQuestions: () => false,
+      output: () => JSON.stringify(Object.fromEntries(fields.map(field => [field, prefix + field]))) };
+  };
+}
 
 export async function start(t: TestContext, live?: Parameters<typeof createWorkbenchServer>[1],
   options?: Parameters<typeof createWorkbenchServer>[3], auditPath?: string) {
