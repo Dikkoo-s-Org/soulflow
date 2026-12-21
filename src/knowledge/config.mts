@@ -1,6 +1,21 @@
 import { isAbsolute } from "node:path";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+import { localGitTimeoutMs } from "../config/runtime.mts";
+import { matchesGitHubOrigin } from "../connections/github/tracker.mts";
 import { constants, open } from "node:fs/promises";
 import { exactKeys } from "../integrity/fields.mts";
+
+const exec = promisify(execFile);
+
+// 委托只取本机 Git 配置中的唯一仓库名，不随仓库内容、全局配置或历史回执传播。
+export async function delegatedReview(workspace: string, repo: string) {
+  try {
+    const { stdout } = await exec("git", ["-C", workspace, "config", "--local", "--no-includes", "--null",
+      "--get-all", "souflow.knowledgeReviewRepo"], { timeout: localGitTimeoutMs() });
+    return stdout.toLowerCase() === repo.toLowerCase() + "\0" && await matchesGitHubOrigin(workspace, repo);
+  } catch { return false; }
+}
 
 // 常驻服务仅跟随明确指定的审计库。配置独立存放，避免连接串被执行设备继承。
 export async function knowledgeConfig(audit: string | undefined, repo: string) {

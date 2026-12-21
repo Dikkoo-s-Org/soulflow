@@ -1,5 +1,6 @@
 import type { LiveOptions, WorkbenchOptions } from "./server-options.mts";
 import { openKnowledge, validateKnowledge, type Knowledge } from "../knowledge/store.mts";
+import { delegatedReview } from "../knowledge/config.mts";
 import { createGitHubSelector } from "../planning/github-selection.mts";
 import { createConversationDelivery, type IssueProposal } from "./conversation/delivery.mts";
 import { createPlannedIssuePublication, type IssuePublication } from "./issue/publication.mts";
@@ -26,7 +27,7 @@ import { createLocalDispatch, type Run } from "../local-dispatch/batch.mts";
 import { createDispatchMonitor } from "../execution/dispatch-monitor.mts";
 import { createRemoteHandoff, type RemoteDevice, type RemoteJob } from "../execution/remote/handoff.mts";
 import { createCodeWorkerPool, type WorkerAttempt } from "../execution/code-worker/pool.mts";
-import { readCodeWorkerConfig, runtimeInteger, runtimeTimeout } from "../config/runtime.mts";
+import { readCodeWorkerConfig, runtimeInteger, runtimeTimeout, workbenchLoopback as address } from "../config/runtime.mts";
 import { dispatchConcurrency as readDispatchConcurrency,
   githubExecutionMode as readGitHubExecutionMode, inputLimits as readInputLimits, workbenchLimits } from "../config/workbench.mts";
 import { createLocalCodexRuntime, createResearchPlanner } from "./local-codex-runtime.mts";
@@ -58,7 +59,6 @@ import { createRepositoryWorkbench, type RepositoryWorkbenchContext } from "./is
 import type { ReviewIssueDelivery } from "./issue/contracts.mts";
 import { openWorkbenchStores, readStageBackfillIssue, stageBackfillArea } from "./workbench-stores.mts";
 
-const address = "127.0.0.1";
 const defaultLimits = workbenchLimits({});
 const defaultInputLimits = readInputLimits({});
 
@@ -468,7 +468,7 @@ function createSingleWorkbenchServer(receiptDelay?: number, live?: LiveOptions, 
     // 只使用服务端的单仓绑定。未配置或启用成员、多仓时不创建知识连接。
     knowledge = knowledgeDatabase && personal && repo
       ? openKnowledge(knowledgeDatabase, repo, () => github?.experienceDrafts() ?? [],
-        reference => publicPlanningFile(live[0], repo, reference)) : undefined;
+        reference => publicPlanningFile(live[0], repo, reference), () => delegatedReview(live[0], repo)) : undefined;
     const server: Server = createServer(createWorkbenchRequestHandler({
       ...(knowledge ? { knowledge } : {}),
       address, getAddress: repository?.getAddress ?? (() => server.address()), memberFor, workspace: live?.[0], audit, codexLimit: limits.codex,

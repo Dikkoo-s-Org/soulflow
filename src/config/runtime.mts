@@ -31,6 +31,7 @@ export const runtimeTimeout = (name: string) => runtimeInteger(name, 1, 3_600_00
 export const codexTaskTimeoutMs = () => runtimeTimeout("SOULFLOW_CODEX_TASK_TIMEOUT_MS");
 export const planningSnapshotTimeoutMs = () => runtimeTimeout("SOULFLOW_PLANNING_SNAPSHOT_TIMEOUT_MS");
 export const localGitTimeoutMs = () => runtimeTimeout("SOULFLOW_LOCAL_GIT_TIMEOUT_MS");
+export const workbenchLoopback = "127.0.0.1";
 export const evidenceGitTimeoutMs = () => runtimeTimeout("SOULFLOW_EVIDENCE_GIT_TIMEOUT_MS");
 
 // 源码和设备消息按字节限制传输，模型窗口仍由 Codex 按 token 计量。

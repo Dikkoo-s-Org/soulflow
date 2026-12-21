@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
+import { promisify } from "node:util";
+import { fileURLToPath } from "node:url";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -239,6 +241,95 @@ async function start(options: WorkbenchOptions, origin = options.project?.github
   };
   return { read, post, close, url, workspace };
 }
+
+test("[AC-1] [AC-2] [Issue #582] 本地委托绑定仓库和版本，代审保留作者、依据和原文", integration, async () => {
+  assert.ok(database);
+  const repo = `fixture/${randomUUID()}`;
+  const options = { knowledgeDatabase: database, project: { githubRepo: repo } };
+  const app = await start(options);
+  const git = (...args: string[]) => execFileSync("git", ["-C", app.workspace, ...args]);
+  const delegate = (target: string) => git("config", "--local", "souflow.knowledgeReviewRepo", target);
+  const queue = { action: "agent-queue" };
+  const id = randomUUID();
+  const content = { title: "回执", category: "开发", body: "重启后核对原派发，避免重复开发。" };
+  const review = { action: "agent-review", id, version: 1, decision: "approve", reason: "原派发回放证明只启动一次" };
+  try {
+    assert.equal((await app.post({ action: "create", id, version: 0, reason: "复验", content })).status, 200);
+    assert.equal((await app.post(queue)).status, 403);
+    delegate("other/repo");
+    assert.equal((await app.post(review)).status, 403);
+    delegate(repo);
+    assert.equal((await app.post(queue, "https://example.invalid")).status, 403);
+    assert.deepEqual((await (await app.post(queue)).json()).items, [{ id, version: 1, available: true }]);
+    const script = fileURLToPath(new URL("../../scripts/knowledge/agent-review.mts", import.meta.url));
+    git("config", "--local", "souflow.knowledgePort", new URL(app.url).port);
+    const cli = (...args: string[]) => promisify(execFile)(process.execPath,
+      ["--experimental-strip-types", script, ...args], { cwd: app.workspace });
+    assert.deepEqual(JSON.parse((await cli()).stdout), [{ id, version: 1, available: true }]);
+    for (const change of [{ decision: "authorize" }, { author: "owner" }, { reason: " " }, { version: 0 },
+      { reason: "误导\n本人批准" }, { path: "AGENTS.md" }]) {
+      assert.equal((await app.post({ ...review, ...change })).status, 422);
+    }
+    const results = await Promise.all([app.post(review), app.post(review)]);
+    assert.deepEqual(results.map(res => res.status).sort(), [200, 409]);
+    const read = async () => (await (await app.read(`/${id}`)).json());
+    const record = await read();
+    const current = record.history[0];
+    assert.equal(record.history.length, 2);
+    assert.equal(current.author, "souflow");
+    assert.equal(current.status, "approved");
+    assert.equal(current.reason, "Agent 代审通过 · " + review.reason);
+    assert.equal(current.body, content.body);
+    assert.equal(current.source, "复验");
+    assert.equal(record.planning.active, undefined);
+    assert.deepEqual(record.permissions, []);
+    assert.deepEqual((await (await app.post(queue)).json()).items, []);
+    assert.equal((await app.post({ ...review, version: 2, decision: "reject" })).status, 409);
+    assert.equal((await app.post({ action: "revise", id, version: 2, content, reason: "修订" })).status, 200);
+    assert.equal((await app.post(review)).status, 409);
+    git("config", "--local", "--unset", "souflow.knowledgeReviewRepo");
+    assert.equal((await app.post({ ...review, version: 3 })).status, 403);
+    delegate(repo);
+    const receipt = JSON.parse((await cli("reject", id, "3", "与已归档记录重复")).stdout);
+    assert.deepEqual(receipt, { id, version: 4, status: "rejected", author: "souflow" });
+    assert.equal((await read()).history[0].reason, "Agent 代审退回 · 与已归档记录重复");
+    assert.equal((await app.post({ ...review, version: 4 })).status, 409);
+    git("remote", "set-url", "origin", "https://github.com/other/repo.git");
+    assert.equal((await app.post(queue)).status, 404);
+  } finally { await app.close(); }
+  const restarted = await start(options);
+  try {
+    const record = await (await restarted.read(`/${id}`)).json();
+    assert.deepEqual(record.history.map((item: { status: string }) => item.status), ["rejected", "pending", "approved", "pending"]);
+    assert.equal((await restarted.post(queue)).status, 403);
+  } finally { await restarted.close(); }
+});
+
+test("[AC-2] [Issue #582] 等待写入时失去委托或回执失效，不能代审", integration, async () => {
+  assert.ok(database);
+  const repo = `fixture/${randomUUID()}`;
+  const id = "c".repeat(64);
+  const drafts = [{ repo, issue: 1, pull: 2, head: "b".repeat(40), packetId: id, summary: "回执", criteria: [] }];
+  let authorized = true;
+  const store = openKnowledge(database, repo, () => drafts, undefined, async () => authorized);
+  const db = postgres(database);
+  try {
+    await store.refresh();
+    const command = { action: "agent-review", decision: "approve", id, version: 1, reason: "对照复核结果" } as const;
+    let result: ReturnType<typeof store.change> | undefined;
+    await db.begin(async sql => {
+      await sql`SELECT pg_advisory_xact_lock(hashtextextended(${repo}, 0))`;
+      result = store.change(command);
+      authorized = false;
+    });
+    assert.equal(await result, undefined);
+    authorized = true;
+    drafts.pop();
+    assert.equal(await store.change(command), undefined);
+    assert.equal(await store.change({ ...command, decision: "reject" }), undefined);
+    assert.equal((await store.history(id)).length, 1);
+  } finally { await store.close(); await db.end(); }
+});
 
 test("[AC-3] [Issue #576] 交付事实独立于经验表，换仓立即不可用", async () => {
   const app = await start({ knowledgeDatabase: `postgresql://fixture:${randomUUID()}@127.0.0.1:1/souflow_knowledge`,

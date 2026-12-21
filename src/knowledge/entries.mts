@@ -35,6 +35,7 @@ export type PlanningUseEvent = {
 };
 export type Command = PlanningCommand | ({ id: string; version: number } & (
   | { action: "create" | "revise"; content: Content; reason: string }
+  | { action: "agent-review"; decision: "approve" | "reject"; reason: string }
   | { action: "authorize"; reference: ResearchPath }
   | { action: "approve" | "reject" | "withdraw" | "revoke" }));
 
@@ -50,6 +51,12 @@ export function parseCommand(value: unknown): Command | undefined {
   const { action, id, version } = value;
   const fields = ["action", "id", "version"];
   if (action === "create" ? version !== 0 || !manualId(id) : version < 1) return;
+  if (action === "agent-review") {
+    if (!exactKeys(value, [...fields, "decision", "reason"]) || !("decision" in value)
+      || (value.decision !== "approve" && value.decision !== "reject")
+      || !("reason" in value) || !text(value.reason, 220) || /[\r\n\u2028\u2029]/u.test(value.reason)) return;
+    return { action, id, version, decision: value.decision, reason: value.reason.trim() };
+  }
   if (action === "revoke-planning") {
     return exactKeys(value, [...fields, "generation"]) && "generation" in value
       && typeof value.generation === "number" && Number.isSafeInteger(value.generation) && value.generation > 0
@@ -104,6 +111,11 @@ export function nextEntry(command: Command, current?: Entry): Snapshot | undefin
   }
   const requiredStatus = action === "withdraw" || action === "authorize" || action === "revoke" ? "approved" : "pending";
   if (!current || current.status !== requiredStatus) return;
+  if (action === "agent-review") {
+    const approved = command.decision === "approve";
+    return { ...current, status: approved ? "approved" : "rejected", author: "souflow",
+      reason: (approved ? "Agent 代审通过 · " : "Agent 代审退回 · ") + command.reason };
+  }
   const decision = {
     authorize: { status: "approved", reason: "本人授权在调研中引用公开源码" },
     revoke: { status: "approved", reason: "本人撤销调研引用许可" },
