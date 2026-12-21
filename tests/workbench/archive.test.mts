@@ -87,6 +87,7 @@ test("#195 归档按版本恢复段落位置，回调保留挂载节点与原文
     setAttribute() {}
     removeAttribute() {}
     showModal() { this.open = true; }
+    close() { this.open = false; }
   }
   const reader = new Element();
   const elements = new Map([["#archive-document", reader]]);
@@ -130,6 +131,13 @@ test("#195 归档按版本恢复段落位置，回调保留挂载节点与原文
   archive.show(flow, { ...location, offset: 70 });
   assert.equal(reader.scrollTop, 170);
   assert.equal(mounted.length, 2);
+  archive.clearMemberState();
+  assert.equal(archive.visible, false);
+  assert.equal(reader.children.length, 0);
+  assert.equal(querySelector("#archive-list").children.length, 0);
+  assert.equal(querySelector("#archive-project").textContent, "");
+  archive.show(flow, location);
+  assert.equal(mounted.length, 4);
 });
 
 // 仅模拟视图实际使用的 DOM 接口，事件处理和历史请求均由真实输入组件完成。

@@ -59,6 +59,7 @@ export function createConversationView(node, actionButton, post, github, promptB
     renderDeliveryReviews(conversationDeliveryReviews, node, flow?.id, reviews, (issue, target) =>
       post(`/api/github/issues/${issue}/accept-repairs`, target));
     renderPublishedIssues(flow, issues);
+    const existingProgress = conversation.querySelector("#planning-progress");
     if (!flow) {
       conversationStatus.textContent = "";
       conversationMessage.textContent = "";
@@ -68,6 +69,11 @@ export function createConversationView(node, actionButton, post, github, promptB
       }
       interruptedDecisionList.replaceChildren();
       projectSources.replaceChildren();
+      if (existingProgress) {
+        delete existingProgress.dataset.key;
+        existingProgress.replaceChildren();
+        existingProgress.hidden = true;
+      }
       return;
     }
     const action = workflowAction(flow, proposal);
@@ -96,7 +102,6 @@ export function createConversationView(node, actionButton, post, github, promptB
           : waiting ? "有一个问题需要你决定。" : "正在推进你的需求…";
     if (conversationStatus.textContent !== note) conversationStatus.textContent = note;
 
-    const existingProgress = conversation.querySelector("#planning-progress");
     const progress = existingProgress ?? node("details", "project-context");
     if (!existingProgress) {
       progress.id = "planning-progress";
@@ -107,7 +112,7 @@ export function createConversationView(node, actionButton, post, github, promptB
     const history = flow.planningHistory ?? [];
     const initialResearch = !path && !flow.outputs.length && flow.status !== "ready";
     progress.hidden = !path && !history.length && !initialResearch;
-    const progressKey = JSON.stringify([flow.id, path?.researchVersion, path?.completed, flow.status, waiting, history.length]);
+    const progressKey = JSON.stringify([flow.id, path?.researchVersion, path?.completed, flow.status, waiting, history.length, member?.login, member?.id]);
     if (progress.dataset.key !== progressKey) {
       progress.dataset.key = progressKey;
       const names = {
@@ -262,7 +267,7 @@ export function createConversationView(node, actionButton, post, github, promptB
     projectContext.dataset.key = key;
     projectContext.dataset.flow = flow.id;
     projectContext.open = false;
-    if (!project) return;
+    if (!project) return projectSources.replaceChildren();
     const { repository, plan, github } = project;
     projectSources.replaceChildren(
       node("li", "", repository ? `仓库提交 ${repository.revision.slice(0, 8)}` : "仓库提交未能读取"),

@@ -5,16 +5,21 @@ import { loadWorkbenchPage, memberSnapshot } from "./fixtures.mts";
 test("[Issue #612] [AC-6] 切换成员而共享目录 ID 不变，侧栏和隐藏正文同时更新", async () => {
   const page = await loadWorkbenchPage();
   const first = memberSnapshot("alice", "flow");
+  const progress = () => page.get("#conversation").querySelector("#planning-progress")?.querySelectorAll("p").map(item => item.textContent);
   const second = { ...memberSnapshot("bob"), flows: first.flows.map(flow => ({
     ...flow, title: "其他成员的需求", prompt: "仅目录",
   })) };
-  await page.take()(200, first);
+  await page.take()(200, { ...first, flows: first.flows.map(flow => ({ ...flow, planning: {
+    steps: ["research"], reason: "原目标调研说明", completed: 1, researchVersion: 1,
+  } })) });
+  assert.match(String(progress()), /原目标调研说明/);
   const title = () => page.get("#recent-conversations").querySelectorAll("button")[0]?.textContent;
   assert.equal(title(), "flow");
   await page.poll()(200, second);
   await page.poll()(200, second);
   assert.equal(title(), "其他成员的需求");
   assert.equal(page.get("#conversation-message").textContent, "");
+  assert.doesNotMatch(String(progress()), /原目标调研说明/);
 });
 
 test("AC-2 非决策提交仍按默认行为写入和清除错误", async () => {

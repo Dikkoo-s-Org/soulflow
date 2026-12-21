@@ -284,6 +284,7 @@ function clearMemberState() {
   pinnedDecision = undefined;
   setError();
   ticketDrafts.clear();
+  archive.clearMemberState?.();
   archiveReferences.clearMemberState();
   audit.invalidate?.();
   monitor.setActive?.(false);

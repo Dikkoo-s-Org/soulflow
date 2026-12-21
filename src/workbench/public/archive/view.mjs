@@ -242,6 +242,16 @@ export function createArchive(node, reportView, post, onSection) {
   dialog.addEventListener("close", reportView);
   return {
     get visible() { return dialog.open; },
+    clearMemberState() {
+      if (dialog.open) dialog.close();
+      displayedFlow = selection = undefined;
+      drafts.clear();
+      project.textContent = "";
+      for (const element of [list, reader]) {
+        delete element.dataset.key;
+        element.replaceChildren();
+      }
+    },
     show(flow, location) {
       if (location === undefined) selection = undefined;
       if (!render(flow, location)) return;
