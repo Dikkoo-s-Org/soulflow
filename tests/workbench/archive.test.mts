@@ -178,14 +178,24 @@ class HistoryElement extends EventTarget {
   }
 }
 
-async function historyWorkbench(t: TestContext, loseFirstReceipt = false) {
+type HistorySession = { member?: { id: string; login: string }; workflowAdmission?: boolean };
+
+async function historyWorkbench(t: TestContext, loseFirstReceipt = false,
+  session: HistorySession = { member: { id: "implementer", login: "implementer" } }) {
   const { createWorkflowComposer } = await import(new URL("../../src/workbench/public/conversation/composer.mjs", import.meta.url).href);
   const node = (tag: string, className = "", text = "") => new HistoryElement(tag, className, text);
   const submissions = node("ol");
   const activity = node("details");
   activity.append(node("summary"), node("div"));
-  const form = node("form");
   const prompt = node("textarea");
+  const form = Object.assign(node("form"), { reset() { prompt.value = ""; } });
+  const legacyPosts: { path: string; input: { prompt: string } }[] = [];
+  const receipts: Promise<Response>[] = [];
+  function holdReceipt() {
+    let release!: (response: Response) => void;
+    receipts.push(new Promise<Response>(resolve => { release = resolve; }));
+    return release;
+  }
   const original = randomUUID();
   const sent = randomUUID();
   let selected: string = original;
@@ -218,6 +228,8 @@ async function historyWorkbench(t: TestContext, loseFirstReceipt = false) {
       const input = JSON.parse(init.body ?? "null");
       posts.push(input);
       if (loseFirstReceipt && posts.length === 1) throw new TypeError("受控回执丢失");
+      const receipt = receipts.shift();
+      if (receipt) return receipt;
       return Response.json({ flowId: sent, requestId: input.requestId }, { status: 202 });
     }
     const id = [...histories.keys()].find(key => historyPath(key) === path);
@@ -232,16 +244,27 @@ async function historyWorkbench(t: TestContext, loseFirstReceipt = false) {
     return button;
   };
   const composer = createWorkflowComposer(node, actionButton, form, prompt, {
-    post: () => assert.fail("不应使用旧版提交入口"), refresh() {},
+    post(path: string, input: { prompt: string }) {
+      legacyPosts.push({ path, input });
+      return true;
+    },
+    refresh() {},
     rejectAuthentication: () => assert.fail("不应拒绝当前成员"), nextRequest: () => 1,
-    currentMember: () => ({ id: "implementer", login: "implementer" }),
+    currentMember: () => session.member,
+    workflowAdmission: () => session.workflowAdmission === true,
     canSubmit: () => true, visibleFlow: () => selected,
   });
   composer.updateHistory();
-  async function send() {
-    prompt.value = "受控历史需求";
+  function edit(value: string) {
+    prompt.value = value;
     prompt.dispatchEvent(new Event("input"));
+  }
+  function submit() {
     form.dispatchEvent(new Event("submit", { cancelable: true }));
+  }
+  async function send() {
+    edit("受控历史需求");
+    submit();
     await delay(0);
     const row = submissions.children[0];
     assert.ok(row);
@@ -257,8 +280,130 @@ async function historyWorkbench(t: TestContext, loseFirstReceipt = false) {
   }
   function select(id: string) { selected = id; composer.updateHistory(); }
   return { original, sent, histories, requests, posts, historyPath, activity, submissions, prompt, send, expand, select,
-    refresh: composer.updateHistory };
+    refresh: composer.updateHistory, clear: composer.clear, session, legacyPosts, holdReceipt, edit, submit };
 }
+
+test("[AC-1] [Issue #595] 个人丢失回执后重试原请求，保留发送中编辑的输入且不读取历史", async t => {
+  const view = await historyWorkbench(t, true, { workflowAdmission: true });
+  const { status, retry, panel } = await view.send();
+  assert.deepEqual(view.legacyPosts, []);
+  assert.equal(view.posts.length, 1);
+  const original = view.posts[0];
+  assert.ok(original);
+  assert.equal(original.prompt, "受控历史需求");
+  assert.match(original.requestId, /^[a-f0-9-]{36}$/);
+  assert.match(status.textContent, /可重试原请求/);
+  assert.equal(retry.hidden, false);
+  const release = view.holdReceipt();
+  retry.dispatchEvent(new Event("click"));
+  view.edit("下一条尚未发送的需求");
+  assert.deepEqual(view.posts, [original, original]);
+  release(Response.json({ flowId: view.sent, requestId: original.requestId }, { status: 202 }));
+  await delay(0);
+  assert.equal(status.textContent, `已受理 · ${view.sent}`);
+  assert.equal(retry.hidden, true);
+  assert.equal(view.prompt.value, "下一条尚未发送的需求");
+  view.refresh();
+  assert.equal(panel.hidden, true);
+  assert.equal(view.activity.hidden, true);
+  for (const history of [panel, view.activity]) {
+    history.open = true;
+    history.dispatchEvent(new Event("toggle"));
+  }
+  await delay(0);
+  assert.deepEqual(view.requests, ["POST /api/workflows", "POST /api/workflows"]);
+});
+
+test("[AC-2] [Issue #595] 无能力字段的个人继续走旧提交并在成功后清空输入", async t => {
+  const view = await historyWorkbench(t, false, {});
+  view.edit("旧版个人需求");
+  view.submit();
+  await delay(0);
+  assert.deepEqual(view.legacyPosts, [{ path: "/api/workflows", input: { prompt: "旧版个人需求" } }]);
+  assert.deepEqual(view.requests, []);
+  assert.equal(view.submissions.childElementCount, 0);
+  assert.equal(view.prompt.value, "");
+});
+
+test("[AC-2] [Issue #595] 无能力字段的成员仍可重试和查看历史，连续点击不会重复发送", async t => {
+  const view = await historyWorkbench(t, true);
+  view.histories.set(view.sent, [{ kind: "request.submitted", at: 1_000, details: { status: "queued" } }]);
+  const { retry, panel, status } = await view.send();
+  const original = view.posts[0];
+  assert.ok(original);
+  assert.equal(retry.hidden, false);
+  const release = view.holdReceipt();
+  retry.dispatchEvent(new Event("click"));
+  retry.dispatchEvent(new Event("click"));
+  view.submit();
+  assert.deepEqual(view.posts, [original, original]);
+  release(Response.json({ flowId: view.sent, requestId: original.requestId, member: view.session.member }, { status: 202 }));
+  await delay(0);
+  assert.equal(status.textContent, `已受理 · ${view.sent}`);
+  assert.equal(retry.hidden, true);
+  retry.dispatchEvent(new Event("click"));
+  await view.expand(panel);
+  assert.match(panel.textContent, /排队中/);
+  assert.deepEqual(view.legacyPosts, []);
+  assert.deepEqual(view.requests, ["POST /api/workflows", "POST /api/workflows", `GET ${view.historyPath(view.sent)}`]);
+});
+
+test("[AC-2] [Issue #595] 开启受理能力也不允许只读成员发送", async t => {
+  const view = await historyWorkbench(t, false, { member: { id: "reviewer", login: "reviewer" }, workflowAdmission: true });
+  view.edit("只读成员输入");
+  view.submit();
+  await delay(0);
+  assert.deepEqual(view.requests, []);
+  assert.deepEqual(view.legacyPosts, []);
+  assert.equal(view.submissions.childElementCount, 0);
+  assert.equal(view.prompt.value, "只读成员输入");
+});
+
+test("[AC-2] [Issue #595] 个人拒绝错误请求标识和其他成员的回执，仍可重试原文", async t => {
+  const view = await historyWorkbench(t, false, { workflowAdmission: true });
+  const first = view.holdReceipt();
+  const { status, retry, panel } = await view.send();
+  const original = view.posts[0];
+  assert.ok(original);
+  first(Response.json({ flowId: view.sent, requestId: randomUUID() }, { status: 202 }));
+  await delay(0);
+  assert.match(status.textContent, /可重试原请求/);
+  const second = view.holdReceipt();
+  retry.dispatchEvent(new Event("click"));
+  second(Response.json({ flowId: view.sent, requestId: original.requestId,
+    member: { id: "implementer", login: "implementer" } }, { status: 202 }));
+  await delay(0);
+  assert.match(status.textContent, /可重试原请求/);
+  assert.equal(retry.hidden, false);
+  assert.equal(panel.hidden, true);
+  assert.equal(view.prompt.value, original.prompt);
+  assert.deepEqual(view.posts, [original, original]);
+});
+
+test("[AC-2] [Issue #595] 个人重复提交只发送一次，切换身份后忽略旧回执和旧重试", async t => {
+  const view = await historyWorkbench(t, false, { workflowAdmission: true });
+  const release = view.holdReceipt();
+  const { status, retry } = await view.send();
+  view.submit();
+  const original = view.posts[0];
+  assert.ok(original);
+  assert.equal(view.posts.length, 1);
+  const sending = status.textContent;
+  view.clear();
+  view.session.member = { id: "implementer", login: "implementer" };
+  view.refresh();
+  view.edit("新成员尚未发送的需求");
+  release(Response.json({ flowId: view.sent, requestId: original.requestId }, { status: 202 }));
+  await delay(0);
+  retry.dispatchEvent(new Event("click"));
+  await delay(0);
+  assert.equal(status.textContent, sending);
+  assert.equal(view.submissions.childElementCount, 0);
+  assert.equal(view.submissions.hidden, true);
+  assert.equal(view.prompt.value, "新成员尚未发送的需求");
+  assert.deepEqual(view.requests, ["POST /api/workflows"]);
+  assert.deepEqual(view.legacyPosts, []);
+});
 
 function historyRows(panel: HistoryElement) {
   const list = panel.descendants("ol")[0];

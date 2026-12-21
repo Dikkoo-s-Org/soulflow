@@ -68,9 +68,11 @@ const decisionView = createDecisionView(node, actionButton, post, { detail, feed
 } });
 const conversationView = createConversationView(node, actionButton, post, github, promptBox, resumeWorkflow, openArchive,
   renderQualityDetails, renderDeliveryReviews);
+let workflowAdmission = false;
 const workflowComposer = createWorkflowComposer(node, actionButton, start, promptBox, {
   post, refresh, rejectAuthentication, nextRequest,
   currentMember: () => state.member, canSubmit: () => state.memberReadState === "ready",
+  workflowAdmission: () => workflowAdmission,
   visibleFlow: () => state.member ? selectedFlow : undefined,
 });
 const ticketDrafts = createTicketDraftView(node, { state, refresh, rejectAuthentication, nextRequest });
@@ -281,6 +283,7 @@ function clearMemberState() {
   monitor.invalidate?.();
   github.setAvailable(false);
   visibleBoardTab = undefined;
+  workflowAdmission = false;
   workflowComposer.clear();
   personalDeviceList.replaceChildren();
   decisionView.clear();
@@ -295,6 +298,7 @@ function showUnauthorized() {
 }
 
 function showSnapshot(snapshot) {
+  workflowAdmission = snapshot.workflowAdmission === true;
   ticketDrafts.update(snapshot);
   promptBox.maxLength = snapshot.inputLimits.promptMaxLength;
   if (snapshot.flowId) selectedFlow = snapshot.flowId;
