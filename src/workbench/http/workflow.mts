@@ -1,4 +1,5 @@
 import { isWorkflowRequestId, maxArtifactTextLength, readPlanRevision } from "../../planning/conversation/flow.mts";
+import { requestedIssueTarget } from "../../planning/issue-references.mts";
 import type { WorkbenchHttpOptions } from "./options.mts";
 import { isRevision, isTicketId } from "../ticket-drafts/service.mts";
 import { jsonMetadataBudget, readJson, type WorkbenchRequest } from "./request.mts";
@@ -58,6 +59,15 @@ export async function routeWorkflowPost(context: WorkbenchRequest, options: Work
         return send(result.status, {
           error: result.status === 409 ? "该请求标识已用于不同的需求内容。" : "暂时无法保存需求。",
         });
+      }
+      // 成员模式的未认证请求已由路由拒绝。登录名可能恰好是 personal，不能据此判断身份。
+      if (!member && codex && input && Object.keys(input).length === 1 && requestedIssueTarget(prompt)) {
+        const result = flows.admitPersonal(prompt, githubActor);
+        if (result) {
+          if (result.status === 202) return send(200, { ...state(), flowId: result.receipt.flowId });
+          if (result.status === 503) return send(503, { error: "暂时无法保存需求。" });
+          return send(409, { ...state(), error: "进行中的需求已达上限，请先处理待决策事项。" });
+        }
       }
       // 与带 requestId 的入口保持一致，保留能区分 Markdown 示例和开发请求的缩进。
       const flow = !codex || codex.canBegin() ? flows.begin(prompt, codex ? githubActor : undefined) : undefined;
