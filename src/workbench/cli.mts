@@ -42,13 +42,13 @@ function stringMapSetting(name: string): Record<string, string> {
 
 type ReplayProblem = {
   code: "invalid-json" | "invalid-input" | "invalid-manifest" | "invalid-candidate" | "unchanged-candidate"
-    | "unchanged-output" | "missing" | "invalid-value" | "different" | "out-of-scope";
+    | "unchanged-output" | "conflicting-output-options" | "missing" | "invalid-value" | "different" | "out-of-scope";
   path: string;
 };
 
 type ReplayCheckOptions = {
   requireCandidateChange: boolean;
-  requireOutputChange: boolean;
+  outputMode: "default" | "same" | "changed";
 };
 
 function replayObject(value: unknown): value is Record<string, unknown> {
@@ -113,7 +113,7 @@ function validateReplayField(manifest: Record<string, unknown>, side: "a" | "b",
   return true;
 }
 
-function checkReplay(input: unknown, { requireCandidateChange, requireOutputChange }: ReplayCheckOptions): ReplayProblem[] {
+function checkReplay(input: unknown, { requireCandidateChange, outputMode }: ReplayCheckOptions): ReplayProblem[] {
   if (!replayObject(input)) return [{ code: "invalid-input", path: "" }];
   const { a, b, candidate } = input;
   const reasons: ReplayProblem[] = [];
@@ -140,20 +140,27 @@ function checkReplay(input: unknown, { requireCandidateChange, requireOutputChan
       replayDifferences(a[field], b[field], replayPath("", field), "different", reasons);
     }
   }
-  if (requireOutputChange) {
+  if (outputMode !== "default") {
     const validA = validateReplayField(a, "a", outputDigestField, replayDigest, reasons);
     const validB = validateReplayField(b, "b", outputDigestField, replayDigest, reasons);
-    if (validA && validB && a[outputDigestField] === b[outputDigestField]) {
-      reasons.push({ code: "unchanged-output", path: replayPath("", outputDigestField) });
+    if (validA && validB) {
+      const same = a[outputDigestField] === b[outputDigestField];
+      const path = replayPath("", outputDigestField);
+      if (outputMode === "same" && !same) reasons.push({ code: "different", path });
+      if (outputMode === "changed" && same) reasons.push({ code: "unchanged-output", path });
     }
   }
   for (const key of new Set([...Object.keys(a), ...Object.keys(b)])) {
     if (replayFixedFields.has(key) || (validCandidate && key === candidate)
-      || (requireOutputChange && key === outputDigestField)) continue;
+      || (outputMode !== "default" && key === outputDigestField)) continue;
     replayDifferences(Object.hasOwn(a, key) ? a[key] : undefined,
       Object.hasOwn(b, key) ? b[key] : undefined, replayPath("", key), "out-of-scope", reasons);
   }
   return reasons;
+}
+
+function writeReplayResult(reasons: ReplayProblem[]) {
+  process.stdout.write(`${JSON.stringify({ comparable: reasons.length === 0, reasons })}\n`);
 }
 
 async function runReplayCheck(options: ReplayCheckOptions) {
@@ -164,7 +171,7 @@ async function runReplayCheck(options: ReplayCheckOptions) {
     // 解析异常可能包含输入原文，离线回执只返回稳定的错误类别。
     reasons = [{ code: error instanceof SyntaxError ? "invalid-json" : "invalid-input", path: "" }];
   }
-  process.stdout.write(`${JSON.stringify({ comparable: reasons.length === 0, reasons })}\n`);
+  writeReplayResult(reasons);
 }
 
 async function recordCodexTakeover(args: string[], address: string) {
@@ -251,9 +258,14 @@ export async function runWorkbenchCli(start: StartWorkbench, address: string) {
     return;
   }
   if (process.argv.includes("--check-replay")) {
+    const same = process.argv.includes("--require-same-output");
+    const changed = process.argv.includes("--require-output-change");
+    if (same && changed) {
+      return writeReplayResult([{ code: "conflicting-output-options", path: "" }]);
+    }
     return runReplayCheck({
       requireCandidateChange: process.argv.includes("--require-candidate-change"),
-      requireOutputChange: process.argv.includes("--require-output-change"),
+      outputMode: same ? "same" : changed ? "changed" : "default",
     });
   }
   loadLocalEnv();
