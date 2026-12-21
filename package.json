@@ -6,6 +6,7 @@
     "node": ">=22.17.1"
   },
   "scripts": {
+    "diagnostics": "node --experimental-strip-types scripts/recurring-diagnostics.mjs",
     "dev": "node --experimental-strip-types src/workbench/demo-server.mts",
     "dev:codex": "node --experimental-strip-types src/workbench/demo-server.mts --codex",
     "typecheck": "tsc --noEmit",
