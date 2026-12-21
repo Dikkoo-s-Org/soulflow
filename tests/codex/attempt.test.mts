@@ -15,6 +15,7 @@ import {
   startCodexCommandAttempt,
   startCodexQuestionAttempt,
   startCodexReadOnlyTask,
+  startCodexWorkspaceTask,
   startPublicLookup,
   type CodexAttemptEvent,
   type CodexTokenUsage,
@@ -54,6 +55,69 @@ function disconnectWarning(reason: string) {
 
 const scriptedModel = "fixture-executor";
 const probeHost = "127.0.0.1";
+
+test("[AC-1][AC-2] [Issue #604] 只在已确认的当前轮响应容器命令，重复调用不重放", async t => {
+  const calls: string[] = [];
+  const command = scriptedServer(`
+    if (method === "config/read") send({ id, result: { config: {} } });
+    if (method === "thread/start") {
+      if (params.sandbox !== "read-only" || params.config.features.shell_tool ||
+          params.dynamicTools?.length !== 1 || params.dynamicTools[0].name !== "workspace_shell") process.exit(1);
+    }
+    if (method === "turn/start") {
+      const params = { threadId: "fixture-thread", turnId: "t", callId: "first",
+        tool: "workspace_shell", arguments: { command: "test first" } };
+      send({ id, result: { turn: { id: "t" } } });
+      const call = (id, params) => send({ id, method: "item/tool/call", params });
+      call(30, { ...params, turnId: "other" });
+      call(31, params);
+      call(32, params);
+    }
+    if (id === 31 && JSON.parse(line).result?.contentItems?.[0]?.text === "failed test") {
+      send({ id: 33, method: "item/tool/call", params: { threadId: "fixture-thread", turnId: "t",
+        callId: "second", tool: "workspace_shell", arguments: { command: "fix" } } });
+    }
+    if (id === 33) send({ method: "turn/completed", params: { threadId: "fixture-thread", turn: { id: "t", status: "completed" } } });
+  `);
+  const attempt = startCodexWorkspaceTask({ workspace: await workspace(t), command, prompt: "修复", model: scriptedModel,
+    onEvent() {}, untrustedContext: "work" }, async value => {
+    calls.push(value);
+    return value === "fix" ? "passed" : "failed test";
+  });
+  t.after(attempt.close);
+  assert.equal(await attempt.finished, "completed");
+  assert.deepEqual(calls, ["test first", "fix"]);
+});
+
+test("[AC-2] [Issue #604] 终态早于命令回执则取消执行并等清理，不把中断误报为完成", async t => {
+  const command = scriptedServer(`
+    if (method === "config/read") send({ id, result: { config: {} } });
+    if (method === "turn/start") {
+      send({ id, result: { turn: { id: "t" } } });
+      for (const call of ["first", "second"]) {
+        send({ id: call, method: "item/tool/call", params: { threadId: "fixture-thread", turnId: "t",
+          callId: call, tool: "workspace_shell", arguments: { command: call } } });
+      }
+    }
+  `);
+  const calls: string[] = [];
+  let notify!: () => void;
+  const started = new Promise<void>(resolve => { notify = resolve; });
+  const attempt = startCodexWorkspaceTask({ workspace: await workspace(t), command, prompt: "停止", model: scriptedModel,
+    onEvent() {} }, async (value, signal) => {
+    calls.push(value);
+    notify();
+    await once(signal, "abort");
+    await delay(1);
+    calls.push("cleaned");
+    throw Error("中断");
+  });
+  t.after(attempt.close);
+  await started;
+  attempt.close();
+  assert.equal(await attempt.finished, "needs-reconciliation");
+  assert.deepEqual(calls, ["first", "cleaned"]);
+});
 
 function scriptedServer(onMessage: string, ...args: string[]) {
   return [process.execPath, "--input-type=module", "--eval", `

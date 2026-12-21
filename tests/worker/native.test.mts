@@ -1,0 +1,90 @@
+import assert from "node:assert/strict";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import { startCodexWorkspaceTask } from "../../src/execution/codex/attempt.mts";
+import { readEditableFiles, prepareCodeProposal } from "../../src/execution/local-code-changes.mts";
+import { nativeEnabled, openNativeWorkspace } from "../../src/execution/code-worker/workspace.mts";
+
+test("[AC-2] [Issue #604] 设备按仓库、工单和固定提交选择原生模式", () => {
+  const work = { repo: "org/name", issue: 9, revision: "a".repeat(40) };
+  const selected = `org/name#9@${work.revision}`;
+  assert.equal(nativeEnabled(work, {}), false);
+  assert.equal(nativeEnabled(work, { SOULFLOW_NATIVE_CODEX_TARGET: selected }), true);
+  for (const other of [`${selected}0`, "org/name#9@*", selected.slice(0, -1), selected.replace("9", "8"), selected.replace("org", "other")]) {
+    assert.equal(nativeEnabled(work, { SOULFLOW_NATIVE_CODEX_TARGET: other }), false);
+  }
+});
+
+const image = process.env.SOULFLOW_TEST_NATIVE_IMAGE;
+test("[AC-1][AC-2] [Issue #604] 仅授权文件副本跨命令保留，失败后能修正并独立提取",
+  { skip: !image && "需要本机隔离检查镜像" }, async t => {
+    assert.ok(image);
+    const target = await mkdtemp(join(tmpdir(), "souflow-native-test-"));
+    t.after(() => rm(target, { recursive: true, force: true }));
+    const root = join(target, "source");
+    await mkdir(join(root, ".git"), { recursive: true });
+    await mkdir(join(root, "src"));
+    await writeFile(join(root, ".git", "config"), "private");
+    await writeFile(join(root, "package.json"), "{}");
+    const path = "src/sample.js";
+    await writeFile(join(root, path), "process.exit(1);");
+    const sources = await readEditableFiles(root, [path]);
+    const workspace = await openNativeWorkspace(target, root, image, sources);
+    await assert.rejects(prepareCodeProposal(target, sources, async () => workspace.proposal()), /有效的代码改动/);
+    assert.match(await workspace.run("node src/sample.js", t.signal), /exit=1/);
+    assert.match(await workspace.run("echo bad > package.json", t.signal), /exit=[1-9]/);
+    const isolated = "test ! -r .git/config && test ! -S /var/run/docker.sock && "
+      + "node -e 'process.exit(Object.values(require(\"node:os\").networkInterfaces()).flat().some(a => !a.internal) ? 1 : 0)'";
+    assert.match(await workspace.run(isolated, t.signal), /exit=0/);
+    assert.match(await workspace.run("echo 'process.exit(0);' > src/sample.js", t.signal), /exit=0/);
+    assert.match(await workspace.run("node src/sample.js", t.signal), /exit=0/);
+    const checked = await prepareCodeProposal(target, sources, async () => workspace.proposal());
+    assert.deepEqual(checked.changes.map(c => c.path), [path]);
+    assert.equal(await readFile(join(root, path), "utf8"), "process.exit(1);");
+    const controller = new AbortController();
+    const running = workspace.run("sleep 30", controller.signal);
+    controller.abort();
+    await assert.rejects(running);
+  });
+
+test("[AC-1] [Issue #604] 真机 Codex 在同一会话看到失败、修改副本并重新运行", {
+  skip: (!image || process.env.SOULFLOW_TEST_NATIVE_DEVELOPMENT !== "1") && "需要明确启用真实模型和隔离镜像",
+  timeout: 120_000,
+}, async t => {
+  assert.ok(image);
+  const target = await mkdtemp(join(tmpdir(), "souflow-native-session-"));
+  t.after(() => rm(target, { recursive: true, force: true }));
+  const root = join(target, "source");
+  await mkdir(join(root, ".git"), { recursive: true });
+  await mkdir(join(root, "src"));
+  const path = "src/value.js";
+  await writeFile(join(root, path), "module.exports = 2;");
+  await writeFile(join(root, "check.js"), [
+    "const value = require('./src/value.js');",
+    "console.log('observed-value=' + value);",
+    "require('node:assert/strict').equal(value, 7);",
+  ].join("\n"));
+  const sources = await readEditableFiles(root, [path]);
+  const workspace = await openNativeWorkspace(target, root, image, sources);
+  const checks: string[] = [];
+  const threads: string[] = [];
+  const attempt = startCodexWorkspaceTask({
+    workspace: await mkdtemp(join(target, "empty-")), onEvent() {}, onThread(id) { threads.push(id); },
+    prompt: "使用 workspace_shell。先运行 node check.js，按报错用 Node fs.writeFileSync 原地改容器内可写的 src/value.js，再运行 node check.js。不可改测试。成功即结束。",
+  }, async (cmd, signal) => {
+    const result = await workspace.run(cmd, signal);
+    // 允许写入和复测合并成一条命令，核对真实输出，不要求固定的命令拼写。
+    for (const match of result.matchAll(/^observed-value=\d+$/gm)) checks.push(match[0]);
+    return result;
+  });
+  t.signal.addEventListener("abort", () => attempt.close(), { once: true });
+  t.after(attempt.close);
+  assert.equal(await attempt.finished, "completed");
+  assert.equal(threads.length, 1);
+  assert.equal(checks[0], "observed-value=2");
+  assert.equal(checks.at(-1), "observed-value=7");
+  assert.match(await workspace.run("node check.js", t.signal), /^exit=0/);
+  assert.equal(await readFile(join(root, path), "utf8"), "module.exports = 2;");
+});

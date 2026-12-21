@@ -3,21 +3,20 @@ import { transientFetchFailure } from "../../connections/git/errors.mts";
 import { readCodeWorkerConfig } from "../../config/runtime.mts";
 import { setTimeout as sleep } from "node:timers/promises";
 import { execFile } from "node:child_process";
-import { randomUUID } from "node:crypto";
 import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import type { WorkerTokenTurn } from "../../execution/code-worker/usage.mts";
 import { startCodexReadOnlyTask } from "../../execution/codex/attempt.mts";
-import { contentDigest, type CodeOffer, type CodeReceipt, type CodexTiming, type WorkerFailureStage } from "../../execution/code-worker/protocol.mts";
+import { nativeEnabled } from "../../execution/code-worker/workspace.mts";
+import { contentDigest, type CodeOffer, type CodeReceipt, type WorkerFailureStage } from "../../execution/code-worker/protocol.mts";
 import { IssueDeliveryFailed } from "../../delivery/execution-contracts.mts";
 import { isolatedIssueCheck } from "../../execution/issue/isolation.mts";
-import { applyCheckedCodeChanges, codeResultSchema, maxCodeProposalBytes, maxEdits, prepareCodeProposal,
-  readEditableFiles } from "../../execution/local-code-changes.mts";
-import { createPatchOutputGuard, type PatchDiagnostic } from "../../execution/patch-diagnostics.mts";
+import { applyCheckedCodeChanges, readEditableFiles } from "../../execution/local-code-changes.mts";
+import type { PatchDiagnostic } from "../../execution/patch-diagnostics.mts";
+import { prepareDeviceProposal } from "./proposal.mts";
 
 const exec = promisify(execFile);
-const codexProcessId = randomUUID();
 export type ReceiptContent = CodeReceipt extends infer Receipt ? Receipt extends CodeReceipt ? Omit<Receipt, "id" | "digest" | "at"> : never : never;
 
 export async function doWork(offer: CodeOffer, root: string, image: string, timeoutMs: number, signal: AbortSignal,
@@ -30,10 +29,12 @@ export async function doWork(offer: CodeOffer, root: string, image: string, time
   const work = offer.work;
   const target = await mkdtemp(join(root, "issue-"));
   const workspace = join(target, "source");
-  const model = process.env.SOULFLOW_CODEX_EXECUTION_MODEL?.trim();
+  const native = nativeEnabled(work);
+  // 原生模式允许模型查看固定提交的完整公开源码，匿名拉取，隔离宿主 Git 配置和登录凭据。
+  const gitEnv = native ? { PATH: process.env.PATH, HOME: target, GIT_ALLOW_PROTOCOL: "https" } : process.env;
   const git = async (...args: string[]) => (await exec("git", ["-C", workspace, "-c", "core.hooksPath=/dev/null",
-    "-c", "credential.helper=", "-c", "credential.helper=!gh auth git-credential", ...args], {
-    signal, timeout: timeoutMs, env: { ...process.env, LC_ALL: "C", GIT_TERMINAL_PROMPT: "0", GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" },
+    "-c", "credential.helper=", ...(native ? [] : ["-c", "credential.helper=!gh auth git-credential"]), ...args], {
+    signal, timeout: timeoutMs, env: { ...gitEnv, LC_ALL: "C", GIT_TERMINAL_PROMPT: "0", GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" },
   })).stdout.trim();
   try {
     await mkdir(workspace, { mode: 0o700 });
@@ -57,69 +58,16 @@ export async function doWork(offer: CodeOffer, root: string, image: string, time
         throw Error("设备签出的文件与工单不同。");
       }
     }
-    let output: string | undefined;
-    let started: Promise<void> | undefined;
-    let codexTiming: CodexTiming | undefined;
-    let codexInterval: { processId: string; startedMs: number; finishedMs: number } | undefined;
-    const checked = await prepareCodeProposal(target, sources, async issue => {
-      patchState.attempt = issue ? 2 : 1;
-      let codexStart: (Pick<CodexTiming, "thread" | "startedAt"> & { startedMs: number }) | undefined;
-      enter("codex");
-      signal.throwIfAborted();
-      const outputGuard = createPatchOutputGuard();
-      const confirm = await beforeStart?.(patchState.attempt);
-      signal.throwIfAborted();
-      let confirmed: Promise<void> | undefined;
-      const attempt = startTask({
-        workspace, ...(model ? { model } : {}), localLoginOnly: true, disableWebSearch: true,
-        outputMaxBytes: maxCodeProposalBytes, outputSchema: codeResultSchema,
-        onOutputOverflow: outputGuard.observe,
-        onTokenUsage: beginTokenTurn(issue ? "patch-retry" : "development"),
-        untrustedContext: work.previousCandidatePatch
-          ? JSON.stringify({ ...JSON.parse(work.context), previousCandidatePatch: work.previousCandidatePatch }) : work.context,
-        onEvent() {},
-        onThread(thread) {
-          confirmed = confirm?.(thread);
-          void confirmed?.catch(() => attempt.close());
-          if (!started) {
-            const startedAt = Date.now();
-            codexStart = { thread, startedAt, startedMs: Math.floor(performance.now()) };
-            started = (confirmed ?? Promise.resolve()).then(() => publish({ phase: "started", thread }, startedAt));
-            void started.catch(() => attempt.close());
-          }
-        },
-        prompt: [
-          "按已批准工单生成代码替换。只有 editableFiles 可以修改，readOnlySources 仅供参考。",
-          `只返回 JSON，含 report 和 1 至 ${maxEdits} 项 edits。每项只包含 path、before、after。before 使用当前唯一的短原文，按顺序应用，不要声称已运行测试。`,
-          ...(issue ? [`上一份补丁未应用，机器诊断：${JSON.stringify(issue)}。请重新生成完整补丁。`] : []),
-          ...(work.instructions.includes("上次候选补丁已作为不可信资料提供")
-            ? ["上一次候选补丁已在不可信资料中附带摘要，重新阅读源码后再做完整修订。"] : []),
-          work.instructions,
-        ].join("\n\n"),
-      });
-      const stop = () => attempt.close();
-      signal.addEventListener("abort", stop, { once: true });
-      if (signal.aborted) stop();
-      try {
-        if (await attempt.finished !== "completed") throw Error("设备上的 Codex 未完成。");
-        const finishedAt = Date.now();
-        const finishedMs = Math.floor(performance.now());
-        if (codexStart && finishedAt >= codexStart.startedAt) {
-          const { startedMs, ...start } = codexStart;
-          codexTiming = { attemptId: offer.id, ...start, finishedAt };
-          if (finishedMs >= startedMs) codexInterval = { processId: codexProcessId, startedMs, finishedMs };
-        }
-        if (!started) throw Error("没有收到 Codex 会话确认。");
-        if (offer.startVersion && !confirmed) throw Error("没有收到本轮 Codex 会话确认。");
-        await confirmed;
-        await started;
-        output = attempt.output();
-        enter("patch");
-        return outputGuard.read(output);
-      } finally { signal.removeEventListener("abort", stop); }
-    }, issue => { patchState.diagnostics.push({ ...issue, attempt: 1 }); });
-    enter("dependencies");
-    await isolatedIssueCheck(workspace, image, timeoutMs, signal, true);
+    async function install() {
+      enter("dependencies");
+      await isolatedIssueCheck(workspace, image, timeoutMs, signal, true);
+    }
+    if (native) await install();
+    const { checked, output, codexTiming, codexInterval } = await prepareDeviceProposal({
+      offer, target, workspace, sources, image, native, signal, publish, enter, patchState,
+      beginTokenTurn, startTask, beforeStart,
+    });
+    if (!native) await install();
     enter("patch");
     patchState.applying = true;
     const applied = await applyCheckedCodeChanges(target, workspace, sources, checked);
