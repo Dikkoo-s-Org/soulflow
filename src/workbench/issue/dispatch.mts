@@ -1,7 +1,7 @@
 import { isDeepStrictEqual } from "node:util";
 import type { Checkpoint } from "../../audit/contracts.mts";
 import type { GitHubIssueEvent } from "../../delivery/issue/events.mts";
-import { issuePublisher, issueRevision, samePullRevision, type IssueDetail, type IssuePull, type IssueTracker } from "../../connections/issue-tracker.mts";
+import { issuePublisher, issueRevision, samePullRevision, type IssuePull, type IssueTracker } from "../../connections/issue-tracker.mts";
 import { gitSha1Pattern } from "../../connections/git/object-id.mts";
 import { sha256Hex } from "../../integrity/sha256.mts";
 import type { TakeoverRecord, TakeoverVerification } from "../../delivery/issue/repair.mts";
@@ -24,7 +24,7 @@ import { issueDispatchSnapshot, resolutionEvidence } from "./view.mts";
 import type { IssueUsage } from "./usage.mts";
 import { createIssueReviewRepairs } from "./repair/dispatch.mts";
 import type { AutomaticRepair } from "./repair/proposal.mts";
-import { issuePublicationKeys } from "./publication.mts";
+import { createIssueCandidates } from "./candidates.mts";
 import { createPrePrAmendmentAuthorization } from "./amendment/authorization.mts";
 import { createIssueDeliveryReviews } from "./reviews.mts";
 import { queueWorkerRecovery, workerScope } from "./recovery/worker.mts";
@@ -32,11 +32,7 @@ import { createWorkerRepairConfirmation } from "./recovery/confirmation.mts";
 import { createIssueAutoMerge, type AutoMergeDispatchOptions } from "./auto-merge.mts";
 import { projectExperienceDraft } from "../../planning/delivery-review.mts";
 
-export class GitHubCandidateReadError extends Error {
-  constructor(stage: "list" | "body") {
-    super(stage === "list" ? "查询 GitHub 候选工单清单失败，可以重试。" : "读取 GitHub 候选工单正文失败，可以重试。");
-  }
-}
+export { GitHubCandidateReadError } from "./candidates.mts";
 
 export type { Claim } from "../../delivery/issue/state.mts";
 export { IssueActionError, type IssueDeliveryOptions } from "./contracts.mts";
@@ -458,13 +454,6 @@ export function createIssueDispatch(tracker: IssueTracker, store: Checkpoint<Sto
   function permits(actor: string) {
     return !memberTrackers.size || memberTrackers.has(actor);
   }
-  function planningEligible(issue: IssueDetail) {
-    if (issue.state !== "OPEN" || issue.assignees.length || issue.pulls.length || claims.has(issue.number)) return false;
-    const keys = issuePublicationKeys(issue.body);
-    // 普通会话和修复工单的发布标记仍由原批准流程接管。
-    const key = keys[0];
-    return key === undefined || (keys.length === 1 && delivery?.isStageBackfillIssue?.(key, issue.number) === true);
-  }
   const confirmations = createWorkerRepairConfirmation({ repo: tracker.repo, claims, delivery, connectionFor, save,
     available: c => !abort.signal.aborted && permits(c.claimedBy) && !deliveries.has(c.number)
       && !takeoverWrites.has(c.number) && version(c) !== false,
@@ -514,44 +503,7 @@ export function createIssueDispatch(tracker: IssueTracker, store: Checkpoint<Sto
         return draft ? [draft] : [];
       });
     },
-    async planningCandidates(excluded?: ReadonlySet<number>, allowed?: ReadonlySet<number>) {
-      if (!delivery?.conversation) return [];
-      const rows = await tracker.candidates(excluded, allowed);
-      const available: IssueDetail[] = [];
-      for (const { number } of rows) {
-        if (abort.signal.aborted) return [];
-        if (excluded?.has(number) || (allowed && !allowed.has(number))) continue;
-        const issue = await tracker.read(number).catch(() => undefined);
-        if (issue?.number === number && planningEligible(issue)) available.push(issue);
-      }
-      return available;
-    },
-    async suggest(number?: number) {
-      if (!delivery?.conversation) return [];
-      let listed: Awaited<ReturnType<IssueTracker["candidates"]>>;
-      try {
-        listed = await tracker.candidates(new Set(claims.keys()), number === undefined ? undefined : new Set([number]));
-      } catch {
-        throw new GitHubCandidateReadError("list");
-      }
-      const rows = listed.filter(row => number === undefined || row.number === number);
-      const available: IssueDetail[] = [];
-      const limit = 8;
-      let offset = 0;
-      while (offset < rows.length && available.length < limit) {
-        const batch = rows.slice(offset, offset + limit - available.length);
-        let issues: IssueDetail[];
-        try {
-          issues = await Promise.all(batch.map(row => tracker.read(row.number)));
-        } catch {
-          // 任一正文缺失都会使本轮候选不完整，不能继续选单。
-          throw new GitHubCandidateReadError("body");
-        }
-        available.push(...issues.filter((issue, index) => issue.number === batch[index]?.number && planningEligible(issue)));
-        offset += batch.length;
-      }
-      return available;
-    },
+    ...createIssueCandidates(tracker, claims, abort.signal, delivery),
     claimApproved: claiming.claimApproved,
     refresh() {
       refreshing ??= (async () => { await refresh(); await syncDelivery(true); })().finally(() => { refreshing = undefined; });
