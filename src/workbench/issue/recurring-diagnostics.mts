@@ -15,7 +15,8 @@ function qualityFailure(row: Record<string, unknown>) {
     || !Array.isArray(files) || !files.every(file => isRecord(file) && typeof file.path === "string")
     || !isRecord(receipt) || receipt.failureStage !== "tests") return;
   const isolation = readIsolationEvidence(receipt.isolation);
-  if (!isolation?.diagnostics || !validIsolationDiagnostics(isolation, files.map(file => file.path))) return;
+  if (!isolation?.diagnostics || isolation.reviewCheckout
+    || !validIsolationDiagnostics(isolation, files.map(file => file.path))) return;
   // 只从已验证的位置提取诊断码。查重的两个端点共同构成一条诊断。
   const codes = new Map<string, number>();
   for (const line of isolation.diagnostics) {
@@ -35,9 +36,10 @@ export function readRecurringDiagnostics(file: string, repo: string) {
   // 读取当前检查点，不启动工作台或迁移。主键 (area, id) 已将同一尝试的重复回执折叠。
   const db = new DatabaseSync(file, { readOnly: true });
   try {
-    const rows = db.prepare(`SELECT id, payload FROM workbench_checkpoints
+    const rows = db.prepare(`SELECT id, version, payload FROM workbench_checkpoints
       WHERE area = ? AND json_extract(payload, '$.repo') = ? COLLATE NOCASE`);
-    for (const { id, payload } of rows.iterate("remote-code", repo)) {
+    for (const { id, version, payload } of rows.iterate("remote-code", repo)) {
+      if (version !== 1) throw Error("设备检查点版本不兼容。");
       if (typeof payload !== "string") continue;
       const row: unknown = JSON.parse(payload);
       if (!isRecord(row) || row.id !== id || !isPositiveInteger(row.issue)

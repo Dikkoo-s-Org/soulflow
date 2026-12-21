@@ -22,17 +22,17 @@ function failure(issue: number, diagnostics?: string[], incomplete = false) {
   };
 }
 
-function database(t: TestContext, rows: ReturnType<typeof failure>[]) {
+function database(t: TestContext, rows: ReturnType<typeof failure>[], version = 1) {
   const dir = mkdtempSync(join(tmpdir(), "diagnostics-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const file = join(dir, "audit.sqlite");
   const db = new DatabaseSync(file);
   try {
-    db.exec("CREATE TABLE workbench_checkpoints(area TEXT, id TEXT, payload TEXT, PRIMARY KEY(area, id))");
-    const insert = db.prepare("INSERT INTO workbench_checkpoints VALUES (?, ?, ?)");
-    for (const row of rows) insert.run("remote-code", row.id, JSON.stringify(row));
+    db.exec("CREATE TABLE workbench_checkpoints(area TEXT, id TEXT, version INTEGER, payload TEXT, PRIMARY KEY(area, id))");
+    const insert = db.prepare("INSERT INTO workbench_checkpoints VALUES (?, ?, ?, ?)");
+    for (const row of rows) insert.run("remote-code", row.id, version, JSON.stringify(row));
     const unrelated = failure(91, [first]);
-    insert.run("flows", unrelated.id, JSON.stringify(unrelated));
+    insert.run("flows", unrelated.id, 1, JSON.stringify(unrelated));
   } finally { db.close(); }
   return file;
 }
@@ -83,6 +83,19 @@ test("查重按一对端点计一次，拒绝用仓库通配或无效数据库�
     [{ code: "JSCPD:NEW", issues: [1, 2], attempts: 2, locations: 2 }]);
   assert.throws(() => readRecurringDiagnostics(file, "Owner/*"));
   assert.throws(() => readRecurringDiagnostics(`${file}.missing`, repo));
+});
+
+test("主机评审证据不得冒充设备失败，未知检查点版本停止统计", t => {
+  const device = failure(1, [first]);
+  const review = failure(2, [first]);
+  Object.assign(review.receipt.isolation, { reviewCheckout: {
+    head: "c".repeat(40), base: "main", tree: "d".repeat(40),
+  } });
+  const report = readRecurringDiagnostics(database(t, [device, review]), repo);
+  assert.deepEqual(report.candidates, []);
+  assert.deepEqual(report.evidence.map(row => row.id), [device.id]);
+  const incompatible = database(t, [device, failure(2, [first])], 2);
+  assert.throws(() => readRecurringDiagnostics(incompatible, repo), /版本/);
 });
 
 test("命令只输出当前仓的 JSON，仓库无记录时不能解读为零复发", t => {
