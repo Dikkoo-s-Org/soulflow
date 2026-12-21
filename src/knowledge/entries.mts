@@ -98,7 +98,7 @@ export function projectDraft(draft: Draft): Snapshot {
     id: draft.packetId, source: `Issue #${draft.issue} · PR #${draft.pull} · ${draft.head}`,
     title: `工单 #${draft.issue} 的交付经验`, category: "交付复核",
     body,
-    status: "pending", author: "souflow", reason: "根据当前双审摘要整理，待本人核对",
+    status: "pending", author: "souflow", reason: "根据当前双审摘要整理，待核对",
   };
 }
 

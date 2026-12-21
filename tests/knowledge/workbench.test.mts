@@ -305,24 +305,28 @@ test("[AC-1] [AC-2] [Issue #582] 本地委托绑定仓库和版本，代审保�
   } finally { await restarted.close(); }
 });
 
-test("[AC-2] [Issue #582] 等待写入时失去委托或回执失效，不能代审", integration, async () => {
+test("[AC-2] [Issue #582] 仓库锁内重新检查委托，委托撤回或回执失效时不能代审", integration, async () => {
   assert.ok(database);
   const repo = `fixture/${randomUUID()}`;
   const id = "c".repeat(64);
   const drafts = [{ repo, issue: 1, pull: 2, head: "b".repeat(40), packetId: id, summary: "回执", criteria: [] }];
   let authorized = true;
-  const store = openKnowledge(database, repo, () => drafts, undefined, async () => authorized);
   const db = postgres(database);
+  const locked: boolean[] = [];
+  const store = openKnowledge(database, repo, () => drafts, undefined, async () => {
+    // 用独立连接探测，确保最终委托检查发生在已持有仓库锁的事务内。
+    const [row] = await db`SELECT pg_try_advisory_xact_lock(hashtextextended(${repo}, 0)) AS acquired`;
+    locked.push(row?.acquired === false);
+    return authorized;
+  });
   try {
     await store.refresh();
+    assert.equal((await store.history(id))[0]?.reason, "根据当前双审摘要整理，待核对");
     const command = { action: "agent-review", decision: "approve", id, version: 1, reason: "对照复核结果" } as const;
-    let result: ReturnType<typeof store.change> | undefined;
-    await db.begin(async sql => {
-      await sql`SELECT pg_advisory_xact_lock(hashtextextended(${repo}, 0))`;
-      result = store.change(command);
-      authorized = false;
-    });
-    assert.equal(await result, undefined);
+    assert.equal(await store.canReview(), true);
+    authorized = false;
+    assert.equal(await store.change(command), undefined);
+    assert.deepEqual(locked, [false, true]);
     authorized = true;
     drafts.pop();
     assert.equal(await store.change(command), undefined);
