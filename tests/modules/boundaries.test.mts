@@ -24,13 +24,11 @@ test("审计模块不导入上层业务实现或类型", async () => {
   }
 });
 
-test("AC-1：Git 模块不依赖交付，生产源码无循环，交付不依赖执行，执行不依赖规划", async () => {
-  const root = new URL("../../src/", import.meta.url);
-  const files = (await readdir(root, { recursive: true })).filter(name => /\.[cm]?[jt]sx?$/.test(name));
+async function buildSourceGraph(root: URL, files: string[], readSource: (file: URL) => Promise<string>) {
   const sources = new Map(files.map(name => [new URL(name, root).href, name]));
   const imports = new Map(await Promise.all(files.map(async name => {
     const file = new URL(name, root);
-    const source = ts.createSourceFile(name, await readFile(file, "utf8"), ts.ScriptTarget.Latest, true);
+    const source = ts.createSourceFile(name, await readSource(file), ts.ScriptTarget.Latest, true);
     const targets = new Set<string>();
     function inspect(node: ts.Node) {
       let specifier: ts.Node | undefined;
@@ -62,6 +60,12 @@ test("AC-1：Git 模块不依赖交付，生产源码无循环，交付不依赖
     return [file.href, targets] as const;
   })));
 
+  return { sources, imports };
+}
+
+type SourceGraph = Awaited<ReturnType<typeof buildSourceGraph>>;
+
+function assertAcyclic({ sources, imports }: SourceGraph) {
   const stack: string[] = [];
   const complete = new Set<string>();
   function visit(file: string) {
@@ -74,6 +78,114 @@ test("AC-1：Git 模块不依赖交付，生产源码无循环，交付不依赖
     complete.add(file);
   }
   for (const file of imports.keys()) visit(file);
+}
+
+function reportCandidates({ sources, imports }: SourceGraph, diagnostic: (message: string) => void) {
+  const referenced = new Set<string>();
+  for (const [file, targets] of imports) {
+    for (const target of targets) {
+      // 自环仍由循环检查处理，不能视为其他文件对该节点的引用。
+      if (target !== file) referenced.add(target);
+    }
+  }
+  const candidates = [...sources]
+    .filter(([file]) => !referenced.has(file))
+    .map(([, name]) => `src/${name.replaceAll("\\", "/")}`)
+    .sort();
+  diagnostic(`未被其他生产源码静态引用的候选文件总数：${candidates.length}`);
+  for (const path of candidates) diagnostic(path);
+  diagnostic("仅供清理前复核，动态加载、CLI 和测试入口需另行核实，不自动删除或阻断");
+}
+
+test("AC-1：Git 模块不依赖交付，生产源码无循环，交付不依赖执行，执行不依赖规划", async t => {
+  const root = new URL("../../src/", import.meta.url);
+  const files = (await readdir(root, { recursive: true })).filter(name => /\.[cm]?[jt]sx?$/.test(name));
+  const graph = await buildSourceGraph(root, files, file => readFile(file, "utf8"));
+  reportCandidates(graph, message => t.diagnostic(message));
+  assertAcyclic(graph);
+});
+
+function memoryGraph(entries: [string, string][]) {
+  const root = new URL("file:///fixture/src/");
+  const contents = new Map(entries.map(([name, source]) => [new URL(name, root).href, source] as const));
+  return buildSourceGraph(root, entries.map(([name]) => name), async file => {
+    const source = contents.get(file.href);
+    assert.ok(source !== undefined);
+    return source;
+  });
+}
+
+function candidateDiagnostics(graph: SourceGraph) {
+  const messages: string[] = [];
+  reportCandidates(graph, message => messages.push(message));
+  return messages;
+}
+
+test("[AC-1] [Issue #584] 候选总数、相对路径和稳定排序", async () => {
+  const entries: [string, string][] = [
+    ["z.mts", 'import "./shared.mts"; import "./shared.mts";'],
+    ["shared.mts", "export const marker = 1;"],
+    ["nested\\entry.mts", 'import "../shared.mts";'],
+    ["A.mts", 'type Marker = import("./types.mts").Marker;'],
+    ["types.mts", "export type Marker = string;"],
+  ];
+  const hint = "仅供清理前复核，动态加载、CLI 和测试入口需另行核实，不自动删除或阻断";
+  const expected = [
+    "未被其他生产源码静态引用的候选文件总数：3",
+    "src/A.mts",
+    "src/nested/entry.mts",
+    "src/z.mts",
+    hint,
+  ];
+  for (const order of [entries, [...entries].reverse()]) {
+    const graph = await memoryGraph(order);
+    assert.deepEqual(candidateDiagnostics(graph), expected);
+    assert.doesNotThrow(() => assertAcyclic(graph));
+  }
+  assert.deepEqual(candidateDiagnostics(await memoryGraph([])), [
+    "未被其他生产源码静态引用的候选文件总数：0",
+    hint,
+  ]);
+  await assert.rejects(memoryGraph([
+    ["delivery/entry.mts", 'import "../execution/worker.mts";'],
+    ["execution/worker.mts", "export {};"],
+  ]), /delivery\/entry\.mts 引入了 \.\.\/execution\/worker\.mts/);
+});
+
+test("[AC-2] [Issue #584] 引用目标、独立入口、孤立文件与循环检查", async () => {
+  const graph = await memoryGraph([
+    ["entry.mts", 'import "./ordinary.mts"; export * from "./reexport.mts"; void import("./dynamic.mts");'],
+    ["ordinary.mts", "export {};"],
+    ["reexport.mts", "export const value = 1;"],
+    ["dynamic.mts", "export {};"],
+    ["isolated.mts", "export {};"],
+  ]);
+  const hint = "仅供清理前复核，动态加载、CLI 和测试入口需另行核实，不自动删除或阻断";
+  assert.deepEqual(candidateDiagnostics(graph), [
+    "未被其他生产源码静态引用的候选文件总数：2",
+    "src/entry.mts",
+    "src/isolated.mts",
+    hint,
+  ]);
+  assert.doesNotThrow(() => assertAcyclic(graph));
+
+  const cycle = await memoryGraph([
+    ["a.mts", 'import "./b.mts";'],
+    ["b.mts", 'import "./a.mts";'],
+  ]);
+  assert.deepEqual(candidateDiagnostics(cycle), [
+    "未被其他生产源码静态引用的候选文件总数：0",
+    hint,
+  ]);
+  assert.throws(() => assertAcyclic(cycle), { message: "a.mts → b.mts → a.mts" });
+
+  const self = await memoryGraph([["self.mts", 'import "./self.mts";']]);
+  assert.deepEqual(candidateDiagnostics(self), [
+    "未被其他生产源码静态引用的候选文件总数：1",
+    "src/self.mts",
+    hint,
+  ]);
+  assert.throws(() => assertAcyclic(self), { message: "self.mts → self.mts" });
 });
 
 test("规划、恢复和执行辅助模块可以脱离 SQLite、Codex 与交付执行器加载", async t => {
