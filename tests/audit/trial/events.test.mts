@@ -152,6 +152,152 @@ test("AC-1 离线分析将保存中、运行中、缺失及冲突用量与已知
   assert.equal(result.evidenceComplete, false);
 });
 
+function trialTokenUsage(inputTokens: number, cachedInputTokens: number, outputTokens: number,
+  reasoningOutputTokens: number, totalTokens: number) {
+  return { inputTokens, cachedInputTokens, outputTokens, reasoningOutputTokens, totalTokens };
+}
+
+const boundaryUsage = trialTokenUsage(10, 10, 4, 4, 14);
+const contradictoryUsages = [
+  { name: "缓存输入超过输入", usage: trialTokenUsage(10, 11, 4, 4, 14) },
+  { name: "推理输出超过输出", usage: trialTokenUsage(10, 10, 4, 5, 14) },
+  { name: "总数与输入输出之和不符", usage: trialTokenUsage(0, 0, 0, 0, 1234) },
+];
+
+function trialTokenAttempt(id: string, usage: ReturnType<typeof trialTokenUsage>) {
+  return { ...evidenceAttempt(id, usage.totalTokens), usage };
+}
+
+function analyzeTokenAttempts(attempts: ReturnType<typeof trialTokenAttempt>[]) {
+  const sample = { ...recordedZeroSample("pair", 10), usage: [{ issue: 386, direct: { attempts } }] };
+  return analyzeTrialEvidence(pairedEvidence(sample, recordedZeroSample("pair", 3)));
+}
+
+for (const { name, usage } of contradictoryUsages) {
+  test(`[AC-1] [Issue #588] ${name}时排除异常尝试并保留合法小计`, () => {
+    const valid = trialTokenAttempt("valid", boundaryUsage);
+    const control = analyzeTokenAttempts([valid]);
+    const complete = control.baseline?.modelUsage;
+    assert.ok(complete);
+    assert.equal(complete.counts.recorded, 1);
+    assert.equal(complete.counts.invalid, 0);
+    assert.equal(complete.attempts[0]?.status, "recorded");
+    assert.deepEqual(complete.attempts[0]?.usage, boundaryUsage);
+    assert.deepEqual(complete.known, boundaryUsage);
+    assert.deepEqual(complete.total, boundaryUsage);
+    assert.equal(control.evidenceComplete, true);
+
+    const result = analyzeTokenAttempts([valid, trialTokenAttempt("invalid", usage)]);
+    const modelUsage = result.baseline?.modelUsage;
+    assert.ok(modelUsage);
+    assert.equal(modelUsage.attempts.length, 2);
+    assert.equal(modelUsage.counts.recorded, 1);
+    assert.equal(modelUsage.counts.invalid, 1);
+    assert.equal(modelUsage.attempts[0]?.status, "recorded");
+    assert.deepEqual(modelUsage.attempts[0]?.usage, boundaryUsage);
+    assert.equal(modelUsage.attempts[1]?.status, "invalid");
+    assert.equal(modelUsage.attempts[1]?.usage, null);
+    assert.ok(modelUsage.problems.includes("usage-invalid"));
+    assert.deepEqual(modelUsage.known, boundaryUsage);
+    assert.equal(modelUsage.total, null);
+    assert.equal(result.evidenceComplete, false);
+  });
+
+  test(`[AC-2] [Issue #588] 同身份回执出现${name}时优先判为冲突`, () => {
+    const result = analyzeTokenAttempts([
+      trialTokenAttempt("valid", boundaryUsage),
+      trialTokenAttempt("conflict", boundaryUsage),
+      trialTokenAttempt("conflict", usage),
+    ]);
+    const modelUsage = result.baseline?.modelUsage;
+    assert.ok(modelUsage);
+    assert.equal(modelUsage.attempts.length, 2);
+    assert.equal(modelUsage.counts.recorded, 1);
+    assert.equal(modelUsage.counts.conflict, 1);
+    assert.equal(modelUsage.counts.invalid, 0);
+    assert.equal(modelUsage.attempts[1]?.status, "conflict");
+    assert.equal(modelUsage.attempts[1]?.usage, null);
+    assert.ok(modelUsage.problems.includes("usage-conflict"));
+    assert.ok(!modelUsage.problems.includes("usage-invalid"));
+    assert.deepEqual(modelUsage.known, boundaryUsage);
+    assert.equal(modelUsage.total, null);
+    assert.equal(result.evidenceComplete, false);
+  });
+}
+
+test("[AC-2] [Issue #588] 缓存和推理相等边界及五项全零均保留为已记录用量", () => {
+  const zero = trialTokenUsage(0, 0, 0, 0, 0);
+  const result = analyzeTokenAttempts([trialTokenAttempt("boundary", boundaryUsage), trialTokenAttempt("zero", zero)]);
+  const modelUsage = result.baseline?.modelUsage;
+  assert.ok(modelUsage);
+  assert.equal(modelUsage.counts.recorded, 2);
+  assert.equal(modelUsage.counts.invalid, 0);
+  assert.deepEqual(modelUsage.attempts.map(attempt => attempt.status), ["recorded", "recorded"]);
+  assert.deepEqual(modelUsage.attempts.map(attempt => attempt.usage), [boundaryUsage, zero]);
+  assert.deepEqual(modelUsage.known, boundaryUsage);
+  assert.deepEqual(modelUsage.total, boundaryUsage);
+  assert.equal(result.evidenceComplete, true);
+});
+
+test("[AC-2] [Issue #588] 两个工单投影只累计一次共享尝试并保留各自直接用量", () => {
+  const shared = { flowId: "shared-flow", attempts: [trialTokenAttempt("shared", boundaryUsage)] };
+  const sample = { ...recordedZeroSample("pair", 10), usage: [
+    { issue: 386, direct: { attempts: [trialTokenAttempt("direct", trialTokenUsage(2, 1, 1, 0, 3))] }, shared },
+    { issue: 387, direct: { attempts: [trialTokenAttempt("direct", trialTokenUsage(3, 0, 2, 1, 5))] },
+      shared: structuredClone(shared) },
+  ] };
+  const result = analyzeTrialEvidence(pairedEvidence(sample, recordedZeroSample("pair", 3)));
+  const modelUsage = result.baseline?.modelUsage;
+  assert.ok(modelUsage);
+  assert.equal(modelUsage.counts.recorded, 3);
+  assert.equal(modelUsage.attempts.filter(attempt => attempt.kind === "shared").length, 1);
+  assert.equal(modelUsage.attempts.filter(attempt => attempt.kind === "direct").length, 2);
+  assert.deepEqual(modelUsage.known, trialTokenUsage(15, 11, 7, 5, 22));
+  assert.deepEqual(modelUsage.total, modelUsage.known);
+  assert.equal(result.evidenceComplete, true);
+});
+
+test("[AC-2] [Issue #588] 两份合法回执累计超过安全整数范围时隐藏小计和总计", () => {
+  const maximum = Number.MAX_SAFE_INTEGER;
+  const result = analyzeTokenAttempts([
+    trialTokenAttempt("maximum", trialTokenUsage(maximum, 0, 0, 0, maximum)),
+    trialTokenAttempt("one", trialTokenUsage(1, 0, 0, 0, 1)),
+  ]);
+  const modelUsage = result.baseline?.modelUsage;
+  assert.ok(modelUsage);
+  assert.equal(modelUsage.counts.recorded, 2);
+  assert.equal(modelUsage.counts.invalid, 0);
+  assert.ok(modelUsage.problems.includes("usage-overflow"));
+  assert.equal(modelUsage.known, null);
+  assert.equal(modelUsage.total, null);
+  assert.equal(result.evidenceComplete, false);
+});
+
+test("[AC-2] [Issue #588] 仅缺失用量时仍保留新增失败及独立回滚复核判断", () => {
+  const baseline = { ...recordedZeroSample("pair", 10), outcome: "passed" as const };
+  const trial = { ...recordedZeroSample("pair", 3), outcome: "failed" as const };
+  const rollbackEvidence = {
+    currentRulesVersion: "rules-v1",
+    rollbackVersions: [{ version: "previous", rulesVersion: "rules-v1", compliant: true, verified: true,
+      complianceEvidence: "compliance", verificationEvidence: "verification" }],
+  };
+  const complete = analyzeTrialEvidence({ ...pairedEvidence(baseline, trial), ...rollbackEvidence });
+  const missing = analyzeTrialEvidence({ ...pairedEvidence(baseline, { ...trial, usage: [] }), ...rollbackEvidence });
+  assert.equal(complete.evidenceComplete, true);
+  assert.equal(complete.comparison.newlyFailed.length, 1);
+  assert.deepEqual(complete.comparison.newlyFailed, [complete.trial?.samples[0]?.pair]);
+  assert.equal(complete.rollback.status, "review-verified-versions");
+  assert.equal(complete.rollback.versions.length, 1);
+  assert.equal(missing.evidenceComplete, false);
+  assert.ok(missing.trial?.modelUsage.problems.includes("missing-usage-projection"));
+  assert.equal(missing.trial?.modelUsage.total, null);
+  assert.deepEqual(missing.comparison.newlyFailed, complete.comparison.newlyFailed);
+  assert.deepEqual(missing.rollback, complete.rollback);
+  assert.equal(missing.automaticSwitch, false);
+  assert.equal(missing.automaticPromotion, false);
+  assert.equal(missing.acceptance, "pending-human-review");
+});
+
 test("AC-1 离线分析使用显式完整历史，原审计报告仍只展示最近 60 条业务事件", t => {
   const store = openActivityStore(":memory:", () => 1000);
   t.after(() => store.close());

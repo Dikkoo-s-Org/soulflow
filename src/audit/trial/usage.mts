@@ -38,7 +38,10 @@ export function trialUsage(round: TrialRound, alias: Alias) {
   const attempts = Array.from(index, ([key, entry]) => {
     const attempt = entry.value;
     const usage = attempt.usage;
-    const valid = usage && tokenFields.every(field => Number.isSafeInteger(usage[field]) && usage[field] >= 0);
+    const valid = usage && tokenFields.every(field => Number.isSafeInteger(usage[field]) && usage[field] >= 0)
+      && usage.cachedInputTokens <= usage.inputTokens
+      && usage.reasoningOutputTokens <= usage.outputTokens
+      && usage.totalTokens === usage.inputTokens + usage.outputTokens;
     let status: keyof typeof counts = "invalid";
     if (entry.conflict) status = "conflict";
     else if (attempt.status === "recorded" && valid) status = "recorded";
