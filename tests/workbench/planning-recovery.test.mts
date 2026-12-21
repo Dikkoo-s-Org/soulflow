@@ -156,6 +156,10 @@ test("[AC-3] [Issue #513] 真实 HTTP 按结论等待、补证逐项批准，重
   assert.deepEqual(started, [1]);
   assert.equal((await http.request(`/api/decisions/${card.id}/answer`, answer)).status, 409);
   const beforeRestart = await read();
+  const progress = () => service.statuses([flow], "member")[0]?.progress;
+  assert.equal(progress()?.[0]?.session, "thread-1");
+  assert.deepEqual(progress()?.slice(1).map(row => row.stage), ["等待补证", "等待补证"]);
+  assert.deepEqual(service.statuses([flow], "other"), []);
   const originalOutputs = structuredClone(flow.outputs);
   assert.equal(beforeRestart.history.at(-1)?.revision, 2);
   await close();
@@ -163,6 +167,7 @@ test("[AC-3] [Issue #513] 真实 HTTP 按结论等待、补证逐项批准，重
   await open();
   flow = present(workflow.list().find(item => item.id === flowId));
   assert.deepEqual(await read(), beforeRestart);
+  assert.equal(progress()?.[2]?.stage, "等待补证");
   assert.deepEqual(flow.outputs, originalOutputs);
   const supplement = { revision: 2, operation: "supplement", reference, text: "补充证据已验证原句适用条件。" };
   assert.equal((await request(supplement)).status, 200);

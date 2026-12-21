@@ -9,6 +9,7 @@ export async function routeDeliveryPost({ request, path, member, githubActor, al
     if (!allowed("implementer", "dispatch.change", dispatchAction[1])) return true;
     const flow = flows.list().find(item => item.id === dispatchAction[1]);
     if (!flow) return send(404, { error: "需求对话不存在。" });
+    if (flow.requestedBy && flow.requestedBy !== githubActor) return send(403, { error: "只有发起成员可以派发此需求。" });
     const body = dispatchAction[2] === "prepare" && request.headers["content-type"] === undefined
       ? { value: undefined } : await readJson(request);
     if ("status" in body) return send(body.status, { error: body.error });

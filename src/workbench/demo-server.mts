@@ -101,7 +101,7 @@ export function createWorkbenchServer(receiptDelay?: number, live?: LiveOptions,
 }
 
 function createSingleWorkbenchServer(receiptDelay?: number, live?: LiveOptions, auditPath?: string, {
-  limits = defaultLimits, inputLimits = defaultInputLimits, auditThresholds = defaultAuditThresholds,
+  limits = defaultLimits, inputLimits = defaultInputLimits, auditThresholds = defaultAuditThresholds, readGoalAcceptance,
   dispatchConcurrency = readDispatchConcurrency({}), githubExecutionMode = readGitHubExecutionMode({}),
   dispatchAdapters, project, members, issueTracker, verifyIssue, issueDelivery, candidateDiscovery, autoPlanIssues,
   memberTrackers, hostName = hostname(), codexAccounts, remoteLan, codeDevices, qualityReviewer, ticketSourceReviewer, qualityModel,
@@ -370,7 +370,7 @@ function createSingleWorkbenchServer(receiptDelay?: number, live?: LiveOptions, 
             ...(!qualityReviewer || ticketSourceReviewer ? { sourceReview: { concurrency: dispatchConcurrency,
               reviewer: ticketSourceReviewer ?? createCodexTicketSourceReviewer(live[0], qualityModel ?? issueDelivery.planningModel,
                 issueDelivery.timeoutMs, readOnly, "github") } } : {}),
-          } : undefined, issueTracker) : undefined;
+          } : undefined, issueTracker, readGoalAcceptance) : undefined;
       draftUsageKeys = issuePlanning?.draftUsageKeys;
       const projectContext = loadProject && live ? async (flow: Flow) => {
         const suggestions = issuePlanning && github && issueTracker

@@ -29,6 +29,7 @@ export type RepositorySettings = Readonly<Record<string, {
   repositoryJest?: Omit<RepositoryJestCheck, "repo">;
 }>>;
 export type WorkbenchOptions = {
+  readGoalAcceptance?: import("./conversation/acceptance.mts").ReadGoalAcceptance;
   knowledgeDatabase?: string;
   limits?: ReturnType<typeof workbenchLimits>;
   inputLimits?: ReturnType<typeof readInputLimits>;

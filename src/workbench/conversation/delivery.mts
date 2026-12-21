@@ -13,7 +13,7 @@ import { currentDevelopmentPlan, type Flow } from "../../planning/conversation/f
 import type { DeliveryReviewScope } from "../../planning/delivery-review.mts";
 import { acceptanceCriteria, qualityBatchCurrent, qualityCurrent, qualityPacket, reviewTicketSources,
   type BatchAcceptance, type QualityReviewer } from "../../planning/tickets/quality.mts";
-import { creationProofCurrent, draftUsageKey, MissingBatchSources, planConversationDelivery, reviewError, reviewedSelection, ticketPaths,
+import { creationProofCurrent, draftUsageKey, MissingBatchSources, planConversationDelivery, reviewError, reviewedSelection, taskForIssue, ticketPaths,
   type ConversationDeliveryPlanner } from "../../planning/conversation/delivery-loop.mts";
 import { IssueCoverageGap, type SelectGitHubIssues } from "../../planning/github-selection.mts";
 import { createConversationPublication, creationPermitted, evidenceQuestions, draftPreviewText, publicationBatch, publicationCheckMessage, publicationQuestion,
@@ -21,6 +21,8 @@ import { createConversationPublication, creationPermitted, evidenceQuestions, dr
 import type { DecisionCard } from "../decisions/demo.mts";
 import { GitHubCandidateReadError, type Claim, type createIssueDispatch } from "../issue/dispatch.mts";
 import { preparePlannedIssues } from "../issue/publication.mts";
+import { goalIssueProgress } from "../issue/view.mts";
+import { acceptedGoal, type ReadGoalAcceptance } from "./acceptance.mts";
 import { activePrePrAmendment, amendedScope, amendmentRecoveryBound } from "../issue/amendment/record.mts";
 
 import { createEvidenceControl, type IssueProposal, proposalCheckpoint, storedProposalField } from "./proposal.mts";
@@ -42,12 +44,12 @@ const validated = (p: IssueProposal, flow: Flow | undefined) => valid(p, flow) &
     && JSON.stringify(finding.paths) === JSON.stringify(ticketPaths(ticket)))));
 
 export function createConversationDelivery(github: Pick<ReturnType<typeof createIssueDispatch>, "permits" | "suggest" | "claimApproved">
-  & Partial<Pick<ReturnType<typeof createIssueDispatch>, "registerTaskEvidence">>
+  & Partial<Pick<ReturnType<typeof createIssueDispatch>, "registerTaskEvidence" | "progressClaim">>
   & { deviceRepair?: boolean }, store: Checkpoint<IssueProposal, ConversationDeliveryEvent>,
   select: SelectGitHubIssues, review: QualityReviewer,
   readSources: (revision: string, paths: string[], signal: AbortSignal) => Promise<Record<string, string>>,
   planned?: PlannedPublication & ConversationDeliveryPlanner,
-  tracker?: Pick<IssueTracker, "repo" | "remoteRepo">) {
+  tracker?: Pick<IssueTracker, "repo" | "remoteRepo">, readGoalAcceptance?: ReadGoalAcceptance) {
   const proposals = new Map<string, IssueProposal>();
   const checkedTargets = new Set<string>();
   function requestedTarget(flow: Flow) {
@@ -122,6 +124,41 @@ export function createConversationDelivery(github: Pick<ReturnType<typeof create
       || !isDeepStrictEqual(claim.delivery.files, draft?.paths)
       || !isDeepStrictEqual(claim.delivery.sourcePaths ?? [], draft?.sources ?? [])))) return;
     return p;
+  }
+  function goalProgress(p: IssueProposal, flow: Flow | undefined) {
+    if (!flow || !github.progressClaim || p.approvedAt === undefined || p.status !== "submitted"
+      || (flow.requestedBy && p.actor !== flow.requestedBy) || !github.permits(p.actor)) return;
+    const issues = p.published ?? p.items.map(item => item.number);
+    const tasks = p.taskEvidence?.history.at(-1)?.tasks;
+    if (tasks && !currentProposal(p, flow)) return;
+    const entries = issues.map((number, index) => {
+      const taskId = tasks && taskForIssue(p, number);
+      const task = tasks?.find(entry => entry.task === taskId);
+      if (task && (task.status === "waiting" || task.approved !== task.revision)) {
+        const reason = [...new Set(task.waits.map(wait => wait.reason))].join("、");
+        const next = [...new Set(task.waits.map(wait => wait.followUp))].join("、");
+        return { row: { number, stage: task.status === "waiting" ? "等待补证" : "等待当前版本授权", reason,
+          next: next || "核对任务授权", criteria: task.criteria, owner: undefined, session: undefined } };
+      }
+      const source = github.progressClaim?.(number);
+      const claim = source?.claim;
+      const item = p.drafts?.[index] ?? p.items.find(item => item.number === number && item.revision === claim?.approval?.issueRevision);
+      if (!claim || !item || claim.number !== number || boundProposal(claim, flow) !== p
+        || (claim.observedIssueRevision && claim.observedIssueRevision !== claim.approval?.issueRevision)
+        || claim.delivery?.dependsOn.some(id => !issues.includes(id))) {
+        return { row: { number, stage: "进展未知", owner: undefined, criteria: undefined, session: undefined } };
+      }
+      return { row: { number, criteria: item.criteria, ...goalIssueProgress(claim, source.full) }, review: source.review };
+    });
+    const requirements = flow.outputs.flatMap(output => output.artifacts).find(artifact => artifact.kind === "requirements");
+    const criteria = acceptanceCriteria(flow).map(item => item.id);
+    const repo = flow.project?.github.repo;
+    const receipt = repo && requirements && acceptedGoal(readGoalAcceptance, {
+      repo, flowId: p.flowId, batchId: p.id, planId: p.planId, planVersion: p.version,
+      requirementsId: requirements.id, requirementsVersion: requirements.version,
+    }, criteria, entries);
+    return { progress: entries.map(entry => entry.row), version: p.version, requirementsVersion: requirements?.version,
+      criteria, ...(receipt ? { goalReceipt: receipt } : {}) };
   }
   for (const p of store.load(storedProposalField)) {
     const gap = p.status === "uncertain" && p.approvedAt === undefined && IssueCoverageGap.fromLegacy(p.error);
@@ -287,16 +324,22 @@ export function createConversationDelivery(github: Pick<ReturnType<typeof create
       }));
     },
     statuses(flows: Flow[], actor: string) {
-      const latest = new Map([...proposals.values()].filter(p => p.actor === actor && valid(p, flows.find(flow => flow.id === p.flowId)))
+      const byId = new Map(flows.map(flow => [flow.id, flow]));
+      const latest = new Map([...proposals.values()].filter(p => p.actor === actor && valid(p, byId.get(p.flowId)))
         .map(p => [p.flowId, p]));
-      return [...latest.values()].map(({ flowId, status, items, approvedAt, error, quality, drafts, published, batchAcceptance, sourceFindings, sourceError, taskEvidence, id, version }) => ({
-        ...(taskEvidence ? { batchId: id, version, taskEvidence } : {}),
-        flowId, status, approved: approvedAt !== undefined, issues: published ?? items.map(item => item.number), error, quality,
-        ...(drafts ? { createsIssues: true } : {}),
-        ...(batchAcceptance?.length ? { batchAcceptance } : {}),
-        ...(!quality && sourceFindings?.length ? { sourceFindings } : {}),
-        ...(sourceError && sourceError !== error ? { sourceError } : {}),
-      }));
+      return [...latest.values()].map(p => {
+        const { flowId, status, items, approvedAt, error, quality, drafts, published, batchAcceptance, sourceFindings, sourceError, taskEvidence, id, version } = p;
+        return {
+          ...(taskEvidence ? { batchId: id, version, taskEvidence } : {}),
+          ...(approvedAt !== undefined || status === "declined" ? { decisionId: id, version } : {}),
+          ...goalProgress(p, byId.get(flowId)),
+          flowId, status, approved: approvedAt !== undefined, issues: published ?? items.map(item => item.number), error, quality,
+          ...(drafts ? { createsIssues: true } : {}),
+          ...(batchAcceptance?.length ? { batchAcceptance } : {}),
+          ...(!quality && sourceFindings?.length ? { sourceFindings } : {}),
+          ...(sourceError && sourceError !== error ? { sourceError } : {}),
+        };
+      });
     },
     has(id: string) { return proposals.has(id); },
     draftUsageKeys(flowId: string, requestId: string, issue: number) {

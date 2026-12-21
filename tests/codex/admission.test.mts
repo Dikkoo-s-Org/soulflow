@@ -669,7 +669,10 @@ for (const outcome of ["原生已答", "关闭未答", "过期", "回执不明",
     await setImmediate();
     await setImmediate();
     assert.equal(inbox.snapshot().requests[0]?.id, id);
-    if (outcome === "原生已答" || outcome === "回执不明") assert.equal(inbox.submit(id, reply), 200);
+    if (outcome === "原生已答" || outcome === "回执不明") {
+      assert.equal(inbox.submit(id, reply), 403);
+      assert.equal(inbox.submit(id, reply, flow.requestedBy), 200);
+    }
     if (outcome === "原生已答" || outcome === "关闭未答") clear();
     if (outcome === "超时") {
       const queue = createCodexAdmission(1);

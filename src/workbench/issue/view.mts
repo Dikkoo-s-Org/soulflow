@@ -63,7 +63,7 @@ function waitingDependencyDetails(claims: ReadonlyMap<number, Claim>, number: nu
   };
 }
 
-export function resolutionEvidence(repo: string, claim: Claim, takeovers: readonly TakeoverRecord[], receipt?: DeliveryReviewReceipt) {
+function observedPull(claim: Claim, takeovers: readonly TakeoverRecord[]) {
   const pull = claim.pull;
   const head = pull?.head;
   if (!pull || !head || !gitSha1Pattern.test(head) || !claim.target
@@ -77,6 +77,13 @@ export function resolutionEvidence(repo: string, claim: Claim, takeovers: readon
   const latestEnd = verifiedEnds.reduce<TakeoverRecord["ended"]>((latest, ended) =>
     !latest || ended.at >= latest.at ? ended : latest, undefined);
   if (latestEnd && latestEnd.head !== head && claim.syncedAt <= latestEnd.at) return;
+  return { pull, head };
+}
+
+export function resolutionEvidence(repo: string, claim: Claim, takeovers: readonly TakeoverRecord[], receipt?: DeliveryReviewReceipt) {
+  const currentPull = observedPull(claim, takeovers);
+  if (!currentPull) return;
+  const { pull, head } = currentPull;
   const accepted = claim.repairAcceptance;
   const current = repairAcceptanceTarget(claim, receipt);
   const reviewed = projectExperienceDraft({ repo, issue: claim.number, pull: pull.number, head }, receipt);
@@ -85,6 +92,33 @@ export function resolutionEvidence(repo: string, claim: Claim, takeovers: readon
     ...(pull.ci === "SUCCESS" ? { ciPassed: true } : {}),
     ...(reviewed ? { reviewPassed: true } : {}),
     ...(acceptanceMatches ? { acceptedAt: accepted.at } : {}),
+  };
+}
+
+// 只投影本次认领的事实，避免将工作区、报告或其他尝试的内容带入对话。
+export function goalIssueProgress(claim: Readonly<Claim>, full = false) {
+  const { phase, failure, reviewFix, pull } = claim;
+  const stage = reviewFix?.state === "running" ? "Codex 正在续修 PR"
+    : reviewFix?.state === "publishing" ? "正在核对续修发布"
+    : reviewFix?.state === "failed" ? "PR 续修失败"
+    : phase === "waiting" && claim.retryCount ? "等待自动重试"
+    : phase === "waiting" ? full ? "等待空闲执行位" : "等待调度" : issuePhases[phase];
+  const evidence = phase === "submitted" && (!reviewFix || reviewFix.state === "complete")
+    && pull && observedPull(claim, claim.takeovers ?? []);
+  const retry = phase === "waiting" && claim.retryCount;
+  const failed = ["deliveryFailed", "failed", "conflict", "uncertain"].includes(phase);
+  const next = reviewFix?.state === "running" || reviewFix?.state === "publishing" ? "系统接续"
+    : failed || reviewFix?.state === "failed" ? "核对失败或交付回执"
+    : phase === "submitted" ? "核对 PR、CI 与验收" : "系统接续";
+  return {
+    owner: claim.claimedBy, stage, next, closed: claim.state === "CLOSED",
+    ...(claim.sessionId && !reviewFix && !claim.retryCount && !claim.pendingWorkerAttempt && !claim.retriedWorkerAttempt
+      && !["claiming", "waiting", "waitingDevice", "deviceOffered", "checkingSources"].includes(phase)
+      ? { session: claim.sessionId } : {}),
+    ...(phase === "waiting" && !retry ? { waiting: claim.delivery?.dependsOn } : {}),
+    ...(failed && failure ? { reason: failureMessage(failure) } : {}),
+    ...(pull && evidence ? { pull: { number: pull.number, head: evidence.head, state: pull.state, ci: pull.ci,
+      merge: pull.mergeCommit } } : {}),
   };
 }
 

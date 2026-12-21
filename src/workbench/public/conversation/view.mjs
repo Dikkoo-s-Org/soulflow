@@ -20,7 +20,9 @@ export function workflowAction(flow, proposal) {
   if (flow?.status === "interrupted") return { path: "resume", label: "继续规划" };
 }
 
-export function createConversationView(node, actionButton, post, github, promptBox, resumeWorkflow, openArchive, renderQualityDetails, renderDeliveryReviews) {
+export function createConversationView(node, actionButton, post, github, promptBox, resumeWorkflow, openArchive,
+  renderQualityDetails, renderDeliveryReviews, openDecision) {
+  const goal = document.querySelector("#goal-progress");
   const welcome = document.querySelector("#welcome");
   const conversation = document.querySelector("#conversation");
   const conversationMessage = document.querySelector("#conversation-message");
@@ -46,7 +48,10 @@ export function createConversationView(node, actionButton, post, github, promptB
     const proposal = flow && issuePlans.find(item => item.flowId === flow.id);
     renderQualityDetails(conversationQuality, node, flow?.status === "ready" ? proposal?.quality : undefined,
       proposal?.batchAcceptance, proposal?.sourceFindings);
-    const reviews = deliveryReviews.find(entry => entry.flowId === flow?.id)?.reviews ?? [];
+    const receipts = deliveryReviews.find(entry => entry.flowId === flow?.id)?.reviews ?? [];
+    const reviews = proposal?.progress ? receipts.filter(entry => proposal.progress.some(row =>
+      row.number === entry.number && row.pull?.head && row.pull.head === entry.head && row.pull.number === entry.pull)) : receipts;
+    renderGoal(flow, proposal, pending, reviews, requests);
     // 新建工单可能已部分发布，整批复核在派发完成后才有完整的工单范围。
     const issues = flow?.project?.github?.repo && (proposal?.createsIssues || proposal?.status === "submitted")
       ? proposal.issues ?? [] : [];
@@ -131,6 +136,42 @@ export function createConversationView(node, actionButton, post, github, promptB
     openArchive.dataset.subject = flow.id;
   }
 
+  function renderGoal(flow, proposal, pending, reviews, requests) {
+    const cards = flow ? pending.filter(card => card.flowId === flow.id) : [];
+    const rows = proposal?.progress ?? [];
+    const lines = rows.map(row => {
+      const pull = row.pull;
+      const waiting = row.waiting?.length ? "前置 " + row.waiting.map(id => "#" + id).join("、") : "";
+      const status = [`#${row.number}`, row.stage, waiting, row.reason, row.closed && "工单已关闭", row.next].filter(Boolean);
+      const identity = [`认领人 ${row.owner ?? "未知"}`, `会话 ${row.session ?? "未知"}`, row.criteria?.join("、")];
+      const pr = pull ? `PR #${pull.number} · ${pull.state} · ${pull.head.slice(0, 8)} · CI ${pull.ci ?? "未知"}` : "PR 与 CI 未知";
+      const summary = summarizeDeliveryReviews(flow.project?.github?.repo, [row.number], reviews);
+      return [status.join(" · "), identity.filter(Boolean).join(" · "), `${pr} · ${summary.rows[0].status}`].join("\n");
+    });
+    const results = flow ? requests.filter(card => card.flowId === flow.id && ["submitted", "acknowledged", "closed"].includes(card.status))
+      .map(card => [`${card.session} · ${card.id.slice(0, 8)} · ${card.timeline.at(-1)?.label ?? "答复记录待核对"}`,
+        ...card.questions.map(question => `${question.prompt} — ${card.answers?.[question.id] || "未记录答复"}`)].join("\n")) : [];
+    if (proposal?.decisionId) results.push(`计划 v${proposal.version} · 授权卡 ${proposal.decisionId.slice(0, 8)} · ${proposal.approved ? "已授权" : "未授权"}`);
+    const acceptance = rows.length ? [`需求 v${proposal.requirementsVersion ?? "未知"} · 计划 v${proposal.version ?? "未知"}`,
+      proposal.goalReceipt ? "整体验收完成 · 回执 " + proposal.goalReceipt : "待整体验收 · 缺少当前版本的有效整体验收回执",
+      proposal.criteria?.join("、")].filter(Boolean).join(" · ") : "";
+    const key = JSON.stringify([flow?.id, cards.map(card => [card.id, card.title]), lines, results, acceptance]);
+    if (key === goal.dataset.key) return;
+    goal.dataset.key = key;
+    goal.hidden = !cards.length && !lines.length && !results.length;
+    const history = node("details", "history");
+    history.open = goal.dataset.flow === flow?.id && !!goal.querySelector("details")?.open;
+    goal.dataset.flow = flow?.id ?? "";
+    history.append(node("summary", "", `决策记录 · ${results.length}`), ...results.map(text => node("p", "muted", text)));
+    goal.replaceChildren(
+      ...cards.map(card => actionButton(`待你决定 · ${card.questions?.[0]?.title || card.title}`, "button-primary",
+        () => openDecision(flow.id, card.id))),
+      ...lines.map(text => node("p", "goal-issue", text)),
+      ...(acceptance ? [node("p", "muted", acceptance)] : []),
+      ...(results.length ? [history] : []),
+    );
+  }
+
   function renderPublishedIssues(flow, issues) {
     const flowId = flow?.id ?? "";
     const repo = flow?.project?.github?.repo;
@@ -190,7 +231,7 @@ export function createConversationView(node, actionButton, post, github, promptB
       const status = card.terminalSavePending ? "终态尚未保存 · 待核对"
         : card.status === "expired" ? "原会话提问已失效" : "答复回执待核对";
       item.append(node("strong", "", status),
-        node("p", "archive-text", card.questions.map(question => question.prompt).join("\n")));
+        node("p", "archive-text", card.questions.map(question => [question.prompt, card.answers?.[question.id]].filter(Boolean).join(" — ")).join("\n")));
       return item;
     }));
   }

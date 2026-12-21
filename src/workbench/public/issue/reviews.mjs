@@ -46,5 +46,5 @@ export function summarizeDeliveryReviews(repo, issues, reviews) {
       : total ? "全批双项复核通过，请核对验收记录。" : "";
   const proofText = proofs.length ? `附加证明 · ${issueNumbers(proofs)}` : "";
   const labels = rows.map(row => `#${row.number} · ${row.status}`);
-  return { counts, next, proofText, labels };
+  return { counts, next, proofText, labels, rows };
 }

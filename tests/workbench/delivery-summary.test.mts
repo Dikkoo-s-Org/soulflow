@@ -5,6 +5,41 @@ import test from "node:test";
 import { readConversationViewScript } from "./fixtures/page.mts";
 import { missingReviewEvidence } from "../../src/workbench/issue/validation-evidence.mts";
 import { element } from "./fixtures/element.mts";
+import { acceptedGoal, type ReadGoalAcceptance } from "../../src/workbench/conversation/acceptance.mts";
+
+test("[Issue #612] [AC-5] 独立回执须覆盖当前整批与全部条件，包括跨单验收", () => {
+  const goal = { repo: "a/b", flowId: "goal", batchId: "batch", planId: "p", planVersion: 2,
+    requirementsId: "requirements", requirementsVersion: 3 };
+  const criteria = ["AC-1", "AC-2", "AC-3"];
+  const revisions = [1, 2].map(issue => ({ issue, pull: issue + 2, head: String(issue).repeat(40),
+    merge: "a".repeat(40), packetId: "review-" + issue }));
+  const report = { id: "integration", goal, revisions, checks: criteria.map(criterion => ({ criterion, passed: true, evidence: "run-" + criterion })) };
+  const entries = revisions.map(({ issue, pull, head, merge, packetId }) => {
+    const criterion = "AC-" + issue;
+    const finding = { status: "pass" as const, summary: "符合验收条件", evidence: [] };
+    return { row: { number: issue, criteria: [criterion], pull: { number: pull, head, state: "MERGED", ci: "SUCCESS", merge } },
+      review: { packetId, status: "pass" as const, implementation: finding, requirements: { criteria: [{ ...finding, criterion }] },
+        key: { repo: goal.repo, issue, pull, head, issueRevision: "i", mergeBase: "b".repeat(40),
+          plan: { id: goal.planId, version: 2, quality: { policy: 1, flowDigest: "f", batchDigest: "b" } } } } };
+  });
+  const read = () => report;
+  const verify = (source: ReadGoalAcceptance) => acceptedGoal(source, goal, criteria, entries);
+  assert.equal(verify(read), "integration");
+  assert.equal(verify(() => undefined), undefined);
+  assert.equal(verify(() => { throw Error(); }), undefined);
+  assert.equal(verify(() => ({ ...report, goal: { ...goal, flowId: "other" } })), undefined);
+  assert.equal(verify(() => ({ ...report, goal: { ...goal, requirementsVersion: 1 } })), undefined);
+  assert.equal(verify(() => ({ ...report, revisions: revisions.slice(1) })), undefined);
+  assert.equal(verify(() => ({ ...report, checks: report.checks.slice(0, 2) })), undefined);
+  assert.equal(verify(() => ({ ...report, checks: report.checks.map(item => ({ ...item, passed: false })) })), undefined);
+  const first = entries[0];
+  assert.ok(first);
+  first.row.pull.ci = "PENDING";
+  assert.equal(verify(read), undefined);
+  first.row.pull.ci = "SUCCESS";
+  first.row.pull.head = "c".repeat(40);
+  assert.equal(verify(read), undefined);
+});
 
 async function conversationFixture() {
   const [html, source] = await Promise.all([
@@ -23,6 +58,30 @@ async function conversationFixture() {
   const createView = runInContext(`${source}\ncreateConversationView`, browser);
   return { html, select, createView };
 }
+
+test("[Issue #612] [AC-1] [AC-2] [AC-5] 原对话并列展示阻塞与推进，只定位本目标待答卡", async () => {
+  const { select, createView } = await conversationFixture();
+  const node = (_tag: string, _style = "", textContent = "") => ({ ...element(), textContent });
+  const opened: string[][] = [];
+  const action = (label: string, _style: string, click: () => void) => ({ ...node("button", "", label), click });
+  const view = createView(node, action, () => assert.fail(), {}, element(), element(), element(), () => {}, () => {},
+    (...ids: string[]) => opened.push(ids));
+  const flow = { id: "one", prompt: "", outputs: [], project: { plan: {}, github: { repo: "a/b" } } };
+  const cards = [{ id: "a", flowId: "one", title: "本人决定" }, { id: "b", flowId: "two", title: "别的目标" }];
+  const plan = { status: "submitted", flowId: "one", version: 2, issues: [1, 2], progress: [
+    { number: 1, stage: "等待可用的授权设备" }, { number: 2, stage: "Codex 正在开发与测试", session: "active" },
+  ] };
+  const rows = () => select("#goal-progress").children as ReturnType<typeof action>[];
+  view.render(flow, cards, { issuePlans: [plan], deliveryReviews: [], requests: cards });
+  const text = rows().map(row => row.textContent).join(" ");
+  assert.match(text, /#1.*等待可用的授权设备.*#2.*正在开发.*active/s);
+  assert.match(text, /待整体验收/);
+  assert.doesNotMatch(text, /别的目标/);
+  rows().find(row => row.click)?.click();
+  assert.deepEqual(opened, [["one", "a"]]);
+  view.render(undefined, [], { issuePlans: [], deliveryReviews: [], requests: [] });
+  assert.equal(rows().length, 0);
+});
 
 test("项目资料保留最近 PR、关联工单和合并提交的展示顺序与链接", async () => {
   const { select, createView } = await conversationFixture();

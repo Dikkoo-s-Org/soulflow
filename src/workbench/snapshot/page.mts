@@ -46,8 +46,14 @@ export function createWorkbenchSnapshot({ flows, dispatch, inbox, acceptance, gi
       timeline: [{ label: "前置补丁已就绪", at: new Date(job.finishedAt ?? 0).toISOString() }],
     })) ?? [];
     const state = inbox.snapshot();
+    // 保留工作台共享的对话目录和审查者的历史回查，当前提问及答复仅发给原成员。
+    const requests = state.requests.filter(card => {
+      if (!card.flowId) return true;
+      const owner = byFlow.get(card.flowId)?.flow.requestedBy;
+      return !owner || owner === actor || (member?.id === "reviewer" && card.status === "closed");
+    });
     // 只统计原收件箱中的规划提问，兼容没有来源标记的旧卡。重放时以流程内首次出现的卡片为准。
-    for (const card of state.requests) {
+    for (const card of requests) {
       if (card.kind !== undefined || card.flowId === undefined) continue;
       const entry = byFlow.get(card.flowId);
       if (!entry || entry.seen.has(card.id)) continue;
@@ -63,16 +69,27 @@ export function createWorkbenchSnapshot({ flows, dispatch, inbox, acceptance, gi
       return reviews.length ? [{ flowId: flow.id, reviews }] : [];
     }) : [];
     return {
-      ...state, requests: [...state.requests, ...reviewCards, ...issueCards, ...repairCards, ...(issueAmendments?.cards(actor) ?? [])],
+      ...state, requests: [...requests, ...reviewCards, ...issueCards, ...repairCards, ...(issueAmendments?.cards(actor) ?? [])],
       ...(issuePlanning ? { issuePlans: issuePlanning.statuses(conversations, actor) } : {}),
       ...(deliveryReviews.length ? { deliveryReviews } : {}),
       flows: indexedFlows.map(({ flow, planningQuestions }) => {
+        // GitHub 目标保留共享目录位置。本机协作仍共享公开文档，但不能经由文档引用回读他人原卡。
+        const foreign = member?.id === "implementer" && flow.requestedBy && flow.requestedBy !== actor;
+        if (foreign && issuePlanning) {
+          return { id: flow.id, status: flow.status, source: flow.source, title: "其他成员的需求",
+            prompt: "此需求由其他成员推进。", outputs: [], planningQuestions };
+        }
+        const { clarifications, ...shared } = flow;
+        const project = (artifact: Parameters<typeof projectArtifact>[0]) => {
+          const { clarificationInputs, ...published } = projectArtifact(artifact);
+          return foreign || !clarificationInputs ? published : { ...published, clarificationInputs };
+        };
         const plan = flow.project?.plan;
-        return { ...flow, planningQuestions,
+        return { ...shared, ...(!foreign && clarifications ? { clarifications } : {}), planningQuestions,
           ...(issuePlanning && flow.project?.github.repo && plan?.status === "unavailable" && plan.path
             && plan.readFailure && expectsIssueSelection(flow) ? { selectionPlanProblem: plan.readFailure } : {}),
-          outputs: flow.outputs.map(output => ({ title: output.title, artifacts: output.artifacts.map(projectArtifact) })),
-          ...(flow.planHistory ? { planHistory: flow.planHistory.map(projectArtifact) } : {}),
+          outputs: flow.outputs.map(output => ({ title: output.title, artifacts: output.artifacts.map(project) })),
+          ...(flow.planHistory ? { planHistory: flow.planHistory.map(project) } : {}),
           ...(replanFeedback(flow, actor, member) ? { canReplan: true } : {}) };
       }),
       phases: phases.map(phase => phase.title), inputLimits,
