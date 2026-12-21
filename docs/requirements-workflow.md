@@ -213,6 +213,14 @@ node --experimental-strip-types src/workbench/demo-server.mts --check-replay --r
 
 `--require-output-change` 可单独配合 `--check-replay` 使用。两侧摘要都须为 64 位小写十六进制字符串。摘要相同时返回 `unchanged-output`，缺失或无效时返回 `missing` 或 `invalid-value` 并指出对应路径，如 `/b/outputDigest`。仅启用该选项时允许摘要不同，其他固定条件仍须一致。`outputDigest` 始终不能作为 `candidate`。命令只核对清单，不读取产物或启动回放。
 
+等价重构可以要求策略改变且输出摘要相同。两侧要用相同的输入、采样点和规范化方法生成摘要。
+
+```sh
+node --experimental-strip-types src/workbench/demo-server.mts --check-replay --require-candidate-change --require-same-output < pair.json
+```
+
+`--require-same-output` 沿用上述摘要格式和缺失检查。值不同返回 `different` 和 `/outputDigest`。与 `--require-output-change` 同用时返回 `comparable: false` 和 `conflicting-output-options`。摘要一致只能说明所采集的输出相同，仍需验证失败恢复和未采集的副作用。
+
 ## 同一条需求经过各阶段的样子
 
 | 产物 | 示例内容 |
