@@ -51,7 +51,11 @@ export async function openNativeWorkspace(target: string, workspace: string, ima
       return feedback(0, stdout, stderr);
     } catch (error) {
       const failed = error as { code?: number | string; stdout?: string; stderr?: string };
-      if (signal.aborted || typeof failed.code !== "number" || failed.code === 125) {
+      // start -a 的非零状态也可能来自连接中断，先确认命令不能再改写副本。
+      const finished = typeof failed.code === "number" && failed.code !== 125 && !signal.aborted
+        && await exec("docker", ["ps", "-a", "--filter", `name=^/${name}$`, "--format", "{{.State}}"], { timeout: cleanup })
+          .then(({ stdout }) => ["", "exited", "removing"].includes(stdout.trim()), () => false);
+      if (typeof failed.code !== "number" || !finished || signal.aborted) {
         await exec("docker", ["rm", "-f", name], { timeout: cleanup }).catch(async () => {
           const { stdout } = await exec("docker", ["ps", "-aq", "--filter", `name=^/${name}$`], { timeout: cleanup });
           if (stdout.trim()) throw Error("隔离容器清理失败，请检查设备。");

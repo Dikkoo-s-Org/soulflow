@@ -21,6 +21,31 @@ test("[AC-2] [Issue #604] 设备按仓库、工单和固定提交选择原生模
 });
 
 const image = process.env.SOULFLOW_TEST_NATIVE_IMAGE;
+test("[AC-2] [Issue #604] Docker 连接丢失时不能把仍在写入的进程当成普通测试失败", async t => {
+  if (process.getuid) t.mock.method(process as { getuid(): number }, "getuid", () => 1000);
+  const root = await mkdtemp(join(tmpdir(), "souflow-native-disconnect-"));
+  const path = process.env.PATH;
+  t.after(async () => {
+    if (path === undefined) delete process.env.PATH;
+    else process.env.PATH = path;
+    await rm(root, { recursive: true, force: true });
+  });
+  await mkdir(join(root, "source"));
+  await writeFile(join(root, "docker"), `#!/bin/sh
+case "$1" in
+  create) exit 0 ;;
+  start) exit 1 ;;
+  ps) echo running ;;
+  rm) echo cleaned > "$(dirname "$0")/receipt" ;;
+  *) exit 2 ;;
+esac
+`, { mode: 0o700 });
+  process.env.PATH = root + ":" + path;
+  const workspace = await openNativeWorkspace(root, join(root, "source"), "fixture", new Map());
+  await assert.rejects(workspace.run("ignored", t.signal), /隔离命令中断/);
+  assert.equal(await readFile(join(root, "receipt"), "utf8"), "cleaned\n");
+});
+
 test("[AC-1][AC-2] [Issue #604] 仅授权文件副本跨命令保留，失败后能修正并独立提取",
   { skip: !image && "需要本机隔离检查镜像" }, async t => {
     assert.ok(image);
