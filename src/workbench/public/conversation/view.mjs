@@ -61,6 +61,13 @@ export function createConversationView(node, actionButton, post, github, promptB
     renderPublishedIssues(flow, issues);
     if (!flow) {
       conversationStatus.textContent = "";
+      conversationMessage.textContent = "";
+      for (const panel of [interruptedDecisions, projectContext]) {
+        delete panel.dataset.key;
+        panel.hidden = true;
+      }
+      interruptedDecisionList.replaceChildren();
+      projectSources.replaceChildren();
       return;
     }
     const action = workflowAction(flow, proposal);

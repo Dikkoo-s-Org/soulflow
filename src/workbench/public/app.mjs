@@ -229,7 +229,7 @@ function selectFlow(id) {
 
 function renderRecent() {
   const { flows } = state;
-  const ids = flows.map(flow => flow.id).join(",");
+  const ids = JSON.stringify(flows.map(flow => [flow.id, flow.title]));
   if (recent.dataset.ids !== ids) {
     recent.dataset.ids = ids;
     recentEmpty.hidden = flows.length > 0;

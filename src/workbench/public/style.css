@@ -398,6 +398,6 @@ dialog::backdrop { background: #24183860; }
   .audit-event { grid-template-columns: minmax(0, 1fr); gap: 3px; }
 }
 
-@media (max-width: 360px) {
+@media (max-width: 420px) {
   .brand > span:last-child { display: none; }
 }

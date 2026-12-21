@@ -439,10 +439,11 @@ export function createCodeWorkerPool(store: Checkpoint<WorkerAttempt, RemoteCode
         return 403;
       }
     },
-    snapshot() {
+    snapshot(privateFlows?: ReadonlySet<string>) {
       const at = now();
       const devices = [...online.values()].map(({ device, at: lastSeen }) => ({ ...device, ...capacity(device), lastSeen }));
-      return projectCodeWorkerSnapshot([...attempts.values()], devices, at, config);
+      const visible = [...attempts.values()].filter(attempt => !privateFlows?.has(attempt.flowId));
+      return projectCodeWorkerSnapshot(visible, devices, at, config);
     },
     disconnect(id: string) {
       waiters.get(id)?.send();

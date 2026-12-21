@@ -29,6 +29,10 @@ test("AC-1、AC-2 单执行位跳过等待中的 A，重启及回执重放保留
         assert.deepEqual(session.prepares, [2]);
         assert.deepEqual(offer.work, fixture.work(2));
         assert.equal(fixture.attempts.get(offer.id)?.device, b.id);
+        assert.equal(session.workers.snapshot().attempts.length, 1);
+        const hidden = session.workers.snapshot(new Set([offer.work.plan.flowId]));
+        assert.deepEqual(hidden.attempts, []);
+        assert.equal(JSON.stringify(hidden.codexComparisons).includes(offer.id), false);
         assert.equal(fixture.attempts.size, 1);
         assert.deepEqual(fixture.writes, []);
         const saved = fixture.claims.get("1");

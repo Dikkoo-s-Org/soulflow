@@ -5,6 +5,8 @@ import type { WorkbenchSnapshot } from "../../src/workbench/http/options.mts";
 import { createWorkbenchSnapshot } from "../../src/workbench/snapshot/page.mts";
 import { start } from "./fixtures/demo.mts";
 import { randomUUID } from "node:crypto";
+import { createDispatchStatus } from "../../src/workbench/snapshot/dispatch.mts";
+import { createDispatchMonitor } from "../../src/execution/dispatch-monitor.mts";
 
 test("[Issue #612] [AC-2] [AC-6] 共享工作台隔离原卡，只有原成员并发答复一次", async t => {
   const keys = { implementer: "a".repeat(32), second: "b".repeat(32) };
@@ -218,6 +220,17 @@ test("[Issue #612] [AC-6] 共享目录不带出其他实施成员的答复副本
   assert.match(read("alice"), /原成员答复/);
   assert.doesNotMatch(read("bob"), /原成员答复/);
   assert.equal(read("bob").includes(cardA.id), false);
+  const monitor = createDispatchMonitor("本机");
+  const status = createDispatchStatus({ flows: sources.flows, monitor, dispatch: { reviews: () => [], list: () => [] },
+    localCodex: { snapshot: () => ({ capacity: 1, queued: 0, active: 0 }) } });
+  const session = monitor.begin({ title: "原目标", task: "调研", flowId: flow.id });
+  session.connected("private-thread");
+  const sessions = (login: string) => JSON.stringify(status({ id: "implementer", label: login, login }));
+  assert.match(sessions("alice"), /private-thread/);
+  assert.doesNotMatch(sessions("bob"), /原目标|private-thread/);
+  session.finish("completed");
+  assert.match(sessions("alice"), /private-thread/);
+  assert.doesNotMatch(sessions("bob"), /原目标|private-thread/);
 });
 
 function assertPlanningCounts(page: WorkbenchSnapshot, flowId: string, cards: number, questions: number, pendingCards: number) {
