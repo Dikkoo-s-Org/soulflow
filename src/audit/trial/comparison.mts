@@ -4,7 +4,7 @@ import { trialUsage } from "./usage.mts";
 import { trialEvents } from "./events.mts";
 import { compareMetrics } from "./metrics.mts";
 
-function trialRoundSummary(round: TrialRound | undefined, alias: Alias) {
+function trialRoundSummary(round: TrialRound | undefined, alias: Alias, checks?: TrialEvidenceInput["behaviorChecks"]) {
   if (!round) return null;
   const ids = new Set<string>(), pairs = new Set<string>(), problems = new Set<string>();
   const samples = round.samples.map(sample => {
@@ -17,7 +17,20 @@ function trialRoundSummary(round: TrialRound | undefined, alias: Alias) {
     return { id: alias("sample", identity(round.id, round.repository, sample.id)), pair: alias("pair", sample.pairId),
       outcome, evidence: alias("evidence", sample.evidence) };
   });
-  const audit = trialEvents(round, alias), modelUsage = trialUsage(round, alias);
+  const audit = trialEvents(round, alias, checks), modelUsage = trialUsage(round, alias);
+  if (audit.behaviorChecks) {
+    const failed = new Set<string>(), insufficient = new Set<string>();
+    for (const check of audit.behaviorChecks) {
+      if (check.pair === null) continue;
+      if (check.status === "failed") failed.add(check.pair);
+      if (check.status === "insufficient-evidence") insufficient.add(check.pair);
+    }
+    for (const sample of samples) {
+      if (sample.pair === null || sample.outcome === "failed") continue;
+      if (failed.has(sample.pair)) sample.outcome = "failed";
+      else if (insufficient.has(sample.pair)) sample.outcome = null;
+    }
+  }
   return { id: alias("round", round.id), repository: alias("repository", round.repository), scope: alias("scope", round.scope),
     acceptanceVersion: alias("acceptance", round.acceptanceVersion), conditions: alias("conditions", round.acceptanceConditions),
     samples, failed: samples.filter(sample => sample.outcome === "failed").length, problems: [...problems], audit, modelUsage };
@@ -48,7 +61,8 @@ function comparisonProblems(input: TrialEvidenceInput) {
 /** 仅分析调用方明确提供的完整证据。所有可回查标识只在本次结果内有效。 */
 export function analyzeTrialEvidence(input: TrialEvidenceInput) {
   const alias = trialAliases();
-  const baseline = trialRoundSummary(input.baseline, alias), trial = trialRoundSummary(input.trial, alias);
+  const baseline = trialRoundSummary(input.baseline, alias, input.behaviorChecks);
+  const trial = trialRoundSummary(input.trial, alias, input.behaviorChecks);
   const problems = new Set(comparisonProblems(input));
   for (const round of [baseline, trial]) {
     if (!round) continue;
@@ -61,8 +75,23 @@ export function analyzeTrialEvidence(input: TrialEvidenceInput) {
     ? -interventions.delta / base * 100 : null;
   const regressions = metricNames.filter(name => metrics[name].degraded === true);
   const previous = new Map(baseline?.samples.map(sample => [sample.pair, sample.outcome] as const));
+  // 分别核对原始结果和每项规则，防止一项证据不足掩盖另一项已确认的回归。
+  const regressionsByPair = new Set<string | null>();
+  if (input.behaviorChecks?.length && !problems.size) {
+    const passed = new Set(input.baseline?.samples.filter(sample => sample.outcome === "passed").map(sample => sample.pairId));
+    for (const sample of input.trial?.samples ?? []) {
+      if (sample.outcome === "failed" && passed.has(sample.pairId)) regressionsByPair.add(alias("pair", sample.pairId));
+    }
+    // 两轮按同一份规则数组生成结果，事件和样本顺序均不参与匹配。
+    for (const [index, check] of trial?.audit.behaviorChecks?.entries() ?? []) {
+      if (check.status === "failed" && baseline?.audit.behaviorChecks?.[index]?.status === "passed") {
+        regressionsByPair.add(check.pair);
+      }
+    }
+  }
   const newlyFailed = problems.size ? [] : (trial?.samples ?? []).filter(sample =>
-    sample.outcome === "failed" && previous.get(sample.pair) === "passed").map(sample => sample.pair);
+    sample.outcome === "failed" && (previous.get(sample.pair) === "passed" || regressionsByPair.has(sample.pair)))
+    .map(sample => sample.pair);
   const needsRollbackReview = regressions.length > 0 || newlyFailed.length > 0;
   const candidates = new Map<string, { value: NonNullable<TrialEvidenceInput["rollbackVersions"]>[number]; conflict: boolean }>();
   for (const candidate of input.rollbackVersions ?? []) {

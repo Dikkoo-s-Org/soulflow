@@ -56,7 +56,13 @@ export type TrialRound = Readonly<{
   fixed?: Readonly<Partial<Record<"input" | "model" | "budget", string>>>;
   samples: readonly TrialSample[];
 }>;
+export type BehaviorCheck = Readonly<{
+  pairId: string;
+  kind: string;
+  expected: number;
+}>;
 export type TrialEvidenceInput = Readonly<{
+  behaviorChecks?: readonly BehaviorCheck[];
   baseline?: TrialRound;
   trial?: TrialRound;
   currentRulesVersion?: string;
