@@ -51,7 +51,7 @@ export function createConversationView(node, actionButton, post, github, promptB
     const receipts = deliveryReviews.find(entry => entry.flowId === flow?.id)?.reviews ?? [];
     const reviews = proposal?.progress ? receipts.filter(entry => proposal.progress.some(row =>
       row.number === entry.number && row.pull?.head && row.pull.head === entry.head && row.pull.number === entry.pull)) : receipts;
-    renderGoal(flow, proposal, pending, reviews, requests);
+    renderGoal(flow, proposal, pending, reviews, requests, member);
     // 新建工单可能已部分发布，整批复核在派发完成后才有完整的工单范围。
     const issues = flow?.project?.github?.repo && (proposal?.createsIssues || proposal?.status === "submitted")
       ? proposal.issues ?? [] : [];
@@ -148,7 +148,35 @@ export function createConversationView(node, actionButton, post, github, promptB
     openArchive.dataset.subject = flow.id;
   }
 
-  function renderGoal(flow, proposal, pending, reviews, requests) {
+  function preparationText(flow, member) {
+    const actor = member?.login ?? member?.id ?? "personal";
+    if (!flow?.requestedBy || flow.requestedBy !== actor || !flow.project?.github?.repo
+      || (member && (member.id !== "implementer" || actor === "personal"))) return "";
+    const usage = flow.preparationUsage;
+    if (!usage) return "准备阶段共享用量未知";
+    const valid = value => Number.isSafeInteger(value) && value >= 0;
+    const { recorded, missing, running, saving, totalTokens, cachedInputTokens } = usage;
+    const known = [recorded, missing, running, saving].every(valid);
+    const number = value => recorded !== 0 && valid(value) ? `${value.toLocaleString("zh-CN")} Token` : "未知";
+    const gaps = [
+      valid(missing) && missing > 0 && `缺少用量 ${missing} 次`,
+      valid(running) && running > 0 && `运行中 ${running} 次`,
+      valid(saving) && saving > 0 && `待保存 ${saving} 次`,
+    ].filter(Boolean);
+    const status = [];
+    if (gaps.length) {
+      status.push(valid(recorded) && recorded > 0 ? "仅统计已收到的部分" : "回执不全", ...gaps);
+    }
+    if (!known) status.push("回执完整性未知");
+    else if (!recorded && !gaps.length) status.push("暂无回执，用量未知");
+    else if (!recorded) status.push("用量未知");
+    else if (!valid(totalTokens) || !valid(cachedInputTokens)) status.push("回执完整性未知");
+    else if (!gaps.length) status.push(`回执完整，共 ${recorded} 次`);
+    return ["准备阶段共享用量", `总计 ${number(totalTokens)}`, `其中缓存输入 ${number(cachedInputTokens)}`,
+      status.join("，")].join(" · ");
+  }
+
+  function renderGoal(flow, proposal, pending, reviews, requests, member) {
     const cards = flow ? pending.filter(card => card.flowId === flow.id) : [];
     const rows = proposal?.progress ?? [];
     const lines = rows.map(row => {
@@ -167,15 +195,17 @@ export function createConversationView(node, actionButton, post, github, promptB
     const acceptance = rows.length ? [`需求 v${proposal.requirementsVersion ?? "未知"} · 计划 v${proposal.version ?? "未知"}`,
       proposal.goalReceipt ? "整体验收完成 · 回执 " + proposal.goalReceipt : "待整体验收 · 缺少当前版本的有效整体验收回执",
       proposal.criteria?.join("、")].filter(Boolean).join(" · ") : "";
-    const key = JSON.stringify([flow?.id, cards.map(card => [card.id, card.title]), lines, results, acceptance]);
+    const usage = preparationText(flow, member);
+    const key = JSON.stringify([flow?.id, member?.id, member?.login, cards.map(card => [card.id, card.title]), lines, results, acceptance, usage]);
     if (key === goal.dataset.key) return;
     goal.dataset.key = key;
-    goal.hidden = !cards.length && !lines.length && !results.length;
+    goal.hidden = !usage && !cards.length && !lines.length && !results.length;
     const history = node("details", "history");
     history.open = goal.dataset.flow === flow?.id && !!goal.querySelector("details")?.open;
     goal.dataset.flow = flow?.id ?? "";
     history.append(node("summary", "", `决策记录 · ${results.length}`), ...results.map(text => node("p", "muted", text)));
     goal.replaceChildren(
+      ...(usage ? [node("p", "muted", usage)] : []),
       ...cards.map(card => actionButton(`待你决定 · ${card.questions?.[0]?.title || card.title}`, "button-primary",
         () => openDecision(flow.id, card.id))),
       ...lines.map(text => node("p", "goal-issue", text)),

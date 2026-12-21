@@ -71,7 +71,7 @@ export function createWorkbenchSession({ clearMemberState, showSnapshot, showUna
     try {
       const response = await fetch("/api/decisions", { signal: AbortSignal.timeout(10_000) });
       if (revision !== cycle) return;
-      if (response.status === 401) {
+      if (response.status === 401 || response.status === 403) {
         rejectAuthentication(requestId, true);
         return;
       }

@@ -2,6 +2,53 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { loadWorkbenchPage, memberSnapshot } from "./fixtures.mts";
 
+test("[AC-4] [Issue #620] 同名目录切换登录、失权及迟到的轮询不能恢复上一成员的准备摘要", async () => {
+  const page = await loadWorkbenchPage();
+  const snapshot = (login: string, total?: number) => {
+    const base = memberSnapshot(login, "flow");
+    return { ...base, member: { ...base.member, id: "implementer", login, label: login },
+      flows: base.flows.map(flow => ({ ...flow, requestedBy: login,
+        project: { plan: { status: "unconfigured" }, github: { repo: "a/b" } },
+        ...(total !== undefined ? { preparationUsage: { totalTokens: total, cachedInputTokens: 10,
+          recorded: 1, missing: 0, running: 0, saving: 0 } } : {}),
+      })) };
+  };
+  const goal = page.get("#goal-progress");
+  const text = () => goal.querySelectorAll("p").map(row => row.textContent).join(" ");
+  await page.take()(200, snapshot("alice", 170));
+  assert.match(text(), /170 Token/);
+  const earlier = page.poll();
+  await page.poll()(200, snapshot("bob", 280));
+  assert.match(text(), /280 Token/);
+  assert.doesNotMatch(text(), /170 Token/);
+  await earlier(200, snapshot("alice", 170));
+  assert.match(text(), /280 Token/);
+  await page.poll()(200, snapshot("bob"));
+  assert.doesNotMatch(text(), /280 Token|10 Token/);
+  await page.poll()(200, snapshot("bob", 280));
+  const unauthorized = page.poll();
+  const stale = page.poll();
+  await unauthorized(401);
+  assert.equal(goal.children.length, 0);
+  assert.doesNotMatch(goal.dataset.key ?? "", /280 Token/);
+  await stale(200, snapshot("bob", 280));
+  assert.equal(goal.children.length, 0);
+  await page.poll()(200, snapshot("alice", 170));
+  assert.match(text(), /170 Token/);
+  const old = page.poll();
+  page.prompt.value = "新目标";
+  await page.submit()(200, snapshot("bob", 280));
+  await old(200, snapshot("alice", 170));
+  assert.match(text(), /280 Token/);
+  assert.doesNotMatch(text(), /170 Token/);
+  await page.poll()(403);
+  assert.equal(goal.children.length, 0);
+  assert.equal(page.get("#conversation").hidden, true);
+  await page.poll()(200, snapshot("alice", 170));
+  assert.match(text(), /170 Token/);
+  assert.doesNotMatch(text(), /280 Token/);
+});
+
 test("[Issue #612] [AC-6] 切换成员而共享目录 ID 不变，侧栏和隐藏正文同时更新", async () => {
   const page = await loadWorkbenchPage();
   const first = memberSnapshot("alice", "flow");
