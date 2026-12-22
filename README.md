@@ -53,7 +53,7 @@ npm run dev
 
 2026 年 11 月 29 日，首版双机开发链路通过技术验收。原对话创建三张工单，两台 Mac 并行执行上游约 75 秒，上游合并后下游只启动一次。工作台对最终 PR 的同一提交分别复核实现质量和需求兑现。新人从受保护的个人主页配对自己的 Mac，浏览器经受信转发访问，设备通过 HTTPS 接单。团队业务验收、正式发布和真实多账号派发仍需单独验证。[双机技术验收与截图](docs/acceptance/issue107-auto-delivery/README.md#首版技术验收结果) · [设备接入实测](docs/acceptance/issue107-auto-delivery/pair-ui-evidence.json) · [账号调度验收](docs/acceptance/codex-account-dispatch.md)
 
-日常开发优先使用一台 Mac、同一 Codex 登录和多个 souflow 对话，先试三个工单执行位。团队试用从真实工单开始，验证跨对话并行、验收成员退回与接受，以及从原需求到 PR 的审计回读。 [单 Mac 试用与验收步骤](docs/acceptance/single-mac-business-trial.md)
+日常维护本仓库默认直接使用 Codex。验证 Souflow 能否减少人工传话、切换会话和接手时，按[直接交付对照](docs/automated-development-reliability-plan.md#原生-codex-直接交付对照)衡量。体验工作台的跨对话并行、成员验收和审计回读，见[单 Mac 试用与验收步骤](docs/acceptance/single-mac-business-trial.md)。
 
 ## 每个模块如何选择方案
 
@@ -78,4 +78,4 @@ npm run dev
 
 **先用 souflow 开发自己。** [自动化开发是第一个业务模块](docs/long-term-development-plan.md#为什么先做自动化开发)，目标是让一人公司负责人更快验证想法，减少搭建下一个模块时的亲自投入。企业知识库记录真实任务中踩过的坑和解决办法，再用后续任务检验这些经验能否减少返工。
 
-首版双机开发链路完成技术验收后，路线图依次推进持续排期、技术发现与科研、知识库和自动进化。办公场景先从真实飞书会议纪要走通任务执行和结果回填，再扩展到原生会议、群聊及更多事务。各阶段的交付、验收、能力复用和授权边界见 [souflow 长期开发方案](docs/long-term-development-plan.md)。阶段排序依据见[长期计划的编排方法](docs/requirements-workflow.md#编排长期开发计划)。
+当前验证自动开发能否减轻负责人的实际负担。按原条件完成第四阶段验收后，优先进入个人内容运营，让一次口述能产出文章、图文和配乐，并按授权发布。见 [souflow 长期开发方案](docs/long-term-development-plan.md)和[长期计划的编排方法](docs/requirements-workflow.md#编排长期开发计划)。
