@@ -508,8 +508,12 @@ export function createConversationFlows(runPhase: RunPhase, limit: number, recor
       const { project, planning, direct, goal, ...current } = flow;
       const readmit = !!(direct || goal) && admissions.has(flow.id);
       const previousRevision = project?.repository?.revision;
+      // 换版时才归档旧需求，确保后续正文接续版本并能追溯原验收。
+      const history = flow.outputs.flatMap(output => output.artifacts);
+      const requirements = goal && goalRequirements(flow);
+      if (requirements) history.push(requirements);
       const updated: Flow = { ...current, status: readmit ? "queued" : "running", outputs: [],
-        planHistory: [...(flow.planHistory ?? []), ...flow.outputs.flatMap(output => output.artifacts)],
+        planHistory: [...(flow.planHistory ?? []), ...history],
         ...(planning ? { planningHistory: [...(flow.planningHistory ?? []), planning] } : {}),
         replan: { batchId: feedback.batchId, findings: scrubAuditText(feedback.findings),
           ...(feedback.sourcePaths?.length ? { sourcePaths: feedback.sourcePaths } : {}),

@@ -163,7 +163,8 @@ export function createConversationDelivery(github: Pick<ReturnType<typeof create
       }
       return { row: { number, criteria: item.criteria, ...goalIssueProgress(claim, source.full) }, review: source.review };
     });
-    const requirements = flow.outputs.flatMap(output => output.artifacts).find(artifact => artifact.kind === "requirements");
+    const requirements = flow.goal ? currentGitHubBasis(flow)
+      : flow.outputs.flatMap(output => output.artifacts).find(artifact => artifact.kind === "requirements");
     const criteria = acceptanceCriteria(flow).map(item => item.id);
     const repo = flow.project?.github.repo;
     const receipt = repo && requirements && acceptedGoal(readGoalAcceptance, {

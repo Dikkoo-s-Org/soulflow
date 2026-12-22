@@ -23,7 +23,8 @@ export function readApprovedLocalCandidates(raw: string): ReadonlyMap<number, Ap
       || !Number.isSafeInteger(row.issue) || row.issue < 1 || approvals.has(row.issue)
       || !Number.isSafeInteger(row.version) || row.version < 1
       || typeof row.requestId !== "string" || !workerId.test(row.requestId)
-      || typeof row.flowId !== "string" || !workerId.test(row.flowId) || row.planId !== `${row.flowId}/development-plan`
+      || typeof row.flowId !== "string" || !workerId.test(row.flowId)
+      || (row.planId !== `${row.flowId}/development-plan` && row.planId !== `${row.flowId}/requirements`)
       || typeof row.issueRevision !== "string" || !workerDigest.test(row.issueRevision)
       || typeof row.sessionId !== "string" || !workerId.test(row.sessionId)
       || typeof row.revision !== "string" || !workerCommit.test(row.revision)

@@ -11,7 +11,7 @@ import { issueRevision, type DeliveryTracker, type IssueDetail } from "../../src
 import { IssueDeliveryFailed } from "../../src/delivery/execution-contracts.mts";
 import { contentDigest } from "../../src/execution/code-worker/protocol.mts";
 import { applyLocalCandidate } from "../../src/execution/candidate/local-recovery.mts";
-import { readApprovedLocalCandidates } from "../../src/workbench/issue/recovery/local-candidate.mts";
+import { matchesLocalCandidate, readApprovedLocalCandidates } from "../../src/workbench/issue/recovery/local-candidate.mts";
 import { createIssueDispatch, type Claim } from "../../src/workbench/issue/dispatch.mts";
 
 test("本机候选在固定 Git 基线上应用，拒绝改动、链接、额外文件及模式变化", async t => {
@@ -89,6 +89,14 @@ test("原工单复验在调度前消费，已检查提交可以跨重启发布",
         issueRevision: approval.issueRevision, sessionId: scenario === "mismatch" ? randomUUID() : seed.sessionId,
         revision: baseline, sha256: digest, patchFile: join(root, "candidate.patch") };
       const config = readApprovedLocalCandidates(JSON.stringify([configured]));
+      if (scenario === "direct") {
+        const planId = `${flowId}/requirements`;
+        const candidate = readApprovedLocalCandidates(JSON.stringify([{ ...configured, planId }])).get(issueNumber);
+        assert.ok(candidate);
+        assert.equal(matchesLocalCandidate(repo, seed, candidate), false);
+        assert.ok(matchesLocalCandidate(repo, { ...seed, approval: { ...approval, planId } }, candidate));
+        assert.throws(() => readApprovedLocalCandidates(JSON.stringify([{ ...configured, planId: `${randomUUID()}/requirements` }])));
+      }
       assert.throws(() => readApprovedLocalCandidates(JSON.stringify([configured, configured])));
       let captures = 0;
       let publishes = 0;

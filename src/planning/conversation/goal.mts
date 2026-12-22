@@ -3,8 +3,8 @@ import { isRecord } from "../../audit/checkpoint-validation.mts";
 import { sha256Hex } from "../../integrity/sha256.mts";
 import { readVerification } from "../tickets/quality/acceptance.mts";
 import { maxAcceptanceCriteria } from "../tickets/quality/policy.mts";
-import { directAcceptanceCriteria, directInstruction, directSource } from "./phase-io.mts";
-import { conflictsWithShortcut, readPlanningDecision } from "./phase-output.mts";
+import { containsQuotedMaterial, directAcceptanceCriteria, directSource } from "./phase-io.mts";
+import { conflictsWithShortcut, excludesDelivery, planningInstruction, readPlanningDecision } from "./phase-output.mts";
 import { maxArtifactTextLength, planningPath } from "./phases.mts";
 import type { Artifact, Flow, PlanningRound } from "./state.mts";
 
@@ -36,8 +36,10 @@ function validationFor(prompt: string, checks: unknown) {
 
 function bind(flow: Flow, planning: PlanningRound, planSha256: string, validation: Goal["validation"]) {
   const source = directSource(flow, planSha256);
+  const instruction = planningInstruction(flow.prompt);
   if (!source || flow.direct || flow.replan || flow.planHistory || flow.clarifications?.length
-    || !directInstruction(flow.prompt) || conflictsWithShortcut(flow.prompt)
+    || containsQuotedMaterial(flow.prompt) || excludesDelivery(instruction) || conflictsWithShortcut(flow.prompt)
+    || !instruction.replaceAll("…", "").trim()
     || flow.prompt.toUpperCase().includes("AC-") || flow.prompt.length > maxArtifactTextLength) return;
   return { planSha256, validation,
     sourceSha256: sha256Hex(JSON.stringify([source, planning, flow.outputs, validation])) };
@@ -66,6 +68,7 @@ export function goalRequirements(flow: Flow, planText?: string): Artifact | unde
   if (!rows || !isDeepStrictEqual(goal, bind(flow, planning, goal.planSha256, rows))) return;
   const criteria = directAcceptanceCriteria(goal);
   return { kind: "requirements", id: `${flow.id}/requirements`, version: research.version,
+    ...(research.repositorySource ? { repositorySource: research.repositorySource } : {}),
     upstream: [{ id: research.id, version: research.version }], acceptanceIds: criteria.map(row => row.id),
     sections: [{ title: "目标与范围", text: flow.prompt },
       { title: "验收条件", text: criteria.map(row => row.text).join("\n") }] };

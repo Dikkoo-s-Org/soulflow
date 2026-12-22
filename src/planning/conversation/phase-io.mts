@@ -40,19 +40,19 @@ function publishedMaterial(text: string) {
   return { body, dependencies };
 }
 
-export function directInstruction(text: string) {
-  return /^(?:(?:请你?|帮我|本次请|本轮请|希望你|需要你|请?继续)\s*)?(?:开发|实现|修改|修复|新增|添加|交付)/u.test(text.trimStart());
+export function containsQuotedMaterial(text: string) {
+  return text.includes("<!--") || /^(?:[ \t]*>| {4}|\t|[ \t]*```|[ \t]*~~~)/mu.test(text);
 }
 
 function directMaterial(text: string, issue: boolean): DirectMaterial | "needs-planning" | undefined {
   if (!text.trim() || text.length > maxArtifactTextLength || scrubAuditText(text) !== text) return;
   const published = issue && text.startsWith("工单 ") ? publishedMaterial(text) : undefined;
-  if (!published && (text.includes("<!--") || /^(?:[ \t]*>| {4}|\t|[ \t]*```|[ \t]*~~~)/mu.test(text))) return;
+  if (!published && containsQuotedMaterial(text)) return;
   const raw = published?.body ?? text.split(/\r?\n/u);
   const lines = raw.map(line => line.trim()).filter(Boolean);
   const first = lines[0] ?? "";
   // 只接受肯定的开发指令或明确的开发目标字段。示例中的命令不构成实际委托。
-  if (!issue && !directInstruction(first)) return;
+  if (!issue && !/^(?:(?:请你?|帮我|本次请|本轮请|希望你|需要你|请?继续)\s*)?(?:开发|实现|修改|修复|新增|添加|交付)/u.test(first)) return;
   const goal = /^(?:可演示结果|目标与范围|开发目标|目标|实施结果|交付结果|预期交付结果|实现结果|预期结果|交付物)[：:]\s*(\S.*)$/u;
   const paths = /^(?:允许修改(?:的文件)?|修改路径|修改范围|修改文件|文件范围)[：:]\s*(\S.*)$/u;
   const criterion = /^AC-([1-9]\d*)[：:]\s*(.+?)\s*→\s*(.+)$/u;

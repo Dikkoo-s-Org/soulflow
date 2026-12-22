@@ -63,6 +63,17 @@ test("[Issue #625] [AC-1] 自足委托在首次调研形成验收，保留正式
   assert.ok(planningDigest(flow));
 });
 
+test("[Issue #625] [AC-1] 语义和来源相同的委托不要求固定开头", async t => {
+  for (const first of ["我希望订单列表在没有订单时显示暂无订单，", "把订单列表改一下，空列表显示暂无订单，"]) {
+    const second = "有订单时仍显示订单号。";
+    const { calls, flow } = await prepare(t, {
+      checks: [{ ...checks[0], source: first }, { ...checks[1], source: second }],
+    }, first + second);
+    assert.deepEqual(calls, ["调研"]);
+    assert.equal(flow.planning?.route, "goal");
+  }
+});
+
 test("[Issue #625] [AC-2] 原文、操作、预期或精简条件不足时沿用原路径", async t => {
   for (const change of [
     { checks: undefined }, { checks: checks.slice(0, 1) }, { checks: [...checks].reverse() },
@@ -76,7 +87,7 @@ test("[Issue #625] [AC-2] 原文、操作、预期或精简条件不足时沿用
     assert.ok(calls.length > 1, JSON.stringify(change));
     assert.equal(flow.goal, undefined);
   }
-  for (const prefix of ["只调研。", "请深入规划。", "保留现有权限。", "示例：", "> ", "AC-5：", "本轮不要开发。"]) {
+  for (const prefix of ["只调研。", "只做规划。", "请深入规划。", "保留现有权限。", "示例：", "> ", "AC-5：", "本轮不要开发。"]) {
     const request = prefix + prompt;
     const { flow, offered } = await prepare(t, { checks: [{ ...checks[0], source: request }] }, request);
     assert.equal(flow.goal, undefined, prefix);
@@ -116,6 +127,11 @@ test("[Issue #625] [AC-3] 同一受理记录重启不重复调研，变更任一
   await workflow.settled();
   assert.equal(flow.goal, undefined);
   assert.ok(currentDevelopmentPlan(flow));
+  const previous = flow.planHistory?.find(item => item.kind === "requirements");
+  const current = flow.outputs.flatMap(output => output.artifacts).find(item => item.kind === "requirements");
+  assert.deepEqual(previous?.acceptanceIds, ["AC-1", "AC-2"]);
+  assert.equal(current?.version, 2);
+  assert.deepEqual(current?.replaces, { id: previous?.id, version: 1 });
   assert.equal(store.load(storedFlowField).length, 1);
 });
 
@@ -136,7 +152,7 @@ test("[Issue #625] [AC-1] [AC-3] 选单、源码与整批复核后仅待授权�
       return JSON.stringify({ intent: "new", issues: [] });
     });
   const forbidden = t.mock.fn(async () => assert.fail("授权前不能发布或开工"));
-  const open = () => createConversationDelivery({ permits: actor => actor === "member", suggest: async () => [],
+  const open = () => createConversationDelivery({ permits: actor => actor === "member", suggest: async () => [], progressClaim: () => undefined,
     claimApproved: forbidden }, store, select, async packet => {
     calls.push("整批");
     assert.deepEqual(packet.planning.documents.map(doc => doc.kind), ["research", "requirements"]);
@@ -168,10 +184,20 @@ test("[Issue #625] [AC-1] [AC-3] 选单、源码与整批复核后仅待授权�
   const restored = open();
   assert.equal(restored.begin(flow, "项目计划"), false);
   assert.equal(restored.cards([flow], "member").length, 1);
+  const original = validation[0].expected;
   validation[0].expected = "换掉验收";
   assert.deepEqual(restored.cards([flow], "member"), []);
   assert.equal(await restored.answer(proposal.id, "member", {}, [flow]), 409);
   await restored.close();
   assert.equal(forbidden.mock.callCount(), 0);
   assert.deepEqual(writes, []);
+  validation[0].expected = original;
+  // 模拟已授权、已发布批次的重启。只恢复版本，不能据此宣称整体验收已通过。
+  assert.ok(store.save(proposal.id, { ...proposal, status: "submitted", approvedAt: Date.now(), published: [42] }));
+  const submitted = open();
+  const progress = submitted.statuses([flow], "member")[0];
+  assert.equal(progress?.requirementsVersion, 1);
+  assert.deepEqual(progress.criteria, ["AC-1", "AC-2"]);
+  assert.equal(progress.goalReceipt, undefined);
+  await submitted.close();
 });
