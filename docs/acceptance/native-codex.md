@@ -4,6 +4,8 @@
 
 ## 单机与设备的同任务对照
 
+复核首版发现，空闲时的对照遗漏了满载与模式切换。容量为一时，第二条开发曾直接报错，开发结束也未唤醒规划。现复用收件箱等待队列，取消或关闭不会开工，释放容量后统一通知规划。另用无在线设备、仅保留历史接单记录的工单回放等待、检查源码和测试失败三种状态，确认本机均未启动开发。见 `tests/codex/workspace-dialogue.test.mts` 和 `tests/worker/offline-history.test.mts`。
+
 2026-12-22 · [#643](https://github.com/Dikkoo-s-Org/soulflow/issues/643) · 基线 `d5cd3564` · Codex CLI 0.179.0、gpt-6.3-astra、Node 22.17.1、同一台 Mac。外部 Codex 开发和组织实验，Souflow 执行两条路径。每对使用相同的临时 Git 提交、任务文本、可写文件、镜像与模型。记录开发入口到主机受检提交的耗时和 App Server 回报的开发用量，缓存输入已包含在总量中。
 
 | 开发中对照顺序 | 本机耗时 | 设备耗时 | 本机 Token（缓存输入） | 设备 Token（缓存输入） |

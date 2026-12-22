@@ -350,7 +350,8 @@ export function createIssueDispatch(tracker: IssueTracker, store: Checkpoint<Sto
     if (!delivery?.conversation || c.sourceRefresh || c.localCandidateRecovery || c.phase !== "deliveryFailed" || c.target || c.pull || c.pulls.length
       || !c.delivery?.baseRevision || !qualityBindingCurrent(c.approval?.quality)) return;
     // 远端设备一旦接过工单，主机复验失败不能隐式重新启动另一轮 Codex。
-    if (delivery.hasWorkerAttempt?.(tracker.repo, c.number)) return;
+    if (delivery.hasWorkerAttempt?.(tracker.repo, c.number)
+      || delivery.executionMode === "local" && delivery.hasAnyWorkerAttempt?.(tracker.repo, c.number)) return;
     const selected = delivery.recoverFailedIssue === c.number;
     // 旧版的一次重试可能已耗尽，但当时尚未引入补丁接收与纠正。只恢复显式选中的旧记录一次。
     const oldFormat = selected && c.retryCount === 1 && c.failure?.stage === "patch" && c.failure.reason === "format" && !c.failure.patchIssue;
