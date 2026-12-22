@@ -19,7 +19,7 @@ npm run dev
 
 ## 目前已经实测的能力
 
-在单仓个人工作台可选择启用[项目经验](docs/project-knowledge.md)。Souflow 整理待审候选，只有本人批准的当前版本可供检索。配置独立的 PostgreSQL 库后再启用。
+在单仓个人工作台可选择启用[项目经验](docs/project-knowledge.md)。Souflow 整理待审候选，只有本人或获委托的本机 Agent 批准的当前有效版本可供本机检索。向模型发送摘录还需核对用途许可。配置独立的 PostgreSQL 库后再启用。
 
 要体验 GitHub 工单认领，可在 Codex 工作台启用 GitHub 连接，绑定本机 gh 账号。领取后可以在同一张工单上核对 GitHub 负责人、Codex 核验进度和关联 PR。[配置与操作](docs/architecture.md#在工作台认领-github-工单)
 
