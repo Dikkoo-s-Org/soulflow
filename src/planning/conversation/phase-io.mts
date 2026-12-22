@@ -10,7 +10,7 @@ import { isRecord } from "../../audit/checkpoint-validation.mts";
 
 type DirectMaterial = NonNullable<DirectPreparation["material"]>;
 
-export function directAcceptanceCriteria(material: DirectMaterial) {
+export function directAcceptanceCriteria(material: Pick<DirectMaterial, "validation">) {
   return material.validation.map(({ criterion, procedure, expected }) => ({
     id: criterion, text: `${criterion}：${procedure} → ${expected}`,
   }));
@@ -40,10 +40,14 @@ function publishedMaterial(text: string) {
   return { body, dependencies };
 }
 
+export function containsQuotedMaterial(text: string) {
+  return text.includes("<!--") || /^(?:[ \t]*>| {4}|\t|[ \t]*```|[ \t]*~~~)/mu.test(text);
+}
+
 function directMaterial(text: string, issue: boolean): DirectMaterial | "needs-planning" | undefined {
   if (!text.trim() || text.length > maxArtifactTextLength || scrubAuditText(text) !== text) return;
   const published = issue && text.startsWith("工单 ") ? publishedMaterial(text) : undefined;
-  if (!published && (text.includes("<!--") || /^(?:[ \t]*>| {4}|\t|[ \t]*```|[ \t]*~~~)/mu.test(text))) return;
+  if (!published && containsQuotedMaterial(text)) return;
   const raw = published?.body ?? text.split(/\r?\n/u);
   const lines = raw.map(line => line.trim()).filter(Boolean);
   const first = lines[0] ?? "";
@@ -89,8 +93,7 @@ function directMaterial(text: string, issue: boolean): DirectMaterial | "needs-p
 }
 
 // 冻结提交和原始请求共同决定本轮依据。重启时重新计算，禁止用后来读取的正文修补旧记录。
-export function prepareDirectPlan(flow: Flow, planSha256: string, issue?: number):
-  { direct: DirectPreparation; outputs: Flow["outputs"] } | undefined {
+export function directSource(flow: Flow, planSha256: string, issue?: number) {
   const project = flow.project;
   const repository = { repo: project?.github.repo, revision: project?.repository?.revision };
   if (!flow.requestedBy || !project || project.github.status !== "read" || !isRepositorySource(repository)
@@ -107,9 +110,18 @@ export function prepareDirectPlan(flow: Flow, planSha256: string, issue?: number
     || directions.some(line => uncertain.test(line) || limitation.test(line))) return;
   const requested = flow.discoveredIssue ?? requestedIssueTarget(flow.prompt);
   if (requested?.number !== issue || (issue === undefined && /(?:[#＃]|\/issues\/)\d+/u.test(flow.prompt))) return;
-  const direct: DirectPreparation = { ...repository, planSha256,
+  return { ...repository, planSha256,
     sourceSha256: sha256Hex(JSON.stringify([flow.id, flow.requestedBy, flow.source, flow.prompt, flow.discoveredIssue,
       project, flow.clarifications, flow.replan])), ...(issue !== undefined ? { issue } : {}) };
+}
+
+export function prepareDirectPlan(flow: Flow, planSha256: string, issue?: number):
+  { direct: DirectPreparation; outputs: Flow["outputs"] } | undefined {
+  const project = flow.project;
+  const source = directSource(flow, planSha256, issue);
+  if (!project || !source) return;
+  const direct: DirectPreparation = source;
+  const repository = { repo: source.repo, revision: source.revision };
   let text = flow.prompt;
   const blocked = (reason: string) => ({ direct: { ...direct, blocked: reason }, outputs: [] });
   if (issue !== undefined) {
@@ -231,6 +243,9 @@ export function makePhasePrompt(flow: Flow, phase: Phase, targets: readonly Phas
     "真实权限、外部访问限制和必须先合入的依赖继续核查。实现后才能取得的验证、复核、合并或人工确认记录按实际交付阶段取证，不作为本单开工条件，也不能提前记为已验证。",
     ...(phase.title === "调研" && phase.fields.includes("规划判断") ? [
       "首次调研同时判断范围、权限、依赖、信息缺口和技术选择。本阶段先查证现有资料，产品问题留给后续阶段。只有原始请求明确只要调研、无需文档和工单时，才使用 research-only。用户明确要求深入规划时使用 deep。",
+      ...(flow.requestedBy && planText && !flow.discoveredIssue && !flow.replan ? [
+        "自足、无编号、无需额外设计的开发委托，在规划判断中附 checks 数组。每项仅含 source（连续原文，按顺序合起来覆盖整个委托，保留标点）、procedure（验证操作）、expected（可观察结果）。编号由系统分配，字段内不写编号。无法逐项核实时省略 checks。",
+      ] : []),
       "「规划判断」填写一个序列化为字符串的 JSON 对象。字段为 intent（implementation、research-only 或 deep），risk（low、standard、high 或 unknown），permission（unchanged、sensitive 或 unknown），dependency（clear 或 unknown），gap（none、clarify、material 或 unknown），technology（settled、compare 或 unknown），basis（request、repository、issue 或 unknown），issue（冻结工单编号或 null），reason（200 个代码单元以内，说明核对了什么和选择理由）。凡证据不足或相互冲突，相关字段填 unknown。",
       "只有范围明确、权限不变、依赖清楚且没有实质歧义才考虑精简。原始请求可支持范围明确且自足的小改动。依据冻结工单精简时，须核对所对应工单的完整正文、版本以及依赖能否满足，引用该工单编号。已绑定的工单须以其正文为依据。依据固定源码时核对真实入口。调研正文保留可核实的来源。",
     ] : []),

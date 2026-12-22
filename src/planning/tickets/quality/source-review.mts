@@ -59,7 +59,8 @@ export async function reviewTicketSources(batch: TicketSourceContext, ticket: Qu
   if (missing.length) throw new TicketValidationError(`工单校验未通过：${ticket.id} 的固定源码未完整读入（${missing.join("、")}）。`);
   const references = Object.fromEntries(paths.map(path => [`repo:${path}`, sources[path] ?? ""]));
   const packet: TicketSourcePacket = { revision: batch.revision, ticket, references, ...(handoff ? { handoff } : {}),
-    plan: batch.planning.documents.find(document => document.kind === "development-plan"),
+    plan: batch.planning.documents.find(document => document.kind === "development-plan")
+      ?? batch.planning.documents.find(document => document.kind === "requirements"),
     upstream: batch.tickets.filter(parent => ticket.dependsOn.includes(parent.id)),
     criteria: batch.planning.criteria.filter(item => ticket.criteria.includes(item.id)) };
   try {

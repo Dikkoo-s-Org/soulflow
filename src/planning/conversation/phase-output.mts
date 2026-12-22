@@ -275,7 +275,7 @@ export function checkDocumentAcceptance(artifact: DocumentArtifact, parents: rea
     ...changed.map(id => ({ code: "acceptance-mismatch" as const, id, sectionIndex: 0 }))] };
 }
 
-function readPlanningDecision(input: string | undefined): (Record<string, unknown> & { reason: string }) | undefined {
+export function readPlanningDecision(input: string | undefined): (Record<string, unknown> & { reason: string }) | undefined {
   try {
     const value: unknown = JSON.parse(input ?? "");
     if (isRecord(value) && typeof value.reason === "string" && value.reason.trim() && value.reason.length <= 200) {
@@ -432,6 +432,10 @@ function hasDevelopmentAction(prompt: string, deliveryOnly = false) {
   return false;
 }
 
+export function excludesDelivery(instruction: string) {
+  return /(?:只|仅)(?:做)?(?:规划|讨论|分析)|(?:不|别|无需)(?:进行)?(?:选单|派发|交付)/u.test(instruction);
+}
+
 // 仅供解释选单未开始的原因，不用于派发或授予权限。
 export function expectsIssueSelection(flow: Flow) {
   if (flow.status !== "ready" || flow.planning?.route === "research-only") return false;
@@ -441,7 +445,7 @@ export function expectsIssueSelection(flow: Flow) {
   // “推进工单”仅用于展示意图，不能改变正式选单器对指定目标的解释。
   const target = requestedIssueTarget(instruction.trim().replace(/^((?:请)?(?:继续)?\s*)推进/u, "$1执行"));
   return requestedDepth(instruction) !== "research-only"
-    && !/(?:只|仅)(?:做)?(?:规划|讨论|分析)|(?:不|别|无需)(?:进行)?(?:选单|派发|交付)/u.test(instruction)
+    && !excludesDelivery(instruction)
     && (!!target || hasDevelopmentAction(instruction, true));
 }
 

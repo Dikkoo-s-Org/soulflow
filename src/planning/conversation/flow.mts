@@ -7,6 +7,7 @@ import type { ConversationEvent, PhaseFailureReason } from "./events.mts";
 import { scrubAuditText } from "../../audit/redaction.mts";
 import type { ProjectContext } from "../project-context.mts";
 import { admissionDigest, storedFlowField } from "./checkpoint.mts";
+import { goalRequirements, prepareGoal } from "./goal.mts";
 import { buildPhaseOutput, checkDocumentAcceptance, nextTargets, readDocumentEvidence, selectPlanningRound, stripDocumentEvidence, trimDocument } from "./phase-output.mts";
 import { evaluateResearchReport, isStoredResearchEvaluation, researchReport } from "./research-evaluation.mts";
 import type { ResearchEvaluator, TaskConclusionReference, TaskEvidenceBinding, TaskEvidenceObservation,
@@ -39,10 +40,18 @@ function usesPrd(plan: Artifact, prd: Artifact) {
 }
 
 export function currentDevelopmentPlan(flow: Flow) {
+  if (flow.goal || flow.planning?.route === "goal") return;
   if (flow.direct && (flow.direct.blocked || !directPlanCurrent(flow))) return;
   const plan = documentVersion(flow, "development-plan");
   const prd = documentVersion(flow, "prd");
   if (plan && (!prd || usesPrd(plan, prd))) return plan;
+}
+
+export function currentGitHubBasis(flow: Flow, planText?: string) {
+  if (flow.goal || flow.planning?.route === "goal") {
+    return flow.status === "ready" ? goalRequirements(flow, planText) : undefined;
+  }
+  return currentDevelopmentPlan(flow);
 }
 
 export function readPlanRevision(input: unknown) {
@@ -376,12 +385,17 @@ export function createConversationFlows(runPhase: RunPhase, limit: number, recor
           if (!flows.includes(flow)) return;
         }
         // 报告与对应版本的评价通过同一次检查点保存，不先发布未绑定的通过状态。
-        const next = { ...flow, outputs: [...flow.outputs, output], ...(planning ? { planning } : {}) };
+        const next: Flow = { ...flow, outputs: [...flow.outputs, output], ...(planning ? { planning } : {}) };
+        if (research && planning?.formalDelivery && entry && planText?.trim()
+          && entry.admission.promptSha256 === admissionDigest(flow.prompt)) {
+          const target = offerDelivery?.directTarget?.(flow, planText);
+          if (target && target.issue === undefined) Object.assign(next, prepareGoal(next, result.at(-1), planText));
+        }
         if (entry) next.status = "queued";
         if (!saveSettledPhase(next, {
           kind: "phase.completed", flowId: flow.id, attemptId: attempt?.id, subject: phase.title,
           details: { artifacts: targets, ...(clarificationInputs.length ? { clarificationInputs } : {}),
-            ...(research && planning ? { planning } : {}) },
+            ...(research && next.planning ? { planning: next.planning } : {}) },
         }, entry)) throw Error();
         Object.assign(flow, next);
       }
@@ -489,13 +503,17 @@ export function createConversationFlows(runPhase: RunPhase, limit: number, recor
     },
     replan(flow: Flow, feedback: ReplanFeedback, actor?: string): 200 | 409 | 503 {
       if (!flows.includes(flow) || flow.status !== "ready" || !loadProject || atLimit()
-        || (!currentDevelopmentPlan(flow) && !(flow.direct?.blocked && directPlanCurrent(flow)))
+        || (!currentGitHubBasis(flow) && !(flow.direct?.blocked && directPlanCurrent(flow)))
         || (flow.requestedBy && flow.requestedBy !== actor) || !feedback.findings.trim()) return 409;
-      const { project, planning, direct, ...current } = flow;
-      const readmit = !!direct && admissions.has(flow.id);
+      const { project, planning, direct, goal, ...current } = flow;
+      const readmit = !!(direct || goal) && admissions.has(flow.id);
       const previousRevision = project?.repository?.revision;
+      // 换版时才归档旧需求，确保后续正文接续版本并能追溯原验收。
+      const history = flow.outputs.flatMap(output => output.artifacts);
+      const requirements = goal && goalRequirements(flow);
+      if (requirements) history.push(requirements);
       const updated: Flow = { ...current, status: readmit ? "queued" : "running", outputs: [],
-        planHistory: [...(flow.planHistory ?? []), ...flow.outputs.flatMap(output => output.artifacts)],
+        planHistory: [...(flow.planHistory ?? []), ...history],
         ...(planning ? { planningHistory: [...(flow.planningHistory ?? []), planning] } : {}),
         replan: { batchId: feedback.batchId, findings: scrubAuditText(feedback.findings),
           ...(feedback.sourcePaths?.length ? { sourcePaths: feedback.sourcePaths } : {}),
@@ -512,6 +530,7 @@ export function createConversationFlows(runPhase: RunPhase, limit: number, recor
       delete flow.project;
       delete flow.planning;
       delete flow.direct;
+      delete flow.goal;
       if (readmit) wakeQueued();
       else launch(flow);
       return 200;

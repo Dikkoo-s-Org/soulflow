@@ -4,6 +4,7 @@ import { TicketValidationError } from "../errors.mts";
 import { sha256Hex } from "../../../integrity/sha256.mts";
 import type { Flow } from "../../conversation/state.mts";
 import { directPlanCurrent } from "../../conversation/phase-io.mts";
+import { goalRequirements } from "../../conversation/goal.mts";
 import { ticketDeliveryLines, type TicketDelivery } from "../delivery.mts";
 import { type TicketDraft, validateTicketPlan } from "../validate.mts";
 import { acceptanceCriteria, readBatchAcceptance, readVerification, type BatchAcceptance, type Verification } from "./acceptance.mts";
@@ -28,6 +29,12 @@ function planningDocuments(flow: Flow) {
   if (flow.status !== "ready" || flow.source.kind !== "request" || !flow.source.id || !Number.isSafeInteger(flow.source.version) || flow.source.version < 1
     || flow.source.upstream.length || !flow.prompt.trim()) throw new TicketValidationError("工单校验未通过：缺少有效原始需求。");
   const artifacts = flow.outputs.flatMap(output => output.artifacts);
+  if (flow.goal || flow.planning?.route === "goal") {
+    const basis = goalRequirements(flow);
+    if (!basis) throw new TicketValidationError("工单校验未通过：委托、验收或冻结版本已变化。");
+    return { source: flow.source, request: flow.prompt, clarifications: flow.clarifications,
+      documents: [...artifacts, basis], criteria: acceptanceCriteria(flow), project: flow.project, goal: flow.goal };
+  }
   if (flow.direct) {
     if (!directPlanCurrent(flow) || flow.direct.blocked || !flow.direct.material) {
       throw new TicketValidationError("工单校验未通过：原始开发依据或冻结版本已变化。");

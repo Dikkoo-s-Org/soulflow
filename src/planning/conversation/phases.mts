@@ -73,6 +73,7 @@ const phaseOrdinals = { research: 0, requirements: 1, technology: 2, documents: 
 export type PlanningStep = keyof typeof phaseOrdinals | keyof typeof groupedPhases;
 
 const planningPaths = {
+  goal: ["research"],
   full: ["research", "requirements", "technology", "documents", "drafts"],
   simple: ["research", "integrated-documents"],
   standard: ["research", "integrated-documents"],

@@ -25,6 +25,7 @@ function object(value: unknown): Record<string, unknown> | undefined {
 }
 
 export function acceptanceCriteria(flow: Flow) {
+  if (flow.goal) return directAcceptanceCriteria(flow.goal);
   // 直读保留原编号。仅普通规划依赖需求正文的行序。
   if (flow.direct) return flow.direct.material && !flow.direct.blocked ? directAcceptanceCriteria(flow.direct.material) : [];
   const text = flow.outputs.flatMap(output => output.artifacts).find(artifact => artifact.kind === "requirements")
