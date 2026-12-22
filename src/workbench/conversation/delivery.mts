@@ -73,6 +73,8 @@ export function createConversationDelivery(github: Pick<ReturnType<typeof create
   }
   function currentProposal(p: IssueProposal, flow: Flow | undefined) {
     if (!flow || !validated(p, flow)) return false;
+    // 恢复检查点前或保存失败时，旧卡也不能授权。已批准的发布仍按原凭据核对。
+    if (p.approvedAt === undefined && acceptanceBlock(flow)) return false;
     if (flow.direct) {
       const direct = flow.direct;
       const repo = tracker?.repo ?? flow.project?.github.repo;
@@ -247,24 +249,19 @@ export function createConversationDelivery(github: Pick<ReturnType<typeof create
         return save(blocked);
       }
     }
-    if (requested === null) {
-      if (prior && (prior.approvedAt !== undefined || !["pending", "uncertain", "blocked"].includes(prior.status))) return false;
-      if (prior?.status === "blocked") return false;
+    const error = requested === null ? "无法核对指定工单所属的仓库，请检查仓库连接后重新规划。" : acceptanceBlock(flow);
+    if (error) {
+      if (prior && (prior.actor !== actor || prior.approvedAt !== undefined || !["pending", "uncertain", "blocked"].includes(prior.status))) return false;
+      if (prior?.status === "blocked" && prior.error === error) return false;
       const blocked = prior ?? { id: randomUUID(), actor, flowId: flow.id, planId: plan.id, version: plan.version,
         base, createdAt: Date.now(), items: [] };
-      return save({ ...blocked, status: "blocked", error: "无法核对指定工单所属的仓库，请检查仓库连接后重新规划。" });
+      return save({ ...blocked, status: "blocked", error });
     }
     // 重启时不能直接恢复旧审批卡。保留旧提案供追溯，重新读取目标并生成独立审批标识。
     const restored = (requested || flow.direct) && prior?.status === "pending" && prior.approvedAt === undefined && !checkedTargets.has(prior.id);
     if (restored && prior) {
       if (!save({ ...prior, status: "blocked", error: "工作台恢复后需重新核对指定工单及其冻结版本。" })) return false;
     } else if (retry ? !prior || !["uncertain", "blocked"].includes(prior.status) || prior.approvedAt !== undefined : !!prior) return false;
-    const error = acceptanceBlock(flow);
-    if (error) {
-      if (prior?.status === "blocked" && prior.error === error) return false;
-      return save({ id: randomUUID(), flowId: flow.id, planId: plan.id, version: plan.version,
-        actor, base, status: "blocked", createdAt: Date.now(), items: [], error });
-    }
     const snapshot = structuredClone(flow);
     const reuse = !requested && !flow.direct && retry && planned?.sourceReview && prior?.actor === actor && prior.base === base
       && prior.status === "uncertain" && (prior.failureReason === "missing-batch-sources" || prior.sourceReviewRequired)

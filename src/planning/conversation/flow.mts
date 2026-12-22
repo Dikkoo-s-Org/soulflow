@@ -7,7 +7,7 @@ import type { ConversationEvent, PhaseFailureReason } from "./events.mts";
 import { scrubAuditText } from "../../audit/redaction.mts";
 import type { ProjectContext } from "../project-context.mts";
 import { admissionDigest, storedFlowField } from "./checkpoint.mts";
-import { buildPhaseOutput, checkDocumentAcceptance, nextTargets, readDocumentEvidence, selectPlanningRound, stripDocumentEvidence } from "./phase-output.mts";
+import { buildPhaseOutput, checkDocumentAcceptance, nextTargets, readDocumentEvidence, selectPlanningRound, stripDocumentEvidence, trimDocument } from "./phase-output.mts";
 import { evaluateResearchReport, isStoredResearchEvaluation, researchReport } from "./research-evaluation.mts";
 import type { ResearchEvaluator, TaskConclusionReference, TaskEvidenceBinding, TaskEvidenceObservation,
   TaskEvidenceScope, TaskEvidenceState, TaskEvidenceWait } from "./state.mts";
@@ -52,7 +52,7 @@ export function readPlanRevision(input: unknown) {
   if (typeof text !== "string" || text.length > maxArtifactTextLength || !text.trim()) return;
   const prdVersion = "prdVersion" in input ? input.prdVersion : undefined;
   if (prdVersion !== undefined && (typeof prdVersion !== "number" || !Number.isSafeInteger(prdVersion) || prdVersion < 1)) return;
-  return { version, text: text.trim(), prdVersion };
+  return { version, text: trimDocument(text), prdVersion };
 }
 
 // 此结果只描述证据依赖，不能充当认领、批准或模型启动许可。

@@ -30,8 +30,14 @@ export function documentEvidenceMarkers(text: string) {
   return text.matchAll(evidenceMarker);
 }
 
+export function trimDocument(text: string) {
+  // 保留首个代码块的缩进，去掉它会把示例变成正式验收正文。
+  const body = text.replace(/^(?:[ \t]*\r?\n)+/u, "");
+  return /^(?: {4}| {0,3}\t)/u.test(body) ? body.trimEnd() : body.trim();
+}
+
 export function stripDocumentEvidence(text: string): string {
-  return text.replace(evidenceMarker, "").trim();
+  return trimDocument(text.replace(evidenceMarker, ""));
 }
 
 function publicText(value: unknown): value is string {
@@ -173,7 +179,7 @@ export function readDocumentEvidence(sections: DocumentArtifact["sections"], rep
   const statements: unknown[] = [];
   const diagnostics: Diagnostic[] = [];
   const clean = sections.map((section, sectionIndex) => ({ title: section.title,
-    text: section.text.replace(evidenceMarker, (_marker, json: string | undefined) => {
+    text: trimDocument(section.text.replace(evidenceMarker, (_marker, json: string | undefined) => {
       try {
         const value: unknown = JSON.parse(json?.trim() ?? "");
         if (!isRecord(value) || (value.evidence !== undefined && !Array.isArray(value.evidence))
@@ -184,7 +190,7 @@ export function readDocumentEvidence(sections: DocumentArtifact["sections"], rep
         statements.push(...(Array.isArray(value.conclusions) ? value.conclusions : []));
       } catch { diagnostics.push({ code: "invalid", id: "metadata", sectionIndex }); }
       return "";
-    }).trim(),
+    })),
   }));
   // 修订没有重新提供依据时，仅保留正文仍出现的旧结论，重新按缺失来源处理。
   for (const conclusion of previous) {
@@ -206,7 +212,7 @@ export function projectArtifact(artifact: DocumentArtifact): DocumentArtifact {
   const sections = artifact.sections.map(({ title, text }) => ({ title, text: stripDocumentEvidence(text) }));
   const data = documentData(sections, repositorySource, artifact.evidence ?? [], artifact.conclusions ?? [], artifact.evidenceDiagnostics ?? []);
   // 已保存的编号与该版本诊断共同展示，避免新版解析器把历史阻断显示成通过。
-  if (artifact.acceptanceIds && artifact.evidenceDiagnostics?.some(item => item.code === "acceptance-mismatch")) {
+  if (artifact.acceptanceIds && (artifact.kind === "prd" || artifact.kind === "development-plan")) {
     data.acceptanceIds = [...artifact.acceptanceIds];
   }
   const evaluation = artifact.kind === "research" ? artifact.researchEvaluation : undefined;

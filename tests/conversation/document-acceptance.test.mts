@@ -2,11 +2,14 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { openActivityStore } from "../../src/audit/store.mts";
 import { storedFlowField } from "../../src/planning/conversation/checkpoint.mts";
+import { planConversationDelivery } from "../../src/planning/conversation/delivery-loop.mts";
+import { readGitHubSelection } from "../../src/planning/github-selection.mts";
 import { checkDocumentAcceptance, projectArtifact, readDocumentEvidence } from "../../src/planning/conversation/phase-output.mts";
 import type { Flow } from "../../src/planning/conversation/state.mts";
 import { createConversationDelivery, type IssueProposal } from "../../src/workbench/conversation/delivery.mts";
 import { storedProposalField } from "../../src/workbench/conversation/proposal.mts";
-import { readyQualityFlow } from "../fixtures/planning-quality.mts";
+import { passingQualityReview, readyQualityFlow } from "../fixtures/planning-quality.mts";
+import { available, makeIssue, readable, up } from "./fixtures/batch.mts";
 
 const header = "### S4 按原编号验收并收集交付证据\n\n| 编号 | 操作与异常场景 | 预期结果 | 验证证据 |\n| --- | --- | --- | --- |";
 const rows = ["打开对话", "重复读取", "补齐回执", "切换成员"].map((action, index) =>
@@ -58,6 +61,19 @@ test("[#619 AC-1] 旧列表、标题和强调标记保留编号，示例章节�
   assert.deepEqual(read("## 示例\nAC-5：反例\n\n## 验收\n### AC-1 标题\n- **AC-2**：结果\n- [AC-3] 条件\n\n1. AC-4：验证").acceptanceIds, ids);
 });
 
+test("[#619 AC-2] 表格单元格须有实际验收内容，示例、排期和引用不构成验收", () => {
+  const simple = "| 编号 | 操作 | 预期 |\n| --- | --- | --- |";
+  for (const text of [
+    "    AC-2：仅为缩进代码",
+    "示例：\n\n- AC-1：示例1\n- AC-2：示例2",
+    `以下为示例\n\n${simple}\n| AC-2 | 操作 | 结果 |`,
+    "| 编号 | 操作人 | 预期日期 |\n| --- | --- | --- |\n| AC-2 | 甲 | 待定 |",
+    `${simple}\n| AC-2 | 参见 AC-1 | 同 AC-1 |`,
+    `${simple}\n| AC-2 | 见 AC-1 | 同上 |`,
+  ]) assert.deepEqual(read(text).acceptanceIds, [], text);
+  assert.deepEqual(read("AC-1（异常）点击查看\nAC-2：参考资料加载成功").acceptanceIds, ["AC-1", "AC-2"]);
+});
+
 test("[#619 AC-3] 上游缺项在选单前阻断，重启不重试，修订计划后才重新选单", async t => {
   const flow = await readyQualityFlow();
   flow.project = { repository: { revision: "a".repeat(40), commits: [] }, plan: { status: "read" }, github: { status: "read" } };
@@ -92,4 +108,46 @@ test("[#619 AC-3] 上游缺项在选单前阻断，重启不重试，修订计�
   assert.equal(suggest.mock.callCount(), 1);
   assert.equal(unexpected.mock.callCount(), 0);
   assert.deepEqual(checkpoint.load(storedProposalField).find(item => item.id === blocked.id), blocked);
+});
+
+test("[#619 AC-3] 旧待授权批次重启即拒绝旧卡，已有授权的恢复记录不变", async t => {
+  const flow = await readyQualityFlow();
+  const base = "a".repeat(40);
+  flow.project = { repository: { revision: base, commits: [] }, plan: { status: "read" }, github: { status: "read" } };
+  const documents = flow.outputs.flatMap(output => output.artifacts);
+  const plan = documents.find(item => item.kind === "development-plan");
+  const prd = documents.find(item => item.kind === "prd");
+  assert.ok(plan && prd);
+  Object.assign(prd, readDocumentEvidence([{ title: "PRD", text: "AC-1：核对结果" }]));
+  Object.assign(plan, checkDocumentAcceptance({ ...plan, ...read("未列验收。") }, documents));
+  const store = openActivityStore(":memory:");
+  t.after(() => store.close());
+  const checkpoint = store.checkpoint<IssueProposal>("proposals");
+  const unexpected = t.mock.fn(async () => assert.fail("不应启动下游任务"));
+  const issue = makeIssue(1);
+  const proposal: IssueProposal = { id: "legacy", actor: "member", flowId: flow.id, planId: plan.id,
+    version: plan.version, base, createdAt: 1, items: [], status: "selecting" };
+  // 旧版本可对缺项计划完成下游复核。构造真实的同版回执，避免因摘要错误而误过。
+  await planConversationDelivery({ proposal, flow, snapshot: structuredClone(flow), planText: "项目计划", reuse: false,
+    suggest: async () => [issue], select: async () => readGitHubSelection(JSON.stringify({ issues: [up] }), [issue], available, ["AC-1"], readable),
+    review: passingQualityReview, readSources: async (_, paths) => Object.fromEntries(paths.map(path => [path, "源码"])),
+    planned: undefined, signal: new AbortController().signal, publicationValidator: () => assert.fail(),
+    save: next => checkpoint.save(next.id, next), track() {} });
+  const [prior] = checkpoint.load(storedProposalField);
+  assert.equal(prior?.status, "pending");
+  const open = () => createConversationDelivery({ permits: () => true, suggest: unexpected, claimApproved: unexpected },
+    checkpoint, unexpected, unexpected, unexpected);
+  const restored = open();
+  assert.deepEqual(restored.cards([flow], "member"), []);
+  assert.equal(await restored.answer(prior.id, "member", {}, [flow]), 409);
+  assert.ok(restored.begin(flow, "项目计划"));
+  assert.match(restored.statuses([flow], "member")[0]?.error ?? "", /修改计划/);
+  await restored.close();
+  const approved = { ...prior, approvedAt: 2, status: "uncertain" as const };
+  assert.ok(checkpoint.save(prior.id, approved));
+  const recovery = open();
+  assert.equal(recovery.begin(flow, "项目计划"), false);
+  await recovery.close();
+  assert.deepEqual(checkpoint.load(storedProposalField), [approved]);
+  assert.equal(unexpected.mock.callCount(), 0);
 });
