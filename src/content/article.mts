@@ -30,6 +30,7 @@ function readDraft(output: string) {
 
 export function createArticleWriter(start: typeof startCodexReadOnlyTask) {
   return async (transcript: string, signal: AbortSignal) => {
+    const timeout = codexTaskTimeoutMs();
     // 不以开发仓库为工作目录，口述只走只读任务的不可信素材通道。
     const workspace = await mkdtemp(join(tmpdir(), "souflow-article-"));
     try {
@@ -38,7 +39,7 @@ export function createArticleWriter(start: typeof startCodexReadOnlyTask) {
         workspace, prompt, outputSchema: schema, untrustedContext: JSON.stringify({ transcript }),
         localLoginOnly: true, onEvent() {},
       });
-      const output = await finishCodexTask(attempt, signal, codexTaskTimeoutMs(),
+      const output = await finishCodexTask(attempt, signal, timeout,
         outcome => outcome === "completed" ? attempt.output() : undefined);
       return !signal.aborted && output ? readDraft(output) : undefined;
     } finally {

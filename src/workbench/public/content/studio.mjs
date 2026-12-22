@@ -165,5 +165,14 @@ byId("export").onclick = () => {
   link.click();
   setTimeout(() => URL.revokeObjectURL(link.href), 0);
 };
-restore();
-update();
+// 旧页面可能从前进后退缓存直接恢复，此时同一标签页已经清空或换稿。
+window.addEventListener("pagehide", () => {
+  pending?.abort();
+  pending = undefined;
+});
+window.addEventListener("pageshow", () => {
+  restore();
+  receipt.textContent = "";
+  setPreview(false);
+  update();
+});

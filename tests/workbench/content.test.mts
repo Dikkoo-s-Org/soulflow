@@ -30,7 +30,13 @@ async function open(t: TestContext, live = true, members = false) {
 test("[Issue #653] [AC-1] [AC-3] 个人工作台单独打开内容运营，跨站和空口述不启动成稿", async t => {
   const request = await open(t);
   assert.match(await (await request("/")).text(), /href="\/content"/);
-  assert.equal((await request("/content")).status, 200);
+  const studio = await request("/content");
+  assert.equal(studio.status, 200);
+  const html = await studio.text();
+  for (const field of ["transcript", "title", "body"]) {
+    const tag = html.split("<").find(element => element.includes(`id="${field}"`))?.split(">")[0];
+    assert.ok(tag?.includes('autocomplete="off"'), field + " 不能恢复旧页面的表单值");
+  }
   assert.equal((await request("/api/content/draft", { transcript: "示例" }, "https://example.org")).status, 403);
   assert.equal((await request("/api/content/draft", { transcript: "  " })).status, 422);
 });
@@ -65,6 +71,22 @@ test("[Issue #653] [AC-1] [AC-2] [AC-3] 作者补讲或拿到正文，口述不�
   for (answer of [{ ...draft, question: "要不要公开？" }, { ...draft, question: "", body: " " }, {}]) {
     assert.equal(await write(source, signal), undefined);
   }
+});
+
+test("[Issue #653] [AC-3] 超时配置无效时不送出口述、不占用执行位", async t => {
+  const prior = process.env.SOULFLOW_CODEX_TASK_TIMEOUT_MS;
+  t.after(() => {
+    if (prior === undefined) delete process.env.SOULFLOW_CODEX_TASK_TIMEOUT_MS;
+    else process.env.SOULFLOW_CODEX_TASK_TIMEOUT_MS = prior;
+  });
+  process.env.SOULFLOW_CODEX_TASK_TIMEOUT_MS = "invalid";
+  let started = false;
+  const write = createArticleWriter(() => {
+    started = true;
+    throw Error("不应启动");
+  });
+  await assert.rejects(write("示例", new AbortController().signal), /SOULFLOW_CODEX_TASK_TIMEOUT_MS/);
+  assert.equal(started, false);
 });
 
 test("[Issue #653] [AC-2] [AC-3] 与开发任务共享执行位，取消排队或运行中的成稿不接收迟到输出", async () => {
