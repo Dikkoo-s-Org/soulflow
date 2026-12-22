@@ -51,6 +51,13 @@ export function createConversationDelivery(github: Pick<ReturnType<typeof create
   planned?: PlannedPublication & ConversationDeliveryPlanner,
   tracker?: Pick<IssueTracker, "repo" | "remoteRepo">, readGoalAcceptance?: ReadGoalAcceptance) {
   const proposals = new Map<string, IssueProposal>();
+  const proposalIdsByFlow = new Map<string, Set<string>>();
+  function rememberProposal(p: IssueProposal) {
+    const ids = proposalIdsByFlow.get(p.flowId) ?? new Set<string>();
+    ids.add(p.id);
+    proposalIdsByFlow.set(p.flowId, ids);
+    proposals.set(p.id, p);
+  }
   const checkedTargets = new Set<string>();
   function requestedTarget(flow: Flow) {
     if (flow.discoveredIssue) return;
@@ -100,13 +107,13 @@ export function createConversationDelivery(github: Pick<ReturnType<typeof create
       ...(p.sourceFindings?.length ? { sourceFindings: p.sourceFindings } : {}),
       ...(p.sourceError ? { sourceError: p.sourceError } : {}),
     } })) return false;
-    proposals.set(p.id, p);
+    rememberProposal(p);
     return true;
   }
   function holdPublication(p: IssueProposal, actor: string) {
     const held: IssueProposal = { ...(proposals.get(p.id) ?? p), status: "uncertain", error: publicationCheckMessage(p) };
     // 原批准已落库。补偿写入失败时保留本机的续办入口，续办仍需先保存 authorizing。
-    if (!save(held, actor)) proposals.set(p.id, held);
+    if (!save(held, actor)) rememberProposal(held);
   }
   function boundProposal(claim: Pick<Claim, "number" | "requestId" | "claimedBy" | "approval" | "delivery">, flow: Flow | undefined) {
     const p = proposals.get(claim.requestId);
@@ -194,8 +201,8 @@ export function createConversationDelivery(github: Pick<ReturnType<typeof create
     } else if (p.failureReason === undefined && p.status === "uncertain" && p.approvedAt === undefined && p.drafts?.length
       && p.error === "工单校验未通过：部分源码无法装入复核资料，请缩小范围后重新选单。") {
       // v1 只保存了展示文案，兼容读取时使用当时的原文。
-      proposals.set(p.id, { ...p, failureReason: "missing-batch-sources" });
-    } else proposals.set(p.id, p);
+      rememberProposal({ ...p, failureReason: "missing-batch-sources" });
+    } else rememberProposal(p);
   }
   // 仅核对正式拆单能力，不能用候选工单或一次试选替代真实可用的交付连接。
   function handlesTickets(flow: Flow, planText?: string) {
@@ -342,14 +349,18 @@ export function createConversationDelivery(github: Pick<ReturnType<typeof create
       });
     },
     has(id: string) { return proposals.has(id); },
-    draftUsageKeys(flowId: string, requestId: string, issue: number) {
-      const proposal = proposals.get(requestId);
-      const ticket = proposal?.flowId === flowId && proposal.published ? proposal.drafts?.[proposal.published.indexOf(issue)] : undefined;
-      const published = [...proposals.values()].filter(p => p.flowId === flowId && p.published?.length);
-      return {
-        issue: ticket ? draftUsageKey(requestId, ticket) : undefined,
-        published: new Set(published.flatMap(p => p.drafts?.map(draft => draftUsageKey(p.id, draft)) ?? [])),
-      };
+    draftUsageKeys(flowId: string, requestId?: string, issue?: number) {
+      const proposal = requestId === undefined ? undefined : proposals.get(requestId);
+      const ticket = proposal?.flowId === flowId && proposal.published && issue !== undefined
+        ? proposal.drafts?.[proposal.published.indexOf(issue)] : undefined;
+      // 索引只保存提案标识，发布、续办和恢复后仍以当前提案的草稿归属为准。
+      const published = new Set<string>();
+      for (const id of proposalIdsByFlow.get(flowId) ?? []) {
+        const p = proposals.get(id);
+        if (p?.flowId !== flowId || !p.published?.length) continue;
+        for (const draft of p.drafts ?? []) published.add(draftUsageKey(p.id, draft));
+      }
+      return { issue: ticket && proposal ? draftUsageKey(proposal.id, ticket) : undefined, published };
     },
     reviewScope(claim: Pick<Claim, "number" | "requestId" | "claimedBy" | "approval" | "delivery" | "sourceRefresh" | "prePrAmendments">, flow: Flow | undefined): DeliveryReviewScope | undefined {
       const p = boundProposal(claim, flow);

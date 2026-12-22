@@ -458,6 +458,9 @@ function createSingleWorkbenchServer(receiptDelay?: number, live?: LiveOptions, 
     const planRevision = createPlanRevision({ flows, dispatch, acceptance, issuePlanning,
       replanEnabled: !!(loadProject && codex), record: audit.record });
     const readPage = createWorkbenchSnapshot({ flows, dispatch, inbox, acceptance, github, issuePlanning, issueAmendments,
+      preparation: issueUsage && issuePlanning && issueTracker && github ? {
+        repo: issueTracker.repo, permits: actor => github.permits(actor), read: issueUsage.preparation,
+      } : undefined,
       replanFeedback: planRevision.replanFeedback, inputLimits, acceptanceNoteMaxLength: maxAcceptanceNote });
     const snapshot: typeof readPage = member => {
       const page = readPage(member);

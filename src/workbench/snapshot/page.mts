@@ -4,6 +4,7 @@ import { maxArtifactTextLength, phases } from "../../planning/conversation/phase
 import type { DecisionCard } from "../decisions/demo.mts";
 import type { WorkbenchHttpOptions, WorkbenchSnapshot } from "../http/options.mts";
 import type { Member } from "../members.mts";
+import type { IssueUsage } from "../issue/usage.mts";
 
 type Api = WorkbenchHttpOptions;
 type PageSources = {
@@ -14,13 +15,14 @@ type PageSources = {
   github?: Pick<NonNullable<Api["github"]>, "repairCards" | "reviewStatus"> | undefined;
   issuePlanning?: Pick<NonNullable<Api["issuePlanning"]>, "cards" | "statuses"> | undefined;
   issueAmendments?: Pick<NonNullable<Api["issueAmendments"]>, "cards"> | undefined;
+  preparation?: { repo: string; permits(actor: string): boolean; read: IssueUsage["preparation"] } | undefined;
   replanFeedback: Api["replanFeedback"];
   inputLimits: Api["inputLimits"];
   acceptanceNoteMaxLength: number;
 };
 
 export function createWorkbenchSnapshot({ flows, dispatch, inbox, acceptance, github, issuePlanning, issueAmendments,
-  replanFeedback, inputLimits, acceptanceNoteMaxLength }: PageSources) {
+  preparation, replanFeedback, inputLimits, acceptanceNoteMaxLength }: PageSources) {
   return (member?: Member): WorkbenchSnapshot => {
     const conversations = flows.list();
     const indexedFlows = conversations.map(flow => ({
@@ -79,13 +81,21 @@ export function createWorkbenchSnapshot({ flows, dispatch, inbox, acceptance, gi
           return { id: flow.id, status: flow.status, source: flow.source, title: "其他成员的需求",
             prompt: "此需求由其他成员推进。", outputs: [], planningQuestions };
         }
-        const { clarifications, ...shared } = flow;
+        // 只接受本次按成员投影的摘要，历史对话对象不能自行携带读取权限。
+        const source: typeof flow & { preparationUsage?: unknown } = flow;
+        const { clarifications, preparationUsage: _previousUsage, ...shared } = source;
         const project = (artifact: Parameters<typeof projectArtifact>[0]) => {
           const { clarificationInputs, ...published } = projectArtifact(artifact);
           return foreign || !clarificationInputs ? published : { ...published, clarificationInputs };
         };
         const plan = flow.project?.plan;
+        // 共享目录和验收回查权限不包含原成员的用量。个人模式也必须有明确的原始归属。
+        const preparationUsage = preparation && (!member || (member.id === "implementer" && actor !== "personal"))
+          && !!flow.requestedBy && flow.requestedBy === actor && !!preparation.repo
+          && flow.project?.github.repo?.toLowerCase() === preparation.repo.toLowerCase()
+          && preparation.permits(actor) ? preparation.read(flow.id) : undefined;
         return { ...shared, ...(!foreign && clarifications ? { clarifications } : {}), planningQuestions,
+          ...(preparationUsage ? { preparationUsage } : {}),
           ...(issuePlanning && flow.project?.github.repo && plan?.status === "unavailable" && plan.path
             && plan.readFailure && expectsIssueSelection(flow) ? { selectionPlanProblem: plan.readFailure } : {}),
           outputs: flow.outputs.map(output => ({ title: output.title, artifacts: output.artifacts.map(project) })),

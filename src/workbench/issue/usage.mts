@@ -38,7 +38,9 @@ function deviceAttempts(attempts: readonly WorkerAttempt[]): UsageAttempt[] {
   });
 }
 
-function summarize(attempts: UsageAttempt[]) {
+const preparationStages = new Set<IssueUsageStage>(["planning", "selection", "drafting", "source-review", "batch-review"]);
+
+function aggregate(attempts: readonly UsageAttempt[]) {
   const totals: CodexTokenUsage = { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0, reasoningOutputTokens: 0, totalTokens: 0 };
   let recorded = 0, missing = 0, running = 0, saving = 0;
   for (const attempt of attempts) {
@@ -49,11 +51,19 @@ function summarize(attempts: UsageAttempt[]) {
     recorded++;
     for (const field of Object.keys(totals) as (keyof CodexTokenUsage)[]) totals[field] += attempt.usage[field];
   }
-  return { totals, recorded, missing, running, saving, attempts: attempts.sort((a, b) => a.startedAt - b.startedAt) };
+  return { totals, recorded, missing, running, saving };
+}
+
+function summarize(attempts: UsageAttempt[]) {
+  return { ...aggregate(attempts), attempts: attempts.sort((a, b) => a.startedAt - b.startedAt) };
+}
+
+function sharedReceipt(receipt: Receipt, published?: ReadonlySet<string>) {
+  return !("draftKey" in receipt && receipt.draftKey && published?.has(receipt.draftKey));
 }
 
 export function createIssueUsage(store: Checkpoint<Receipt>, remoteAttempts: (issue: number) => readonly WorkerAttempt[],
-  draftUsageKeys?: (flowId: string, requestId: string, issue: number) => DraftUsageKeys | undefined) {
+  draftUsageKeys?: (flowId: string, requestId?: string, issue?: number) => DraftUsageKeys | undefined) {
   const receipts = store.load(invalidReceipt);
   const index = new Map<number | string, Receipt[]>();
   const running = new Set<string>();
@@ -84,7 +94,32 @@ export function createIssueUsage(store: Checkpoint<Receipt>, remoteAttempts: (is
   }
   for (const receipt of receipts) add(receipt);
 
+  function hostAttempts(rows: readonly Receipt[]): UsageAttempt[] {
+    return rows.map(receipt => ({
+      id: receipt.id, stage: receipt.stage, origin: "host", startedAt: receipt.startedAt,
+      status: receipt.usage ? "recorded" : pending.has(receipt) ? "saving" : running.has(receipt.id) ? "running" : "missing",
+      ...(receipt.outcome ? { outcome: receipt.outcome } : {}), ...(receipt.usage ? { usage: receipt.usage } : {}),
+    }));
+  }
+
   return {
+    preparation(flowId: string) {
+      const rows = index.get(flowId) ?? [];
+      const published = rows.length ? draftUsageKeys?.(flowId)?.published : undefined;
+      // 相同回执的重放只计一次。纠正、重试和重新规划各自有独立的回执标识。
+      const unique = new Map<string, Receipt>();
+      for (const row of rows) {
+        if (row.issue === undefined && row.flowId === flowId && preparationStages.has(row.stage) && sharedReceipt(row, published)) {
+          unique.set(row.id, row);
+        }
+      }
+      const { totals, recorded, missing, running, saving } = aggregate(hostAttempts([...unique.values()]));
+      return {
+        recorded, missing, running, saving,
+        ...(recorded > 0 && Number.isSafeInteger(totals.totalTokens) ? { totalTokens: totals.totalTokens } : {}),
+        ...(recorded > 0 && Number.isSafeInteger(totals.cachedInputTokens) ? { cachedInputTokens: totals.cachedInputTokens } : {}),
+      };
+    },
     close() {
       clearTimeout(retry);
       flush();
@@ -114,16 +149,11 @@ export function createIssueUsage(store: Checkpoint<Receipt>, remoteAttempts: (is
     project({ number, requestId, flowId }: Recipients) {
       const drafts = flowId ? draftUsageKeys?.(flowId, requestId, number) : undefined;
       const flowReceipts = flowId ? index.get(flowId) ?? [] : [];
-      const project = (receipts: Receipt[]): UsageAttempt[] => receipts.map(receipt => ({
-        id: receipt.id, stage: receipt.stage, origin: "host", startedAt: receipt.startedAt,
-        status: receipt.usage ? "recorded" : pending.has(receipt) ? "saving" : running.has(receipt.id) ? "running" : "missing",
-        ...(receipt.outcome ? { outcome: receipt.outcome } : {}), ...(receipt.usage ? { usage: receipt.usage } : {}),
-      }));
       const draftReceipts = drafts?.issue ? flowReceipts.filter(receipt =>
         "draftKey" in receipt && receipt.draftKey === drafts.issue) : [];
-      const shared = flowReceipts.filter(receipt => !("draftKey" in receipt && receipt.draftKey && drafts?.published.has(receipt.draftKey)));
-      return { direct: summarize([...project(index.get(number) ?? []), ...project(draftReceipts), ...deviceAttempts(remoteAttempts(number))]),
-        ...(flowId ? { shared: { flowId, ...summarize(project(shared)) } } : {}) };
+      const shared = flowReceipts.filter(receipt => sharedReceipt(receipt, drafts?.published));
+      return { direct: summarize([...hostAttempts(index.get(number) ?? []), ...hostAttempts(draftReceipts), ...deviceAttempts(remoteAttempts(number))]),
+        ...(flowId ? { shared: { flowId, ...summarize(hostAttempts(shared)) } } : {}) };
     },
   };
 }

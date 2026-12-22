@@ -10,6 +10,7 @@ export function createWorkbenchSession({ clearMemberState, showSnapshot, showUna
   let refreshing = 0;
   let requestNumber = 0;
   let latestResponse = 0;
+  let usageInvalidThrough = 0;
   let rejectedPoll;
 
   function later() {
@@ -39,20 +40,36 @@ export function createWorkbenchSession({ clearMemberState, showSnapshot, showUna
     showUnauthorized();
   }
 
-  function applySnapshot(snapshot) {
+  function withoutUsage(flows) {
+    return flows.map(({ preparationUsage: _usage, ...flow }) => flow);
+  }
+
+  function rejectWrite(requestId) {
+    if (!acceptResponse(requestId)) return false;
+    // 403 可能只拒绝写操作。保留会话和草稿，拒绝前已发出的快照不能恢复旧用量。
+    usageInvalidThrough = requestNumber;
+    state.flows = withoutUsage(state.flows);
+    render();
+    return true;
+  }
+
+  function applySnapshot(snapshot, requestId) {
     if (!snapshot.requests) return;
     const { member, memberReadState } = state;
     const nextMember = snapshot.member;
-    if (memberReadState === "ready" && (member?.login !== nextMember?.login || member?.id !== nextMember?.id)) {
+    const sameMember = member?.login === nextMember?.login && member?.id === nextMember?.id;
+    if (memberReadState === "ready" && !sameMember) {
       rejectedPoll = { through: requestNumber, member: member?.login ?? member?.id };
       clearMemberState();
     } else {
       // 已应用的新快照提高了响应序号，先前的同成员快照仍会被序号拦下。
       rejectedPoll = undefined;
     }
+    const flows = snapshot.flows ?? [];
     Object.assign(state, {
       member: nextMember, memberReadState: "ready", answerMaxLength: snapshot.inputLimits.answerMaxLength,
-      planMaxLength: snapshot.planMaxLength, requests: snapshot.requests, flows: snapshot.flows ?? [],
+      planMaxLength: snapshot.planMaxLength, requests: snapshot.requests,
+      flows: sameMember && requestId <= usageInvalidThrough ? withoutUsage(flows) : flows,
       dispatches: snapshot.dispatches ?? [], issuePlans: snapshot.issuePlans ?? [], deliveryReviews: snapshot.deliveryReviews ?? [],
       live: snapshot.mode === "codex", acceptanceNoteMaxLength: snapshot.acceptanceNoteMaxLength,
       active: snapshot.active ?? 0,
@@ -71,7 +88,7 @@ export function createWorkbenchSession({ clearMemberState, showSnapshot, showUna
     try {
       const response = await fetch("/api/decisions", { signal: AbortSignal.timeout(10_000) });
       if (revision !== cycle) return;
-      if (response.status === 401) {
+      if (response.status === 401 || response.status === 403) {
         rejectAuthentication(requestId, true);
         return;
       }
@@ -81,7 +98,7 @@ export function createWorkbenchSession({ clearMemberState, showSnapshot, showUna
       if (rejectedPoll && requestId <= rejectedPoll.through
         && (snapshot.member?.login ?? snapshot.member?.id) === rejectedPoll.member) return;
       if (!acceptResponse(requestId)) return;
-      applySnapshot(snapshot);
+      applySnapshot(snapshot, requestId);
       if (!hasActionError()) setError();
       render();
     } catch {
@@ -113,9 +130,15 @@ export function createWorkbenchSession({ clearMemberState, showSnapshot, showUna
         rejectAuthentication(requestId);
         return false;
       }
+      if (response.status === 403) {
+        if (!rejectWrite(requestId)) return false;
+        const denied = await response.json().catch(() => undefined);
+        if (requestId === latestResponse && owns()) setError(denied?.error || "当前操作未获授权。", true);
+        return false;
+      }
       const snapshot = await response.json();
       if (!acceptResponse(requestId)) return false;
-      applySnapshot(snapshot);
+      applySnapshot(snapshot, requestId);
       // 应用快照可能切换成员，更新提示前需要再次确认操作归属。
       if (owns()) setError(response.ok ? "" : snapshot.error, !response.ok);
       return response.ok;
@@ -129,5 +152,5 @@ export function createWorkbenchSession({ clearMemberState, showSnapshot, showUna
     }
   }
 
-  return { state, refresh, post, rejectAuthentication, nextRequest: () => ++requestNumber };
+  return { state, refresh, post, rejectAuthentication, rejectWrite, nextRequest: () => ++requestNumber };
 }

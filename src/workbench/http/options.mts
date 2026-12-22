@@ -12,6 +12,7 @@ import type { createCodexInbox } from "../decisions/inbox.mts";
 import type { createConversationDelivery } from "../conversation/delivery.mts";
 import type { createDecisionDemo, DecisionCard } from "../decisions/demo.mts";
 import type { createIssueDispatch } from "../issue/dispatch.mts";
+import type { IssueUsage } from "../issue/usage.mts";
 import type { createMembers, Member } from "../members.mts";
 import type { createPlanRevision } from "../plan-revision.mts";
 import type { createPrePrAmendments } from "../issue/amendment/record.mts";
@@ -34,6 +35,7 @@ export type WorkbenchSnapshot = {
   requests: DecisionCard[];
   flows: (SnapshotFlow & {
     canReplan?: boolean;
+    readonly preparationUsage?: Readonly<Partial<ReturnType<IssueUsage["preparation"]>>>;
     selectionPlanProblem?: NonNullable<SnapshotFlow["project"]>["plan"]["readFailure"];
     readonly planningQuestions: Readonly<{ cards: number; questions: number; pendingCards: number }>;
   })[];

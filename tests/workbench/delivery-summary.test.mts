@@ -59,6 +59,79 @@ async function conversationFixture() {
   return { html, select, createView };
 }
 
+test("[AC-1] [Issue #620] 无待答卡、进展和历史时仍直接展示准备总量及其中的缓存输入", async () => {
+  const { select, createView } = await conversationFixture();
+  const node = (_tag: string, _class = "", textContent = "") => ({ ...element(), textContent });
+  const view = createView(node, node, () => assert.fail("只读摘要不得发起写请求"), { available: false },
+    element(), element(), element(), () => {}, () => {});
+  const flow = { id: "one", status: "ready", requestedBy: "personal", prompt: "目标", outputs: [],
+    project: { plan: { status: "unconfigured" }, github: { repo: "a/b" } },
+    preparationUsage: { totalTokens: 180, cachedInputTokens: 63, recorded: 2, missing: 0, running: 0, saving: 0 } };
+  const goal = select("#goal-progress");
+  for (const plan of [undefined, { status: "blocked", error: "拆单受阻" }, { status: "blocked", error: "整单复核受阻" },
+    { status: "submitted", issues: [1, 2] }]) {
+    view.render(flow, [], { issuePlans: plan ? [{ ...plan, flowId: flow.id }] : [], deliveryReviews: [], requests: [] });
+    assert.equal(goal.hidden, false);
+    const rows = goal.children as ReturnType<typeof node>[];
+    assert.equal(rows.length, 1);
+    assert.match(rows[0]?.textContent ?? "", /准备阶段共享用量.*总计 180 Token.*其中缓存输入 63 Token.*回执完整/);
+    assert.doesNotMatch(rows[0]?.textContent ?? "", /243 Token/);
+    assert.equal(select("#conversation-issues").open, false);
+  }
+});
+
+test("[AC-3] [Issue #620] 独立字段缺失、旧快照、部分回执和零值可辨，原地刷新后更新", async () => {
+  const { select, createView } = await conversationFixture();
+  const node = (_tag: string, _class = "", textContent = "") => ({ ...element(), textContent });
+  const view = createView(node, node, () => assert.fail(), {}, element(), element(), element(), () => {}, () => {});
+  const flow = { id: "one", requestedBy: "personal", prompt: "", outputs: [], project: { plan: {}, github: { repo: "a/b" } } };
+  const goal = select("#goal-progress");
+  const render = (preparationUsage?: object) => {
+    view.render({ ...flow, ...(preparationUsage ? { preparationUsage } : {}) }, [], { issuePlans: [], deliveryReviews: [], requests: [] });
+    return (goal.children as ReturnType<typeof node>[]).map(row => row.textContent).join(" ");
+  };
+  const complete = { recorded: 1, missing: 0, running: 0, saving: 0 };
+  assert.match(render(), /共享用量未知/);
+  assert.match(render({ ...complete, recorded: 0 }), /暂无回执.*用量未知/);
+  assert.match(render({ ...complete, totalTokens: 0, cachedInputTokens: 0 }), /总计 0 Token.*缓存输入 0 Token.*回执完整/);
+  assert.match(render({ ...complete, cachedInputTokens: 20 }), /总计 未知.*缓存输入 20 Token.*完整性未知/);
+  assert.match(render({ ...complete, totalTokens: 70 }), /总计 70 Token.*缓存输入 未知.*完整性未知/);
+  assert.match(render({ totalTokens: 70, cachedInputTokens: 20 }), /70 Token.*20 Token.*完整性未知/);
+  assert.match(render({ ...complete, recorded: 0, missing: 1 }), /总计 未知.*缓存输入 未知.*缺少用量 1 次/);
+  const partial = { ...complete, totalTokens: 70, cachedInputTokens: 20, missing: 1, running: 2, saving: 3 };
+  assert.match(render(partial), /仅统计已收到的部分.*缺少用量 1 次.*运行中 2 次.*待保存 3 次/);
+  const previous = goal.children;
+  render(partial);
+  assert.equal(goal.children, previous);
+  const refreshed = render({ ...complete, recorded: 2, totalTokens: 180, cachedInputTokens: 63 });
+  assert.match(refreshed, /180 Token.*63 Token.*回执完整/);
+  assert.doesNotMatch(refreshed, /仅统计|待保存|运行中/);
+  assert.doesNotMatch(render(), /180 Token|63 Token/);
+  view.render(undefined, [], { issuePlans: [], deliveryReviews: [], requests: [] });
+  assert.equal(goal.hidden, true);
+  assert.equal(goal.children.length, 0);
+});
+
+test("[AC-4] [Issue #620] 切换对话、他人目录及验收成员均清除原目标的用量", async () => {
+  const { select, createView } = await conversationFixture();
+  const node = (_tag: string, _class = "", textContent = "") => ({ ...element(), textContent });
+  const view = createView(node, node, () => assert.fail(), {}, element(), element(), element(), () => {}, () => {});
+  const goal = select("#goal-progress");
+  const render = (id: string, requestedBy: string | undefined, totalTokens: number, role = "implementer") => {
+    const flow = { id, requestedBy, outputs: [], prompt: "", project: { plan: {}, github: { repo: "a/b" } },
+      preparationUsage: { recorded: 1, missing: 0, running: 0, saving: 0, totalTokens, cachedInputTokens: 12 } };
+    view.render(flow, [], { issuePlans: [], requests: [], deliveryReviews: [], member: { id: role, login: "alice" } });
+    return (goal.children as ReturnType<typeof node>[]).map(row => row.textContent).join(" ");
+  };
+  assert.match(render("one", "alice", 180), /180 Token/);
+  assert.match(render("two", "alice", 240), /240 Token/);
+  assert.doesNotMatch(render("two", "alice", 240), /180 Token/);
+  assert.equal(render("one", "bob", 180), "");
+  assert.equal(render("one", undefined, 180), "");
+  assert.equal(render("one", "alice", 180, "reviewer"), "");
+  assert.equal(goal.hidden, true);
+});
+
 test("[Issue #612] [AC-1] [AC-2] [AC-5] 原对话并列展示阻塞与推进，只定位本目标待答卡", async () => {
   const { select, createView } = await conversationFixture();
   const node = (_tag: string, _style = "", textContent = "") => ({ ...element(), textContent });

@@ -8,7 +8,7 @@ function sameMember(left, right) {
 }
 
 export function createWorkflowComposer(node, actionButton, start, promptBox, {
-  post, refresh, rejectAuthentication, nextRequest, currentMember, canSubmit, visibleFlow, workflowAdmission = () => false,
+  post, refresh, rejectAuthentication, rejectWrite, nextRequest, currentMember, canSubmit, visibleFlow, workflowAdmission = () => false,
 }) {
   const submissions = document.querySelector("#workflow-submissions");
   const conversationActivity = document.querySelector("#conversation-activity");
@@ -70,6 +70,7 @@ export function createWorkflowComposer(node, actionButton, start, promptBox, {
         rejectAuthentication(requestId);
         if (!current()) return;
       }
+      if (response.status === 403) rejectWrite(requestId);
       const receipt = await response.json();
       if (!current()) return;
       if (![200, 202].includes(response.status)) throw Error(receipt.error);
