@@ -18,7 +18,9 @@
 
 干扰路径取 `src/` 下的 `execution/candidate/issue.mts`、`local-dispatch/review.mts`、`planning/tickets/quality.mts`、`workbench/http/workflow.mts` 与 `connections/git/sources.mts`。另有[独立场景回归](../../tests/conversation/source-coverage.test.mts)覆盖必读文档、测试夹具、点名函数、干扰顺序及未获其他佐证的同词文件。
 
-早期试验逐词补查，把“混合诊断是否允许自动续派？”带到自动合并。将纯名称补查收敛到一个入口后，该题与“项目计划超限为什么影响选单？”的八个文件集合与基线一致。“设备执行位与文件负载有什么关系？”用 `src/workbench/device/execute.mts` 替换 `tests/code-worker/fixtures.mts`。各次选材零模型调用，未验证答案、Token 成本或完整开发成功率。保留 [#500](https://github.com/Dikkoo-s-Org/soulflow/issues/500) 的新题与答案质量对照。
+早期试验逐词补查，把“混合诊断是否允许自动续派？”带到自动合并。按原问题词归并译名、不给孤立的局部文件名额外优先级后，该题、“项目计划超限为什么影响选单？”和“设备执行位与文件负载有什么关系？”的八个文件及顺序与基线一致。必读文档与五条干扰同时加入时，两种文档各命中 2/3，误选挤掉了决策接口。
+
+补测 #623、#625、#627、#629、#631、#633 的原 Issue 标题，分别以对应 PR 合并前的主干为固定树，不提供路径。只对照该 PR 修改的已有源码和测试（Git M，排除新增文件），#629 没有此类文件。中间版 `d1b102b5` 将“工单”的两个译名重复计入，#625 命中从两个降至一个。修正后恢复为两个。其余四题两版均为零，#623 还多读 27,305 字节。标题样本已用于改进，不能再当盲测。各次选材零模型调用，未验证答案、Token 成本或完整开发成功率。保留 [#500](https://github.com/Dikkoo-s-Org/soulflow/issues/500) 的新题与答案质量对照。
 
 ## 企业经验与个人记忆
 

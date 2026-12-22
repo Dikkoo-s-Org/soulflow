@@ -21,17 +21,19 @@ function terms(text: string) {
   return words.map(word => word.length > 4 && /s$/.test(word) && !/(?:ss|us|is)$/.test(word) ? word.slice(0, -1) : word);
 }
 
-export function queryScores(question: string, paths: readonly string[]) {
+function queryIndex(question: string, paths: readonly string[]) {
   const plain = question.replace(sourceName, " ");
-  const keys = new Set(terms(plain));
+  // 分数按标识符算，覆盖按用户原词算。一个原词的多个译名只代表一个查找目标。
+  const keys = new Map(terms(plain).map(word => [word, [word]]));
   for (const [term, words] of Object.entries(vocabulary)) {
-    if (plain.includes(term)) for (const word of terms(words)) keys.add(word);
+    if (plain.includes(term)) for (const word of terms(words)) keys.set(word, [...(keys.get(word) ?? []), term]);
   }
   const pairs = new Set([...plain.matchAll(/(?=([\p{Script=Han}]{2}))/gu)].map(match => match[1]));
   const frequency = new Map<string, number>();
   // 只利用 Git 目录统计词频，不额外读取正文；广泛出现的业务词不能压过更具体的线索。
   for (const path of paths) for (const word of new Set(terms(path))) frequency.set(word, (frequency.get(word) ?? 0) + 1);
-  return (text: string) => {
+  const concepts = (path: string) => [...new Set(terms(path).flatMap(word => keys.get(word) ?? []))];
+  const relevance = (text: string) => {
     const words = new Set(terms(text));
     let score = 0;
     for (const word of words) if (keys.has(word)) score += 1 / Math.log2(2 + (frequency.get(word) ?? 0));
@@ -41,6 +43,11 @@ export function queryScores(question: string, paths: readonly string[]) {
     }
     return score + matched.size;
   };
+  return { score: relevance, concepts };
+}
+
+export function queryScores(question: string, paths: readonly string[]) {
+  return queryIndex(question, paths).score;
 }
 
 export type Score = ReturnType<typeof queryScores>;
@@ -55,10 +62,10 @@ function peerName(path: string) {
 }
 
 export function sourceRanking(question: string, paths: readonly string[], hints: ReadonlySet<string>) {
-  const score = queryScores(question, paths);
+  const { score, concepts } = queryIndex(question, paths);
   const peers = new Map<string, number>();
   const byName = new Map<string, string | null>();
-  const matches = new Map<string, { words: string[]; stem: number }>();
+  const matches = new Map<string, { words: string[]; full: boolean }>();
   for (const path of paths) {
     const key = peerName(path);
     peers.set(key, (peers.get(key) ?? 0) + 1);
@@ -73,8 +80,8 @@ export function sourceRanking(question: string, paths: readonly string[], hints:
     const weight = score(path) + direct;
     if (!weight) return 0;
     if (path.startsWith("src/") && !matches.has(path)) {
-      const words = [...new Set(terms(path))].filter(word => score(word));
-      matches.set(path, { words, stem: direct });
+      const full = direct > 0 && terms(stem).every(word => score(word) > 0);
+      matches.set(path, { words: concepts(path), full });
     }
     return weight + direct / Math.max(1, terms(stem).length) + 1 / path.split("/").length;
   };
@@ -103,7 +110,7 @@ export function sourceRanking(question: string, paths: readonly string[], hints:
       .sort((a, b) => distance(a) - distance(b));
   }
   const cover = (path: string) => {
-    for (const word of terms(path)) covered.add(word);
+    for (const word of concepts(path)) covered.add(word);
   };
   // 只在测试和实现都已取到后补查。相同的新增覆盖优先命中文件名，再沿用既有顺序。
   function independent(ranked: readonly [string, { linked: boolean }][], fits: (path: string) => boolean) {
@@ -113,7 +120,9 @@ export function sourceRanking(question: string, paths: readonly string[], hints:
       if (!match || !fits(path)) continue;
       const gain = match.words.filter(word => !covered.has(word)).length;
       if (!gain) continue;
-      const support = item.linked || match.stem ? Infinity : peers.get(peerName(path)) ?? 0;
+      // 孤立的片段相似度不足以打断依赖追踪，需命中完整文件名或有平级模块佐证。
+      const support = item.linked || match.full ? Infinity : peers.get(peerName(path)) ?? 0;
+      if (support <= 1) continue;
       if (!best || gain > best.gain || (gain === best.gain && support > best.support)) best = { path, gain, support };
     }
     return best?.path;

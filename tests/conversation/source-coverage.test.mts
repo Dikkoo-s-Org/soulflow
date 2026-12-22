@@ -68,3 +68,26 @@ test("[Issue #637] [AC-2] 必读文档不替代实现，混入同词路径仍保
     }
   }
 });
+
+test("[Issue #637] [AC-1] 同一个问题词的不同译名不重复补查，保留用户明确写出的区别", async t => {
+  const { repo, evidence } = await frozenNavigationFixture(t, {
+    "tests/ticket.test.mts": 'test("工单", () => {});',
+    "src/ticket.mts": 'import { ticketValid } from "./policy.mts"; export const ok = ticketValid();',
+    "src/policy.mts": "export function ticketValid() { return true; }",
+    "src/issue.mts": "export const issue = 1;",
+  });
+  const priority = ["tests/ticket.test.mts", "src/ticket.mts"];
+  const last = async (question: string) => (await freezePlanningSources(repo, evidence.repository.revision, [], 3,
+    { priority, question }))?.files[2]?.path;
+  assert.equal(await last("怎样核验工单"), "src/policy.mts");
+  assert.equal(await last("ticket 和 issue 有何区别"), "src/issue.mts");
+});
+
+test("[Issue #637] [AC-2] 孤立的部分文件名相似不足以抢占已知依赖", async t => {
+  const { repo, evidence } = await frozenNavigationFixture(t, {
+    ...files,
+    "src/auto-save.mts": "export const saved = true;",
+  });
+  const result = await freezePlanningSources(repo, evidence.repository.revision, [], 3, { question: "orders 如何自动计算？" });
+  assert.equal(result?.files[2]?.path, "src/order-total.mts");
+});
