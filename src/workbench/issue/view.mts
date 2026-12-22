@@ -96,23 +96,29 @@ export function resolutionEvidence(repo: string, claim: Claim, takeovers: readon
 }
 
 // 接手登记只证明有人参与。结束时核对过提交及文件范围，才能说明具体改动。
-export function goalParticipation(claim: Readonly<Claim>, records: readonly TakeoverRecord[], review?: DeliveryReviewReceipt) {
+export function goalParticipation(claim: Readonly<Claim>, records: readonly TakeoverRecord[], review?: DeliveryReviewReceipt,
+  verifiedRun?: "local" | "device" | "review-fix") {
   const pull = claim.phase === "submitted" && (!claim.reviewFix || claim.reviewFix.state === "complete")
     ? observedPull(claim, records) : undefined;
-  const checked = pull && claim.checked?.head === pull.head ? claim.checked : undefined;
-  const executor = checked?.deviceRunReceipt ? "device" : checked?.runReceipt ? "local" : undefined;
+  // 同头也可能串用其他尝试的凭据。只复用交付复核已核实的运行，不把旧名单当成通过证据。
+  const checked = verifiedRun && pull && claim.checked?.head === pull.head ? claim.checked : undefined;
+  const validation = checked?.validation;
+  const tests = validation?.repositoryJest?.passed ?? validation?.passed?.length;
+  const skipped = validation?.skippedTotal ?? validation?.skipped?.length;
   const target = repairAcceptanceTarget(claim, review);
   const accepted = pull && target && claim.repairAcceptance && target.packetId === claim.repairAcceptance.packetId
     && sameAcceptedPull(claim.repairAcceptance, pull.pull);
   return {
-    ...(executor ? { executor } : {}),
-    ...(checked?.passingTests.length ? { tests: checked.passingTests.length } : {}),
+    ...(checked ? { executor: verifiedRun } : {}),
+    ...(tests !== undefined ? { tests } : {}),
+    ...(skipped ? { skipped } : {}),
     ...(accepted ? { repairAccepted: true } : {}),
     ...(claim.retryCount ? { retries: claim.retryCount } : {}),
     takeovers: records.map(({ kind, ended }) => {
       const verified = !!ended?.head && ended.verification.head === "verified" && ended.verification.scope === "verified";
+      const paths = ended?.files?.filter(path => claim.delivery?.files.includes(path) || claim.delivery?.createFiles?.includes(path));
       return { kind, outcome: ended?.outcome ?? "open", verified,
-        ...(verified ? { head: ended.head, files: ended.files?.length } : {}) };
+        ...(verified ? { head: ended.head, paths } : {}) };
     }),
   };
 }
@@ -143,7 +149,8 @@ export function goalIssueProgress(claim: Readonly<Claim>, full = false) {
       && !["claiming", "waiting", "waitingDevice", "deviceOffered", "checkingSources"].includes(phase)
       ? { session: claim.sessionId } : {}),
     ...(phase === "waiting" && !retry ? { waiting: claim.delivery?.dependsOn } : {}),
-    ...(failed && failure ? { reason: failureMessage(failure) } : {}),
+    ...((failed || reviewFix?.state === "failed" && reviewFix.failureKnown !== false) && failure
+      ? { reason: failureMessage(failure) } : {}),
     ...(pull && evidence ? { pull: { number: pull.number, head: evidence.head, state: pull.state, ci: pull.ci,
       merge: pull.mergeCommit } } : {}),
   };

@@ -139,8 +139,8 @@ test("[Issue #645] [AC-1] [AC-2] [AC-3] [AC-4] [AC-5] [AC-6] [AC-7] [AC-8] 原�
   const flow = { id: "one", requestedBy: "personal", status: "ready", prompt: "原目标", outputs: [],
     project: { plan: {}, github: { repo: "a/b" } } };
   const goal = select("#goal-progress");
-  function show(plan?: object, cards: object[] = []) {
-    view.render(flow, cards, { issuePlans: plan ? [{ ...plan, flowId: flow.id }] : [], deliveryReviews: [], requests: cards });
+  function show(plan?: object, cards: object[] = [], reviews: object[] = []) {
+    view.render(flow, cards, { issuePlans: plan ? [{ ...plan, flowId: flow.id }] : [], deliveryReviews: [{ flowId: flow.id, reviews }], requests: cards });
     return [select("#conversation-status").textContent, ...(goal.children as ReturnType<typeof node>[]).map(x => x.textContent)].join(" ");
   }
   for (const planningStarted of [false, true]) {
@@ -160,6 +160,14 @@ test("[Issue #645] [AC-1] [AC-2] [AC-3] [AC-4] [AC-5] [AC-6] [AC-7] [AC-8] 原�
   const stable = goal.children;
   show(plan);
   assert.equal(goal.children, stable);
+  const recovered = { ...done, participation: { ...done.participation, retries: 1, tests: 3, skipped: 1,
+    takeovers: [...done.participation.takeovers, { kind: "manual", outcome: "completed", head: done.pull.head,
+      verified: true, paths: ["src/article.mts"] }] } };
+  const key = { repo: "a/b", issue: 2, pull: 9, head: done.pull.head };
+  const checked = show({ ...plan, progress: [recovered, waiting] }, [],
+    [{ number: 2, pull: 9, head: key.head, reviews: [{ key, current: true, recheck: "complete" }] }]);
+  assert.match(checked, /同版测试通过 3 项.*跳过 1 项.*独立隔离补验完成/s);
+  assert.match(checked, /本机执行.*重试 1 次.*外部 Codex.*历史提交.*人工.*当前提交.*src\/article.mts/s);
   const next = show({ ...plan, progress: [{ ...done, participation: undefined }, { ...waiting, waiting: [], stage: "正在开发", phase: "developing" }] },
     [{ id: "mine", flowId: "one", title: "批准范围", status: "pending" }]);
   assert.match(next, /进行中 1.*待你决定/s);

@@ -103,6 +103,7 @@ export async function loadWorkbenchPage(hash = "", { decisions = false } = {}) {
   const sent: { path: string; method: string; body: string | undefined }[] = [];
   let tick: (() => void) | undefined;
   const panel = () => ({ update() {}, setAvailable() {}, navigate() {} });
+  let canEdit = false;
   const source = await readWorkbenchPageScript();
   // 在会话的 busy 判断之前记录调用，避免只检查 fetch 而漏掉重复提交。
   const probe = decisions ? `
@@ -123,7 +124,8 @@ export async function loadWorkbenchPage(hash = "", { decisions = false } = {}) {
     window: new EventTarget(), location: { hash }, matchMedia: () => new EventTarget(), AbortSignal,
     // 决策选项依赖随机 ID，旧会话测试仍需覆盖没有 randomUUID 时的提交流程。
     ...(decisions ? { crypto } : {}),
-    createArchive: panel, createAuditView: panel, createDispatchPanel: panel,
+    createArchive: () => ({ ...panel(), update(_flow: unknown, _limit: unknown, edit: boolean) { canEdit = edit; } }),
+    createAuditView: panel, createDispatchPanel: panel,
     createArchiveReferences: () => ({ current() {}, render() {}, clearMemberState() {}, leavePersonalView() {} }),
     createMonitorView: panel, createGithubPanel: panel, renderDeliveryReviews() {}, renderQualityDetails() {},
     setTimeout(callback: () => void) { tick = callback; },
@@ -164,6 +166,7 @@ export async function loadWorkbenchPage(hash = "", { decisions = false } = {}) {
     };
   }
   return { get, prompt, form, take, decision, dialog, detail, feedback, error, calls, sent,
+    canEdit: () => canEdit,
     open() { get("#open-decisions").click(); },
     select(id: string) {
       const button = get("#requests").querySelectorAll("button").find(item => item.dataset.subject === id);

@@ -484,10 +484,11 @@ export function createIssueDispatch(tracker: IssueTracker, store: Checkpoint<Sto
     progressClaim(number: number) {
       const claim = claims.get(number);
       if (!claim) return;
-      const review = claim.pull && reviews.currentDeliveryReview(claim);
+      const evidence = reviews.progressEvidence(claim);
+      const review = evidence?.review;
       const binding = claim.takeovers?.length ? takeoverBinding(claim) : undefined;
       return { claim, full: jobs.size >= maxActive, review,
-        participation: goalParticipation(claim, boundTakeovers(claim, binding), review) };
+        participation: goalParticipation(claim, boundTakeovers(claim, binding), review, evidence?.executor) };
     },
     amendmentCandidate: amendments.candidate, authorizeAmendment: amendments.authorize,
     repairCards: (actor: string) => [...reviews.repairCards(actor), ...confirmations.cards(actor)],

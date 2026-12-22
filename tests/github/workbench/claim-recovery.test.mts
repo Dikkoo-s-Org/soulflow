@@ -141,6 +141,27 @@ test("GitHub 回读出现两位负责人时保留冲突，禁止开始执行", a
   assert.deepEqual(f.calls, { assign: 1, verify: 0 });
 });
 
+test("[Issue #645] [AC-5] [AC-6] 旧快照缺少测试字段或同头设备凭据损坏时不认定执行来源与通过项", async t => {
+  const f = fixture();
+  const head = "d".repeat(40);
+  const pull = { number: 8, state: "OPEN", head, baseName: "main", url: "https://github.com/a/b/pull/8" };
+  const revision = issueRevision(f.item);
+  for (const raw of [{ head }, { head, passingTests: ["ok"], deviceRunReceipt: {} }]) {
+    f.records.set("4", { ...f.item, requestId: randomUUID(), account: "developer", claimedBy: "member",
+      phase: "submitted", syncedAt: 0, assignees: ["developer"], pull, pulls: [pull], target: { branch: "feat/4-test", head },
+      approval: { flowId: randomUUID(), planId: randomUUID(), version: 1, issueRevision: revision },
+      observedIssueRevision: revision, observedReviewLink: true, checked: raw as NonNullable<Claim["checked"]> });
+    const service = createIssueDispatch(f.tracker, f.store, async () => assert.fail(), () => true, 1, new Map(), {
+      conversation: true, specs: new Map(), pollMs: 60_000, reviewScopeCurrent: () => true, prepare: async () => assert.fail(),
+    });
+    t.after(service.close);
+    const progress = service.progressClaim(4);
+    assert.ok(progress);
+    assert.equal(progress.participation.executor, undefined);
+    assert.equal(progress.participation.tests, undefined);
+  }
+});
+
 test("关闭工作台时尚未回读的认领不能在异步返回后启动", async () => {
   const f = fixture();
   let signalStart!: () => void;

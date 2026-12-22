@@ -52,13 +52,15 @@ function participationText(row) {
   const notes = [];
   if (info?.executor === "device") notes.push("Souflow 调度设备执行");
   else if (info?.executor === "local") notes.push("Souflow 调度本机执行");
+  else if (info?.executor === "review-fix") notes.push("Souflow 调度 Codex 续修");
   else if (row.session) notes.push("有执行会话记录");
   if (info?.retries) notes.push("重试 " + info.retries + " 次");
   for (const item of info?.takeovers ?? []) {
     const who = item.kind === "manual" ? "人工" : "外部 Codex";
     const outcome = { open: "结束待核对", failed: "失败", completed: "已结束", interrupted: "中断" }[item.outcome];
     const evidence = item.verified && item.head
-      ? [row.pull?.head === item.head ? "当前提交" : "历史提交", item.head.slice(0, 8), item.files && item.files + " 个文件"].filter(Boolean).join(" ")
+      ? [!row.pull ? "登记提交" : row.pull.head === item.head ? "当前提交" : "历史提交",
+        item.head.slice(0, 8), item.paths?.join("、")].filter(Boolean).join(" ")
       : "改动范围未核实";
     notes.push(who + " 接手登记 · " + outcome + " · " + evidence);
   }
@@ -74,7 +76,9 @@ export function workDetails(row, review) {
   const pr = pull ? ["PR #" + pull.number, pull.head.slice(0, 8), "CI " + (pull.ci ?? "未知")] : [];
   const verdict = status => status === "pass" ? "通过" : status === "block" ? "未通过" : "未核实";
   const verification = !pull ? ["未取得当前版本的验证结果"] : [
-    participation?.tests ? "同版测试通过 " + participation.tests + " 项" : "同版测试未核实",
+    participation?.tests !== undefined ? "同版测试通过 " + participation.tests + " 项" : "同版测试未核实",
+    participation?.skipped && "跳过 " + participation.skipped + " 项",
+    { complete: "独立隔离补验完成", interrupted: "独立隔离补验中断", failed: "独立隔离补验失败" }[review.recheck],
     review.implementation || review.requirements ? "工程" + verdict(review.implementation) + " · 需求" + verdict(review.requirements) : review.status,
     participation?.repairAccepted && "续修已签收",
   ];

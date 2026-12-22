@@ -22,7 +22,7 @@ function summarizeIssue(repo, number, entry) {
     : passed ? "双项通过" : proof ? "附加证明待核对"
       : entry?.unavailable ? "复核回执不可用" : entry?.running ? "复核中" : "尚未复核";
   return { number, implementation: proof ? undefined : implementation, requirements: proof ? undefined : requirements,
-    blocked, passed, status, proof };
+    blocked, passed, status, proof, recheck: matched?.recheck };
 }
 
 export function summarizeDeliveryReviews(repo, issues, reviews) {
