@@ -1,4 +1,5 @@
 import { record, type RequestId } from "./messages.mts";
+import { coordinatorTool, type createCoordinator } from "./coordinator.mts";
 
 export type WorkspaceCommand = (command: string, signal: AbortSignal) => Promise<string>;
 
@@ -15,7 +16,8 @@ export const sourceTool = {
 };
 
 export function workspaceRequests(run: WorkspaceCommand, send: (value: Record<string, unknown>) => void,
-  fail: () => void, tool: typeof workspaceTool | typeof sourceTool = workspaceTool) {
+  fail: () => void, tool: typeof workspaceTool | typeof sourceTool = workspaceTool,
+  coordinator?: ReturnType<typeof createCoordinator>) {
   const controller = new AbortController();
   const requests = new Set<RequestId>();
   const reads = new Map<RequestId, AbortController>();
@@ -23,19 +25,29 @@ export function workspaceRequests(run: WorkspaceCommand, send: (value: Record<st
   let pending = Promise.resolve();
   let active = 0;
   return {
-    resolve(id: RequestId) { reads.get(id)?.abort(); },
+    has(id: RequestId) { return requests.has(id); },
+    resolve(id: RequestId) {
+      if (coordinator?.owns(id)) return fail();
+      reads.get(id)?.abort();
+    },
     handle(id: RequestId, params: Record<string, unknown>, thread: string | undefined, turn: string | undefined) {
-      if (requests.has(id)) return;
+      if (requests.has(id)) return coordinator ? fail() : undefined;
       requests.add(id);
       const args = record(params.arguments);
-      const value = args?.[tool === sourceTool ? "path" : "command"];
+      const asking = coordinator && params.tool === coordinatorTool.name;
+      if (coordinator?.waiting || (asking && active)) return fail();
+      const invalid = () => send({ id, error: { code: -32602, message: "Invalid workspace request" } });
       if (!thread || !turn || params.threadId !== thread || params.turnId !== turn || params.namespace != null
-        || params.tool !== tool.name || typeof params.callId !== "string" || !params.callId || calls.has(params.callId)
-        || !args || Object.keys(args).length !== 1 || typeof value !== "string" || !value.trim()
-        || value.includes("\0") || Buffer.byteLength(value) > 64 * 1024) {
-        send({ id, error: { code: -32602, message: "Invalid workspace request" } });
+        || (!asking && params.tool !== tool.name) || typeof params.callId !== "string" || !params.callId || calls.has(params.callId)
+        || !args) return invalid();
+      if (asking) {
+        calls.add(params.callId);
+        if (!coordinator.ask(id, params.callId, args)) fail();
         return;
       }
+      const value = args[tool === sourceTool ? "path" : "command"];
+      if (Object.keys(args).length !== 1 || typeof value !== "string" || !value.trim()
+        || value.includes("\0") || Buffer.byteLength(value) > 64 * 1024) return invalid();
       calls.add(params.callId);
       // App Server 可单独结束某次取材。排队与在途读取均不能再把内容送回。
       const read = tool === sourceTool ? new AbortController() : undefined;

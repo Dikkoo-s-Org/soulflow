@@ -93,6 +93,7 @@ export function createAppServerDecisions({ workspace, mode, answerMaxLength, sen
 
   return {
     handleRequest,
+    has(id: RequestId) { return serverRequests.has(id); },
     resolve(id: RequestId) {
       const approval = serverRequests.get(id);
       if (!approval) return;

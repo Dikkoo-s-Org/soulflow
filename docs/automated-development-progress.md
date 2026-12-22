@@ -2,6 +2,10 @@
 
 [路线图与验收条件](automated-development-reliability-plan.md) · [效果报告](acceptance/automated-development-results.md) · [前八批交接记录](automated-development-reliability-plan.md#历史交接记录)
 
+## 2026-12-22 原生开发会话让位与续做
+
+外部 Codex 开发 [#641](https://github.com/Dikkoo-s-Org/soulflow/issues/641)。[两次真机隔离实验](acceptance/native-codex.md#单执行位协调两个原生开发会话)中，Souflow 用一个执行位启动两条独立原生线程，等待时补位，取得已知答案后原线程完成修改。普通设备入口保持原样。下一步用需要真实依赖结果的任务验证协调收益和中断恢复。未重派 #620，真实原单仍为 12/30。
+
 ## 2026-12-22 固定预算下的源码补查
 
 [#636](https://github.com/Dikkoo-s-Org/soulflow/pull/636) 已合入，工作台升级至 `b9cc282c`。外部 Codex 处理 [#637](https://github.com/Dikkoo-s-Org/soulflow/issues/637)，[同版回放](acceptance/automated-development-results.md#源码补查对照)发现只沿导入链会漏掉独立入口。辅助路径有调用名佐证时改善明显，无提示时仍缺两个接口。下一步用未参与调参的任务核对答案和证据，#500 保持开放。未重派 #620，真实原单仍为 12/30。

@@ -358,6 +358,14 @@ node --experimental-strip-types src/workbench/code-device.mts
 
 在已准备本地检查镜像的设备上设置 `SOULFLOW_TEST_NATIVE_IMAGE` 为镜像名，运行 `node --experimental-strip-types --test tests/worker/native.test.mts` 验证隔离。额外启用 `SOULFLOW_TEST_NATIVE_DEVELOPMENT=1` 会实际调用本机登录的 Codex，验证同一会话从看到失败到改动并再次运行。
 
+### 本机原生开发会话
+
+可信本机程序可调用 `createCodexInbox(...).startWorkspace(runtime, owner, title, options, run)`。同一调度域共用本机运行时。调用方绑定已核实的负责人、公开标题、空工作目录和专属 `openNativeWorkspace` 的 `run`，负责任务时限、取消和独立验收。返回的 `attemptId` 对应收件箱卡片，标题和模型提供的调用号都不能标识任务。按卡片 ID 和负责人提交已知的业务决定。开发指令不作为标题保存，提问和选项仍须按可能含有项目资料处理。
+
+临时线程通过 App Server 的 `isolatedDynamicTools` 只提供 `workspace_shell` 和同步的 `ask_coordinator`。等待工具答复时让出执行位，重新取得执行位后才发送，收到本轮对应工具的成功完成事件后才能继续执行。无回执需核对。重启只恢复已保存的卡片状态，不重发答复。最终说明用于辅助阅读，变更以副本和独立检查为准。
+
+这是[本机实验入口](acceptance/native-codex.md#单执行位协调两个原生开发会话)，没有开放网络接口或改动设备派发。停止调用即可回退。
+
 ### 复验本机候选
 
 维护者可在本机执行模式下，通过 `SOULFLOW_GITHUB_RECOVER_LOCAL_CANDIDATES` 传入 JSON 数组，每个元素指定一个工单。字段 `repo`、`issue`、`requestId`、`flowId`、`planId`、`version` 和 `issueRevision` 来自原仓库与审批。`sessionId` 是上一次失败的会话，`revision` 是原审批固定的 Git 提交。`patchFile` 是本机统一差异格式补丁的绝对路径，`sha256` 是该文件的字节摘要。

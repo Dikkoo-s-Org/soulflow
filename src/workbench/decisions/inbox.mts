@@ -17,6 +17,7 @@ import { maxArtifactTextLength, clarificationOrigin, type Flow, makePhasePrompt,
 import { checkResearchReferences, parsePhaseOutput, phaseResponseFields, readBlockingQuestions } from "../../planning/conversation/phase-io.mts";
 import type { PhaseContinuation } from "../../planning/conversation/flow.mts";
 import type { DecisionCard } from "./demo.mts";
+import { workspaceStarter } from "./workspace.mts";
 
 type Attempt = ReturnType<typeof startCodexQuestionAttempt> & {
   slot?: { yield(): boolean; resume(ready: () => void): boolean; cancelResume(): void };
@@ -135,14 +136,14 @@ export function createCodexInbox(workspace: string, options: {
     transition(request, update.status, `工作台重启 · ${update.label}`);
   }
 
-  function begin(prompt: string, step?: PhaseStep): 200 | 409 | 503 {
+  function begin(prompt: string, step?: PhaseStep, development?: { owner: string; attemptId: string; start: Start }): 200 | 409 | 503 {
     if (!canBegin()) return 409;
-    const attemptId = randomUUID();
+    const attemptId = development?.attemptId ?? randomUUID();
     const flowId = step?.flow.id;
     const trace = { attemptId, flowId };
     const session = `Codex · 会话 ${++sequence}`;
     const title = [...prompt.split("\n")[0] ?? prompt].slice(0, 40).join("");
-    const monitored = monitor?.begin({ title: step?.flow.title ?? title, task: step?.phase.title ?? "直接澄清", flowId });
+    const monitored = monitor?.begin({ title: step?.flow.title ?? title, task: step?.phase.title ?? (development ? "原生开发" : "直接澄清"), flowId });
     let asked = false;
     const binding = step && phaseBinding(step);
     const nativeCards: DecisionCard[] = [];
@@ -242,7 +243,7 @@ export function createCodexInbox(workspace: string, options: {
         // 原生提问与补卡遵守同一阶段边界。失效答复不能先落库再由模型拒绝。
         const claim = step?.current();
         routes.set(request.id, {
-          owner: step && (step.flow.requestedBy ?? "personal"),
+          owner: development?.owner ?? (step && (step.flow.requestedBy ?? "personal")),
           current: () => !step || (!!claim && step.current() === claim && phaseBinding(step) === binding),
           send: answers => routeAnswer(request, answers),
         });
@@ -268,7 +269,7 @@ export function createCodexInbox(workspace: string, options: {
       const researchContext = step?.phase.title === "调研" && options.researchContext;
       const repo = step?.flow.project?.github.repo;
       const lookup = repo && step && (step.phase.title === "调研" || scope) && options.experience?.(repo, step.flow.prompt);
-      attempt = startAttempt({ workspace, prompt, onEvent, answerMaxLength, admissionGroup: flowId,
+      attempt = (development?.start ?? startAttempt)({ workspace, prompt, onEvent, answerMaxLength, admissionGroup: flowId,
         ...(lookup && step ? { excerpt: async (signal, send) => {
           const claim = step.current();
           if (!claim || phaseBinding(step) !== binding) return;
@@ -307,10 +308,6 @@ export function createCodexInbox(workspace: string, options: {
       monitored?.finish("failed");
       return 503;
     }
-    if (!step) record?.({ kind: "request.submitted", ...trace, details: { text: prompt } });
-    const recordStart = () => record?.({ kind: "attempt.started", ...trace, details: { phase: step?.phase.title } });
-    if (attempt.started) void attempt.started.then(started => { if (started) recordStart(); });
-    else recordStart();
     active.add(attempt);
     lastMessage = "";
     const settlement = attempt.finished.then(async outcome => {
@@ -433,12 +430,26 @@ export function createCodexInbox(workspace: string, options: {
           }
         }
       } else if (outcome !== "completed") lastMessage = `${session} 已结束，状态需核对。`;
-      else if (!asked) lastMessage = `${session} 本轮未发出结构化提问。`;
+      else if (!asked && !development) lastMessage = `${session} 本轮未发出结构化提问。`;
     });
     settlements.add(settlement);
     const settled = () => { settlements.delete(settlement); };
     void settlement.then(settled, settled);
-    return 200;
+    // 先登记取消与收尾。审计回调可能同步关闭收件箱，启动失败不能留下无主任务。
+    const recordStart = () => record?.({ kind: "attempt.started", ...trace, details: { phase: step?.phase.title } });
+    try {
+      if (!step) record?.({ kind: "request.submitted", ...trace, details: { text: prompt } });
+      if (closed) {
+        attempt.close();
+        return 503;
+      }
+      if (attempt.started) void attempt.started.then(started => { if (started) recordStart(); }).catch(() => attempt.close());
+      else recordStart();
+      return closed ? 503 : 200;
+    } catch {
+      attempt.close();
+      return 503;
+    }
   }
 
   return {
@@ -493,7 +504,8 @@ export function createCodexInbox(workspace: string, options: {
         ? { ...card, status: "uncertain" as const, terminalSavePending: true as const } : card),
       mode: "codex" as const, active: active.size, lastMessage };
     },
-    begin,
+    begin: (prompt: string) => begin(prompt),
+    startWorkspace: workspaceStarter((title, binding) => begin(title, undefined, binding)),
     canBegin,
     async runPhase(flow: Flow, phase: Phase, targets: readonly PhaseTarget[], planText?: string,
       continuation?: PhaseContinuation): Promise<PhaseRunResult> {
