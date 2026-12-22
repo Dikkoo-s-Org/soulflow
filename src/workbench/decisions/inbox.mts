@@ -64,6 +64,7 @@ export function createCodexInbox(workspace: string, options: {
   monitor?: DispatchMonitor;
   store?: Checkpoint<DecisionCard, CodexInboxEvent>;
   onParkingChange?: (flowId: string | undefined, parked: boolean) => void;
+  onCapacityAvailable?: () => void;
 }) {
   const { limit, answerMaxLength, startAttempt = startCodexQuestionAttempt, record, monitor, store, onParkingChange } = options;
   const requests = store?.load() ?? [];
@@ -328,6 +329,7 @@ export function createCodexInbox(workspace: string, options: {
       monitored?.finish(outcome);
       record?.({ kind: "attempt.finished", ...trace, details: { outcome } });
       drainRetries();
+      if (canBegin()) options.onCapacityAvailable?.();
       if (step) {
         const interrupted = unanswered || outcome === "needs-reconciliation" || outcome === "interrupted" || closed;
         if (interrupted || outcome !== "completed" || outputTooLong) {
@@ -511,7 +513,7 @@ export function createCodexInbox(workspace: string, options: {
       mode: "codex" as const, active: active.size, lastMessage };
     },
     begin: (prompt: string) => begin(prompt),
-    startWorkspace: workspaceStarter((title, binding) => begin(title, undefined, binding)),
+    startWorkspace: workspaceStarter((title, binding) => begin(title, undefined, binding), retries, () => closed),
     canBegin,
     async runPhase(flow: Flow, phase: Phase, targets: readonly PhaseTarget[], planText?: string,
       continuation?: PhaseContinuation): Promise<PhaseRunResult> {

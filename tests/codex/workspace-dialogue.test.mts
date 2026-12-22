@@ -113,6 +113,32 @@ test("[Issue #641] [AC-1] [AC-2] 单执行位补位后答复只回原开发线�
   assert.equal(card.status, "closed");
 });
 
+for (const action of ["release", "cancel", "close"]) {
+  test("[Issue #643] [AC-1] 收件箱满载时开发等待并在腾位后唤醒规划 " + action, { timeout: 5000 }, async t => {
+    const runtime = createLocalCodexRuntime(1);
+    let wakes = 0;
+    const inbox = createCodexInbox(process.cwd(), { limit: 1, answerMaxLength: 100,
+      onCapacityAvailable() { if (inbox.canBegin()) wakes++; } });
+    t.after(async () => { await inbox.close(); runtime.close(); });
+    const calls: string[] = [];
+    const start = (name: string) => inbox.startWorkspace(runtime, "alice", name, fixture("B"), async () => {
+      calls.push(name);
+      return "ok";
+    });
+    const first = start("one");
+    const second = start("two");
+    assert.equal(inbox.snapshot().active, 1);
+    if (action === "close") await inbox.close();
+    if (action === "cancel") second.close();
+    assert.equal(await second.started, action === "release");
+    assert.equal(await second.finished, action === "release" ? "completed" : "interrupted");
+    await first.finished;
+    assert.deepEqual(calls, action === "release" ? ["one", "two"] : action === "cancel" ? ["one"] : []);
+    assert.equal(wakes, action === "close" ? 0 : 1);
+    assert.deepEqual(runtime.snapshot(), { capacity: 1, active: 0, queued: 0 });
+  });
+}
+
 for (const failure of ["request.submitted", "attempt.started", "shutdown"]) {
   test("[Issue #641] [AC-3] 启动时记录失败或关闭不会留下无主任务 " + failure, { timeout: 5000 }, async t => {
     const runtime = createLocalCodexRuntime(1);

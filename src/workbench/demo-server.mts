@@ -240,16 +240,14 @@ function createSingleWorkbenchServer(receiptDelay?: number, live?: LiveOptions, 
           if (attemptId) options.onPlanningAdmission?.(attemptId);
           // 共享执行位分配后才领取，Codex 确认实际启动后再记录开工。
           let confirmed = false;
-          const attempt = startQuestion(flowId && queued && attemptId ? { ...options, onThread: thread => {
+          return startQuestion(flowId && queued && attemptId ? { ...options, onThread: thread => {
             if (confirmed) return;
             if (!queued.confirmAdmissionStart(flowId, attemptId)) throw Error("无法持久化规划启动回执。");
             confirmed = true;
             options.onThread?.(thread);
           } } : options);
-          const wake = () => { setImmediate(() => queueFlows?.wakeQueued()); };
-          void attempt.finished.then(wake, wake);
-          return attempt;
         }),
+        onCapacityAvailable: () => queueFlows?.wakeQueued(),
         onParkingChange: (flowId, parked) => queueFlows?.setParked(flowId, parked),
         ...(monitor ? { monitor } : {}),
         ...(recovery ? { store: audit.checkpoint<DecisionCard>("decisions") } : {}),
