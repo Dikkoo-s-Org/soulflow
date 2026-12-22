@@ -13,7 +13,7 @@ import { assertTicketOutputSize, issueWritingGuide, maxEditPaths, minEditPaths, 
 import { readTicketDelivery } from "../planning/tickets/delivery.mts";
 import type { startCodexQuestionAttempt } from "../execution/codex/attempt.mts";
 import type { DispatchMonitor } from "../execution/dispatch-monitor.mts";
-import { LocalDispatchError, readDispatchReply, type RunDispatchAttempt } from "./attempts.mts";
+import { DispatchTimeoutError, LocalDispatchError, readDispatchReply, type RunDispatchAttempt } from "./attempts.mts";
 import { draftSourceReader, evidenceCatalog } from "./sources.mts";
 import { qualitySourceMaxFiles } from "../config/runtime.mts";
 import type { Run } from "./state.mts";
@@ -215,9 +215,13 @@ export function createLocalDispatchPlanner({ workspace, split, routing, monitor,
   async function planGitHub(flow: Flow, id: string, correction?: DraftCorrection, availableCreatePaths?: readonly string[],
     limits?: GitHubLimits): Promise<PlannedTicketBatch> {
     const plan = currentGitHubBasis(flow);
-    if (!plan || !qualityReviewer) throw new TicketValidationError("工单校验未通过：GitHub 建单需要有效的开发计划和质量复核。");
+    if (!plan || !qualityReviewer) throw new TicketValidationError("工单校验未通过：GitHub 建单需要有效的交付依据和质量复核。");
     const run: Run = { id, flowId: flow.id, plan, kind: "code", status: "preparing", jobs: [] };
-    const { batchAcceptance } = await planTickets(flow, run, true, correction, availableCreatePaths, limits);
+    const { batchAcceptance } = await planTickets(flow, run, true, correction, availableCreatePaths, limits).catch(error => {
+      if (error instanceof DispatchTimeoutError) throw new TicketValidationError(correction
+        ? "工单修订超时，尚未取得新稿。可继续本轮修订。" : "工单起草超时，尚未取得初稿。");
+      throw error;
+    });
     const tickets = qualityTickets(run.jobs);
     return { tickets: tickets.map(ticket => ({ ...ticket, delivery: readTicketDelivery(ticket.delivery, ticket.id, ticket.dependsOn) })),
       batchAcceptance };

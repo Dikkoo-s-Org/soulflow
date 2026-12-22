@@ -100,6 +100,11 @@ export function createConversationDelivery(github: Pick<ReturnType<typeof create
   const abort = new AbortController();
   const active = new Set<Promise<unknown>>();
   function save(p: IssueProposal, actor = p.actor) {
+    // 终止本轮时不能把待续修标记带进不可恢复的终态。
+    if (p.status === "blocked" && p.pendingCorrection) {
+      const { pendingCorrection: _pending, ...blocked } = p;
+      p = blocked;
+    }
     if (!store.save(p.id, proposalCheckpoint(p), { kind: "github.selection", flowId: p.flowId, subject: p.id, details: {
       actor, status: p.status, approvedAt: p.approvedAt, planId: p.planId, version: p.version, base: p.base,
       quality: p.quality, reason: p.error,
@@ -269,10 +274,12 @@ export function createConversationDelivery(github: Pick<ReturnType<typeof create
       if (!save({ ...prior, status: "blocked", error: "工作台恢复后需重新核对指定工单及其冻结版本。" })) return false;
     } else if (retry ? !prior || !["uncertain", "blocked"].includes(prior.status) || prior.approvedAt !== undefined : !!prior) return false;
     const snapshot = structuredClone(flow);
-    const reuse = !requested && !flow.direct && retry && planned?.sourceReview && prior?.actor === actor && prior.base === base
+    const reuse = !requested && !flow.discoveredIssue && flow.direct?.issue === undefined && retry
+      && planned?.sourceReview && prior?.actor === actor && prior.base === base
       && prior.status === "uncertain" && (prior.failureReason === "missing-batch-sources" || prior.sourceReviewRequired)
       && prior.drafts?.length && creationProofCurrent(prior) ? prior : undefined;
-    if (prior?.pendingCorrection && (!reuse?.quality || reuse.quality.flowDigest !== planningDigest(snapshot)
+    if (prior?.pendingCorrection && (!reuse?.quality || (flow.project?.github.repo && !handlesTickets(flow, planText))
+      || reuse.quality.flowDigest !== planningDigest(snapshot)
       || !qualityBatchCurrent(reuse.quality, reviewedSelection(reuse))
       || correctionBinding(reuse, planText) !== prior.pendingCorrection)) return false;
     const p: IssueProposal = { id: reuse?.id ?? randomUUID(), flowId: flow.id, planId: plan.id, version: plan.version,
@@ -286,7 +293,8 @@ export function createConversationDelivery(github: Pick<ReturnType<typeof create
       let draft = p;
       try {
         await planConversationDelivery({ proposal: p, flow, snapshot, planText, reuse: !!reuse,
-          permitted: () => flow.requestedBy === actor && github.permits(actor),
+          permitted: () => flow.requestedBy === actor && github.permits(actor)
+            && (!draft.drafts || !flow.project?.github.repo || handlesTickets(flow, planText)),
           suggest: number => github.suggest(number), select, review, readSources, planned, signal: abort.signal,
           ...(requested ? { requested } : {}),
           save(next) {
@@ -302,7 +310,7 @@ export function createConversationDelivery(github: Pick<ReturnType<typeof create
           },
         });
       } catch (error) {
-        if (error instanceof IssueCoverageGap || (snapshot.direct && error instanceof TicketValidationError)) {
+        if (error instanceof IssueCoverageGap || (snapshot.direct && !draft.pendingCorrection && error instanceof TicketValidationError)) {
           save({ ...draft, status: "blocked", error: error.message });
           return;
         }

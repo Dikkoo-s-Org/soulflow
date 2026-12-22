@@ -1,4 +1,7 @@
 import { QualityReviewError } from "../../../src/planning/tickets/errors.mts";
+import { sha256Hex } from "../../../src/integrity/sha256.mts";
+import { openActivityStore } from "../../../src/audit/store.mts";
+import { prepareDirectPlan } from "../../../src/planning/conversation/phase-io.mts";
 import { goalParticipation } from "../../../src/workbench/issue/view.mts";
 import assert from "node:assert/strict";
 import test, { type TestContext } from "node:test";
@@ -424,12 +427,24 @@ test("一次授权批量认领后，只派发就绪工单，合并后接续下�
 
 test("批次复核先读取逐单源码证据，技术拦截只在同版修订一次", async t => {
   for (const kind of ["pass-after-fix", "still-blocked", "scope-block", "resume-after-batch-failure",
-    "retry-correction", "restart-correction", "late-correction", "unchanged", "stale-correction", "revoked"] as const) await t.test(kind, async () => {
+    "retry-correction", "restart-correction", "late-correction", "unchanged", "stale-correction", "revoked",
+    "direct-correction", "direct-restart-correction", "direct-revoked-correction"] as const) await t.test(kind, async () => {
     const flow = await readyQualityFlow();
     const base = "a".repeat(40);
     flow.project = { repository: { revision: base, commits: [] }, plan: { status: "read" }, github: { status: "read" } };
-    const proposalRows = new Map<string, IssueProposal>();
+    const audit = openActivityStore();
+    const store = audit.checkpoint<IssueProposal>("proposals");
+    const rows = () => store.load(storedProposalField);
     const calls: string[] = [];
+    if (kind.startsWith("direct-")) {
+      flow.project.github.repo = "a/b";
+      flow.prompt = ["请开发待办提醒", "开发目标：确认纪要后发送一次待办", "允许修改：src/main.mts",
+        "验收条件：", "AC-1：按确认指引操作后检查产物 → 产物符合验收要求"].join("\n");
+      delete flow.planning;
+      const prepared = prepareDirectPlan(flow, sha256Hex("首版"));
+      assert.ok(prepared?.direct.material);
+      Object.assign(flow, prepared);
+    }
     let firstBatch = true;
     const fixture = { id: "T1", title: "核对独立验收", instructions: "查明发送时机", criteria: ["AC-1"], validation,
       paths: ["src/main.mts"], dependsOn: [], delivery: { outcome: "用户只收到一条待办", priorityReason: "核心结果", prerequisites: [] } };
@@ -441,7 +456,7 @@ test("批次复核先读取逐单源码证据，技术拦截只在同版修订�
     let permitted = true;
     const open = () => createConversationDelivery({
       permits: () => permitted, suggest: async () => [], claimApproved: async () => assert.fail("未授权不得认领"),
-    }, { load: () => [...proposalRows.values()], save(id, p) { proposalRows.set(id, structuredClone(p)); return true; } }, async () => "new",
+    }, store, async () => "new",
     async packet => {
       const title = packet.tickets[0]?.title;
       calls.push(`批次 ${title}`);
@@ -452,6 +467,7 @@ test("批次复核先读取逐单源码证据，技术拦截只在同版修订�
         throw new QualityReviewError("独立质量复核暂不可用");
       }
       const result = qualityReviewOutput(packet);
+      if (flow.direct) result.evidence.evidence = [{ ref: "requirements", quote: "确认纪要后发送一次待办" }];
       if (kind === "scope-block") return JSON.stringify({ ...result, scope: { ...result.scope, status: "block", summary: "产品范围有冲突" } });
       if (title === fixture.title || kind === "still-blocked") return JSON.stringify({ ...result,
         verification: { ...result.verification, status: "block", summary: "缺少并发确认验证" } });
@@ -462,14 +478,15 @@ test("批次复核先读取逐单源码证据，技术拦截只在同版修订�
     }, {
       async draft(snapshot, id, correction) {
         assert.equal(snapshot.project?.repository?.revision, base);
-        assert.ok(proposalRows.has(id));
+        assert.equal(rows()[0]?.id, id);
         if (!correction) return { tickets: [fixture], batchAcceptance: [] };
         assert.deepEqual(correction.tickets, [fixture]);
         assert.match(correction.findings, /缺少并发确认验证/);
         calls.push("修订");
         if (kind === "unchanged") return { tickets: [fixture], batchAcceptance: [] };
         if (kind === "revoked") permitted = false;
-        if (kind === "late-correction" && calls.length === 3) {
+        if (kind === "direct-revoked-correction" && calls.length === 3) permitted = false;
+        else if (kind === "late-correction" && calls.length === 3) {
           void service.close();
           await setImmediate();
         } else if (kind.endsWith("-correction") && calls.length === 3) throw Error("模拟在得到新稿前中断");
@@ -488,11 +505,15 @@ test("批次复核先读取逐单源码证据，技术拦截只在同版修订�
       assert.equal(service.begin(flow, "首版"), true);
       while (["selecting", "reviewing"].includes(service.statuses([flow], "member")[0]?.status ?? "")) await setImmediate();
       if (kind.endsWith("-correction")) {
-        const [saved] = proposalRows.values();
+        const [saved] = rows();
         assert.ok(saved && saved.status === "uncertain" && !saved.corrected);
-        assert.equal(storedProposalField(saved, { area: "test", id: saved.id, version: 1 }), undefined);
+        assert.ok(saved.pendingCorrection, JSON.stringify([calls, saved.error]));
         assert.equal(service.cards([flow], "member").length, 0);
-        if (kind === "restart-correction" || kind === "late-correction") {
+        if (!permitted) {
+          assert.equal(service.begin(flow, "首版", true), false);
+          permitted = true;
+        }
+        if (kind.includes("restart") || kind === "late-correction" || kind === "direct-revoked-correction") {
           await service.close();
           service = open();
         }
@@ -505,8 +526,9 @@ test("批次复核先读取逐单源码证据，技术拦截只在同版修订�
         assert.equal(service.begin(flow, "首版", true), true);
         assert.equal(service.begin(flow, "首版", true), false);
         while (["selecting", "reviewing"].includes(service.statuses([flow], "member")[0]?.status ?? "")) await setImmediate();
-        assert.equal(proposalRows.size, 1);
-        assert.equal(proposalRows.get(saved.id)?.corrected, true);
+        assert.equal(rows().length, 1);
+        assert.equal(rows()[0]?.id, saved.id);
+        assert.equal(rows()[0]?.corrected, true);
       }
       if (kind === "unchanged" || kind === "revoked") {
         assert.equal(calls.length, 3);
@@ -531,6 +553,6 @@ test("批次复核先读取逐单源码证据，技术拦截只在同版修订�
       const ready = kind === "pass-after-fix" || kind === "resume-after-batch-failure" || kind.endsWith("-correction");
       assert.equal(service.statuses([flow], "member")[0]?.status, ready ? "pending" : "blocked");
       assert.equal(service.cards([flow], "member").length, ready ? 1 : 0);
-    } finally { await service.close(); }
+    } finally { await service.close(); audit.close(); }
   });
 });
