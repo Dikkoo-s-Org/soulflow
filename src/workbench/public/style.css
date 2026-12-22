@@ -326,6 +326,7 @@ dialog::backdrop { background: #24183860; }
 .visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 
 .audit-nav { border: 1px solid var(--line); border-radius: 9px; padding: 7px 10px; background: var(--surface); color: var(--accent-dark); font-size: 13px; font-weight: 650; white-space: nowrap; }
+.content-nav { text-decoration: none; }
 .audit-nav:hover, .audit-nav[aria-pressed="true"] { border-color: #c0aeea; background: var(--accent-light); }
 .audit { width: min(1120px, calc(100% - 48px)); margin: 36px auto 60px; }
 .audit-header, .audit-controls { display: flex; align-items: center; gap: 12px; }

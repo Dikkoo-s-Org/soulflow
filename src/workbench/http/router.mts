@@ -15,6 +15,9 @@ import { matchesGitHubOrigin } from "../../connections/github/tracker.mts";
 
 const files = [
   ["/", "index.html", "text/html"],
+  ["/content", "content/index.html", "text/html"],
+  ["/content/studio.mjs", "content/studio.mjs", "text/javascript"],
+  ["/content/style.css", "content/style.css", "text/css"],
   ["/style.css", "style.css", "text/css"],
   ["/issue/reviews.mjs", "issue/reviews.mjs", "text/javascript"],
   ["/issue/usage.mjs", "issue/usage.mjs", "text/javascript"],
@@ -68,7 +71,9 @@ export function createWorkbenchRequestHandler(options: WorkbenchHttpOptions, git
   const workflowRoutes = { ...options, promptBodyBytes, promptMaxLength };
   const decisionRoutes = { ...options, answerBodyBytes, answerMaxLength };
   const { projectCandidates } = options;
-  const home = assets.get("/");
+  const base = assets.get("/");
+  const home = options.content && base ? { ...base, content: Buffer.from(base.content.toString("utf8")
+    .replace('<div class="topbar-actions">', '<div class="topbar-actions"><a class="audit-nav content-nav" href="/content">内容运营</a>')) } : base;
   const page = options.knowledge && home ? { ...home, content: Buffer.from(home.content.toString("utf8")
     .replace("<head>", '<head>\n    <link rel="stylesheet" href="/knowledge/style.css">\n    <script type="module" src="/knowledge/view.mjs"></script>')) } : home;
   const candidatePage = projectCandidates && page ? { ...page, content: Buffer.from(page.content.toString("utf8")
@@ -133,6 +138,7 @@ export function createWorkbenchRequestHandler(options: WorkbenchHttpOptions, git
       }
     }
     if (request.method === "GET") {
+      if (!options.content && (path === "/content" || path.startsWith("/content/"))) return send(404, { error: "内容运营未启用。" });
       if (await routeKnowledge(context, options.knowledge, github)) return;
       if (await routeTicketIntake(context, options)) return;
       if (routeTicketDraftGet(context, options.ticketDrafts)) return;
@@ -176,6 +182,7 @@ export function createWorkbenchRequestHandler(options: WorkbenchHttpOptions, git
       if (request.headers.origin !== `http://${address}:${local.port}`) {
         return send(403, { error: "请求来源与工作台地址不一致。" });
       }
+      if (path === "/api/content/draft" && options.content) return options.content(context, response);
       if (await routeKnowledge(context, options.knowledge)) return;
       if (await routeRemotePost(context, options)) return;
       if (await routeGitHubPost(context, github, canClaim, githubRepo, requireClaimRepo)) return;

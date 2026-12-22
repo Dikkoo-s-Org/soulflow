@@ -52,6 +52,7 @@ export type WorkbenchSnapshot = {
 };
 
 export type WorkbenchHttpOptions = {
+  content?: ReturnType<typeof import("./content.mts").contentEndpoint>;
   knowledge?: import("../../knowledge/store.mts").Knowledge;
   address: string;
   getAddress: () => ReturnType<Server["address"]>;
