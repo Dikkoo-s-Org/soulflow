@@ -3,7 +3,8 @@ import type { Flow } from "./state.mts";
 
 // 只解析块结构，不渲染 HTML。代码块、注释、引文和表格里的引用都不属于普通定义行。
 const markdown = new MarkdownIt({ html: true });
-const example = /(?:示例|举例|样例|反例|例如|交叉引用|\bexamples?\b)(?:如下|表格|说明)?[：:。.)）]*$/iu;
+const exampleHeading = /示例|举例|样例|反例|例如|交叉引用|\bexamples?\b/iu;
+const exampleCaption = /^(?:例如|举例)|(?:示例|举例|样例|反例|例如|交叉引用|\bexamples?\b)(?:如下|表格|说明)?(?:$|[：:。()（）])/iu;
 const identifier = /^\[?(AC-[1-9]\d*)\b\]?/u;
 
 function substantive(value = "") {
@@ -46,7 +47,7 @@ function tableColumns(header: string[]) {
 export function documentAcceptanceIds(text: string) {
   if (!text.includes("AC-")) return [];
   const ids: string[] = [];
-  const headings: string[] = [];
+  const exampleSections: boolean[] = [];
   let quoteDepth = 0;
   let exampleEnd = 0;
   let row: string[] | undefined;
@@ -60,11 +61,12 @@ export function documentAcceptanceIds(text: string) {
     if (quoteDepth) continue;
     if (token.type === "heading_open") {
       const depth = Number(token.tag.slice(1));
-      headings.length = depth - 1;
-      const title = blocks[index + 1]?.content ?? "";
-      headings.push(identifier.test(title) ? "" : title);
+      exampleSections.length = depth - 1;
+      const inline = blocks[index + 1];
+      const title = inline ? visibleLines(inline).map(line => line.text).join(" ") : "";
+      exampleSections.push(!identifier.test(title) && exampleHeading.test(title));
     }
-    if (headings.some(title => example.test(title))) continue;
+    if (exampleSections.includes(true)) continue;
     if (token.type === "table_open") header = true;
     if (token.type === "tr_open") row = [];
     if (token.type === "inline") {
@@ -78,11 +80,11 @@ export function documentAcceptanceIds(text: string) {
       for (const line of lines) {
         const match = line.plain ? identifier.exec(line.text) : null;
         if (match?.[1] && !caption && substantive(line.text.slice(match[0].length))) ids.push(match[1]);
-        if (!match && example.test(line.text)) caption = true;
+        if (!match && exampleCaption.test(line.text)) caption = true;
       }
       // 用 Markdown 块边界排除示例说明后的整张表格或整个列表。
       const next = blocks[index + 2];
-      if (caption && example.test(lines.at(-1)?.text ?? "") && blocks[index - 1]?.type === "paragraph_open"
+      if (caption && exampleCaption.test(lines.at(-1)?.text ?? "") && blocks[index - 1]?.type === "paragraph_open"
         && next?.map && next.type !== "heading_open") {
         const end = next.map[1];
         exampleEnd = index + 2;

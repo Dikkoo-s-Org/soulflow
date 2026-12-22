@@ -77,6 +77,11 @@ test("[#619 AC-2] 表格单元格须有实际验收内容，示例、排期和�
     `${simple}\n| AC-2 | 参见 **AC-1** | 同 **AC-1** |`,
     `${simple}\n| AC-2 | <!-- 操作 --> | <!-- 预期 --> |`,
     `下方仅为格式说明。\n例如：\n\n${simple}\n| AC-2 | 操作 | 结果 |`,
+    `## **示例**\n${simple}\n| AC-2 | 操作 | 结果 |`,
+    `## **交叉引用**\n${simple}\n| AC-2 | 操作 | 结果 |`,
+    "## 示例：验收写法\nAC-2：这里只是示例",
+    "## 验收示例（仅供参考）\nAC-2：这里只是示例",
+    "例如以下写法：\nAC-2：这里只是示例",
     "AC-2：见 [AC-1](#ac-1)\nAC-2：参见 `AC-1`\n[AC-2](#ac-2) 引文",
   ]) assert.deepEqual(read(text).acceptanceIds, [], text);
   assert.deepEqual(read("AC-1（异常）点击查看\nAC-2：参考资料加载成功").acceptanceIds, ["AC-1", "AC-2"]);
