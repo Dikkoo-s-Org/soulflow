@@ -2,6 +2,26 @@
 
 [路线图及试验目标](../automated-development-reliability-plan.md#对照方法) · [功能交付进度](../automated-development-progress.md)
 
+## 源码补查对照
+
+2026-12-22 · [#637](https://github.com/Dikkoo-s-Org/soulflow/issues/637) 在基线 `b9cc282c` 与本次实现分别调用 `freezePlanningSources`。固定代码树 `4d50639b`，问题为“在工作台原对话里查看多个会话的执行进度、需要我决定的事和最终交付结果。”，沿用 8 个文件及默认字节上限。核对 `src/workbench/` 下的 `public/conversation/view.mjs`、`http/delivery.mts` 和 `http/decision.mts`。下表字节为已读正文之和。
+
+| 三条完整路径的输入位置 | 入口命中 | 正文字节 |
+| --- | --- | --- |
+| 均不提供 | 0 → 1 | 73,748 → 86,937 |
+| 仅放在辅助材料 | 0 → 3 | 73,748 → 84,007 |
+| 仅放在优先路径 | 3 → 3 | 84,007 → 84,007 |
+
+前两组先取执行测试与实现，再从平级目录的共同命名找到对话页面。页面调用 `renderDeliverySummary` 和 `renderInterruptedDecisions`，名称帮助第二组挑出两个接口，不能据此断言页面调用这两个接口。第一组仍缺接口。给原问题末尾追加 ` conversation delivery decision` 反而两版都未命中，说明选材仍对措辞敏感。
+
+工程复核在首版 `bfb27822` 加入五条干扰路径，前置时只命中一个，后置时命中三个。单独指定必读 `AGENTS.md` 或 `docs/requirements-workflow.md` 再提供三条辅助路径，均为零。修正后只把实际源码计作实现。辅助路径命中完整调用名或局部词得到同目录线索佐证时，按目录距离和调用顺序与原队列交替取材。四组都命中三个入口。混合组仍误取 `src/workbench/http/workflow.mts`，保留两条原依赖。只给五条干扰路径时，与无提示组文件顺序一致。
+
+干扰路径取 `src/` 下的 `execution/candidate/issue.mts`、`local-dispatch/review.mts`、`planning/tickets/quality.mts`、`workbench/http/workflow.mts` 与 `connections/git/sources.mts`。另有[独立场景回归](../../tests/conversation/source-coverage.test.mts)覆盖必读文档、测试夹具、点名函数、干扰顺序及未获其他佐证的同词文件。
+
+早期试验逐词补查，把“混合诊断是否允许自动续派？”带到自动合并。按原问题词归并译名、不给孤立的局部文件名额外优先级后，该题、“项目计划超限为什么影响选单？”和“设备执行位与文件负载有什么关系？”的八个文件及顺序与基线一致。必读文档与五条干扰同时加入时，两种文档各命中 2/3，误选挤掉了决策接口。
+
+补测 #623、#625、#627、#629、#631、#633 的原 Issue 标题，分别以对应 PR 合并前的主干为固定树，不提供路径。只对照该 PR 修改的已有源码和测试（Git M，排除新增文件），#629 没有此类文件。中间版 `d1b102b5` 将“工单”的两个译名重复计入，#625 命中从两个降至一个。修正后恢复为两个。其余四题两版均为零，#623 还多读 27,305 字节。标题样本已用于改进，不能再当盲测。各次选材零模型调用，未验证答案、Token 成本或完整开发成功率。保留 [#500](https://github.com/Dikkoo-s-Org/soulflow/issues/500) 的新题与答案质量对照。
+
 ## 企业经验与个人记忆
 
 2026-12-22 · [#632](https://github.com/Dikkoo-s-Org/soulflow/pull/632) 用临时配置和虚构记忆对照。原命令、规划和普通只读入口可带入个人摘要。统一关闭记忆后，六组请求均无标记。全局 AGENTS.md 仍可能加载，命令模式保留原文件权限。个人记忆开关不能代替宿主隔离。

@@ -2,6 +2,10 @@
 
 [路线图与验收条件](automated-development-reliability-plan.md) · [效果报告](acceptance/automated-development-results.md) · [前八批交接记录](automated-development-reliability-plan.md#历史交接记录)
 
+## 2026-12-22 固定预算下的源码补查
+
+[#636](https://github.com/Dikkoo-s-Org/soulflow/pull/636) 已合入，工作台升级至 `b9cc282c`。外部 Codex 处理 [#637](https://github.com/Dikkoo-s-Org/soulflow/issues/637)，[同版回放](acceptance/automated-development-results.md#源码补查对照)发现只沿导入链会漏掉独立入口。辅助路径有调用名佐证时改善明显，无提示时仍缺两个接口。下一步用未参与调参的任务核对答案和证据，#500 保持开放。未重派 #620，真实原单仍为 12/30。
+
 ## 2026-12-22 企业经验与个人记忆
 
 外部 Codex 交付 [#632](https://github.com/Dikkoo-s-Org/soulflow/pull/632) 和 [#634](https://github.com/Dikkoo-s-Org/soulflow/pull/634)，分别在 `13316550` 与 `836245c2` 通过独立工程与需求复核、PR CI。第二项初版的旧主机兼容、普通受理跨轮和审批提示问题已复验。终版硬编码零违规，全检 2,484 项通过，14 项按环境跳过并逐名补验，原生及历史专项 52 项、PostgreSQL 30 项和 Python 6 项均通过。
