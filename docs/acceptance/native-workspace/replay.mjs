@@ -78,7 +78,9 @@ async function run(label) {
   let threads = 0, usage, changes;
   const start = performance.now();
   if (label === "A") {
-    const cli = promisify(execFile)("codex", ["exec", "-s", "workspace-write", "-m", model, "--ephemeral", "--json", goal],
+    const cli = promisify(execFile)("codex", ["--disable", "memories", "--disable", "external_agent_memory_import",
+      "-c", "memories.use_memories=false", "-c", "memories.generate_memories=false",
+      "exec", "-s", "workspace-write", "-m", model, "--ephemeral", "--json", goal],
       { cwd: workspace, timeout, env: codexLoginEnvironment(), maxBuffer: 4_096_000 });
     cli.child.stdin.end();
     for (const line of (await cli).stdout.trim().split("\n")) {
