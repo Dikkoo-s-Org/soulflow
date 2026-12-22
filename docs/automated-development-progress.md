@@ -2,6 +2,10 @@
 
 [路线图与验收条件](automated-development-reliability-plan.md) · [效果报告](acceptance/automated-development-results.md) · [前八批交接记录](automated-development-reliability-plan.md#历史交接记录)
 
+## 2026-12-22 归档轮询的偶发失败
+
+原生 Codex 直接维护 [#618](https://github.com/Dikkoo-s-Org/soulflow/issues/618)。[受控回放](acceptance/automated-development-results.md#归档轮询的偶发失败)复现了临时响应副本被回收后原正文不可读。改由页面单次读取，测试从页面核对身份和答案。工作台运行逻辑不变。这次维护没有跨任务依赖，仍需用新业务目标验证协调收益。
+
 ## 2026-12-22 下一项先由 Codex 直接交付
 
 [#650](https://github.com/Dikkoo-s-Org/soulflow/issues/650) 调整维护方式与验证顺序，未改变工作台运行行为。[直接交付对照](automated-development-reliability-plan.md#原生-codex-直接交付对照)尚未启动。下一项从新委托开始记录人工协调与接手，无需再派发 #620 或 #645。
