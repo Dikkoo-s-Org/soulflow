@@ -620,7 +620,9 @@ test("[Issue #473] [AC-1] [AC-2] 冻结工单先校验证据，计划保存后�
       const flow = store.load(storedFlowField)[0]?.flow;
       assert.ok(flow && flow.status === "ready");
       assert.equal(flow.planning?.route, mode === "frozen" || mode === "no-create" ? "simple" : "full");
-      assert.equal(flow.outputs.flatMap(step => step.artifacts).length, mode === "frozen" ? 5 : 6);
+      const expected = ["research", "requirements", "technology", "prd", "development-plan"];
+      if (mode === "no-create") expected.push("ticket-drafts");
+      assert.deepEqual(flow.outputs.flatMap(step => step.artifacts.map(item => item.kind)), expected);
       const blocked = mode === "changed" || mode === "missing";
       assert.deepEqual(statuses, ["selecting", blocked ? "blocked" : "empty"]);
       assert.equal(selections, blocked ? 0 : 1);

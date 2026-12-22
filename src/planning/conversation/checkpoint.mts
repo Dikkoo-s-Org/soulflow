@@ -205,6 +205,7 @@ export function storedFlowField(payload: unknown, row: CheckpointRow): string | 
   if (!optionalText(payload.planText)) return "planText";
   if (flow.brief !== undefined || usesBrief(planning)) {
     if (!isRecord(flow.brief) || !isRecord(admission) || admission.promptSha256 !== admissionDigest(flow.prompt)
+      || !isText(admission.requestId) || flow.brief.requestSha256 !== admissionDigest(admission.requestId)
       || !isText(payload.planText) || !payload.planText.trim()
       || !briefCurrent(flow as unknown as Flow, payload.planText)) return "flow.brief";
   }

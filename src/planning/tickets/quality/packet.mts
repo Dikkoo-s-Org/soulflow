@@ -69,7 +69,7 @@ function planningDocuments(flow: Flow) {
     throw new TicketValidationError("工单校验未通过：草稿引用的开发计划已经变化。");
   }
   return { source: flow.source, request: flow.prompt, clarifications: flow.clarifications, documents: [...documents, ...drafts],
-    criteria: acceptanceCriteria(flow), project: flow.project };
+    criteria: acceptanceCriteria(flow), project: flow.project, ...(brief ? { sourceSha256: flow.brief?.sourceSha256 } : {}) };
 }
 
 export function planningDigest(flow: Flow) {

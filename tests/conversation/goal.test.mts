@@ -72,12 +72,18 @@ test("[#648 AC-1 AC-3] 正式开发只补目标和必要取舍，主动索要文
     const row = { area: "flows", id: flow.id, version: 1 };
     for (const mutate of [
       (s: StoredFlow) => { s.planText = "变化"; },
+      (s: StoredFlow) => { assert.ok(s.admission); s.admission.requestId = randomUUID(); },
+      (s: StoredFlow) => { s.flow.discoveredIssue = { repo: "a/b", number: 42 }; },
       (s: StoredFlow) => { const section = s.flow.outputs[1]?.artifacts[0]?.sections[0]; assert.ok(section); section.text = "变化"; },
       (s: StoredFlow) => { assert.ok(s.flow.project); s.flow.project.github.repo = "a/c"; },
     ]) {
-      const copy = structuredClone(saved);
+      const copy: StoredFlow = structuredClone(saved);
       mutate(copy);
       assert.ok(storedFlowField(copy, row));
+      if (copy.flow.discoveredIssue) {
+        assert.equal(currentGitHubBasis(copy.flow), undefined);
+        assert.equal(planningDigest(copy.flow), undefined);
+      }
     }
   }
   const deep = await prepare(t, risk, "请深入规划。"+prompt);

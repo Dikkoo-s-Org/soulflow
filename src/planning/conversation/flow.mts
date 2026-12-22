@@ -387,14 +387,16 @@ export function createConversationFlows(runPhase: RunPhase, limit: number, recor
           && entry.admission.promptSha256 === admissionDigest(flow.prompt)
           && (planning.formalDelivery || offerDelivery?.handlesTickets?.(flow, planText))) {
           const target = offerDelivery?.directTarget?.(flow, planText);
-          if (target && target.issue === undefined) {
-            const goal = prepareGoal(next, result.at(-1), planText);
+          if (target) {
+            const goal = target.issue === undefined && prepareGoal(next, result.at(-1), planText);
             if (goal) Object.assign(next, goal);
-            else next.planning = deliveryRound(flow, planning, result.at(-1));
+            else next.planning = deliveryRound(flow, planning, result.at(-1), target.issue);
           }
         }
         const researchArtifact = output.artifacts.find(artifact => artifact.kind === "research");
-        if (usesBrief(next.planning) && planText) next.brief = bindBrief(next, sha256Hex(planText));
+        if (usesBrief(next.planning) && planText && entry) {
+          next.brief = bindBrief(next, sha256Hex(planText), admissionDigest(entry.admission.requestId));
+        }
         // 中间调查仅作未核实材料，真正交付的调研报告仍绑定独立评价。
         if (researchArtifact && researchEvaluator && !next.goal && !next.brief) {
           researchArtifact.researchEvaluation = await evaluateResearchReport(flow, researchArtifact, researchEvaluator);

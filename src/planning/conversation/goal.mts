@@ -15,11 +15,11 @@ export function usesBrief(round?: PlanningRound) {
 }
 
 // 正式起草器直接读取需求与技术取舍。明确索要的文档仍可生成，预演拆单仅供独立规划。
-export function deliveryRound(flow: Flow, round: PlanningRound, raw: string | undefined): PlanningRound {
+export function deliveryRound(flow: Flow, round: PlanningRound, raw: string | undefined, issue?: number): PlanningRound {
   if (round.route === "research-only" || excludesDelivery(planningInstruction(flow.prompt))) return round;
   const decision = readPlanningDecision(raw);
   const depth = requestedDepth(flow.prompt);
-  if (decision?.intent !== "implementation" || decision.issue !== null || depth === "deep" || depth === "research-only"
+  if (issue !== undefined || decision?.intent !== "implementation" || decision.issue !== null || depth === "deep" || depth === "research-only"
     || publicResearchHeader.test(flow.prompt.split("\n")[0]?.trim() ?? "")) {
     return { ...round, steps: planningPath(round.route, true), formalDelivery: true };
   }
@@ -28,19 +28,19 @@ export function deliveryRound(flow: Flow, round: PlanningRound, raw: string | un
   return { ...round, formalDelivery: true, route, steps: planningPath(route, true), reason: decision.reason };
 }
 
-export function bindBrief(flow: Flow, planSha256: string) {
-  const sourceSha256 = sha256Hex(JSON.stringify([flow.id, flow.requestedBy, flow.prompt, flow.source,
+export function bindBrief(flow: Flow, planSha256: string, requestSha256: string) {
+  const sourceSha256 = sha256Hex(JSON.stringify([flow.id, requestSha256, flow.requestedBy, flow.prompt, flow.source,
     flow.project, planSha256, flow.planning, flow.outputs, flow.replan,
     // 澄清过程中允许新答复进入同一阶段，产物保存后才固定本轮答复。
     flow.planning?.completed === flow.planning?.steps.length ? flow.clarifications : undefined]));
-  return { planSha256, sourceSha256 };
+  return { planSha256, requestSha256, sourceSha256 };
 }
 
 export function briefCurrent(flow: Flow, planText?: string) {
   const { brief, planning } = flow;
-  return !!brief && !flow.direct && !flow.goal && !!planning?.formalDelivery && usesBrief(planning)
+  return !!brief && !flow.direct && !flow.goal && !flow.discoveredIssue && !!planning?.formalDelivery && usesBrief(planning)
     && (planText === undefined || sha256Hex(planText) === brief.planSha256)
-    && brief.sourceSha256 === bindBrief(flow, brief.planSha256).sourceSha256;
+    && brief.sourceSha256 === bindBrief(flow, brief.planSha256, brief.requestSha256).sourceSha256;
 }
 
 // 原话按顺序完整分配。引用只能证明出处，操作和预期是否正确仍由整批复核判断。
