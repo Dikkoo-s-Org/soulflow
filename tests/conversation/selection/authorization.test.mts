@@ -1,4 +1,5 @@
 import { QualityReviewError } from "../../../src/planning/tickets/errors.mts";
+import { goalParticipation } from "../../../src/workbench/issue/view.mts";
 import assert from "node:assert/strict";
 import test, { type TestContext } from "node:test";
 import { setImmediate } from "node:timers/promises";
@@ -50,7 +51,7 @@ test("原 GitHub 卡的同范围修复授权", async t => {
       let report: ReturnType<ReadGoalAcceptance>;
       const github = {
         deviceRepair: scenario !== "ineligible",
-        progressClaim: () => claim && { claim, full: true, review },
+        progressClaim: () => claim && { claim, full: true, review, participation: goalParticipation(claim, [], review) },
         permits: () => true,
         suggest: async () => issues,
         async claimApproved(...[requestId, actor, specs, approval]: Parameters<ReturnType<typeof createIssueDispatch>["claimApproved"]>) {
@@ -143,6 +144,10 @@ test("原 GitHub 卡的同范围修复授权", async t => {
           const merge = "d".repeat(40);
           const pull = { number: 3, head, state: "MERGED", ci: "SUCCESS", mergeCommit: merge, url: "/pull/3" };
           claim = { ...original, target: { branch: "task", head }, phase: "submitted", pull, pulls: [pull] };
+          const sameHead = { ...claim, checked: { head, passingTests: ["test"] } };
+          assert.equal(goalParticipation(sameHead, []).tests, 1);
+          assert.equal(goalParticipation({ ...sameHead, checked: { head: "e".repeat(40), passingTests: ["test"] } }, []).tests, undefined);
+          assert.equal(goalParticipation({ ...sameHead, pulls: [] }, []).tests, undefined);
           const finding = { status: "pass" as const, summary: "通过独立复核", evidence: [] };
           const { planId, version, quality } = approval;
           review = { key: { repo: "a/b", issue: issue.number, issueRevision: approval.issueRevision, pull: 3, head, mergeBase: "a".repeat(40),

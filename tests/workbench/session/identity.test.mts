@@ -31,6 +31,26 @@ test("[AC-4] [Issue #620] 恢复请求未返回时改看另一对话，保留新
   assert.doesNotMatch(text(), /170 Token/);
 });
 
+test("[Issue #645] [AC-9] 403 后在途快照不能回填接手、验收和原卡", async () => {
+  const page = await loadWorkbenchPage("", { decisions: true });
+  const snapshot = { ...twoGoals(), issuePlans: [{ flowId: "aa", status: "submitted", issues: [8],
+    progress: [{ number: 8, phase: "failed", stage: "交付待核对", reason: "原失败原因" }] }] };
+  await page.take()(200, snapshot);
+  const goal = page.get("#goal-progress");
+  const read = () => goal.querySelectorAll("p").map(x => x.textContent).join(" ");
+  assert.match(read(), /原失败原因/);
+  page.prompt.value = "保留草稿";
+  const send = page.submit();
+  const stale = page.poll();
+  await send(403, {});
+  assert.doesNotMatch(read(), /原失败原因/);
+  await stale(200, snapshot);
+  assert.doesNotMatch(read(), /原失败原因/);
+  assert.equal(page.prompt.value, "保留草稿");
+  await page.poll()(200, snapshot);
+  assert.match(read(), /原失败原因/);
+});
+
 test("[AC-4] [Issue #620] 提交被拒立即清除用量，仍有读取权限时可从新快照恢复", async () => {
   const page = await loadWorkbenchPage();
   await page.take()(200, twoGoals());

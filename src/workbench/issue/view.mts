@@ -95,6 +95,28 @@ export function resolutionEvidence(repo: string, claim: Claim, takeovers: readon
   };
 }
 
+// 接手登记只证明有人参与。结束时核对过提交及文件范围，才能说明具体改动。
+export function goalParticipation(claim: Readonly<Claim>, records: readonly TakeoverRecord[], review?: DeliveryReviewReceipt) {
+  const pull = claim.phase === "submitted" && (!claim.reviewFix || claim.reviewFix.state === "complete")
+    ? observedPull(claim, records) : undefined;
+  const checked = pull && claim.checked?.head === pull.head ? claim.checked : undefined;
+  const executor = checked?.deviceRunReceipt ? "device" : checked?.runReceipt ? "local" : undefined;
+  const target = repairAcceptanceTarget(claim, review);
+  const accepted = pull && target && claim.repairAcceptance && target.packetId === claim.repairAcceptance.packetId
+    && sameAcceptedPull(claim.repairAcceptance, pull.pull);
+  return {
+    ...(executor ? { executor } : {}),
+    ...(checked?.passingTests.length ? { tests: checked.passingTests.length } : {}),
+    ...(accepted ? { repairAccepted: true } : {}),
+    ...(claim.retryCount ? { retries: claim.retryCount } : {}),
+    takeovers: records.map(({ kind, ended }) => {
+      const verified = !!ended?.head && ended.verification.head === "verified" && ended.verification.scope === "verified";
+      return { kind, outcome: ended?.outcome ?? "open", verified,
+        ...(verified ? { head: ended.head, files: ended.files?.length } : {}) };
+    }),
+  };
+}
+
 // 只投影本次认领的事实，避免将工作区、报告或其他尝试的内容带入对话。
 export function goalIssueProgress(claim: Readonly<Claim>, full = false) {
   const { phase, failure, reviewFix, pull } = claim;

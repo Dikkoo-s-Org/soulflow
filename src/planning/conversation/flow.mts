@@ -445,6 +445,10 @@ export function createConversationFlows(runPhase: RunPhase, limit: number, recor
     },
     admissionOpen: () => !!store && queue.isOpen(),
     managesAdmission: queue.managesAdmission,
+    planningStarted(flowId: string) {
+      const entry = admissions.get(flowId);
+      return entry?.flow.status === "running" ? entry.admission.attempt?.started : undefined;
+    },
     claimAdmission,
     confirmAdmissionStart,
     wakeQueued,

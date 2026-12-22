@@ -10,7 +10,7 @@ export function createWorkbenchSession({ clearMemberState, showSnapshot, showUna
   let refreshing = 0;
   let requestNumber = 0;
   let latestResponse = 0;
-  let usageInvalidThrough = 0;
+  let deniedThrough = 0;
   let rejectedPoll;
 
   function later() {
@@ -40,15 +40,12 @@ export function createWorkbenchSession({ clearMemberState, showSnapshot, showUna
     showUnauthorized();
   }
 
-  function withoutUsage(flows) {
-    return flows.map(({ preparationUsage: _usage, ...flow }) => flow);
-  }
-
   function rejectWrite(requestId) {
     if (!acceptResponse(requestId)) return false;
-    // 403 可能只拒绝写操作。保留会话和草稿，拒绝前已发出的快照不能恢复旧用量。
-    usageInvalidThrough = requestNumber;
-    state.flows = withoutUsage(state.flows);
+    // 写入被拒时保留会话和输入。只由拒绝后发起的读取恢复任务证据和操作入口。
+    deniedThrough = requestNumber;
+    state.flows = state.flows.map(({ preparationUsage: _usage, ...flow }) => flow);
+    Object.assign(state, { issuePlans: [], deliveryReviews: [], requests: [], denied: true });
     render();
     return true;
   }
@@ -58,6 +55,7 @@ export function createWorkbenchSession({ clearMemberState, showSnapshot, showUna
     const { member, memberReadState } = state;
     const nextMember = snapshot.member;
     const sameMember = member?.login === nextMember?.login && member?.id === nextMember?.id;
+    if (sameMember && requestId <= deniedThrough) return;
     if (memberReadState === "ready" && !sameMember) {
       rejectedPoll = { through: requestNumber, member: member?.login ?? member?.id };
       clearMemberState();
@@ -69,7 +67,7 @@ export function createWorkbenchSession({ clearMemberState, showSnapshot, showUna
     Object.assign(state, {
       member: nextMember, memberReadState: "ready", answerMaxLength: snapshot.inputLimits.answerMaxLength,
       planMaxLength: snapshot.planMaxLength, requests: snapshot.requests,
-      flows: sameMember && requestId <= usageInvalidThrough ? withoutUsage(flows) : flows,
+      flows, denied: false,
       dispatches: snapshot.dispatches ?? [], issuePlans: snapshot.issuePlans ?? [], deliveryReviews: snapshot.deliveryReviews ?? [],
       live: snapshot.mode === "codex", acceptanceNoteMaxLength: snapshot.acceptanceNoteMaxLength,
       active: snapshot.active ?? 0,

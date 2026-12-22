@@ -102,7 +102,9 @@ async function admission592(t: TestContext, database: string, member: boolean, m
     if (service.managesAdmission(flow.id)) {
       const attempt = service.claimAdmission(flow.id);
       assert.ok(attempt);
+      assert.equal(service.planningStarted(flow.id), false);
       if (mode !== "claimed") assert.ok(service.confirmAdmissionStart(flow.id, attempt));
+      assert.equal(service.planningStarted(flow.id), mode !== "claimed");
     }
     return "interrupted";
   }, 1, audit.record, async flow => {

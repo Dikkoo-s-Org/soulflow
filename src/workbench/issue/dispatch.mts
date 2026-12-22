@@ -20,7 +20,7 @@ import { IssueActionError, readTakeoverRequest, type IssueDeliveryOptions } from
 import { storedClaimField } from "./checkpoint.mts";
 import { createIssueDeliveryPoll } from "./poll.mts";
 import { createIssueReadyQueue } from "./ready-queue.mts";
-import { issueDispatchSnapshot, resolutionEvidence } from "./view.mts";
+import { goalParticipation, issueDispatchSnapshot, resolutionEvidence } from "./view.mts";
 import type { IssueUsage } from "./usage.mts";
 import { createIssueReviewRepairs } from "./repair/dispatch.mts";
 import type { AutomaticRepair } from "./repair/proposal.mts";
@@ -201,12 +201,16 @@ export function createIssueDispatch(tracker: IssueTracker, store: Checkpoint<Sto
       claim.account.toLowerCase(), claim.approval, claim.delivery]));
   }
 
+  function boundTakeovers(claim: Claim, binding: string | undefined) {
+    return binding ? (claim.takeovers ?? []).filter(row => row.binding === binding && row.actor === claim.claimedBy
+      && row.account.toLowerCase() === claim.account.toLowerCase()) : [];
+  }
+
   function recoveryHistory(number: number) {
     const claim = claims.get(number);
     if (claim?.assignees.length !== 1 || claim.assignees[0]?.toLowerCase() !== claim.account.toLowerCase()) return;
     const binding = takeoverBinding(claim);
-    const takeovers = (claim.takeovers ?? []).filter(row => row.binding === binding && row.actor === claim.claimedBy
-      && row.account.toLowerCase() === claim.account.toLowerCase());
+    const takeovers = boundTakeovers(claim, binding);
     const evidence = binding ? resolutionEvidence(tracker.repo, claim, takeovers, reviews.currentDeliveryReview(claim)) : undefined;
     const history = delivery?.issueRecoveryEvents?.(subject(number), claim)
       ?? { events: [], reviewFixCount: 0, legacyRoundsUnknown: !!claim.reviewFix };
@@ -479,7 +483,11 @@ export function createIssueDispatch(tracker: IssueTracker, store: Checkpoint<Sto
     amendmentClaim(number: number) { const c = claims.get(number); return c && structuredClone(c); },
     progressClaim(number: number) {
       const claim = claims.get(number);
-      return claim && { claim, full: jobs.size >= maxActive, review: claim.pull && reviews.currentDeliveryReview(claim) };
+      if (!claim) return;
+      const review = claim.pull && reviews.currentDeliveryReview(claim);
+      const binding = claim.takeovers?.length ? takeoverBinding(claim) : undefined;
+      return { claim, full: jobs.size >= maxActive, review,
+        participation: goalParticipation(claim, boundTakeovers(claim, binding), review) };
     },
     amendmentCandidate: amendments.candidate, authorizeAmendment: amendments.authorize,
     repairCards: (actor: string) => [...reviews.repairCards(actor), ...confirmations.cards(actor)],

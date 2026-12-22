@@ -8,7 +8,7 @@ import type { IssueUsage } from "../issue/usage.mts";
 
 type Api = WorkbenchHttpOptions;
 type PageSources = {
-  flows: Pick<Api["flows"], "list">;
+  flows: Pick<Api["flows"], "list"> & Partial<Pick<Api["flows"], "planningStarted">>;
   dispatch?: Pick<NonNullable<Api["dispatch"]>, "reviews" | "list"> | undefined;
   inbox: Pick<Api["inbox"], "snapshot">;
   acceptance?: Pick<NonNullable<Api["acceptance"]>, "history"> | undefined;
@@ -82,8 +82,9 @@ export function createWorkbenchSnapshot({ flows, dispatch, inbox, acceptance, gi
             prompt: "此需求由其他成员推进。", outputs: [], planningQuestions };
         }
         // 只接受本次按成员投影的摘要，历史对话对象不能自行携带读取权限。
-        const source: typeof flow & { preparationUsage?: unknown } = flow;
-        const { clarifications, preparationUsage: _previousUsage, goal: _goal, ...shared } = source;
+        const source: typeof flow & { preparationUsage?: unknown; planningStarted?: boolean } = flow;
+        const { clarifications, preparationUsage: _previousUsage, planningStarted: _previousStart, goal: _goal, ...shared } = source;
+        const started = actor === flow.requestedBy ? flows.planningStarted?.(flow.id) : undefined;
         const project = (artifact: Parameters<typeof projectArtifact>[0]) => {
           const { clarificationInputs, ...published } = projectArtifact(artifact);
           return foreign || !clarificationInputs ? published : { ...published, clarificationInputs };
@@ -95,6 +96,7 @@ export function createWorkbenchSnapshot({ flows, dispatch, inbox, acceptance, gi
           && flow.project?.github.repo?.toLowerCase() === preparation.repo.toLowerCase()
           && preparation.permits(actor) ? preparation.read(flow.id) : undefined;
         return { ...shared, ...(!foreign && clarifications ? { clarifications } : {}), planningQuestions,
+          ...(started === undefined ? {} : { planningStarted: started }),
           ...(preparationUsage ? { preparationUsage } : {}),
           ...(issuePlanning && flow.project?.github.repo && plan?.status === "unavailable" && plan.path
             && plan.readFailure && expectsIssueSelection(flow) ? { selectionPlanProblem: plan.readFailure } : {}),

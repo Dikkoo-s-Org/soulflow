@@ -1,6 +1,6 @@
 import { readFile } from "node:fs/promises";
 
-const conversationScripts = ["issue/reviews.mjs", "conversation/view.mjs"];
+const conversationScripts = ["issue/reviews.mjs", "conversation/progress.mjs", "conversation/view.mjs"];
 
 export function readConversationViewScript() {
   return readScripts(conversationScripts);

@@ -254,6 +254,9 @@ test("[AC-2] [Issue #526] 并发接手登记和 SQLite 重开保留唯一回执�
     const end = { ...input, action: "end", outcome: "failed" };
     const receipt = await second.service.recordTakeover(end, "member");
     assert.equal(receipt.ended?.outcome, "failed");
+    const participation = second.service.progressClaim(4)?.participation;
+    assert.deepEqual(participation?.takeovers, [{ kind: "manual", outcome: "failed", verified: false }]);
+    assert.ok(!JSON.stringify(participation).includes(binding));
     assert.deepEqual(await second.service.recordTakeover(end, "member"), receipt);
     assert.equal(reads, 4);
     const history = second.recovery.issueRecoveryEvents(subject, claim);
