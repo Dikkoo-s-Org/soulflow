@@ -2,6 +2,7 @@ import { sha256HexPattern } from "../../../integrity/sha256.mts";
 import { TicketValidationError } from "../errors.mts";
 import { scrubAuditText } from "../../../audit/redaction.mts";
 import type { Flow } from "../../conversation/state.mts";
+import { directAcceptanceCriteria } from "../../conversation/phase-io.mts";
 import { qualityReviewLimits } from "./policy.mts";
 
 export type Verification = { criterion: string; procedure: string; expected: string };
@@ -24,6 +25,8 @@ function object(value: unknown): Record<string, unknown> | undefined {
 }
 
 export function acceptanceCriteria(flow: Flow) {
+  // 直读保留原编号。仅普通规划依赖需求正文的行序。
+  if (flow.direct) return flow.direct.material && !flow.direct.blocked ? directAcceptanceCriteria(flow.direct.material) : [];
   const text = flow.outputs.flatMap(output => output.artifacts).find(artifact => artifact.kind === "requirements")
     ?.sections.find(section => section.title === "验收条件")?.text ?? "";
   return text.split(/\r?\n/).map(line => line.trim()).filter(Boolean).map((text, i) => ({ id: `AC-${i + 1}`, text }));

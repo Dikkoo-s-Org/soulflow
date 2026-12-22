@@ -10,6 +10,12 @@ import { isRecord } from "../../audit/checkpoint-validation.mts";
 
 type DirectMaterial = NonNullable<DirectPreparation["material"]>;
 
+export function directAcceptanceCriteria(material: DirectMaterial) {
+  return material.validation.map(({ criterion, procedure, expected }) => ({
+    id: criterion, text: `${criterion}：${procedure} → ${expected}`,
+  }));
+}
+
 // 发布模板只有一个顶层工单头、依赖区、连续引用块和末尾标记。
 // 普通 Markdown 引用、嵌套引文及正文中的仿写标记不能充当发布模板。
 function publishedMaterial(text: string) {
@@ -129,17 +135,18 @@ export function prepareDirectPlan(flow: Flow, planSha256: string, issue?: number
     return blocked(`指定工单 #${issue} 仍有需独立核对的前置工单 ${material.dependencies.map(number => `#${number}`).join("、")}，请核对依赖后重新规划。`);
   }
   direct.material = material;
+  const criteria = directAcceptanceCriteria(material);
   const document = (kind: "requirements" | "development-plan", parent: { id: string; version: number },
     sections: Artifact["sections"]): Artifact => {
     const previous = [...(flow.planHistory ?? [])].reverse().find(item => item.kind === kind);
     return { kind, id: previous?.id ?? `${flow.id}/${kind}`, version: (previous?.version ?? 0) + 1,
       upstream: [{ id: parent.id, version: parent.version }], sections, repositorySource: repository,
-      acceptanceIds: material.validation.map(item => item.criterion),
+      acceptanceIds: criteria.map(item => item.id),
       ...(previous ? { replaces: { id: previous.id, version: previous.version } } : {}) };
   };
   const requirements = document("requirements", flow.source, [
     { title: "目标与范围", text: `${material.instructions}\n允许修改：${material.paths.join("、")}` },
-    { title: "验收条件", text: material.validation.map(row => `${row.criterion}：${row.procedure} → ${row.expected}`).join("\n") },
+    { title: "验收条件", text: criteria.map(row => row.text).join("\n") },
   ]);
   const plan = document("development-plan", requirements, [{ title: "开发计划", text }]);
   return { direct, outputs: [{ title: "原始开发依据", artifacts: [requirements, plan] }] };

@@ -32,13 +32,8 @@ function planningDocuments(flow: Flow) {
     if (!directPlanCurrent(flow) || flow.direct.blocked || !flow.direct.material) {
       throw new TicketValidationError("工单校验未通过：原始开发依据或冻结版本已变化。");
     }
-    const criteria = acceptanceCriteria(flow);
-    if (!criteria.length || criteria.length !== flow.direct.material.validation.length
-      || criteria.some((row, index) => row.id !== flow.direct?.material?.validation[index]?.criterion)) {
-      throw new TicketValidationError("工单校验未通过：原始验收编号无法逐项核对。");
-    }
     return { source: flow.source, request: flow.prompt, clarifications: flow.clarifications,
-      documents: artifacts, criteria, project: flow.project, direct: flow.direct };
+      documents: artifacts, criteria: acceptanceCriteria(flow), project: flow.project, direct: flow.direct };
   }
   const byKind = new Map<string, { id: string; version: number }>([["request", flow.source]]);
   const ids = new Set([flow.source.id]);

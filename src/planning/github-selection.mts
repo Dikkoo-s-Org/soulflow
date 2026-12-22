@@ -110,6 +110,7 @@ export function createGitHubSelector(workspace: string, options: { model?: strin
     const readable = new Set(catalog.map(entry => entry.path));
     const criteria = acceptanceCriteria(flow);
     if (!criteria.length || criteria.length > maxAcceptanceCriteria) throw new TicketValidationError("工单校验未通过：缺少本轮验收项，或验收范围过大。");
+    const required = criteria.map(item => item.id);
     const direct = flow.direct;
     if (direct?.issue !== undefined) {
       const candidate = candidates[0];
@@ -122,11 +123,10 @@ export function createGitHubSelector(workspace: string, options: { model?: strin
       // 使用原选单解析器核对目录、依赖、验收覆盖和验证步骤，省去模型重述工单的调用。
       const row = { number: candidate.number, reason: "按完整的冻结工单正文准备交付。",
         files: material.paths, sourcePaths: [], instructions: material.instructions,
-        dependsOn: material.dependencies, criteria: material.validation.map(item => item.criterion),
+        dependsOn: material.dependencies, criteria: required,
         validation: material.validation };
       try {
-        return readGitHubSelection(JSON.stringify({ issues: [row] }), candidates, files,
-          criteria.map(item => item.id), readable);
+        return readGitHubSelection(JSON.stringify({ issues: [row] }), candidates, files, required, readable);
       } catch {
         throw new TicketValidationError("指定工单的修改路径、依赖或验收未通过原选单校验，请补齐依据后重新规划。");
       }
@@ -165,7 +165,7 @@ export function createGitHubSelector(workspace: string, options: { model?: strin
       signal.throwIfAborted();
       return output;
     }, output => {
-      const selected = readGitHubSelection(output, candidates, files, criteria.map(item => item.id), readable);
+      const selected = readGitHubSelection(output, candidates, files, required, readable);
       if (!allowNew) return selected;
       const intent = JSON.parse(output ?? "null")?.intent;
       if (intent === "new" && !selected.length) return "new" as const;
