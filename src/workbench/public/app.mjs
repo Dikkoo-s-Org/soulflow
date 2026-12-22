@@ -49,7 +49,7 @@ const boardViews = {
   optimize: { tab: document.querySelector("#tab-optimize"), panel: document.querySelector("#board-optimize") },
 };
 const workspace = document.querySelector("#workspace");
-const { state, post, refresh, rejectAuthentication, nextRequest } = createWorkbenchSession({
+const { state, post, refresh, rejectAuthentication, rejectWrite, nextRequest } = createWorkbenchSession({
   clearMemberState, showSnapshot, showUnauthorized, render: () => render(), setError, hasActionError: () => actionError,
   beginPost, finishPost,
 });
@@ -70,7 +70,7 @@ const conversationView = createConversationView(node, actionButton, post, github
   renderQualityDetails, renderDeliveryReviews, (flowId, id) => openDecisions(undefined, { flowId, id }));
 let workflowAdmission = false;
 const workflowComposer = createWorkflowComposer(node, actionButton, start, promptBox, {
-  post, refresh, rejectAuthentication, nextRequest,
+  post, refresh, rejectAuthentication, rejectWrite, nextRequest,
   currentMember: () => state.member, canSubmit: () => state.memberReadState === "ready",
   workflowAdmission: () => workflowAdmission,
   visibleFlow: () => state.member ? selectedFlow : undefined,

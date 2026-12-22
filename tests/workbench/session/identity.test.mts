@@ -44,6 +44,42 @@ test("[AC-4] [Issue #620] 提交被拒立即清除用量，仍有读取权限时
   assert.match(goal.dataset.key ?? "", /170 Token/);
 });
 
+test("[AC-4] [Issue #620] 新目标提交遇到 403，立即清除全部对话用量且在途快照不能回填", async () => {
+  const page = await loadWorkbenchPage("", { decisions: true });
+  await page.take()(200, twoGoals());
+  const goal = page.get("#goal-progress");
+  const text = () => goal.querySelectorAll("p").map(row => row.textContent).join(" ");
+  assert.match(text(), /170 Token/);
+  page.prompt.value = "下一项";
+  const submit = page.submit();
+  assert.ok(JSON.parse(page.sent[0]?.body ?? "{}").requestId);
+  const pending = page.poll();
+  await submit(403, { error: "当前成员无权访问此仓库。" });
+  assert.doesNotMatch(text(), /170 Token|10 Token/);
+  assert.doesNotMatch(goal.dataset.key ?? "", /170 Token/);
+  assert.equal(page.prompt.value, "下一项");
+  const other = page.get("#recent-conversations").querySelectorAll("button").find(button => button.dataset.subject === "bb");
+  assert.ok(other);
+  other.click();
+  assert.doesNotMatch(text(), /280 Token/);
+  const snapshot = { ...twoGoals(), flowId: undefined };
+  await pending(200, snapshot);
+  assert.doesNotMatch(text(), /280 Token/);
+  await page.poll()(200, snapshot);
+  assert.match(text(), /280 Token/);
+  assert.equal(page.sent.length, 1);
+});
+
+test("[AC-4] [Issue #620] 新目标迟到的拒绝不撤下更新的已授权用量", async () => {
+  const page = await loadWorkbenchPage("", { decisions: true });
+  await page.take()(200, twoGoals());
+  page.prompt.value = "下一项";
+  const submit = page.submit();
+  await page.poll()(200, { ...twoGoals(), flowId: "bb" });
+  await submit(403, { error: "仅允许读取" });
+  assert.match(page.get("#goal-progress").dataset.key ?? "", /280 Token/);
+});
+
 test("[AC-4] [Issue #620] 同名目录切换登录、失权及迟到的轮询不能恢复上一成员的准备摘要", async () => {
   const page = await loadWorkbenchPage();
   const snapshot = (login: string, total?: number) => {
