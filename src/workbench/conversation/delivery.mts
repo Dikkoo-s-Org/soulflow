@@ -2,6 +2,7 @@ import { TicketValidationError } from "../../planning/tickets/errors.mts";
 import type { IssueTracker } from "../../connections/issue-tracker.mts";
 import { matchesPlanningIssue, planningRepositories, requestedIssueTarget } from "../../planning/issue-references.mts";
 import { directPlanCurrent } from "../../planning/conversation/phase-io.mts";
+import { acceptanceBlock } from "../../planning/conversation/document-acceptance.mts";
 import { snapshotIssueCandidates } from "../../planning/project-context.mts";
 import { issueRevision } from "../../connections/issue-tracker.mts";
 import { randomUUID } from "node:crypto";
@@ -258,6 +259,12 @@ export function createConversationDelivery(github: Pick<ReturnType<typeof create
     if (restored && prior) {
       if (!save({ ...prior, status: "blocked", error: "工作台恢复后需重新核对指定工单及其冻结版本。" })) return false;
     } else if (retry ? !prior || !["uncertain", "blocked"].includes(prior.status) || prior.approvedAt !== undefined : !!prior) return false;
+    const error = acceptanceBlock(flow);
+    if (error) {
+      if (prior?.status === "blocked" && prior.error === error) return false;
+      return save({ id: randomUUID(), flowId: flow.id, planId: plan.id, version: plan.version,
+        actor, base, status: "blocked", createdAt: Date.now(), items: [], error });
+    }
     const snapshot = structuredClone(flow);
     const reuse = !requested && !flow.direct && retry && planned?.sourceReview && prior?.actor === actor && prior.base === base
       && prior.status === "uncertain" && (prior.failureReason === "missing-batch-sources" || prior.sourceReviewRequired)

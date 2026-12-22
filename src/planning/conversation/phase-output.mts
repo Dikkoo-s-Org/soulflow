@@ -5,6 +5,7 @@ import { scrubAuditText } from "../../audit/redaction.mts";
 import { isStoredResearchEvaluation } from "./research-evaluation.mts";
 import { isText } from "../../audit/checkpoint-validation.mts";
 import { definitions, planningPath, publicResearchHeader, publicResearchQuery, type PlanningRoute } from "./phases.mts";
+import { documentAcceptanceIds } from "./document-acceptance.mts";
 import type { ArtifactKind, ArtifactVersion, ClarificationOrigin, Flow, Phase, PhaseTarget, PlanningRound } from "./state.mts";
 import { isRecord, isPositiveInteger } from "../../audit/checkpoint-validation.mts";
 
@@ -144,7 +145,7 @@ function documentData(sections: DocumentArtifact["sections"], repository: Docume
   const criteriaSection = sections.findIndex(section => section.title === "验收条件");
   const requirementLines = criteriaSection < 0 ? undefined : sections[criteriaSection]?.text.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
   const acceptanceIds = requirementLines ? requirementLines.map((_line, index) => `AC-${index + 1}`)
-    : [...new Set(sections.flatMap(section => section.text.split(/\r?\n/).flatMap(line => acceptanceLine.exec(line)?.[1] ?? [])))];
+    : [...new Set(sections.flatMap(section => documentAcceptanceIds(section.text)))];
   if (requirementLines) {
     const seen = new Set<string>();
     requirementLines.forEach((line, index) => {
@@ -204,6 +205,10 @@ export function projectArtifact(artifact: DocumentArtifact): DocumentArtifact {
   // 旧记录中的标记不代表曾获准读取，不从标记或当前项目快照补造历史来源。
   const sections = artifact.sections.map(({ title, text }) => ({ title, text: stripDocumentEvidence(text) }));
   const data = documentData(sections, repositorySource, artifact.evidence ?? [], artifact.conclusions ?? [], artifact.evidenceDiagnostics ?? []);
+  // 已保存的编号与该版本诊断共同展示，避免新版解析器把历史阻断显示成通过。
+  if (artifact.acceptanceIds && artifact.evidenceDiagnostics?.some(item => item.code === "acceptance-mismatch")) {
+    data.acceptanceIds = [...artifact.acceptanceIds];
+  }
   const evaluation = artifact.kind === "research" ? artifact.researchEvaluation : undefined;
   const checked = evaluation && isStoredResearchEvaluation(evaluation, { ...artifact, sections },
     { id: evaluation.flowId, prompt: evaluation.question?.text, source: { id: evaluation.question?.id } }, true)
