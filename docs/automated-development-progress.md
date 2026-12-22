@@ -2,6 +2,122 @@
 
 [路线图与验收条件](automated-development-reliability-plan.md) · [效果报告](acceptance/automated-development-results.md) · [前八批交接记录](automated-development-reliability-plan.md#历史交接记录)
 
+## 2026-12-22 企业经验与个人记忆
+
+外部 Codex 交付 [#632](https://github.com/Dikkoo-s-Org/soulflow/pull/632) 和 [#634](https://github.com/Dikkoo-s-Org/soulflow/pull/634)，分别在 `13316550` 与 `836245c2` 通过独立工程与需求复核、PR CI。第二项初版的旧主机兼容、普通受理跨轮和审批提示问题已复验。终版硬编码零违规，全检 2,484 项通过，14 项按环境跳过并逐名补验，原生及历史专项 52 项、PostgreSQL 30 项和 Python 6 项均通过。
+
+[第一次升级](https://github.com/Dikkoo-s-Org/soulflow/actions/runs/50959465529)至 `ea062a77`。[第二次主干 CI](https://github.com/Dikkoo-s-Org/soulflow/actions/runs/50962471328) 通过后，空闲备份升级至 `12f855d1`。五个执行位就绪，流程、派发、计划、检查点及产物回读无缺失。本仓取用短句的授权已启用，企业库复盘代审回读 v4。[隔离验证](acceptance/automated-development-results.md#企业经验与个人记忆)确认交接与撤回。未测得真实采用率，真实原单仍为 12/30。下一次相似任务按原目标核对摘录是否适用、是否改变验收结果，接续 #500 的入口发现与阻碍交回对照。
+
+## 2026-12-22 多入口任务的执行边界
+
+外部 Codex 组织 [#629](https://github.com/Dikkoo-s-Org/soulflow/issues/629) 隔离实验。[PR #630](https://github.com/Dikkoo-s-Org/soulflow/pull/630) 补齐首轮需求复核指出的重跑材料。修订版 `e3212e86` 经独立双审和 [PR CI](https://github.com/Dikkoo-s-Org/soulflow/actions/runs/50956253949) 通过。硬编码零违规，全检 2,478 项通过，按环境跳过 12 项。另跑原生等 49、PostgreSQL 28、Python 6 项，全部通过。
+
+[主干 CI](https://github.com/Dikkoo-s-Org/soulflow/actions/runs/50956849219) 通过，空闲备份升级至 `3faff75e`。五个执行位就绪，流程、派发、计划、检查点和产物回读无缺失。企业知识库原复盘代审回读 v10，Obsidian 只留来源索引。[设备发现了不能改的入口](acceptance/automated-development-results.md#设备发现了不能改的入口)记录结论边界。接续验证不完整候选如何向原任务交回阻碍。实验未改变生产权限，真实原单仍为 12/30。
+
+## 2026-12-22 原生工作区按改动交付
+
+外部 Codex 交付 [#627](https://github.com/Dikkoo-s-Org/soulflow/issues/627) 和 [PR #628](https://github.com/Dikkoo-s-Org/soulflow/pull/628)。初审发现扩展汉字可能造成整文件回退。修订版 `08ce9230` 通过独立工程、需求复核及 [PR CI](https://github.com/Dikkoo-s-Org/soulflow/actions/runs/50952035345)。硬编码 0 违规，全检 2,478 项通过，12 项按环境跳过。补跑原生等 49 项、PostgreSQL 28 项和 Python 6 项均通过。
+
+[主干 CI](https://github.com/Dikkoo-s-Org/soulflow/actions/runs/50952721029) 通过。工作台空闲时备份并升级到 `42c5c003`，5 个执行位就绪，264 个流程、100 条派发、225 份计划、3,426 个检查点和 279 项产物均保留。企业知识库代审回读 v8，Obsidian 严格检查通过。[工作区对照](acceptance/automated-development-results.md#原生工作区按改动交付)未新增真实原单，仍为 12/30。
+
+## 2026-12-22 普通目标按需准备工单
+
+[#625](https://github.com/Dikkoo-s-Org/soulflow/issues/625) 由外部 Codex 开发。[PR #626](https://github.com/Dikkoo-s-Org/soulflow/pull/626) 首轮双审拦截四个问题，修复后 `18a59d1` 通过独立工程与需求复核及 [PR CI](https://github.com/Dikkoo-s-Org/soulflow/actions/runs/50949285779)。主干 `8e84d828` 通过 [CI](https://github.com/Dikkoo-s-Org/soulflow/actions/runs/50949870615)，工作台空闲后完成备份升级，5 个执行位就绪。保留原地址、数据库和产物目录，264 个对话、100 条派发、225 份计划、3,426 条检查点和 279 个产物回读无缺失。
+
+终版专项 165 项通过。全检通过 2,474 项，12 项按环境跳过，另跑 PostgreSQL 28 项、原生与历史等 45 项均通过并覆盖跳过项。Python 6 项通过，硬编码零违规。开发中项目计划一度超过 16,000 字符，已精简。旧一轮 #536 Biome 回执曾报基础设施故障，原因未确定，专项和终版全量通过。GitHub 对功能分支建分支和更新报告账号规则例外。未使用管理员合并。
+
+[自然语言目标与编译反馈](acceptance/automated-development-results.md#自然语言目标与编译反馈)记录可复现实验边界。企业知识库原复盘已代审并回读 v6，项目 Obsidian 已核对。下一步观察无指定测试命令时的原生会话反馈，不重复派发 #620。真实原单仍为 12/30。
+
+## 2026-12-22 直读验收与普通目标的边界
+
+[#623](https://github.com/Dikkoo-s-Org/soulflow/issues/623) 由外部 Codex 直接开发。[#624](https://github.com/Dikkoo-s-Org/soulflow/pull/624) 的 `09858296` 通过独立工程与需求复核、[PR CI](https://github.com/Dikkoo-s-Org/soulflow/actions/runs/50945097804)，合并为 `0d91fb51`。[主干 CI](https://github.com/Dikkoo-s-Org/soulflow/actions/runs/50945710844) 通过后，空闲工作台备份升级，原地址与 5 个执行位保留，264 个对话、100 条派发、225 份计划、3,426 个检查点和 279 个产物均未丢失。
+
+专项 770 项通过。全检通过 2,469 项，12 项条件跳过均在独立环境补验通过，Python 6 项通过，硬编码零违规。企业知识库和 Obsidian 已更新原复盘。见[历史等价与自然语言边界](acceptance/automated-development-results.md#直读工单的验收来源)。下一步验证只凭原目标和同版源码能否查全入口、形成逐项验收并复用现有授权与恢复校验。不能把生成后的文件清单当作输入。真实原单仍为 12/30。
+
+## 2026-12-22 原对话用量与验收表格
+
+[#621](https://github.com/Dikkoo-s-Org/soulflow/pull/621) 已按受检提交 `7011be02` 合并，主干 `c5415232` 通过 [CI](https://github.com/Dikkoo-s-Org/soulflow/actions/runs/50935625907) 并完成备份升级。原对话、派发、计划与产物逐项回读无缺失。#620 已关闭，由外部 Codex 接手完成。
+
+[#622](https://github.com/Dikkoo-s-Org/soulflow/pull/622) 由 Codex 直接开发，沿用 #619。受检提交 `1e5d88b5` 的独立工程复核、需求复核及 [PR CI](https://github.com/Dikkoo-s-Org/soulflow/actions/runs/50937876003) 通过，已合入 `a7933ad5`。专项 402 项，全检 2,470 项通过，跳过 8 项由隔离 PostgreSQL 28 项及原生 Codex 与 Docker 6 项覆盖。硬编码零违规，Python 6 项通过。见[真实输入对照](acceptance/automated-development-results.md#验收编号与设备反馈)。
+
+[主干 CI](https://github.com/Dikkoo-s-Org/soulflow/actions/runs/50938578963) 通过。工作台空闲后备份并升级到 `a7933ad5`，原地址和数据目录未变。逐项回读 264 个对话、100 条派发、225 份计划、3,426 个检查点与 279 个产物，均无缺失。5 个执行位就绪。#620 原对话的共享准备调用 17 次、3,102,457 Token，缺失 0 次。未重派。
+
+企业知识库已回读上游修订与设备反馈两条经验。项目 Obsidian 的第四阶段来源页、热点、目录及日志已同步。下一个获准的原生目标应记录交回前编译与复测、独立入口覆盖及接手情况，沿用现有验收条件。
+
+### 原合并前记录
+
+[#620](https://github.com/Dikkoo-s-Org/soulflow/issues/620) 是[第十二张真实原单](acceptance/automated-development-results.md#第十二单原对话准备用量)。工作台自行定位主要文件并开单，外部 Codex 修订上游计划格式并在两次设备检查失败后接手。[草稿 PR #621](https://github.com/Dikkoo-s-Org/soulflow/pull/621) 的 `f723e06f` 通过专项 41 项、全检 2,462 项和 [PR CI](https://github.com/Dikkoo-s-Org/soulflow/actions/runs/50865805282)。全检跳过的 8 项在隔离环境另跑，相关 35 项及 6 项通过。四种建单状态均用受控快照验证 Chrome 桌面及手机页面。
+
+旧版工程复核发现独立新目标受理路径收到 403 后仍显示旧用量。维护者指示修复后，外部 Codex 在原 PR 补改 `src/workbench/public/conversation/composer.mjs`，普通提交和独立受理共用失权处理。提交 `7011be02` 通过同版独立工程及需求复核、专项 102 项、全检 2,464 项和 [PR CI](https://github.com/Dikkoo-s-Org/soulflow/actions/runs/50930891111)。全检跳过的 8 项已在隔离环境另跑通过。接续时核对合并授权和受检提交，主干 CI 成功且工作台空闲后再升级。当前主干和常驻工作台为 `f2036f30`，勿重派。
+
+## 2026-12-22 拆单时按需读取固定版本
+
+[#616](https://github.com/Dikkoo-s-Org/soulflow/issues/616) 由 Codex 实施。Souflow 原生拆单器用第一版真实目标做四轮隔离回放，没有派发原目标。[#617](https://github.com/Dikkoo-s-Org/soulflow/pull/617) 头提交 `fb9038cb` 双审复验通过。全检 2,442 通过，8 项环境专项另测通过。首次 [PR CI](https://github.com/Dikkoo-s-Org/soulflow/actions/runs/50840514517) 在归档身份切换断言失败，与 #611 曾见现象相同。原提交本机复测 3 次及 Linux 容器 16 次均通过，根因尚未定位。同版重跑通过，已登记 [#618](https://github.com/Dikkoo-s-Org/soulflow/issues/618) 未派发。[主干 CI](https://github.com/Dikkoo-s-Org/soulflow/actions/runs/50842133303) 通过后空闲升级至 `f2036f30`。263 条对话、100 条本机派发、224 条计划保留。103 个批次共 117 张工单的进度及原目标规划摘要均与升级前一致，5 个执行位可用。
+
+## 2026-12-21 原目标协调
+
+[#611](https://github.com/Dikkoo-s-Org/soulflow/pull/611) 补上调研评价的活动与结束记录。[#613](https://github.com/Dikkoo-s-Org/soulflow/pull/613) 合入 `c291d54f`，原对话可查逐单进展、原卡与回执。独立双审先后发现其他成员的答复副本、越权恢复、排队与续修归属错误、同 ID 身份切换残留，最终 `47b2fb45` 两项复核均通过。专项 230/230，全检 2,434 通过，12 项环境依赖另测通过。[PR CI](https://github.com/Dikkoo-s-Org/soulflow/actions/runs/50820242452) 和[主干 CI](https://github.com/Dikkoo-s-Org/soulflow/actions/runs/50820893028) 均通过。
+
+工作台先升级到 `c291d54f`，发现 5 张关单还在提示自动接续。[#615](https://github.com/Dikkoo-s-Org/soulflow/pull/615) 在 `f87245de` 通过两路独立复核、50 项定向验证和[PR CI](https://github.com/Dikkoo-s-Org/soulflow/actions/runs/50822673792)，全检通过 2,435 项，沿用 #613 的 12 项环境专项结果。[主干 CI](https://github.com/Dikkoo-s-Org/soulflow/actions/runs/50823309307) 通过后空闲升级到 `ca9fc6e3`，5 个执行位可用。回读保留 263 条对话、100 条本机派发和 224 条计划，3,401 个原检查点及 277 项 GitHub 产物目录记录未丢失。 [验收条件、限制与截图](acceptance/goal-coordination.md)。
+
+## 2026-12-21 跨工单诊断与反馈时机
+
+[#609](https://github.com/Dikkoo-s-Org/soulflow/pull/609) 合入 `4d50639b`。Codex 完成只读报告，Souflow 原生设备承担[三组隔离对照](acceptance/recurring-diagnostics.md)。工程复核用反例发现主机评审诊断可能误入设备候选，`e13d213a` 修正并拒绝未知检查点版本，历史回查结果未变。同版独立双审、[PR CI](https://github.com/Dikkoo-s-Org/soulflow/actions/runs/50806868605) 与本地全检通过，2,426 通过、12 项环境依赖另测通过。前一提交的真机自检一次只观测到值 2，复测观测到预期 7，未证实波动根因。
+
+21:12 [主干 CI](https://github.com/Dikkoo-s-Org/soulflow/actions/runs/50807568613) 通过后，空闲工作台备份并升级至 `4d50639b`。设备 5 位就绪。回读 262 条对话、100 条派发、223 份计划、3,382 条检查点及 277 个原产物目录项，未发现缺失。升级后报告与修订版逐字节一致，项目经验已代审回读。下一步用一次真实委托检验多个会话的协作与整体验收。
+
+## 2026-12-21 负责人只交代一次目标
+
+[#607](https://github.com/Dikkoo-s-Org/soulflow/pull/607) 合入 `c30629a3`。这次只完成[设备多目标配置与重复输入精简](acceptance/automated-development-results.md#2026-12-21-两张原生工单的隔离验证)。[决策复盘](task-driven-architecture.md#从负责人目标到多个会话)已区分产品与维护工具。独立工程与需求复核和 [PR CI](https://github.com/Dikkoo-s-Org/soulflow/actions/runs/50799561888) 通过。全检 2,421 项通过、12 项依赖环境的测试另行补跑通过。下一项按[完整目标](long-term-development-plan.md#第四阶段剩余工作的优先级)验证真实交付与人工协调负担。
+
+合并后[主干 CI](https://github.com/Dikkoo-s-Org/soulflow/actions/runs/50800094522) 通过。20:28 工作台及设备升级至 `c30629a3`，5 个执行位空闲，原有 262 条对话、100 条派发、223 份计划和 3,382 条检查点无缺失。未扩大原生授权或重派历史工单。
+
+## 2026-12-21 原生 Codex 开发模式
+
+[#605](https://github.com/Dikkoo-s-Org/soulflow/pull/605) 合入 `e6f3c977`。设备可为指定公开提交和工单启用[原生模式](architecture.md#设备端原生-codex-开发)。同一会话内看源码、改副本、试错，独立检查并保留默认补丁路径。终态早到、连接中断和取消不能把并发写入的副本当成可交付结果。
+
+独立工程与需求复核通过。[PR CI](https://github.com/Dikkoo-s-Org/soulflow/actions/runs/50796186302) 通过。本地全检 2,419 项通过，12 项按环境补跑通过。真机专项 4/4。真实设备代码、容器及模型处理本地样例到 tested，Git 传输与调度为模拟。[三组对照](acceptance/native-codex.md) 尚不足以支持全局切换。
+
+合并后的[主干 CI](https://github.com/Dikkoo-s-Org/soulflow/actions/runs/50796782580) 通过。20:09 常驻工作台及设备切换到 `e6f3c977`，5 个执行位空闲就绪，原有 262 条对话、100 条派发、223 份工单计划和 3,382 条检查点均可回读。原生模式没有全局启用。
+
+## 2026-12-21 指定工单直读与行为回归
+
+[#602](https://github.com/Dikkoo-s-Org/soulflow/pull/602) 仅合并同连接、同编号、同时发生的资料预读。审批与认领独立核实。[#603](https://github.com/Dikkoo-s-Org/soulflow/pull/603) 按实际行为次数逐项核对两轮试验，缺证不再掩盖其他规则的回归。工作台和设备已升级至 `257df71e`。
+
+[效果报告](acceptance/automated-development-results.md#第十和第十一单指定工单直读与行为回归)记录两单分工、用量、代码撤回与恢复。已验证报告能提示复核。仍须在实际代码健康问题上验证自动发现、候选对照、交付和上线后收益。
+
+## 2026-12-21 个人与实施成员共用受理队列
+
+[#596](https://github.com/Dikkoo-s-Org/soulflow/pull/596) 和 [#599](https://github.com/Dikkoo-s-Org/soulflow/pull/599) 通过同提交独立双审、PR 与主干 CI。工作台和设备已升级至 `7c9f9536`，原地址、数据库和产物沿用，设备 5 位就绪。个人与成员共用发送、排队、同键重试和回执，权限保持原约束。[使用说明](requirements-workflow.md#查询受理与开工) · [实测与接手记录](acceptance/automated-development-results.md#第八和第九单统一工作流受理)
+
+终版全量 2,402 项通过，10 项依赖环境的用例另以临时 PostgreSQL、原生 Codex 本地回环和 Git 历史补跑，相关 47 项全通过。网页由 Souflow 续修，后端由 Codex 接手。未证明全程无人推进。
+
+## 2026-12-21 个人工作台复用完整工单
+
+[#593](https://github.com/Dikkoo-s-Org/soulflow/pull/593) 的 `3cf09087` 通过独立工程与需求复核、[PR CI](https://github.com/Dikkoo-s-Org/soulflow/actions/runs/50745199903)，合并至 `d8e316c7`，[主干 CI](https://github.com/Dikkoo-s-Org/soulflow/actions/runs/50750297641) 通过。工作台和设备空闲后升级，沿用原地址、数据库、产物和设备。两份 SQLite 快照检查正常，3,313 个检查点编号无丢失，256 个对话、217 份计划、100 条派发记录按编号回读，5 个执行位就绪。
+
+[第七单](acceptance/automated-development-results.md#第七单个人入口复用完整工单)由 Souflow 生成候选，Codex 接手修正测试。个人仅提交「开发 #42」时可复用完整冻结工单。[适用条件和示例](requirements-workflow.md#查询受理与开工)说明如何保留风险判断与执行审批。生产环境的节省量待新单验证。
+
+## 2026-12-21 设备全检诊断
+
+[#591](https://github.com/Dikkoo-s-Org/soulflow/pull/591) 合并至 `4d004e60`，[主干 CI](https://github.com/Dikkoo-s-Org/soulflow/actions/runs/50718646847) 通过。设备复用主机的报告解析，在本次改动范围内给出位置或缺失原因。[第六单](acceptance/automated-development-results.md#第六单设备全检诊断)由 Souflow 开发到草稿 PR，Codex 在原提交补证并合并。工作台原需求复核保留拦截，外部独立双审通过。
+
+工作台与设备空闲后升级，沿用原地址、数据库、产物目录和设备身份。升级前后数据库快照均通过检查，3,301 个检查点编号无丢失。255 个对话、216 份计划、100 条派发记录按编号回读，设备 5 个执行位就绪。下次真实失败先查同次运行的诊断，再决定如何恢复。
+
+## 2026-12-21 代码健康与首批五单
+
+[#589](https://github.com/Dikkoo-s-Org/soulflow/pull/589) 于 `b14209b8` 合并，#584 至 #588 均关闭。独立双审、PR 与[主干 CI](https://github.com/Dikkoo-s-Org/soulflow/actions/runs/50713817867) 通过。工作台空闲后沿用原地址、数据库、产物和设备接入，主机和设备已升级。两份 SQLite 备份通过检查，3,287 个检查点编号无丢失。254 个对话、215 份计划、100 条派发记录按编号回读。设备 5 个执行位就绪。
+
+[首批实测](acceptance/automated-development-results.md#首批五单的结果)累计 5/30，全部有接手。工作台能回读五单合并与接手结束，项目经验的交付事实接口未列出 #589。三条经验由维护端记录并经 Agent 代审通过，不能据此声称工作台能自动收录接手交付。
+
+接续时核对实际主干与工作台，沿用这批分母。优先对照个人入口是否能直接复用完整工单，补全质量检查缺失的诊断依据。用真实回调验证快照收益，关联候选、采用理由与可恢复版本。不要重复派发 #584–588。
+
+## 2026-12-20 按缺口开工与取源码恢复
+
+Codex 主导 [#579](https://github.com/Dikkoo-s-Org/soulflow/pull/579)，[主干检查](https://github.com/Dikkoo-s-Org/soulflow/actions/runs/50645248831)通过后常驻工作台和设备均升级至 `afba678e`。沿用原访问地址、数据库、接入身份和产物。启动时新旧仓库同一性校验曾失败，守护进程重试成功，两条地址随后均回读到仓库 1453734843。两份数据库备份通过检查，3,205 个检查点编号无丢失，247 条对话、208 份工单计划和 100 条派发记录一致，设备 5 个执行位就绪。三条项目经验回读为待审。
+
+参见[最终头的回放与覆盖范围](acceptance/automated-development-results.md#原派发恢复与开工前判断)。下一次从新工单观察误拦、漏拦和实际恢复次数，核对首次补丁与无人接手交付，不重派 #577。
+
 ## 2026-12-20 失败定位与一次续修
 
 [设备续修 #572](https://github.com/Dikkoo-s-Org/soulflow/pull/572) 识别新增测试中的两类组合诊断。授权仍有效且证据完整时，可按原基线续派一次。[主机全检 #573](https://github.com/Dikkoo-s-Org/soulflow/pull/573) 从本次测试取得断言位置，不能可靠定位时保留失败并说明原因。见[使用边界](architecture.md#主机向指定设备派发代码工单)和[运行对照](acceptance/automated-development-results.md#续修次数与主机失败定位)。
@@ -14,11 +130,36 @@
 
 两单均由工作台执行到设备产出补丁，均由 Codex 接手交付。主干检查可查 [`dfe6482d`](https://github.com/Dikkoo-s-Org/soulflow/actions/runs/50625980807) 和 [`2133a4e1`](https://github.com/Dikkoo-s-Org/soulflow/actions/runs/50627256122)。下轮先保留设备检查失败的具体用例与诊断，再用新工单核对复核是否仍需人工补证。连续记录误问、漏问、接手原因和负责人实际花费的时间。
 
+## 2026-12-20 按已有材料准备开发
+
+[复用完整草稿](https://github.com/Dikkoo-s-Org/soulflow/pull/561)与[原请求和定向工单](https://github.com/Dikkoo-s-Org/soulflow/pull/564)都已合并。保留原有调研、复核、授权和恢复入口。实际两单均由 Souflow 开始，均有 Codex 接手。#558 登记结束受同步主干影响未闭合，#562 登记已结束。两版固定题的首份补丁均为 2/2 通过。参见[同题对照和失败样本](acceptance/automated-development-results.md#依据复用与首份补丁)。
+
+[使用说明 #565](https://github.com/Dikkoo-s-Org/soulflow/pull/565) 已合并。[主干检查](https://github.com/Dikkoo-s-Org/soulflow/actions/runs/50598366376)通过后工作台升级至 `878dab73`，保留地址、数据库和产物目录。重启前后 240 条对话、202 份工单计划、55 条交付复核记录与 100 条派发记录的编号一致，1 台设备就绪。两单均已在 GitHub 关闭，#558 在工作台仍保留复核阻断记录，独立复核与合并证据见 PR。六条项目经验已逐条回读，均为第 1 版待本人审核。接下来先验证已实现行为是否能在开发前识别，以及取源码失败后能否恢复原任务。
+
 ## 2026-12-20 自主决策与提问统计
 
 常驻工作台从两条独立委托生成 [#556](https://github.com/Dikkoo-s-Org/soulflow/issues/556) 和 [#557](https://github.com/Dikkoo-s-Org/soulflow/issues/557)，两份首轮设备补丁均通过隔离检查。维护端补齐了工作台需求复核缺少的旧版失败记录或同提交测试统计。经复审和 CI 验证，已合入[规划阶段自主选择](https://github.com/Dikkoo-s-Org/soulflow/pull/559)和[按委托统计提问](https://github.com/Dikkoo-s-Org/soulflow/pull/560)。详见[试用记录](acceptance/automated-development-results.md#自主决策与实际发卡)和[核对规划提问](requirements-workflow.md#核对规划提问)。
 
 下次先让复核能直接拿到对应提交、验收编号和完整检查结果，核对能否消除本批的人工补证。再用连续任务抽查哪些问题本可省去、哪些冲突应问却未发卡，分别统计返工和负责人实际投入。
+
+## 2026-12-20 定向选单与隔离诊断
+
+两张原工单均由 Souflow 规划和派发，均登记了 Codex 接手及结束。工作台已回读两张工单关闭、PR 合并和检查通过。参见[效果报告与下一轮对照](acceptance/automated-development-results.md#定向选单与诊断缺失)。
+
+- [#547 · PR #550](https://github.com/Dikkoo-s-Org/soulflow/pull/550) 复核 `45b97e0a`，合入 `4f490fab`，[主干检查通过](https://github.com/Dikkoo-s-Org/soulflow/actions/runs/50590928595)。普通对话明确要求执行一张同仓工单时，按编号核对候选，未点名仍走默认推荐。#544 的原请求已模拟回放。
+- [#546 · PR #551](https://github.com/Dikkoo-s-Org/soulflow/pull/551) 复核 `eb0fde5c`，合入 `8c76e2d2`。诊断不完整时区分条数、字节、范围、解析和无位置。旧回执不推测原因，不完整时保持暂停。两次独立 AI 复核分别覆盖工程与需求，联合专项 96/96，硬编码 0 处，全检 2,100 项通过、8 项条件跳过，另在对应环境补测通过。
+
+[主干检查通过](https://github.com/Dikkoo-s-Org/soulflow/actions/runs/50591179917)后，常驻工作台及执行设备从 `0bc0c491` 升至 `8c76e2d2`，原地址与五个执行位可用。对照升级前的工作台备份，2,982 个检查点标识均保留，235 条流程、100 条派发、15 份决策、376 份提案和 110 份发布记录逐条一致。首次校验时设备还在重连。升级前另备份的设备库属于旧实例，重启后按进程实际打开的库和在线设备标识补备份。实际库修改时间早于重启，完整性检查通过，无待处理任务。以后升级前先核对进程实际使用的文件。
+
+下次先查最新工作台和原请求，选择下一张获准的真实单记录首次开工、首份补丁和无接手交付。四条经验在「项目经验 → 审核与管理」待本人审核，未授权自动引用。无需重新派发历史工单。
+
+## 2026-12-20 首次开发前的源码选择
+
+[#544](https://github.com/Dikkoo-s-Org/soulflow/issues/544) 经 [PR #545](https://github.com/Dikkoo-s-Org/soulflow/pull/545) 合并为 `0bc0c491`。规划时可直接在问题中点名顶层函数和计算结果，例如「`createCodexTicketSourceReviewer` 的 `outputMaxBytes` 如何随引用长度改变？」。工作台在已读源码中优先追查这些计算引用的相对导入，选材不扩大编辑范围。见[对照方法和限制](acceptance/automated-development-results.md#首次开发前的源码选择)。
+
+实际工作台完成规划，冻结的八张候选没有 #544，最终选单为空，未派发设备。Codex 沿用原 Issue 接手。下一步复验明确指定的开放工单在候选列表外时，如何定向读取、校验与去重。不要重新派发 #544。
+
+[主干检查](https://github.com/Dikkoo-s-Org/soulflow/actions/runs/50585891150)通过后，工作台从 `7a3cdb4f` 升至 `0bc0c491`。升级前已校验两份数据库备份，升级后原地址、数据库及产物目录不变，设备重新就绪。按标识逐项比对，20 条请求、233 条流程、196 条工单计划、51 条交付复核和 100 条派发记录均与升级前一致。
 
 ## 2026-12-20 自动续修与复核证据
 
