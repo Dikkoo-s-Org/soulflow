@@ -424,7 +424,7 @@ test("一次授权批量认领后，只派发就绪工单，合并后接续下�
 
 test("批次复核先读取逐单源码证据，技术拦截只在同版修订一次", async t => {
   for (const kind of ["pass-after-fix", "still-blocked", "scope-block", "resume-after-batch-failure",
-    "retry-correction", "restart-correction", "unchanged", "stale-correction", "revoked"] as const) await t.test(kind, async () => {
+    "retry-correction", "restart-correction", "late-correction", "unchanged", "stale-correction", "revoked"] as const) await t.test(kind, async () => {
     const flow = await readyQualityFlow();
     const base = "a".repeat(40);
     flow.project = { repository: { revision: base, commits: [] }, plan: { status: "read" }, github: { status: "read" } };
@@ -469,7 +469,10 @@ test("批次复核先读取逐单源码证据，技术拦截只在同版修订�
         calls.push("修订");
         if (kind === "unchanged") return { tickets: [fixture], batchAcceptance: [] };
         if (kind === "revoked") permitted = false;
-        if (kind.endsWith("-correction") && calls.length === 3) throw Error("模拟在得到新稿前中断");
+        if (kind === "late-correction" && calls.length === 3) {
+          void service.close();
+          await setImmediate();
+        } else if (kind.endsWith("-correction") && calls.length === 3) throw Error("模拟在得到新稿前中断");
         return { tickets: [{ ...fixture, title: "核对并发确认" }], batchAcceptance: [] };
       },
       publish: async () => assert.fail("未授权不得发布"), connection: () => tracker,
@@ -488,7 +491,8 @@ test("批次复核先读取逐单源码证据，技术拦截只在同版修订�
         const [saved] = proposalRows.values();
         assert.ok(saved && saved.status === "uncertain" && !saved.corrected);
         assert.equal(storedProposalField(saved, { area: "test", id: saved.id, version: 1 }), undefined);
-        if (kind === "restart-correction") {
+        assert.equal(service.cards([flow], "member").length, 0);
+        if (kind === "restart-correction" || kind === "late-correction") {
           await service.close();
           service = open();
         }
