@@ -56,6 +56,22 @@ test("[Issue #627] [AC-1] 有重叠、增删、非 BMP 字符和换行变化时�
   }
 });
 
+test("[Issue #627] [AC-1] 连续扩展汉字只改变低代理项时，两端各自对齐码点", async t => {
+  const target = await mkdtemp(join(tmpdir(), "souflow-native-unicode-"));
+  t.after(() => rm(target, { recursive: true, force: true }));
+  const glyph = (line: number, column: number) => String.fromCodePoint(0x20000 + 62 * line + column);
+  const before = Array.from({ length: 190 }, (_, line) =>
+    `//${Array.from({ length: 62 }, (_, column) => glyph(line, column)).join("")}\r\n`).join("");
+  const after = before.replace(glyph(95, 29), glyph(95, 30));
+  const paths = ["src/a.mts", "src/b.mts", "src/c.mts", "src/d.mts"];
+  const sources = new Map(paths.map(path => [path, { content: before, mode: 0o644 }]));
+  const changes = new Map(paths.map(path => [path, after]));
+  const { output, checked } = await prepareWorkspaceChanges(target, sources, changes);
+  assert.ok(Buffer.byteLength(output) < Buffer.byteLength(before));
+  assert.deepEqual(checked.proposed, changes);
+  assert.deepEqual(await verifyCodeProposal(target, sources, output), checked);
+});
+
 test("[Issue #627] [AC-2] 缩小传输范围前检查完整副本，保留范围、容量和脱敏拒绝", async t => {
   const target = await mkdtemp(join(tmpdir(), "souflow-native-invalid-"));
   t.after(() => rm(target, { recursive: true, force: true }));

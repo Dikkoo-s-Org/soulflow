@@ -4,7 +4,7 @@ import { execFile } from "node:child_process";
 import { constants } from "node:fs";
 import { lstat, mkdir, mkdtemp, open, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { dirname, join, relative } from "node:path";
-import { promisify, toUSVString } from "node:util";
+import { promisify } from "node:util";
 import { codeEditFileBytes, codeEditFileHardLimit } from "../config/runtime.mts";
 import { assertNewFileAvailable, newFileMode, writeNewFile } from "./create-file-path.mts";
 
@@ -172,7 +172,7 @@ function checkEdits(sources: EditableSources, edits: unknown, strict = false, cr
   return proposed;
 }
 
-// 每个文件只产生一次替换。先去掉相同两端，遇到插入、重叠锚点或截断的码点时成倍扩展上下文。
+// 每个文件只产生一次替换。先去掉相同两端，遇到插入或重叠锚点时成倍扩展上下文。
 function replacement(path: string, original: string, revised: string) {
   const limit = Math.min(original.length, revised.length);
   let prefix = 0;
@@ -180,13 +180,15 @@ function replacement(path: string, original: string, revised: string) {
   while (prefix < limit && original[prefix] === revised[prefix]) prefix++;
   while (suffix < limit - prefix && original.at(-1 - suffix) === revised.at(-1 - suffix)) suffix++;
   for (let padding = 0; padding < original.length; padding = padding ? padding * 2 : 1) {
-    const start = Math.max(0, prefix - padding);
-    const tail = Math.max(0, suffix - padding);
+    let start = Math.max(0, prefix - padding);
+    let tail = Math.max(0, suffix - padding);
+    // 两端可能分别落在代理对中间。只向外移动被截断的一端，避免同时扩张又切断另一端。
+    if ((original.codePointAt(start - 1) ?? 0) > 0xffff) start--;
+    if ((original.codePointAt(original.length - tail - 1) ?? 0) > 0xffff) tail--;
     if (!start && !tail) break;
     const before = original.slice(start, original.length - tail);
     if (!before || locateReplacement(original, before) !== start) continue;
-    const after = revised.slice(start, revised.length - tail);
-    if (before === toUSVString(before) && after === toUSVString(after)) return { path, before, after };
+    return { path, before, after: revised.slice(start, revised.length - tail) };
   }
   return { path, before: original, after: revised };
 }
