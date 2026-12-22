@@ -86,7 +86,7 @@ function readEvidenceSource(value: unknown, repository: DocumentArtifact["reposi
 
 function documentData(sections: DocumentArtifact["sections"], repository: DocumentArtifact["repositorySource"],
   definitions: readonly unknown[], statements: readonly unknown[], previousDiagnostics: readonly Diagnostic[] = [],
-  codePaths?: readonly string[]): DocumentData {
+  codePaths?: readonly string[], savedIds?: readonly string[]): DocumentData {
   const evidence: Evidence[] = [];
   const conclusions: Conclusion[] = [];
   const restricted = new Set([...definitions, ...statements].filter(value => isRecord(value)
@@ -151,7 +151,7 @@ function documentData(sections: DocumentArtifact["sections"], repository: Docume
   const criteriaSection = sections.findIndex(section => section.title === "验收条件");
   const requirementLines = criteriaSection < 0 ? undefined : sections[criteriaSection]?.text.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
   const acceptanceIds = requirementLines ? requirementLines.map((_line, index) => `AC-${index + 1}`)
-    : [...new Set(sections.flatMap(section => documentAcceptanceIds(section.text)))];
+    : savedIds ? [...savedIds] : [...new Set(sections.flatMap(section => documentAcceptanceIds(section.text)))];
   if (requirementLines) {
     const seen = new Set<string>();
     requirementLines.forEach((line, index) => {
@@ -204,16 +204,22 @@ export function readDocumentEvidence(sections: DocumentArtifact["sections"], rep
   return documentData(clean, repository, definitions, statements, diagnostics, codePaths);
 }
 
+// 早期检查点没有编号。只在脱敏正文一致时复用解析结果，文档释放后不留跨会话索引。
+const legacyIds = new WeakMap<DocumentArtifact, { texts: string[]; ids: readonly string[] }>();
+
 export function projectArtifact(artifact: DocumentArtifact): DocumentArtifact {
   const repositorySource = isRepositorySource(artifact.repositorySource) ? {
     repo: artifact.repositorySource.repo, revision: artifact.repositorySource.revision,
   } : undefined;
   // 旧记录中的标记不代表曾获准读取，不从标记或当前项目快照补造历史来源。
   const sections = artifact.sections.map(({ title, text }) => ({ title, text: stripDocumentEvidence(text) }));
-  const data = documentData(sections, repositorySource, artifact.evidence ?? [], artifact.conclusions ?? [], artifact.evidenceDiagnostics ?? []);
-  // 已保存的编号与该版本诊断共同展示，避免新版解析器把历史阻断显示成通过。
-  if (artifact.acceptanceIds && (artifact.kind === "prd" || artifact.kind === "development-plan")) {
-    data.acceptanceIds = [...artifact.acceptanceIds];
+  // 展示已校验的版本编号与同期诊断。轮询不重新解释历史正文，只有未存编号时才补读。
+  const cached = legacyIds.get(artifact);
+  const unchanged = cached && cached.texts.length === sections.length && sections.every((section, i) => section.text === cached.texts[i]);
+  const data = documentData(sections, repositorySource, artifact.evidence ?? [], artifact.conclusions ?? [],
+    artifact.evidenceDiagnostics ?? [], undefined, artifact.acceptanceIds ?? (unchanged ? cached.ids : undefined));
+  if (!artifact.acceptanceIds && !unchanged && data.acceptanceIds && artifact.kind !== "requirements") {
+    legacyIds.set(artifact, { texts: sections.map(section => section.text), ids: [...data.acceptanceIds] });
   }
   const evaluation = artifact.kind === "research" ? artifact.researchEvaluation : undefined;
   const checked = evaluation && isStoredResearchEvaluation(evaluation, { ...artifact, sections },

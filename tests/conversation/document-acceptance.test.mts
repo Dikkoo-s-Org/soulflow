@@ -42,6 +42,10 @@ test("[#619 AC-1] 验收表与逐行计划顺序一致，经过检查点恢复�
     ({ code: "acceptance-mismatch" as const, id, sectionIndex: 0 })) };
   assert.deepEqual(projectArtifact(legacy).acceptanceIds, []);
   assert.deepEqual(projectArtifact(legacy).evidenceDiagnostics, legacy.evidenceDiagnostics);
+  const { acceptanceIds: _ids, ...old } = current;
+  assert.deepEqual(projectArtifact(old).acceptanceIds, ids);
+  old.sections = [{ title: "开发计划", text: "AC-3：恢复" }];
+  assert.deepEqual(projectArtifact(old).acceptanceIds, ["AC-3"]);
 });
 
 test("[#619 AC-2] 引用、样例、空行、代码和其他表格不能补齐缺项，额外定义仍可定位", () => {
@@ -70,8 +74,13 @@ test("[#619 AC-2] 表格单元格须有实际验收内容，示例、排期和�
     "| 编号 | 操作人 | 预期日期 |\n| --- | --- | --- |\n| AC-2 | 甲 | 待定 |",
     `${simple}\n| AC-2 | 参见 AC-1 | 同 AC-1 |`,
     `${simple}\n| AC-2 | 见 AC-1 | 同上 |`,
+    `${simple}\n| AC-2 | 参见 **AC-1** | 同 **AC-1** |`,
+    `${simple}\n| AC-2 | <!-- 操作 --> | <!-- 预期 --> |`,
+    `下方仅为格式说明。\n例如：\n\n${simple}\n| AC-2 | 操作 | 结果 |`,
+    "AC-2：见 [AC-1](#ac-1)\nAC-2：参见 `AC-1`\n[AC-2](#ac-2) 引文",
   ]) assert.deepEqual(read(text).acceptanceIds, [], text);
   assert.deepEqual(read("AC-1（异常）点击查看\nAC-2：参考资料加载成功").acceptanceIds, ["AC-1", "AC-2"]);
+  assert.deepEqual(read(`打开示例文件。\n\n${simple}\n| AC-1 | 打开 | 加载成功 |`).acceptanceIds, ["AC-1"]);
 });
 
 test("[#619 AC-3] 上游缺项在选单前阻断，重启不重试，修订计划后才重新选单", async t => {

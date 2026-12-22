@@ -3,7 +3,7 @@ import type { Flow } from "./state.mts";
 
 // 只解析块结构，不渲染 HTML。代码块、注释、引文和表格里的引用都不属于普通定义行。
 const markdown = new MarkdownIt({ html: true });
-const example = /示例|举例|样例|反例|例如|交叉引用|\bexamples?\b/iu;
+const example = /(?:示例|举例|样例|反例|例如|交叉引用|\bexamples?\b)(?:如下|表格|说明)?[：:。.)）]*$/iu;
 const identifier = /^\[?(AC-[1-9]\d*)\b\]?/u;
 
 function substantive(value = "") {
@@ -11,24 +11,27 @@ function substantive(value = "") {
   return !!body && !/^(?:同上|(?:参见|见|参考|引用|详见|同|至|依赖)?\s*\[?AC-\d+\b)/u.test(body);
 }
 
-function definitions(block: Token) {
-  // 按 Markdown 的真实换行分段。跨行代码、链接文字和隐藏注释中的编号都不构成定义。
+function visibleLines(block: Token) {
+  // 链接或代码里的编号不能作为行首定义，但必须保留其可见文本，才能识别「参见 AC-1」。
+  const lines = [];
   let text = "";
   let linked = false;
+  let plain = true;
   for (const part of block.children ?? []) {
     if (part.type === "link_open") linked = true;
     if (part.type === "link_close") linked = false;
-    if (part.type === "text" && !linked) text += part.content;
-    if (part.type === "softbreak" || part.type === "hardbreak") text += "\n";
-    if (part.type === "code_inline" || part.type === "link_open") text += "…";
+    if (part.type === "text" || part.type === "code_inline") {
+      if (!text.trim() && (linked || part.type === "code_inline")) plain = false;
+      text += part.content;
+    }
+    if (part.type === "softbreak" || part.type === "hardbreak") {
+      lines.push({ text: text.trim(), plain });
+      text = "";
+      plain = true;
+    }
   }
-  if (example.test(text.split("\n", 1)[0] ?? "") && !identifier.test(text)) return [];
-  return text.split("\n").flatMap(line => {
-    const value = line.trim();
-    const match = identifier.exec(value);
-    if (!match?.[1]) return [];
-    return substantive(value.slice(match[0].length)) ? [match[1]] : [];
-  });
+  lines.push({ text: text.trim(), plain });
+  return lines;
 }
 
 function tableColumns(header: string[]) {
@@ -58,21 +61,29 @@ export function documentAcceptanceIds(text: string) {
     if (token.type === "heading_open") {
       const depth = Number(token.tag.slice(1));
       headings.length = depth - 1;
-      headings.push(blocks[index + 1]?.content ?? "");
+      const title = blocks[index + 1]?.content ?? "";
+      headings.push(identifier.test(title) ? "" : title);
     }
     if (headings.some(title => example.test(title))) continue;
     if (token.type === "table_open") header = true;
     if (token.type === "tr_open") row = [];
     if (token.type === "inline") {
+      const lines = visibleLines(token);
       if (row) {
-        row.push(token.content.trim());
+        const cell = lines[0];
+        row.push(cell && (row.length || cell.plain) ? cell.text : "");
         continue;
       }
-      ids.push(...definitions(token));
+      let caption = false;
+      for (const line of lines) {
+        const match = line.plain ? identifier.exec(line.text) : null;
+        if (match?.[1] && !caption && substantive(line.text.slice(match[0].length))) ids.push(match[1]);
+        if (!match && example.test(line.text)) caption = true;
+      }
       // 用 Markdown 块边界排除示例说明后的整张表格或整个列表。
       const next = blocks[index + 2];
-      if (blocks[index - 1]?.type === "paragraph_open" && example.test(token.content)
-        && !identifier.test(token.content) && !token.content.includes("\n") && next?.map && next.type !== "heading_open") {
+      if (caption && example.test(lines.at(-1)?.text ?? "") && blocks[index - 1]?.type === "paragraph_open"
+        && next?.map && next.type !== "heading_open") {
         const end = next.map[1];
         exampleEnd = index + 2;
         while (exampleEnd < blocks.length && (blocks[exampleEnd]?.map?.[0] ?? -1) < end) exampleEnd++;
