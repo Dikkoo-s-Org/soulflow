@@ -27,9 +27,23 @@
 
 **方法与边界。** 固定 `42c5c003`、Codex CLI 0.179.0、`gpt-6.1-sol`、high、Node 22.17.1。依次运行 C、B、Bplus、A、Bwide，各一次，180 秒上限，均从同一份未修复副本开始。使用相同的 `goal` 作为业务指令，不给测试命令。工作区内仅放 `files`，无依赖、无远端。各组一个临时线程，未手动补改候选。A 在 C 后首次启动时因实验脚本未关闭标准输入，阻塞 61.55 秒，栈停在读取提示词，没有进入会话。修正脚本后单列有效运行。Bwide 首次复验时脚本把它当成单文件组，修正组名映射后对原候选复验，仍只接受两个目标文件的变更。表中时间从入口调用到返回，设备组含提案重建复核，不含外部验收。总量为输入加输出，缓存输入含在其中。用量分别取 CLI 完成事件与 App Server 回调。不同运行的本机上下文、工具、缓存、采样和开销有差异，不能据此排名成本。
 
-- A 调用 `codex exec`，C 用 Souflow 已有的 [startCodexCommandAttempt](../../src/execution/codex/attempt.mts)，均为本机独立 Git 工作区、workspace-write，未批准额外权限。C 尝试在工作区外查询个人记忆，查询未命中。独立目录不保证读取隔离，不能将该入口直接开放给外来工单。
+- A 调用 `codex exec`，C 用 Souflow 已有的 [startCodexCommandAttempt](../../src/execution/codex/attempt.mts)，均为本机独立 Git 工作区、workspace-write，未批准额外权限。A、C 均尝试在工作区外查询个人记忆，均未命中。独立目录不保证读取隔离，不能将该入口直接开放给外来工单。
 - B 组用 [prepareDeviceProposal](../../src/workbench/device/proposal.mts) 的真实原生会话和离线工作区，调度和开工确认由实验替身完成。上下文中的可编辑文件与副本一致。B 只开放 `src/shelf/card.mjs`，Bplus 另加 `src/runner/pick.mjs`，Bwide 开放全部四个业务文件。设备自动列出获批路径，完整范围组仍有路径线索。这三组与 A、C 的工具和上下文有差异。
 - 复验时将 `files` 与各组 `changes` 按文件名覆盖合成新副本。只接收现有普通文件，核对未改测试、清单和无关源码。把检查文件复制到根目录命名为 `oracle.mjs`。用无网络只读容器分别运行 `node --test` 和 `node oracle.mjs`。记录两次退出码及每个入口通过数。每个入口各十项，覆盖撤回、空白、旧记录、状态、排期及返回结构，批量另查渠道和顺序。未运行生产调度、发布或权限变更，不计入真实原单。
+
+#### 复验和重跑
+
+[复验脚本](native-workspace/replay.mjs)从本次驱动提取。默认按归档材料重建六份副本，检查记录的退出码和计数，不调用模型。原版和 B 的独立检查预期失败，脚本成功表示复现了记录，不能当成六组全通过。
+
+在安装了项目依赖的干净检出中，用非 root 用户、Node 22.17.1 和本地 Docker 运行。镜像需预先就绪，包含 Debian 12、Node 22.17.1 和 sh。原镜像为 `souflow-stage2-check:node22-git-umask`，可用 `SOULFLOW_TRIAL_IMAGE` 指定同等本地镜像。镜像、账户和 CLI 版本会影响实跑结果。终端显示临时目录，副本仅供本地核查。
+
+```sh
+node --experimental-strip-types docs/acceptance/native-workspace/replay.mjs
+```
+
+仅在有模型调用授权、无个人资料和外部连接器的隔离测试机上使用 `--live C B Bplus A Bwide`。需要可执行的 Codex CLI 和本机登录。可逐个指定组别。真实调用消耗额度，原始会话不复用。脚本给 CLI 和 App Server 加上 high，禁用网页搜索、应用、插件、钩子及子代理。每组在自己的目录生成 `result.json`，用量缺失记为 null。A 保留 CLI 的原始用量字段，归档时以输入量加输出量计算总量。使用新候选时需核查文件范围、源码和独立检查结果，避免把模型结束当成任务成功。
+
+**B 的事件摘要。** 首轮用本机观察器查看 App Server 事件，只保留以下核查结果。设备请求读取批量入口和对应测试，随后在说明及最终答复中均指出 `src/runner/pick.mjs` 不可写。最终答复还说明批量复现仍失败。取出工作区候选，按相同版本的 `prepareWorkspaceChanges` 重建并经 `verifyCodeProposal` 校验，输出中没有这个路径。用于观察该差异的原始消息不进入归档。复验脚本不采集会话正文，不能从候选反推模型的判断。
 
 ### 固定结果与生成草稿
 
