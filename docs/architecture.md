@@ -81,6 +81,10 @@
 
 例如，评审五阶段规划的改动时，可用已绑定一张 Issue 的需求检查是否还需要重复起草工单。即使允许省去起草，也要核对原工单、当前版本和验收范围。仅要求调研的任务不得因此建单或派发。具体行为以[规划与拆单契约](requirements-workflow.md)为准，改动时按[流程硬编码自审](engineering-quality.md#流程硬编码自审)提供对照证据。
 
+## 个人内容运营
+
+[编辑页](../src/workbench/public/content/studio.mjs)拥有当前稿、对应口述和暂存状态。单仓个人 Codex 模式才装配 `/content` 和同源 `POST /api/content/draft`。[请求入口](../src/workbench/http/content.mts)接收 `{ transcript }`，限制 JSON 为 96 KiB，同时只处理一次生成，连接关闭会取消任务。[成稿模块](../src/content/article.mts)复用本机 Codex 只读任务、共享执行位和超时，使用空工作目录。返回标题、正文与核对提示，或一个补讲问题。原话和稿件不进开发归档、项目经验或工单。
+
 ## 两类外部接口
 
 | 接口 | 最少要表达的行为 | 新接入时如何判断可用 |

@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>口述成文 · Souflow</title>
+    <link rel="icon" href="data:,">
+    <link rel="stylesheet" href="/content/style.css">
+    <script type="module" src="/content/studio.mjs"></script>
+  </head>
+  <body>
+    <header>
+      <a href="/" aria-label="返回 Souflow 工作台"><span aria-hidden="true">✦</span>souflow</a>
+      <strong>内容运营</strong>
+      <small id="saved">本标签页暂存</small>
+    </header>
+    <main>
+      <div class="intro">
+        <div><h1>口述成文</h1><p>把想法讲一遍，整理成一篇自己的文章。</p></div>
+        <button type="button" id="reset">新建文章</button>
+      </div>
+      <div class="desk">
+        <section class="source" aria-labelledby="idea">
+          <div class="row">
+            <h2 id="idea"><svg width="24" height="24" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 10v4m4-8v12m5-16v20m5-15v10m4-7v4"/></svg>我的口述</h2>
+            <small id="count"></small>
+          </div>
+          <p id="hint">在下方使用系统听写，或粘贴转写文字。</p>
+          <textarea autocomplete="off" id="transcript" aria-labelledby="idea" aria-describedby="hint" placeholder="最近，我发现了一件有意思的事……"></textarea>
+          <aside id="question" hidden></aside>
+          <div class="actions">
+            <button type="button" id="generate" class="primary">生成初稿</button>
+            <button type="button" id="cancel" hidden>取消</button>
+          </div>
+          <p id="privacy">点击生成后，口述文字将发送给 Codex。不会自动发布。</p>
+          <div id="status" role="status"></div>
+        </section>
+        <section class="draft" aria-labelledby="article">
+          <div class="row">
+            <h2 id="article">文章草稿</h2>
+            <button type="button" id="toggle" aria-pressed="false">手机预览</button>
+          </div>
+          <div id="editor">
+            <input autocomplete="off" id="title" aria-label="文章标题" placeholder="文章标题">
+            <textarea autocomplete="off" id="body" aria-label="文章正文" placeholder="生成后可以在这里改稿，也可以直接写作。"></textarea>
+          </div>
+          <article id="preview" hidden><h3>文章标题</h3><div></div></article>
+          <aside id="note" hidden></aside>
+          <details hidden><summary>查看成稿时的原话</summary><p id="original"></p></details>
+          <div class="row footer">
+            <small id="length"></small>
+            <button type="button" id="copy">复制全文</button>
+            <button type="button" id="export">导出文章</button>
+          </div>
+          <div id="receipt" role="status"></div>
+        </section>
+      </div>
+      <footer>刷新本页可继续编辑。关闭标签页前，请导出想保留的文章。</footer>
+    </main>
+  </body>
+</html>

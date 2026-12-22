@@ -31,6 +31,8 @@ import { qualitySourceMaxFiles, readCodeWorkerConfig, runtimeInteger, runtimeTim
 import { dispatchConcurrency as readDispatchConcurrency,
   githubExecutionMode as readGitHubExecutionMode, inputLimits as readInputLimits, workbenchLimits } from "../config/workbench.mts";
 import { createLocalCodexRuntime, createResearchPlanner } from "./local-codex-runtime.mts";
+import { createArticleWriter } from "../content/article.mts";
+import { contentEndpoint } from "./http/content.mts";
 import { createIssueUsage } from "./issue/usage.mts";
 import { finishCodexTask } from "../execution/codex/admission.mts";
 import { startCodexQuestionAttempt } from "../execution/codex/attempt.mts";
@@ -483,6 +485,7 @@ function createSingleWorkbenchServer(receiptDelay?: number, live?: LiveOptions, 
       ? openKnowledge(knowledgeDatabase, repo, () => github?.experienceDrafts() ?? [],
         reference => publicPlanningFile(live[0], repo, reference), () => delegatedReview(live[0], repo)) : undefined;
     const server: Server = createServer(createWorkbenchRequestHandler({
+      ...(live && !memberFor && !repository ? { content: contentEndpoint(createArticleWriter(localCodex.readOnly())) } : {}),
       ...(knowledge ? { knowledge } : {}),
       address, getAddress: repository?.getAddress ?? (() => server.address()), memberFor, workspace: live?.[0], audit, codexLimit: limits.codex,
       inputLimits, demo, codex, inbox, flows, dispatch, acceptance, github, projectCandidates,
