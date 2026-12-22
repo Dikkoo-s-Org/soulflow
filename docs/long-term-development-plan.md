@@ -34,6 +34,8 @@ Souflow 汇总改动，独立核验单项与整体行为，按授权交付
 
 ### 第四阶段剩余工作的优先级
 
+先取得直接交付基线，再按下表验证增量收益。以下四条历史记录中的接续建议仅供对应的工作台试验参考。
+
 **2026-12-22 设计决定**　[让文档按需产生](task-driven-architecture.md#让文档按需产生)。明确的新目标应能直接形成可验证的开发依据，无需例行撰写 PRD 和开发计划。[直读工单取值对照](acceptance/automated-development-results.md#直读工单的验收来源)已通过。[自然语言目标与编译反馈](acceptance/automated-development-results.md#自然语言目标与编译反馈)已完成隔离对照。[无指定命令的编译纠错](acceptance/automated-development-results.md#原生工作区按改动交付)已在小项目验证。[多入口样例](acceptance/native-codex.md#多入口任务的可写范围)显示设备可识别漏授入口，但部分结果未传回受阻原因。接续验证如何保留原会话的发现，按原授权判断能否继续。保留授权、版本核对、独立双审、CI 和恢复保障。
 
 **2026-12-22 合并后**　[#621](https://github.com/Dikkoo-s-Org/soulflow/pull/621) 和 [#622](https://github.com/Dikkoo-s-Org/soulflow/pull/622) 已合入。[原计划回放](acceptance/automated-development-results.md#验收编号与设备反馈)表明上游缺项可在选单前截停。下一次在获准的原生任务记录是否找到独立提交入口、是否实际调用编译器、首个错误到修复耗时、独立检查与外部介入。对照沿用同一验收标准。避免仅凭两份外部修正就默认扩权或增加提示。原单仍为 12/30，无外部推进交付 0/12。
