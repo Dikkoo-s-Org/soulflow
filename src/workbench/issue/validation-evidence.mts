@@ -92,7 +92,7 @@ export function deliveryValidationEvidence(checked: CheckedIssue | undefined, he
     unattributed: legacyUnattributed || (!!run && (!!diagnostic || problems.size > 0)) };
 }
 
-function commandEvidence(validation: DeliveryValidation, changedFiles: ReadonlySet<string>, scope: DeliveryReviewScope): DeliveryEvidence {
+export function validationCounts(validation: DeliveryValidation, includes: (path: string) => boolean) {
   // 全检覆盖整个仓库，独立核对执行命令，不能借专项文件或 Jest 结果获得展示资格。
   const checks = validation.commands.filter(command => command.step === "check");
   const full = checks.length === 1 && checks[0]?.exitCode === 0 && !Object.hasOwn(validation, "repositoryJest")
@@ -103,9 +103,14 @@ function commandEvidence(validation: DeliveryValidation, changedFiles: ReadonlyS
     && validation.commands.some(command => command.step === "focused" && command.exitCode === 0)
     && !validation.commands.some(command => command.step === "jest")
     && validation.testFiles.length > 0
-    && validation.testFiles.every(path => deliveryTestPath.test(path) && changedFiles.has(path) && scope.files.includes(path))
+    && validation.testFiles.every(path => deliveryTestPath.test(path) && includes(path))
     && validation.passed.every(test => validation.testFiles.includes(test.path))
     ? readFocusedCounts(validation.focusedCounts, validation.passed.length) : undefined;
+  return { full, focused };
+}
+
+function commandEvidence(validation: DeliveryValidation, changedFiles: ReadonlySet<string>, scope: DeliveryReviewScope): DeliveryEvidence {
+  const { full, focused } = validationCounts(validation, path => changedFiles.has(path) && scope.files.includes(path));
   return { id: "verification:commands", kind: "verification", criteria: [],
     text: [
       ...(validation.nodeVersion ? [`专项使用 Node ${validation.nodeVersion}。`] : []),

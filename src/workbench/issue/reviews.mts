@@ -66,7 +66,9 @@ export function createIssueDeliveryReviews({ claims, delivery, repo, signal, max
     const legacyRecheck = recheck && c.checked?.head === c.pull?.head ? { ...recheck, digest: undefined } : recheck;
     const legacyObserved = legacyRecheck === undefined ? previous : JSON.stringify([legacyBinding, legacyRecheck]);
     const failureKey = JSON.stringify([binding, recheck]);
-    return { observed, legacyObserved, binding, failureKey, verification, upstream, recheck,
+    const executor = localRun?.valid && !deviceRun ? localRun.reviewFix ? "review-fix" as const : "local" as const
+      : deviceRun?.receipt && !localRun ? "device" as const : undefined;
+    return { observed, legacyObserved, binding, failureKey, verification, upstream, recheck, executor,
       rejectedRun: c.checked?.head === c.pull?.head && (localRun?.valid === false || !!deviceRun && !deviceRun.receipt),
       legacyDevice: !!deviceRun && !Object.hasOwn(c.checked ?? {}, "deviceRunReceipt"),
       runRepo: localRun?.repo ?? (deviceRun ? deviceRepo : undefined) };
@@ -103,6 +105,11 @@ export function createIssueDeliveryReviews({ claims, delivery, repo, signal, max
   }
   // 自动合并必须显式复核授权范围。旧版展示和修复流程仍使用其既有的范围检查。
   const currentDeliveryReview = (c: Claim) => delivery?.reviewScopeCurrent ? currentReview(c)?.receipt : undefined;
+  function progressEvidence(c: Claim) {
+    if (!c.pull || !delivery?.reviewScopeCurrent || !activeReviewScope(c)) return;
+    const observation = reviewObservation(c);
+    return { review: currentReview(c, observation)?.receipt, executor: observation.executor };
+  }
   function automaticRepair(c: Claim, roundId?: string): AutomaticRepair | { reason: string; refresh?: true } | undefined {
     const fix = onceFix(c.number);
     const permit = fix?.once;
@@ -343,5 +350,5 @@ export function createIssueDeliveryReviews({ claims, delivery, repo, signal, max
       });
   }
   return { activeReviewScope, currentRepair, markRepairClosed, queueReview, repairCards, hasRepair, answerRepair, acceptRepairs,
-    reviewStatus, currentDeliveryReview, automaticRepair, noteAutomaticPause, pending: () => reviewJobs.values() };
+    reviewStatus, currentDeliveryReview, progressEvidence, automaticRepair, noteAutomaticPause, pending: () => reviewJobs.values() };
 }

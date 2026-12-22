@@ -29,6 +29,7 @@ const files = [
   ["/conversation/composer.mjs", "conversation/composer.mjs", "text/javascript", "/workflow-composer.mjs"],
   ["/decision-view.mjs", "decision-view.mjs", "text/javascript"],
   ["/conversation/view.mjs", "conversation/view.mjs", "text/javascript", "/conversation-view.mjs"],
+  ["/conversation/progress.mjs", "conversation/progress.mjs", "text/javascript"],
   ["/archive/view.mjs", "archive/view.mjs", "text/javascript", "/archive.mjs"],
   ["/archive/references.mjs", "archive/references.mjs", "text/javascript", "/archive-references.mjs"],
   ["/archive/markdown.mjs", "archive/markdown.mjs", "text/javascript", "/document-markdown.mjs"],

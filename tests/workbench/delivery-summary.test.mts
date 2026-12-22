@@ -132,6 +132,55 @@ test("[AC-4] [Issue #620] 切换对话、他人目录及验收成员均清除原
   assert.equal(goal.hidden, true);
 });
 
+test("[Issue #645] [AC-1] [AC-2] [AC-3] [AC-4] [AC-5] [AC-6] [AC-7] [AC-8] 原对话按当前工单去重，区分执行、接手与验证", async () => {
+  const { select, createView } = await conversationFixture();
+  const node = (_tag: string, _style = "", textContent = "") => ({ ...element(), textContent });
+  const view = createView(node, node, () => assert.fail("刷新不写入"), {}, element(), element(), element(), () => {}, () => {});
+  const flow = { id: "one", requestedBy: "personal", status: "ready", prompt: "原目标", outputs: [],
+    project: { plan: {}, github: { repo: "a/b" } } };
+  const goal = select("#goal-progress");
+  function show(plan?: object, cards: object[] = [], reviews: object[] = []) {
+    view.render(flow, cards, { issuePlans: plan ? [{ ...plan, flowId: flow.id }] : [], deliveryReviews: [{ flowId: flow.id, reviews }], requests: cards });
+    return [select("#conversation-status").textContent, ...(goal.children as ReturnType<typeof node>[]).map(x => x.textContent)].join(" ");
+  }
+  for (const planningStarted of [false, true]) {
+    view.render({ ...flow, status: "running", planningStarted }, [], { issuePlans: [], deliveryReviews: [], requests: [] });
+    assert.equal(select("#conversation-status").textContent.includes("等待确认开工"), !planningStarted);
+  }
+  assert.match(show({ status: "blocked", error: "缺少授权" }), /缺少授权.*未验证/s);
+  const done = { number: 2, stage: "已提交 PR", phase: "submitted", pull: { number: 9, state: "MERGED", head: "a".repeat(40), ci: "SUCCESS" },
+    participation: { takeovers: [{ kind: "codex", outcome: "completed", verified: true, head: "d".repeat(40) }], executor: "local" } };
+  const waiting = { number: 3, phase: "waiting", stage: "等待上游", waiting: [2] };
+  const plan = { status: "submitted", issues: [2, 3], progress: [done, done, waiting], approved: true };
+  const text = show(plan);
+  assert.match(text, /已完成 1.*等待 1/s);
+  assert.match(text, /外部 Codex.*历史提交.*前置 #2/s);
+  assert.match(text, /待整体验收/);
+  assert.doesNotMatch(text, /自主完成|整体验收完成/);
+  const stable = goal.children;
+  show(plan);
+  assert.equal(goal.children, stable);
+  const recovered = { ...done, participation: { ...done.participation, retries: 1, failures: ["隔离检查失败"],
+    tests: [{ scope: "专项", passed: 3, skipped: 1 }],
+    takeovers: [...done.participation.takeovers, { kind: "manual", outcome: "completed", head: done.pull.head,
+      verified: true, paths: ["src/article.mts"] }] } };
+  const key = { repo: "a/b", issue: 2, pull: 9, head: done.pull.head };
+  const checked = show({ ...plan, progress: [recovered, waiting] }, [],
+    [{ number: 2, pull: 9, head: key.head, reviews: [{ key, current: true, recheck: "complete" }] }]);
+  assert.match(checked, /同版专项测试通过 3 项.*跳过 1 项.*独立隔离补验完成/s);
+  assert.match(checked, /已完成 1.*历史失败 1 次 · 隔离检查失败/s);
+  assert.doesNotMatch(checked, /受阻/);
+  assert.match(checked, /本机执行.*重试 1 次.*外部 Codex.*历史提交.*人工.*当前提交.*src\/article.mts/s);
+  const next = show({ ...plan, progress: [{ ...done, participation: undefined }, { ...waiting, waiting: [], stage: "正在开发", phase: "developing" }] },
+    [{ id: "mine", flowId: "one", title: "批准范围", status: "pending" }]);
+  assert.match(next, /进行中 1.*待你决定/s);
+  assert.match(next, /来源未核实/);
+  assert.doesNotMatch(next, /前置 #2|外部 Codex|自主完成/);
+  const conflict = show({ ...plan, progress: [done, { ...done, phase: "failed" }, waiting] });
+  assert.doesNotMatch(conflict, /已完成 1|外部 Codex/);
+  assert.match(conflict, /未知/);
+});
+
 test("[Issue #612] [AC-1] [AC-2] [AC-5] 原对话并列展示阻塞与推进，只定位本目标待答卡", async () => {
   const { select, createView } = await conversationFixture();
   const node = (_tag: string, _style = "", textContent = "") => ({ ...element(), textContent });

@@ -2,6 +2,16 @@
 
 [路线图及试验目标](../automated-development-reliability-plan.md#对照方法) · [功能交付进度](../automated-development-progress.md)
 
+## 原对话进度与接手
+
+2026-12-22 13:38:10（UTC+8），常驻 `4143a3bf` 接到不含文件路径的原对话进度目标。17 次用量回执合计至少 3,335,862 Token，含 1,512,127 缓存输入，另一次缺失。未计外部 Codex。原单口径沿用[建单前受阻的先例](#2026-12-21-从一个目标到多个会话)，零建单、零派发，仍为 12/30。此样本不能评价新版原生开发的首次成功率。
+
+- 调研首批八个文件未包含页面。独立调研评价运行约 365 秒、241,708 Token，执行会话结束但评价未完成。未保存可区分输出缺失、超长和解析失败的证据。
+- 首版草稿和正式拆单均选一张，正式拆单补查实际入口。约 17 分 24 秒时复核因计划要求修改只读使用文档拦截。外部 Codex 在原计划单列文档收尾，保留九项验收与四条依据。第二版拆成四张，均被源码复核拦下。自动修订约 180 秒后待核对，约 27 分钟时终止本次试用。
+- 系统启动修订前就标记已纠正，原样重试会复核旧草稿。外部 Codex 核对没有授权、派发或 PR 后接手 [#645](https://github.com/Dikkoo-s-Org/soulflow/issues/645)。优先试验只生成一份可执行工单、按需评价调研，保留源码核对和交付双审。节省量尚未验证。
+
+Chrome 隔离工作台使用合成授权快照。AC-1 至 AC-8 见[桌面](goal-summary/desktop.jpg)、[窄屏](goal-summary/mobile.jpg)和[失败及其他工作继续](goal-summary/failure.jpg)。AC-9 见[读取被拒后撤下原对话](goal-summary/denied.jpg)。截图说明展示结果，提交绑定及拒绝时序另由自动测试验证。
+
 ## 源码补查对照
 
 2026-12-22 · [#637](https://github.com/Dikkoo-s-Org/soulflow/issues/637) 在基线 `b9cc282c` 与本次实现分别调用 `freezePlanningSources`。固定代码树 `4d50639b`，问题为“在工作台原对话里查看多个会话的执行进度、需要我决定的事和最终交付结果。”，沿用 8 个文件及默认字节上限。核对 `src/workbench/` 下的 `public/conversation/view.mjs`、`http/delivery.mts` 和 `http/decision.mts`。下表字节为已读正文之和。

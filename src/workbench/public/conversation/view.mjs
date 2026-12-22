@@ -1,4 +1,5 @@
 import { summarizeDeliveryReviews } from "../issue/reviews.mjs";
+import { currentWork, progressOverview, workDetails } from "./progress.mjs";
 
 function readyMessage(flow) {
   if (flow.planning?.route === "research-only") return "调研已完成。";
@@ -41,17 +42,21 @@ export function createConversationView(node, actionButton, post, github, promptB
   const projectContext = document.querySelector("#project-context");
   const projectSources = document.querySelector("#project-sources");
 
-  function renderConversation(flow, pending, { issuePlans, deliveryReviews, requests, live, member }) {
+  function renderConversation(flow, pending, { issuePlans, deliveryReviews, requests, live, member, denied }) {
     welcome.hidden = !!flow;
     conversation.hidden = !flow;
     promptBox.placeholder = flow ? "发起另一项需求…" : "描述你的需求…";
     const proposal = flow && issuePlans.find(item => item.flowId === flow.id);
     renderQualityDetails(conversationQuality, node, flow?.status === "ready" ? proposal?.quality : undefined,
       proposal?.batchAcceptance, proposal?.sourceFindings);
+    const rows = currentWork(proposal);
+    const pulls = new Map(rows.map(row => [row.number, row.pull]));
     const receipts = deliveryReviews.find(entry => entry.flowId === flow?.id)?.reviews ?? [];
-    const reviews = proposal?.progress ? receipts.filter(entry => proposal.progress.some(row =>
-      row.number === entry.number && row.pull?.head && row.pull.head === entry.head && row.pull.number === entry.pull)) : receipts;
-    renderGoal(flow, proposal, pending, reviews, requests, member);
+    const reviews = proposal?.progress ? receipts.filter(entry => {
+      const pull = pulls.get(entry.number);
+      return pull?.head && pull.head === entry.head && pull.number === entry.pull;
+    }) : receipts;
+    renderGoal(denied ? undefined : flow, proposal, pending, reviews, requests, member, rows);
     // 新建工单可能已部分发布，整批复核在派发完成后才有完整的工单范围。
     const issues = flow?.project?.github?.repo && (proposal?.createsIssues || proposal?.status === "submitted")
       ? proposal.issues ?? [] : [];
@@ -77,18 +82,19 @@ export function createConversationView(node, actionButton, post, github, promptB
       return;
     }
     const action = workflowAction(flow, proposal);
-    resumeWorkflow.hidden = !live || member?.id === "reviewer" || !action;
+    resumeWorkflow.hidden = denied || !live || member?.id === "reviewer" || !action;
     if (action) resumeWorkflow.textContent = action.label;
     resumeWorkflow.dataset.subject = flow.id;
     renderInterruptedDecisions(flow, requests);
     if (conversationMessage.textContent !== flow.prompt) conversationMessage.textContent = flow.prompt;
-    const waiting = pending.some(request => request.flowId === flow.id);
+    const waiting = pending.filter(request => request.flowId === flow.id).length;
+    const claimed = flow.status === "running" && flow.planningStarted === false;
     const deliveryStatus = { selecting: "正在根据开发计划准备工单…",
       reviewing: "正在复核项目文档和 GitHub 工单…",
       blocked: "GitHub 工单未通过质量校验。",
       pending: proposal?.createsIssues ? "新工单已复核。请在「待决策」核对建单和派发范围。" : "已选好 GitHub 工单。请在「待决策」确认授权范围。",
       authorizing: proposal?.createsIssues ? "授权已记录，正在创建并认领 GitHub Issue…" : "授权已记录，正在认领 GitHub 工单…",
-      submitted: "已派发到 GitHub 工单，可查看会话、依赖和 PR 进度。",
+      submitted: rows.length ? "本轮工单进展" : "已派发到 GitHub 工单，可查看会话、依赖和 PR 进度。",
       declined: "本轮 GitHub 工单未授权执行。",
       empty: "这轮计划暂无符合条件的未认领 GitHub 工单。",
       uncertain: proposal?.approved
@@ -98,9 +104,13 @@ export function createConversationView(node, actionButton, post, github, promptB
     const readyNote = readyMessage(flow);
     const note = flow.status === "ready" ? [deliveryStatus[proposal?.status] ?? readyNote, proposal?.error, proposal?.sourceError].filter(Boolean).join(" ")
       : flow.status === "interrupted" ? "规划已中断，已完成的项目文档已保留。"
-        : flow.status === "failed" ? "这项需求暂未完成。"
-          : waiting ? "有一个问题需要你决定。" : "正在推进你的需求…";
-    if (conversationStatus.textContent !== note) conversationStatus.textContent = note;
+        : flow.status === "failed" ? "规划失败，请核对活动记录和已保存的产物。"
+          : flow.status === "queued" ? "委托已受理，等待执行位。"
+          : waiting ? "有问题需要你决定。" : claimed ? "规划任务已领取，等待确认开工。" : "正在推进你的需求…";
+    const overview = progressOverview(flow, proposal, rows, waiting);
+    const status = denied ? "授权待核对，等待重新读取。" : [note, overview].filter(Boolean).join("\n");
+    conversationStatus.dataset.summary = String(!!overview && !denied);
+    if (conversationStatus.textContent !== status) conversationStatus.textContent = status;
 
     const progress = existingProgress ?? node("details", "project-context");
     if (!existingProgress) {
@@ -112,7 +122,7 @@ export function createConversationView(node, actionButton, post, github, promptB
     const history = flow.planningHistory ?? [];
     const initialResearch = !path && !flow.outputs.length && flow.status !== "ready";
     progress.hidden = !path && !history.length && !initialResearch;
-    const progressKey = JSON.stringify([flow.id, path?.researchVersion, path?.completed, flow.status, waiting, history.length, member?.login, member?.id]);
+    const progressKey = JSON.stringify([flow.id, path?.researchVersion, path?.completed, flow.status, claimed, waiting, history.length, member?.login, member?.id]);
     if (progress.dataset.key !== progressKey) {
       progress.dataset.key = progressKey;
       const names = {
@@ -126,7 +136,7 @@ export function createConversationView(node, actionButton, post, github, promptB
         const list = node("ol");
         for (const [index, step] of round.steps.entries()) {
           const state = index < round.completed ? "已完成" : !active || index > round.completed ? "未开始"
-            : waiting ? "待决策" : flow.status === "running" ? "进行中"
+            : waiting ? "待决策" : claimed ? "等待开工" : flow.status === "running" ? "进行中"
               : flow.status === "interrupted" ? "已中断" : flow.status === "failed" ? "失败" : "排队中";
           list.append(node("li", "", `${names[step]} · ${state}`));
         }
@@ -136,7 +146,7 @@ export function createConversationView(node, actionButton, post, github, promptB
       const summary = path ? `规划进度 · ${path.completed}/${path.steps.length}` : "规划进度";
       progress.replaceChildren(node("summary", "", summary),
         ...(path ? renderRound(path, true) : initialResearch ? [node("p", "", `调研 · ${flow.status === "queued" ? "排队中"
-          : flow.status === "interrupted" ? "已中断" : flow.status === "failed" ? "失败" : waiting ? "待决策" : "进行中"}`)] : []));
+          : flow.status === "interrupted" ? "已中断" : flow.status === "failed" ? "失败" : waiting ? "待决策" : claimed ? "等待开工" : "进行中"}`)] : []));
       for (const previous of history) {
         const archived = node("details");
         archived.append(node("summary", "", `历史规划 · 调研 v${previous.researchVersion}`), ...renderRound(previous, false));
@@ -176,18 +186,11 @@ export function createConversationView(node, actionButton, post, github, promptB
       status.join("，")].join(" · ");
   }
 
-  function renderGoal(flow, proposal, pending, reviews, requests, member) {
+  function renderGoal(flow, proposal, pending, reviews, requests, member, rows) {
     const cards = flow ? pending.filter(card => card.flowId === flow.id) : [];
-    const rows = proposal?.progress ?? [];
-    const lines = rows.map(row => {
-      const pull = row.pull;
-      const waiting = row.waiting?.length ? "前置 " + row.waiting.map(id => "#" + id).join("、") : "";
-      const status = [`#${row.number}`, row.stage, waiting, row.reason, row.closed && "工单已关闭", row.next].filter(Boolean);
-      const identity = [`认领人 ${row.owner ?? "未知"}`, `会话 ${row.session ?? "未知"}`, row.criteria?.join("、")];
-      const pr = pull ? `PR #${pull.number} · ${pull.state} · ${pull.head.slice(0, 8)} · CI ${pull.ci ?? "未知"}` : "PR 与 CI 未知";
-      const summary = summarizeDeliveryReviews(flow.project?.github?.repo, [row.number], reviews);
-      return [status.join(" · "), identity.filter(Boolean).join(" · "), `${pr} · ${summary.rows[0].status}`].join("\n");
-    });
+    const summary = summarizeDeliveryReviews(flow?.project?.github?.repo, rows.map(row => row.number), reviews);
+    const byNumber = new Map(summary.rows.map(row => [row.number, row]));
+    const lines = rows.map(row => workDetails(row, byNumber.get(row.number)));
     const results = flow ? requests.filter(card => card.flowId === flow.id && ["submitted", "acknowledged", "closed"].includes(card.status))
       .map(card => [`${card.session} · ${card.id.slice(0, 8)} · ${card.timeline.at(-1)?.label ?? "答复记录待核对"}`,
         ...card.questions.map(question => `${question.prompt} — ${card.answers?.[question.id] || "未记录答复"}`)].join("\n")) : [];
@@ -196,7 +199,8 @@ export function createConversationView(node, actionButton, post, github, promptB
       proposal.goalReceipt ? "整体验收完成 · 回执 " + proposal.goalReceipt : "待整体验收 · 缺少当前版本的有效整体验收回执",
       proposal.criteria?.join("、")].filter(Boolean).join(" · ") : "";
     const usage = preparationText(flow, member);
-    const key = JSON.stringify([flow?.id, member?.id, member?.login, cards.map(card => [card.id, card.title]), lines, results, acceptance, usage]);
+    const key = JSON.stringify([flow?.id, flow?.project?.github?.repo, member?.id, member?.login,
+      cards.map(card => [card.id, card.title, card.questions?.[0]?.title]), lines, results, acceptance, usage]);
     if (key === goal.dataset.key) return;
     goal.dataset.key = key;
     goal.hidden = !usage && !cards.length && !lines.length && !results.length;
@@ -205,12 +209,12 @@ export function createConversationView(node, actionButton, post, github, promptB
     goal.dataset.flow = flow?.id ?? "";
     history.append(node("summary", "", `决策记录 · ${results.length}`), ...results.map(text => node("p", "muted", text)));
     goal.replaceChildren(
-      ...(usage ? [node("p", "muted", usage)] : []),
       ...cards.map(card => actionButton(`待你决定 · ${card.questions?.[0]?.title || card.title}`, "button-primary",
         () => openDecision(flow.id, card.id))),
       ...lines.map(text => node("p", "goal-issue", text)),
       ...(acceptance ? [node("p", "muted", acceptance)] : []),
       ...(results.length ? [history] : []),
+      ...(usage ? [node("p", "muted", usage)] : []),
     );
   }
 

@@ -272,9 +272,9 @@ function render() {
   decisionView.renderQueue(visible, selected, pending.length);
   renderRecent();
   const flow = flows.find(entry => entry.id === selectedFlow);
-  conversationView.render(flow, pending, { issuePlans, deliveryReviews, requests, live, member });
+  conversationView.render(flow, pending, { issuePlans, deliveryReviews, requests, live, member, denied: state.denied });
   workflowComposer.updateHistory();
-  const canEdit = member?.id !== "reviewer" && !issuePlans.some(plan => plan.flowId === flow?.id && plan.approved) && !dispatches.some(run => run.flowId === flow?.id
+  const canEdit = !state.denied && member?.id !== "reviewer" && !issuePlans.some(plan => plan.flowId === flow?.id && plan.approved) && !dispatches.some(run => run.flowId === flow?.id
     && ["submitted", "accepted"].includes(run.acceptance?.at(-1)?.decision));
   archive.update(flow, planMaxLength, canEdit);
   archiveReferences.render(reference);

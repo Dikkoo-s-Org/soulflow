@@ -150,7 +150,7 @@ export function createConversationDelivery(github: Pick<ReturnType<typeof create
       if (task && (task.status === "waiting" || task.approved !== task.revision)) {
         const reason = [...new Set(task.waits.map(wait => wait.reason))].join("、");
         const next = [...new Set(task.waits.map(wait => wait.followUp))].join("、");
-        return { row: { number, stage: task.status === "waiting" ? "等待补证" : "等待当前版本授权", reason,
+        return { row: { number, phase: "waiting", stage: task.status === "waiting" ? "等待补证" : "等待当前版本授权", reason,
           next: next || "核对任务授权", criteria: task.criteria, owner: undefined, session: undefined } };
       }
       const source = github.progressClaim?.(number);
@@ -161,7 +161,8 @@ export function createConversationDelivery(github: Pick<ReturnType<typeof create
         || claim.delivery?.dependsOn.some(id => !issues.includes(id))) {
         return { row: { number, stage: "进展未知", owner: undefined, criteria: undefined, session: undefined } };
       }
-      return { row: { number, criteria: item.criteria, ...goalIssueProgress(claim, source.full) }, review: source.review };
+      return { row: { number, criteria: item.criteria, phase: claim.phase, repair: claim.reviewFix?.state,
+        participation: source.participation, ...goalIssueProgress(claim, source.full) }, review: source.review };
     });
     const requirements = flow.goal ? currentGitHubBasis(flow)
       : flow.outputs.flatMap(output => output.artifacts).find(artifact => artifact.kind === "requirements");
