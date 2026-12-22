@@ -127,6 +127,7 @@ export type IssueProposal = {
   sourceFindings?: TicketSourceFinding[];
   sourceError?: string;
   corrected?: boolean;
+  pendingCorrection?: string;
   published?: number[];
   quality?: QualityReceipt; error?: string;
   failureReason?: "missing-batch-sources" | "other";
@@ -139,6 +140,9 @@ export const reviewedSelection = (p: IssueProposal) => ({ id: p.id, base: p.base
   ...(p.sourceHandoff ? { sourceHandoff: true } : {}),
   ...(p.batchAcceptance?.length ? { batchAcceptance: p.batchAcceptance } : {}) });
 export const ticketPaths = (ticket: QualityTicket) => [...new Set([...ticket.paths, ...(ticket.sources ?? [])])];
+// 只允许用同一批次的原意见继续起草，绝不复用这份阻断作为修订稿的通过凭据。
+export const correctionBinding = (p: IssueProposal, planText: string) =>
+  sha256Hex(JSON.stringify([p.flowId, p.actor, p.planId, p.version, planText, reviewedSelection(p), p.quality]));
 const creationScope = (drafts: readonly QualityTicket[] = []) => drafts.flatMap(draft =>
   draft.createFiles?.length ? [{ ticket: draft.id, paths: [...draft.createFiles] }] : []);
 
@@ -163,7 +167,7 @@ export type ConversationDeliveryPlanner = {
 
 export async function planConversationDelivery({
   proposal: p, flow, snapshot, planText, reuse, suggest, select, review, readSources, planned, signal,
-  publicationValidator, save, track, requested,
+  publicationValidator, save, track, requested, permitted,
 }: {
   proposal: IssueProposal; flow: Flow; snapshot: Flow; planText: string; reuse: boolean;
   requested?: { number: number; repo: string; repositories: ReadonlySet<string> };
@@ -174,6 +178,7 @@ export async function planConversationDelivery({
   publicationValidator: (actor: string) => (draft: IssueProposal, tickets: QualityTicket[]) => void;
   save: (proposal: IssueProposal) => boolean;
   track: (proposal: IssueProposal) => void;
+  permitted?: () => boolean;
 }) {
   let draft = p;
   const { actor } = p;
@@ -328,7 +333,12 @@ export async function planConversationDelivery({
     ...(batchAcceptance?.length ? { batchAcceptance } : {}), status: "reviewing" });
   if (drafts) await prepareDrafts(drafts);
   if (!save(draft)) throw Error("无法保存待复核工单。");
-  for (;;) {
+  function checkCurrent(quality: QualityReceipt) {
+    signal.throwIfAborted();
+    if (permitted && !permitted()) throw new TicketValidationError("当前成员或仓库权限已变化，请重新核对。");
+    if (quality.flowDigest !== planningDigest(flow)) throw new TicketValidationError("工单校验未通过：规划版本已变化，请重新选单。");
+  }
+  async function reviewDraft() {
     const { quality, sourceFailure } = await reviewProposal(draft, snapshot, planText, (sourceFindings, sourceError) => {
       update({ ...draft, sourceFindings, ...(sourceError ? { sourceError } : {}) });
       if (!save(draft)) throw Error("无法保存逐单源码复核意见。");
@@ -336,19 +346,27 @@ export async function planConversationDelivery({
     const { sourceFindings: _complete, ...reviewed } = draft;
     update({ ...reviewed, quality });
     if (sourceFailure) throw sourceFailure.reason;
-    if (quality.flowDigest !== planningDigest(flow)) throw new TicketValidationError("工单校验未通过：规划版本已变化，请重新选单。");
+    return quality;
+  }
+  for (;;) {
+    const quality = draft.pendingCorrection && draft.quality ? draft.quality : await reviewDraft();
+    checkCurrent(quality);
     const error = qualityBlock(quality);
     if (!error || !draft.drafts || !sourceReview || !planned || draft.corrected || quality.checks.scope.status === "block") {
       if (!save(error ? { ...draft, status: "blocked", error } : { ...draft, status: "pending" })) throw Error("无法保存质量复核结果。");
       break;
     }
     // 只修正技术核对与验证缺项。产品范围变化要回到原对话，任何修正版都重新复核。
-    update({ ...draft, corrected: true });
-    if (!save(draft)) throw Error("无法保存首轮复核结果。");
+    if (!draft.pendingCorrection) {
+      update({ ...draft, pendingCorrection: correctionBinding(draft, planText) });
+      if (!save(draft)) throw Error("无法保存首轮复核结果。");
+    }
     const corrected = await planned.draft(snapshot, draft.id, {
       findings: error, tickets: draft.drafts ?? [], batchAcceptance: draft.batchAcceptance ?? [],
     });
-    signal.throwIfAborted();
+    checkCurrent(quality);
+    const { pendingCorrection: _pending, ...completed } = draft;
+    update({ ...completed, corrected: true });
     // 复核对象没有变化，原阻断仍然有效。保留逐单证据和新建路径证明。
     if (isDeepStrictEqual(corrected.tickets, draft.drafts)
       && isDeepStrictEqual(corrected.batchAcceptance, draft.batchAcceptance ?? [])) {

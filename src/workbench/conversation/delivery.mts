@@ -12,9 +12,9 @@ import type { ConversationDeliveryEvent } from "./events.mts";
 import { IssueDeliverySourcesChanged, type SourceHandoff } from "../../execution/issue/source-handoff.mts";
 import { currentGitHubBasis, type Flow } from "../../planning/conversation/flow.mts";
 import type { DeliveryReviewScope } from "../../planning/delivery-review.mts";
-import { acceptanceCriteria, qualityBatchCurrent, qualityCurrent, qualityPacket, reviewTicketSources,
+import { acceptanceCriteria, planningDigest, qualityBatchCurrent, qualityCurrent, qualityPacket, reviewTicketSources,
   type BatchAcceptance, type QualityReviewer } from "../../planning/tickets/quality.mts";
-import { creationProofCurrent, draftUsageKey, MissingBatchSources, planConversationDelivery, reviewError, reviewedSelection, taskForIssue, ticketPaths,
+import { correctionBinding, creationProofCurrent, draftUsageKey, MissingBatchSources, planConversationDelivery, reviewError, reviewedSelection, taskForIssue, ticketPaths,
   type ConversationDeliveryPlanner } from "../../planning/conversation/delivery-loop.mts";
 import { IssueCoverageGap, type SelectGitHubIssues } from "../../planning/github-selection.mts";
 import { createConversationPublication, creationPermitted, evidenceQuestions, draftPreviewText, publicationBatch, publicationCheckMessage, publicationQuestion,
@@ -272,8 +272,13 @@ export function createConversationDelivery(github: Pick<ReturnType<typeof create
     const reuse = !requested && !flow.direct && retry && planned?.sourceReview && prior?.actor === actor && prior.base === base
       && prior.status === "uncertain" && (prior.failureReason === "missing-batch-sources" || prior.sourceReviewRequired)
       && prior.drafts?.length && creationProofCurrent(prior) ? prior : undefined;
+    if (prior?.pendingCorrection && (!reuse || !reuse.quality || reuse.quality.flowDigest !== planningDigest(snapshot)
+      || !qualityBatchCurrent(reuse.quality, reviewedSelection(reuse))
+      || correctionBinding(reuse, planText) !== prior.pendingCorrection)) return false;
     const p: IssueProposal = { id: reuse?.id ?? randomUUID(), flowId: flow.id, planId: plan.id, version: plan.version,
       actor, base, status: "selecting", createdAt: reuse?.createdAt ?? Date.now(), items: [],
+      ...(reuse?.pendingCorrection && reuse.quality ? { pendingCorrection: reuse.pendingCorrection, quality: reuse.quality,
+        sourceReviewRequired: true, sourceHandoff: true, ...(reuse.creationProof ? { creationProof: reuse.creationProof } : {}) } : {}),
       ...(reuse?.drafts ? { drafts: reuse.drafts, ...(reuse.batchAcceptance?.length ? { batchAcceptance: reuse.batchAcceptance } : {}),
         ...(reuse.corrected ? { corrected: true } : {}) } : {}) };
     if (!save(p)) return false;
@@ -281,6 +286,7 @@ export function createConversationDelivery(github: Pick<ReturnType<typeof create
       let draft = p;
       try {
         await planConversationDelivery({ proposal: p, flow, snapshot, planText, reuse: !!reuse,
+          permitted: () => flow.requestedBy === actor && github.permits(actor),
           suggest: number => github.suggest(number), select, review, readSources, planned, signal: abort.signal,
           ...(requested ? { requested } : {}),
           save(next) {

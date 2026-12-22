@@ -423,7 +423,8 @@ test("一次授权批量认领后，只派发就绪工单，合并后接续下�
 });
 
 test("批次复核先读取逐单源码证据，技术拦截只在同版修订一次", async t => {
-  for (const kind of ["pass-after-fix", "still-blocked", "scope-block", "resume-after-batch-failure"] as const) await t.test(kind, async () => {
+  for (const kind of ["pass-after-fix", "still-blocked", "scope-block", "resume-after-batch-failure",
+    "retry-correction", "restart-correction", "unchanged", "stale-correction", "revoked"] as const) await t.test(kind, async () => {
     const flow = await readyQualityFlow();
     const base = "a".repeat(40);
     flow.project = { repository: { revision: base, commits: [] }, plan: { status: "read" }, github: { status: "read" } };
@@ -437,9 +438,10 @@ test("批次复核先读取逐单源码证据，技术拦截只在同版修订�
       creation: { create: async () => assert.fail("未授权不得创建"), findCreated: async () => [] },
       delivery: { checkout: async () => assert.fail("未授权不得执行"), find: async () => undefined, publish: async () => assert.fail() },
     };
-    const service = createConversationDelivery({
-      permits: () => true, suggest: async () => [], claimApproved: async () => assert.fail("未授权不得认领"),
-    }, { load: () => [], save(id, p) { proposalRows.set(id, structuredClone(p)); return true; } }, async () => "new",
+    let permitted = true;
+    const open = () => createConversationDelivery({
+      permits: () => permitted, suggest: async () => [], claimApproved: async () => assert.fail("未授权不得认领"),
+    }, { load: () => [...proposalRows.values()], save(id, p) { proposalRows.set(id, structuredClone(p)); return true; } }, async () => "new",
     async packet => {
       const title = packet.tickets[0]?.title;
       calls.push(`批次 ${title}`);
@@ -465,6 +467,9 @@ test("批次复核先读取逐单源码证据，技术拦截只在同版修订�
         assert.deepEqual(correction.tickets, [fixture]);
         assert.match(correction.findings, /缺少并发确认验证/);
         calls.push("修订");
+        if (kind === "unchanged") return { tickets: [fixture], batchAcceptance: [] };
+        if (kind === "revoked") permitted = false;
+        if (kind.endsWith("-correction") && calls.length === 3) throw Error("模拟在得到新稿前中断");
         return { tickets: [{ ...fixture, title: "核对并发确认" }], batchAcceptance: [] };
       },
       publish: async () => assert.fail("未授权不得发布"), connection: () => tracker,
@@ -475,9 +480,36 @@ test("批次复核先读取逐单源码证据，技术拦截只在同版修订�
           summary: "找到固定提交中的接口", evidence: [{ ref, quote: packet.references[ref] }] });
       } },
     });
+    let service = open();
     try {
       assert.equal(service.begin(flow, "首版"), true);
       while (["selecting", "reviewing"].includes(service.statuses([flow], "member")[0]?.status ?? "")) await setImmediate();
+      if (kind.endsWith("-correction")) {
+        const [saved] = proposalRows.values();
+        assert.ok(saved && saved.status === "uncertain" && !saved.corrected);
+        assert.equal(storedProposalField(saved, { area: "test", id: saved.id, version: 1 }), undefined);
+        if (kind === "restart-correction") {
+          await service.close();
+          service = open();
+        }
+        if (kind === "stale-correction") {
+          assert.equal(service.begin(flow, "另一版", true), false);
+          assert.equal(calls.length, 3);
+          assert.equal(service.cards([flow], "member").length, 0);
+          return;
+        }
+        assert.equal(service.begin(flow, "首版", true), true);
+        assert.equal(service.begin(flow, "首版", true), false);
+        while (["selecting", "reviewing"].includes(service.statuses([flow], "member")[0]?.status ?? "")) await setImmediate();
+        assert.equal(proposalRows.size, 1);
+        assert.equal(proposalRows.get(saved.id)?.corrected, true);
+      }
+      if (kind === "unchanged" || kind === "revoked") {
+        assert.equal(calls.length, 3);
+        assert.equal(service.cards([flow], "member").length, 0);
+        assert.equal(service.statuses([flow], "member")[0]?.status, kind === "unchanged" ? "blocked" : "uncertain");
+        return;
+      }
       if (kind === "resume-after-batch-failure") {
         const stalled = service.statuses([flow], "member")[0];
         assert.equal(stalled?.status, "uncertain");
@@ -488,10 +520,11 @@ test("批次复核先读取逐单源码证据，技术拦截只在同版修订�
         while (["selecting", "reviewing"].includes(service.statuses([flow], "member")[0]?.status ?? "")) await setImmediate();
       }
       const expected = ["源码 核对独立验收", "批次 核对独立验收"];
+      if (kind.endsWith("-correction")) expected.push("修订");
       if (kind === "resume-after-batch-failure") expected.push("源码 核对独立验收", "批次 核对独立验收");
       if (kind !== "scope-block") expected.push("修订", "源码 核对并发确认", "批次 核对并发确认");
       assert.deepEqual(calls, expected);
-      const ready = kind === "pass-after-fix" || kind === "resume-after-batch-failure";
+      const ready = kind === "pass-after-fix" || kind === "resume-after-batch-failure" || kind.endsWith("-correction");
       assert.equal(service.statuses([flow], "member")[0]?.status, ready ? "pending" : "blocked");
       assert.equal(service.cards([flow], "member").length, ready ? 1 : 0);
     } finally { await service.close(); }

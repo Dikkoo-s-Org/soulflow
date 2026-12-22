@@ -192,6 +192,9 @@ export function storedProposalField(value: unknown, { id }: CheckpointRow): stri
     || !sha256HexPattern.test(value.repairAuthorization) || value.approvedAt === undefined || !value.quality
     || !["authorizing", "submitted", "uncertain"].includes(value.status))) return "repairAuthorization";
   if (value.error !== undefined && !isText(value.error)) return "error";
+  if (value.pendingCorrection !== undefined && (!isText(value.pendingCorrection) || !sha256HexPattern.test(value.pendingCorrection)
+    || !value.quality || !value.drafts || value.corrected !== undefined || value.approvedAt !== undefined
+    || !["selecting", "reviewing", "uncertain"].includes(value.status))) return "pendingCorrection";
   if (value.failureReason !== undefined && value.failureReason !== "missing-batch-sources" && value.failureReason !== "other") {
     return "failureReason";
   }
