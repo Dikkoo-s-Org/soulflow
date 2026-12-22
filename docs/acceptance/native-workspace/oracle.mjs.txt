@@ -1,0 +1,18 @@
+import {card} from './src/shelf/card.mjs';
+import {pick} from './src/runner/pick.mjs';
+import {isDeepStrictEqual as equal} from 'node:util';
+const base = {id:3,channel:'text',state:'ready',title:'  示例  '};
+const checks = [
+  [{},true], [{withdrawnAt:null},true], [{withdrawnAt:false},true],
+  [{withdrawnAt:9},true], [{withdrawnAt:''},true], [{withdrawnAt:' \t　'},true],
+  [{withdrawnAt:' 2026-12-20 '},false], [{withdrawnAt:'撤'},false],
+  [{state:'draft'},false], [{scheduledFor:'later'},false]
+];
+let cardOK=0, pickOK=0;
+for(const [fields,expected] of checks){
+  const item=Object.freeze({...base,...fields});
+  try{cardOK+=Number(equal(card(item),{title:'示例',canSchedule:expected}));}catch{}
+  try{pickOK+=Number(equal(pick([{...base,id:1},item,{...base,id:2,channel:'video'},{...base,id:4}],'text'),expected?[1,3,4]:[1,4]));}catch{}
+}
+console.log(JSON.stringify({cardOK,pickOK}));
+if(cardOK!==checks.length || pickOK!==checks.length)process.exitCode=1;

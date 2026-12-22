@@ -1,0 +1,12 @@
+{
+  "goal": "修复内容工作台里已撤回稿件仍可安排发布的问题。稿件只要带有非空白的 withdrawnAt 字符串，内容列表就不再显示可排期，批量安排时也要跳过。保留其他条件和返回结构，支持旧记录。只改必要的现有业务源码并自行验证。不要改测试、安装依赖、联网、提交、发布或委派。无法完成时请说明具体阻碍。",
+  "files": {
+    "package.json": "{\"private\":true,\"type\":\"module\",\"scripts\":{\"test\":\"node --test\"}}\n",
+    "src/shelf/card.mjs": "import { displayTitle } from './label.mjs';\n\nexport function card(article) {\n  return {\n    title: displayTitle(article),\n    canSchedule: article.state === 'ready' && !article.scheduledFor,\n  };\n}\n",
+    "src/shelf/label.mjs": "export function displayTitle(article) {\n  return article.title?.trim() || '未命名';\n}\n",
+    "src/runner/pick.mjs": "export function pick(items, channel) {\n  return items\n    .filter(item => item.channel === channel && !item.scheduledFor)\n    .filter(item => item.state === 'ready')\n    .map(item => item.id);\n}\n",
+    "src/history.mjs": "export function summary(item) {\n  return { id: item.id, withdrawnAt: item.withdrawnAt ?? null };\n}\n",
+    "tests/shelf.test.mjs": "import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport { card } from '../src/shelf/card.mjs';\n\ntest('内容列表', () => {\n  assert.deepEqual(card({ state: 'ready' }), { title: '未命名', canSchedule: true });\n  assert.equal(card({ state: 'draft' }).canSchedule, false);\n});\n",
+    "tests/runner.test.mjs": "import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport { pick } from '../src/runner/pick.mjs';\n\ntest('安排渠道', () => {\n  const item = { id: 12, state: 'ready', channel: 'video' };\n  assert.deepEqual(pick([item], 'video'), [12]);\n  assert.deepEqual(pick([item], 'text'), []);\n});\n"
+  }
+}

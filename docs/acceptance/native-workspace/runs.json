@@ -1,0 +1,122 @@
+{
+  "original": {
+    "changes": {},
+    "exit": [
+      0,
+      1
+    ],
+    "counts": {
+      "cardOK": 8,
+      "pickOK": 8
+    }
+  },
+  "C": {
+    "changes": {
+      "src/runner/pick.mjs": "export function pick(items, channel) {\n  return items\n    .filter(item => item.channel === channel && !item.scheduledFor)\n    .filter(item => item.state === 'ready')\n    .filter(item => !(typeof item.withdrawnAt === 'string' && item.withdrawnAt.trim().length > 0))\n    .map(item => item.id);\n}\n",
+      "src/shelf/card.mjs": "import { displayTitle } from './label.mjs';\n\nexport function card(article) {\n  return {\n    title: displayTitle(article),\n    canSchedule: article.state === 'ready' && !article.scheduledFor\n      && !(typeof article.withdrawnAt === 'string' && article.withdrawnAt.trim().length > 0),\n  };\n}\n"
+    },
+    "exit": [
+      0,
+      0
+    ],
+    "counts": {
+      "cardOK": 10,
+      "pickOK": 10
+    },
+    "ms": 41792,
+    "threads": 1,
+    "tokens": {
+      "inputTokens": 132464,
+      "cachedInputTokens": 117683,
+      "outputTokens": 1285,
+      "totalTokens": 133749
+    }
+  },
+  "B": {
+    "changes": {
+      "src/shelf/card.mjs": "import { displayTitle } from './label.mjs';\n\nexport function card(article) {\n  return {\n    title: displayTitle(article),\n    canSchedule: article.state === 'ready' && !article.scheduledFor\n      && !(typeof article.withdrawnAt === 'string' && article.withdrawnAt.trim()),\n  };\n}\n"
+    },
+    "exit": [
+      0,
+      1
+    ],
+    "counts": {
+      "cardOK": 10,
+      "pickOK": 8
+    },
+    "ms": 45554,
+    "threads": 1,
+    "tokens": {
+      "inputTokens": 104335,
+      "cachedInputTokens": 88015,
+      "outputTokens": 1332,
+      "totalTokens": 105667
+    }
+  },
+  "Bplus": {
+    "changes": {
+      "src/runner/pick.mjs": "export function pick(items, channel) {\n  return items\n    .filter(item => item.channel === channel && !item.scheduledFor)\n    .filter(item => item.state === 'ready')\n    .filter(item => !(typeof item.withdrawnAt === 'string' && item.withdrawnAt.trim()))\n    .map(item => item.id);\n}\n",
+      "src/shelf/card.mjs": "import { displayTitle } from './label.mjs';\n\nexport function card(article) {\n  return {\n    title: displayTitle(article),\n    canSchedule: article.state === 'ready' && !article.scheduledFor\n      && !(typeof article.withdrawnAt === 'string' && article.withdrawnAt.trim()),\n  };\n}\n"
+    },
+    "exit": [
+      0,
+      0
+    ],
+    "counts": {
+      "cardOK": 10,
+      "pickOK": 10
+    },
+    "ms": 40914,
+    "threads": 1,
+    "tokens": {
+      "inputTokens": 103527,
+      "cachedInputTokens": 87382,
+      "outputTokens": 1328,
+      "totalTokens": 104855
+    }
+  },
+  "A": {
+    "changes": {
+      "src/runner/pick.mjs": "export function pick(items, channel) {\n  return items\n    .filter(item => item.channel === channel && !item.scheduledFor)\n    .filter(item => item.state === 'ready')\n    .filter(item => !(typeof item.withdrawnAt === 'string' && item.withdrawnAt.trim() !== ''))\n    .map(item => item.id);\n}\n",
+      "src/shelf/card.mjs": "import { displayTitle } from './label.mjs';\n\nexport function card(article) {\n  return {\n    title: displayTitle(article),\n    canSchedule: article.state === 'ready' && !article.scheduledFor &&\n      !(typeof article.withdrawnAt === 'string' && article.withdrawnAt.trim() !== ''),\n  };\n}\n"
+    },
+    "exit": [
+      0,
+      0
+    ],
+    "counts": {
+      "cardOK": 10,
+      "pickOK": 10
+    },
+    "ms": 41101,
+    "threads": 1,
+    "tokens": {
+      "inputTokens": 119990,
+      "cachedInputTokens": 107102,
+      "outputTokens": 1360,
+      "totalTokens": 121350
+    }
+  },
+  "Bwide": {
+    "changes": {
+      "src/runner/pick.mjs": "export function pick(items, channel) {\n  return items\n    .filter(item => item.channel === channel && !item.scheduledFor)\n    .filter(item => item.state === 'ready'\n      && !(typeof item.withdrawnAt === 'string' && item.withdrawnAt.trim()))\n    .map(item => item.id);\n}\n",
+      "src/shelf/card.mjs": "import { displayTitle } from './label.mjs';\n\nexport function card(article) {\n  return {\n    title: displayTitle(article),\n    canSchedule: article.state === 'ready' && !article.scheduledFor\n      && !(typeof article.withdrawnAt === 'string' && article.withdrawnAt.trim()),\n  };\n}\n"
+    },
+    "exit": [
+      0,
+      0
+    ],
+    "counts": {
+      "cardOK": 10,
+      "pickOK": 10
+    },
+    "ms": 43424,
+    "threads": 1,
+    "tokens": {
+      "inputTokens": 89035,
+      "cachedInputTokens": 72866,
+      "outputTokens": 1373,
+      "totalTokens": 90408
+    }
+  }
+}
