@@ -308,10 +308,6 @@ export function createCodexInbox(workspace: string, options: {
       monitored?.finish("failed");
       return 503;
     }
-    if (!step) record?.({ kind: "request.submitted", ...trace, details: { text: prompt } });
-    const recordStart = () => record?.({ kind: "attempt.started", ...trace, details: { phase: step?.phase.title } });
-    if (attempt.started) void attempt.started.then(started => { if (started) recordStart(); });
-    else recordStart();
     active.add(attempt);
     lastMessage = "";
     const settlement = attempt.finished.then(async outcome => {
@@ -439,7 +435,21 @@ export function createCodexInbox(workspace: string, options: {
     settlements.add(settlement);
     const settled = () => { settlements.delete(settlement); };
     void settlement.then(settled, settled);
-    return 200;
+    // 先登记取消与收尾。审计回调可能同步关闭收件箱，启动失败不能留下无主任务。
+    const recordStart = () => record?.({ kind: "attempt.started", ...trace, details: { phase: step?.phase.title } });
+    try {
+      if (!step) record?.({ kind: "request.submitted", ...trace, details: { text: prompt } });
+      if (closed) {
+        attempt.close();
+        return 503;
+      }
+      if (attempt.started) void attempt.started.then(started => { if (started) recordStart(); }).catch(() => attempt.close());
+      else recordStart();
+      return closed ? 503 : 200;
+    } catch {
+      attempt.close();
+      return 503;
+    }
   }
 
   return {

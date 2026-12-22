@@ -113,6 +113,27 @@ test("[Issue #641] [AC-1] [AC-2] 单执行位补位后答复只回原开发线�
   assert.equal(card.status, "closed");
 });
 
+for (const failure of ["request.submitted", "attempt.started", "shutdown"]) {
+  test("[Issue #641] [AC-3] 启动时记录失败或关闭不会留下无主任务 " + failure, { timeout: 5000 }, async t => {
+    const runtime = createLocalCodexRuntime(1);
+    const inbox = createCodexInbox(process.cwd(), { limit: 1, answerMaxLength: 100, record(event) {
+      if (failure === event.kind) throw new Error("记录中断");
+      if (failure === "shutdown" && event.kind === "request.submitted") void inbox.close();
+    } });
+    t.after(async () => { await inbox.close(); runtime.close(); });
+    let calls = 0;
+    const start = () => inbox.startWorkspace(runtime, "alice", "B", fixture("B"), async () => {
+      calls++;
+      return "unexpected";
+    });
+    if (failure === "attempt.started") assert.notEqual(await start().finished, "completed");
+    else assert.throws(start);
+    await inbox.close();
+    assert.deepEqual(runtime.snapshot(), { capacity: 1, active: 0, queued: 0 });
+    assert.equal(calls, 0);
+  });
+}
+
 test("[Issue #641] [AC-3] 设备仍拒绝提问，不向上发布", { timeout: 5000 }, async t => {
   const events: unknown[] = [];
   const task = startCodexWorkspaceTask({ ...fixture("device"), onEvent: event => events.push(event) }, async () => "no");

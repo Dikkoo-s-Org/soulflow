@@ -21,7 +21,9 @@ SOULFLOW_TEST_NATIVE_DEVELOPMENT=1 SOULFLOW_TEST_NATIVE_IMAGE=souflow-stage2-che
   SOULFLOW_CODEX_EXECUTION_MODEL=gpt-6.1-sol node --experimental-strip-types --test tests/worker/native-dialogue.test.mts
 ```
 
-第一条使用协议替身，覆盖排队、同名任务、错误主体、取消、失联、错配回执和保存状态重载。第二条需要本机登录和隔离镜像，使用真实模型。结果只证明存活线程内的续做。未验证跨进程恢复、远端设备、自动推断答案或真实业务交付。
+第一条使用协议替身，覆盖排队、同名任务、错误主体、取消、失联、错配回执和保存状态重载。工程复核还复现了提交记录抛错或同步关闭后任务仍可执行、启动记录抛错未捕获。先登记取消和收尾，再调用记录器。三项反例均由失败转为通过，工作区命令零执行。
+
+第二条需要本机登录和隔离镜像，使用真实模型。结果只证明存活线程内的续做。未验证跨进程恢复、远端设备、自动推断答案或真实业务交付。
 
 ## 决策
 
