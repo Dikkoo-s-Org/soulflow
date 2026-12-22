@@ -8,7 +8,7 @@
 
 [#634](https://github.com/Dikkoo-s-Org/soulflow/pull/634) 用本机 93 条已批准经验做只读检索对照。原短语计数将个人记忆问题匹配到文档流程。按词、标题和词频排位后，9 个探针中 5 个选中个人记忆、设备反馈或验收编号的相关经验，4 个未选中，包含调研引用权限这一漏检风险。未外发库内正文。探针用于找反例，不能推算生产准确率。
 
-[输入回归](../../tests/codex/enterprise-context.test.mts)用合成内容、真实 App Server 和本地替身检查 10 组请求。另在隔离库让读取等待许可锁，分别取消授权和撤回经验，均未发出旧摘录。首次全检和 CI 各报 5 个旧主机协议失败，增加能力声明后设备 CLI 专项 10 项通过。普通受理仅覆盖首轮，重试须有本轮许可。[审批提示与验收环境](../project-knowledge.md#验证)可回查。未重新派发 #620，不计入真实原单。
+[输入回归](../../tests/codex/enterprise-context.test.mts)用合成内容、真实 App Server 和本地替身检查 9 组请求。另在隔离库让读取等待许可锁，分别取消授权和撤回经验，均未发出旧摘录。首次全检和 CI 各报 5 个旧主机协议失败，增加能力声明后设备 CLI 专项 10 项通过。普通受理仅覆盖首轮，重试须有本轮许可。[审批提示与验收环境](../project-knowledge.md#验证)可回查。未重新派发 #620，不计入真实原单。
 
 同版隔离工作台从 `POST /api/workflows` 发起两次调研。首次实际请求含合成短句，撤回后第二次无短句和摘录字段。常驻工作台升级后另做只读验证，授权前后对同一问题分别选出 0 句和 1 句（已批准 v4，162 字节），无关问题均为 0 句。实际库内容仅在本机内存核对，不发送给模型。
 
@@ -113,7 +113,7 @@
 
 ### 第十二单原对话准备用量
 
-[工单 #620](https://github.com/Dikkoo-s-Org/soulflow/issues/620) · [草稿 PR #621](https://github.com/Dikkoo-s-Org/soulflow/pull/621)。2026-12-22 01:33:20（UTC+8），常驻工作台 `f2036f30` 收到自然语言目标，未指定源码路径。首次正式起草找到用量、页面与身份测试，列出 11 个可编辑文件和 4 个只读文件。开发计划把四项验收写成表格，解析结果为空。工作台两次拦截，改下游工单无法修复。外部 Codex 在原对话仅将表格改为逐项编号，保留原文与上游引用，计划 v2 回读四项、无映射诊断。见 [#619](https://github.com/Dikkoo-s-Org/soulflow/issues/619)。
+[工单 #620](https://github.com/Dikkoo-s-Org/soulflow/issues/620) · [PR #621](https://github.com/Dikkoo-s-Org/soulflow/pull/621)。2026-12-22 01:33:20（UTC+8），常驻工作台 `f2036f30` 收到自然语言目标，未指定源码路径。首次正式起草找到用量、页面与身份测试，列出 11 个可编辑文件和 4 个只读文件。开发计划把四项验收写成表格，解析结果为空。工作台两次拦截，改下游工单无法修复。外部 Codex 在原对话仅将表格改为逐项编号，保留原文与上游引用，计划 v2 回读四项、无映射诊断。见 [#619](https://github.com/Dikkoo-s-Org/soulflow/issues/619)。
 
 | 事件 | 实测 |
 | --- | --- |
@@ -133,8 +133,8 @@
 
 | 原单 | 受理至主干 CI（UTC+8） | 工作台 Token 下限 | 实际分工 |
 | --- | --- | ---: | --- |
-| [#600](https://github.com/Dikkoo-s-Org/soulflow/pull/602) | 17:21:42 至 [17:55:31](https://github.com/Dikkoo-s-Org/soulflow/actions/runs/50774204470)，33 分 49 秒 | 525,253 | 仅规划，五次有用量，另一次待核对。Codex 直接开发，旧规划结束时目标已不可用，未派发设备。 |
-| [#601](https://github.com/Dikkoo-s-Org/soulflow/pull/603) | 17:22:33 至 [18:00:00](https://github.com/Dikkoo-s-Org/soulflow/actions/runs/50774952923)，37 分 27 秒 | 83,188 | 直接整理，批次复核 48,849，设备开发 34,339。隔离全检回执超时，未定位具体原因。Codex 登记接手，复核原补丁，39 项专项通过。补测复现并修复一条规则缺证掩盖其他回归，40 项通过。 |
+| [#600](https://github.com/Dikkoo-s-Org/soulflow/issues/600) → [PR #602](https://github.com/Dikkoo-s-Org/soulflow/pull/602) | 17:21:42 至 [17:55:31](https://github.com/Dikkoo-s-Org/soulflow/actions/runs/50774204470)，33 分 49 秒 | 525,253 | 仅规划，五次有用量，另一次待核对。Codex 直接开发，旧规划结束时目标已不可用，未派发设备。 |
+| [#601](https://github.com/Dikkoo-s-Org/soulflow/issues/601) → [PR #603](https://github.com/Dikkoo-s-Org/soulflow/pull/603) | 17:22:33 至 [18:00:00](https://github.com/Dikkoo-s-Org/soulflow/actions/runs/50774952923)，37 分 27 秒 | 83,188 | 直接整理，批次复核 48,849，设备开发 34,339。隔离全检回执超时，未定位具体原因。Codex 登记接手，复核原补丁，39 项专项通过。补测复现并修复一条规则缺证掩盖其他回归，40 项通过。 |
 
 - 累计 11 张原单，设备开工 10 张。设备首次通过 3/10，两端首次均通过 2/10，无外部推进交付 0/11。本轮至少 608,441 Token，未含外部 Codex。负责人实际投入和经验复用节省未知。#601 在 PR 创建前登记，工作台核验账号与审批，提交范围另由 #603 差异和独立双审核实。刷新请求超时后回读已合并和已关闭，无重复派发。
 - 另记历史复核开销。为核实 #601 关闭状态调用全量刷新后，11 张已关闭工单出现复核事件，8 张共记录 17 次模型复核，合计 553,715 Token。另 3 张复核不可用。这些用量不归入 #600、#601，也未证明所有调用都由本次刷新导致。后续优先定向回读，检查 `refresh()` 与 `syncDelivery(true)` 是否让已关闭且无变化的交付重复付费。
@@ -148,8 +148,8 @@
 
 | 原单 | 首次受理到主干 CI（UTC+8） | 早期尝试下限 | 有效批次共享 | 开发及交付复核 | 工作台合计下限 |
 | --- | --- | ---: | ---: | ---: | ---: |
-| [#594](https://github.com/Dikkoo-s-Org/soulflow/pull/599) | 16:11:13 至 [17:14:32](https://github.com/Dikkoo-s-Org/soulflow/actions/runs/50767126918)，1 小时 3 分 19 秒 | 605,528 | 764,411 | 464,350 | 1,834,289 |
-| [#595](https://github.com/Dikkoo-s-Org/soulflow/pull/596) | 16:11:14 至 [17:08:41](https://github.com/Dikkoo-s-Org/soulflow/actions/runs/50766157807)，57 分 27 秒 | 337,853 | 57,655 | 221,358 | 616,866 |
+| [#594](https://github.com/Dikkoo-s-Org/soulflow/issues/594) → [PR #599](https://github.com/Dikkoo-s-Org/soulflow/pull/599) | 16:11:13 至 [17:14:32](https://github.com/Dikkoo-s-Org/soulflow/actions/runs/50767126918)，1 小时 3 分 19 秒 | 605,528 | 764,411 | 464,350 | 1,834,289 |
+| [#595](https://github.com/Dikkoo-s-Org/soulflow/issues/595) → [PR #596](https://github.com/Dikkoo-s-Org/soulflow/pull/596) | 16:11:14 至 [17:08:41](https://github.com/Dikkoo-s-Org/soulflow/actions/runs/50766157807)，57 分 27 秒 | 337,853 | 57,655 | 221,358 | 616,866 |
 
 - #594 涉及持久化，保留了规划和模型选单。设备占用 5 位，质量检查失败且无定位。Codex 登记接手并核验原候选摘要。全量复现 7 项失败，补齐启动时序和审计预期后仍有一项恢复返回 409。已修复确认中断后的领取释放，保留未确认启动及保存失败时的阻断。接手记录的账号与审批已核验，提交及范围另查 #594、#598 与 #599 的差异。
 - #595 的第二次快照直接复用工单，未调用模型规划和选单，仍有批次复核。设备和主机首次通过。Souflow 按 #597 自行修复能力变化时的重复提交风险。工作台随后提出成员未就绪时的重试疑虑，实测会话状态无法同时满足这两个条件。Codex 未改网页代码，负责补验、裁决复核分歧和合并，按 #590 口径计外部推进。
