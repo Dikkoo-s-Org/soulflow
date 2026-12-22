@@ -86,12 +86,24 @@ flowchart TD
 
 以上是现有模块间的分工。先在具体用例里用可单测的函数根据只读快照返回下一项动作、理由、依据和重查条件。副作用仍由原模块执行，界面只读结果。开发和调研各自独立跑通后，再合并确实相同的判断。首轮不增加通用流程引擎、第二套任务数据库或固定岗位 Agent。
 
+## 让文档按需产生
+
+2026-12-22　自足的普通开发目标已可直接用首次调研和逐项验收准备工单。缺入口就查调用方，缺行为证据就运行验证。需要澄清、选型或有重大风险时保留深入规划。用户提供的规格仍按原版本保留。
+
+完整规划参考 [grilling](https://github.com/mattpocock/skills/blob/abeeaf95660ba9e8b7c753eb38f441ca707a8823/skills/productivity/grilling/SKILL.md)、[to-spec](https://github.com/mattpocock/skills/blob/abeeaf95660ba9e8b7c753eb38f441ca707a8823/skills/engineering/to-spec/SKILL.md) 和 [to-tickets](https://github.com/mattpocock/skills/blob/abeeaf95660ba9e8b7c753eb38f441ca707a8823/skills/engineering/to-tickets/SKILL.md)。
+
+优先删掉从事实生成正文再反推事实的往返。已有结构化数据就直接使用，格式解析留在外部输入和历史兼容边界。遇到新措辞先查哪条事实丢失，避免靠扩充关键词、表头正则或固定阶段来推断业务意图和授权。
+
+**首个对照。** 在 `a7933ad5` 只读回放两份已有[直读依据](../src/planning/conversation/phase-io.mts)，直接取 `material.validation` 的编号、步骤和预期，按现有接口输出，与[拆行读取](../src/planning/tickets/quality/acceptance.mts)的四项结果逐项一致。在 #620 的内存副本单独去掉 PRD、技术选型或开发计划，四项验收均未变，但[规划摘要](../src/planning/tickets/quality/packet.mts)均无法生成。旧记录带有上游引用，直接删文档会破坏版本链。
+
+[直读工单](acceptance/automated-development-results.md#直读工单的验收来源)沿用冻结验收。[自然语言目标与编译反馈](acceptance/automated-development-results.md#自然语言目标与编译反馈)验证了第二种来源。语义判断可给出操作和预期，程序校验引用连续覆盖原文、绑定版本、分配编号。来源覆盖不等于行为正确，源码和整批复核仍要查遗漏。重规划时归档旧依据，不能让不同正文共用版本。
+
 ## 现有流程的取舍
 
 | 环节与证据 | 可以省去或重做什么 | 必须保留什么 |
 | --- | --- | --- |
 | **指定单与候选发现**。[#544 的交付记录](https://github.com/Dikkoo-s-Org/soulflow/pull/545)显示原单未进入冻结的八张候选，工作台未派发。当前[取材入口](../src/workbench/demo-server.mts)将已绑定编号传给 [suggest](../src/workbench/issue/dispatch.mts)，后者仍从候选列表读取。 | 分开「按 ID 读」和「找可做的事」。利用已有的 tracker.read，尽早绑定项目与明确指令中的对象。[选单时](../src/planning/conversation/delivery-loop.mts)重验同一对象，去掉候选排名和模型再选一次的需要。不能仅凭这次历史结果断定遗漏的唯一原因。 | 已有绑定也要检查版本、正文是否完整、负责人、关联 PR、资格、依赖与编辑范围。编号出现在引用或示例中不能授予执行权。 |
-| **规划产物**。[步骤定义](../src/planning/conversation/phases.mts)已有多条路径。[派发前校验](../src/planning/tickets/quality/packet.mts)仍要求五类成果及固定上游关系。 | 对明确工单，让工单原文、有效答复和验收项直接提供依据。只补缺少的设计判断。PRD、计划按读者、跨团队依赖或交付约定生成。 | 记录每个验收项的来源和版本、必要依赖、范围及验证办法。外部约定要求文档时仍须交付。不能用空文档通过旧校验。 |
+| **规划产物**。[步骤定义](../src/planning/conversation/phases.mts)已有多条路径。[派发前校验](../src/planning/tickets/quality/packet.mts)按来源校验，只有旧文档路径要求五类成果及固定上游关系。 | 对明确工单，让工单原文、有效答复和验收项直接提供依据。只补缺少的设计判断。PRD、计划按读者、跨团队依赖或交付约定生成。 | 记录每个验收项的来源和版本、必要依赖、范围及验证办法。外部约定要求文档时仍须交付。不能用空文档通过旧校验。 |
 | **重启与改版**。[检查点](../src/planning/conversation/checkpoint.mts)同时校验步骤顺序、完成数、标题和产物位置。 | 新版本按稳定成果标识及上游版本恢复。改动只让依赖该事实的结果失效，借用已有[调研依赖判断](../src/planning/conversation/flow.mts)。 | 老记录按原版本读取。同一来源有冲突或依赖不完整时暂停相关部分。改变验收或权限后不能套用旧同意。 |
 | **双审和补证**。[复核调度](../src/workbench/issue/reviews.mts)已有整份回执复用，[复核函数](../src/planning/delivery-review.mts)再次调用时仍同时发起两项。 | 同一份可信材料中一项超时，仅补缺失的一项。缺证先查当前提交已有证明。只有确需修改实现才发起修复。 | 两项判断独立，不能把一侧答案透露给另一侧。核对仓库、工单、PR 头和基线、计划、材料摘要、规则、授权、时效与引文来源。无法证明一致则重新复核。保留阻塞意见，新提交重新双审及 CI。 |
 | **失败诊断**。[#535 和 #537 的交付记录](acceptance/automated-development-results.md)都标明回执不完整。[#546](https://github.com/Dikkoo-s-Org/soulflow/issues/546)列出需要区分的原因。 | 按原因选择动作。条数截断时可在许可和预算内补取遗漏项，超出许可时只能报告范围缺口。一次通用重试无法解决这两种问题。 | 未获准的位置和内容不得回传。证据仍不完整时不自动改码，不扩大权限。 |
