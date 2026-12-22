@@ -187,6 +187,8 @@ GitHub PR 差异按 UTF-8 字节计量，默认最多 320 KiB，可通过 `SOULF
 
 在原对话打开「项目文档」，可预览 PRD 和开发计划的 Markdown，查看历史版本，或编辑当前源文并保存为新版。预览支持标题、列表、表格、代码块和链接，内嵌 HTML 按文本呈现，图片地址不会触发远端请求。
 
+开发计划可逐行写 `AC-1：操作与预期`，也可用首列为「编号」、另有「操作」与「预期结果」的 Markdown 表格。每行填完整，示例、引用和代码不算定义。选单前若提示编号不一致，按提示选「修改 PRD」或「修改计划」，核对原文后保存新版。旧版诊断保留，改写工单无法修复上游缺项。见[隔离对照](acceptance/automated-development-results.md#验收编号与设备反馈)。
+
 保存时核对正在编辑的版本。另一成员已保存同版时，需要查看新版后再应用未保存的草稿。修订 PRD 后，原开发计划仍可查看，并保留对原 PRD 的引用。核对新版 PRD 并保存相应开发计划后才可重新拆单和授权。既有工单草稿保留在历史中。
 
 隔离工作台用设备接入样例验证了 [Markdown 编辑与预览](acceptance/markdown-docs/01-edit-preview.jpg)、[保存并重开后读取新版](acceptance/markdown-docs/02-version-readback.jpg)和[旧计划待修订](acceptance/markdown-docs/03-stale-plan.jpg)。双成员保存冲突与重启回读由 HTTP 集成测试覆盖。

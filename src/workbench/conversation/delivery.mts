@@ -2,6 +2,7 @@ import { TicketValidationError } from "../../planning/tickets/errors.mts";
 import type { IssueTracker } from "../../connections/issue-tracker.mts";
 import { matchesPlanningIssue, planningRepositories, requestedIssueTarget } from "../../planning/issue-references.mts";
 import { directPlanCurrent } from "../../planning/conversation/phase-io.mts";
+import { acceptanceBlock } from "../../planning/conversation/document-acceptance.mts";
 import { snapshotIssueCandidates } from "../../planning/project-context.mts";
 import { issueRevision } from "../../connections/issue-tracker.mts";
 import { randomUUID } from "node:crypto";
@@ -72,6 +73,8 @@ export function createConversationDelivery(github: Pick<ReturnType<typeof create
   }
   function currentProposal(p: IssueProposal, flow: Flow | undefined) {
     if (!flow || !validated(p, flow)) return false;
+    // 恢复检查点前或保存失败时，旧卡也不能授权。已批准的发布仍按原凭据核对。
+    if (p.approvedAt === undefined && acceptanceBlock(flow)) return false;
     if (flow.direct) {
       const direct = flow.direct;
       const repo = tracker?.repo ?? flow.project?.github.repo;
@@ -246,12 +249,13 @@ export function createConversationDelivery(github: Pick<ReturnType<typeof create
         return save(blocked);
       }
     }
-    if (requested === null) {
-      if (prior && (prior.approvedAt !== undefined || !["pending", "uncertain", "blocked"].includes(prior.status))) return false;
-      if (prior?.status === "blocked") return false;
+    const error = requested === null ? "无法核对指定工单所属的仓库，请检查仓库连接后重新规划。" : acceptanceBlock(flow);
+    if (error) {
+      if (prior && (prior.actor !== actor || prior.approvedAt !== undefined || !["pending", "uncertain", "blocked"].includes(prior.status))) return false;
+      if (prior?.status === "blocked" && prior.error === error) return false;
       const blocked = prior ?? { id: randomUUID(), actor, flowId: flow.id, planId: plan.id, version: plan.version,
         base, createdAt: Date.now(), items: [] };
-      return save({ ...blocked, status: "blocked", error: "无法核对指定工单所属的仓库，请检查仓库连接后重新规划。" });
+      return save({ ...blocked, status: "blocked", error });
     }
     // 重启时不能直接恢复旧审批卡。保留旧提案供追溯，重新读取目标并生成独立审批标识。
     const restored = (requested || flow.direct) && prior?.status === "pending" && prior.approvedAt === undefined && !checkedTargets.has(prior.id);

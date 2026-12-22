@@ -5,6 +5,7 @@ import { scrubAuditText } from "../../audit/redaction.mts";
 import { isStoredResearchEvaluation } from "./research-evaluation.mts";
 import { isText } from "../../audit/checkpoint-validation.mts";
 import { definitions, planningPath, publicResearchHeader, publicResearchQuery, type PlanningRoute } from "./phases.mts";
+import { documentAcceptanceIds } from "./document-acceptance.mts";
 import type { ArtifactKind, ArtifactVersion, ClarificationOrigin, Flow, Phase, PhaseTarget, PlanningRound } from "./state.mts";
 import { isRecord, isPositiveInteger } from "../../audit/checkpoint-validation.mts";
 
@@ -29,8 +30,14 @@ export function documentEvidenceMarkers(text: string) {
   return text.matchAll(evidenceMarker);
 }
 
+export function trimDocument(text: string) {
+  // 保留首个代码块的缩进，去掉它会把示例变成正式验收正文。
+  const body = text.replace(/^(?:[ \t]*\r?\n)+/u, "");
+  return /^(?: {4}| {0,3}\t)/u.test(body) ? body.trimEnd() : body.trim();
+}
+
 export function stripDocumentEvidence(text: string): string {
-  return text.replace(evidenceMarker, "").trim();
+  return trimDocument(text.replace(evidenceMarker, ""));
 }
 
 function publicText(value: unknown): value is string {
@@ -79,7 +86,7 @@ function readEvidenceSource(value: unknown, repository: DocumentArtifact["reposi
 
 function documentData(sections: DocumentArtifact["sections"], repository: DocumentArtifact["repositorySource"],
   definitions: readonly unknown[], statements: readonly unknown[], previousDiagnostics: readonly Diagnostic[] = [],
-  codePaths?: readonly string[]): DocumentData {
+  codePaths?: readonly string[], savedIds?: readonly string[]): DocumentData {
   const evidence: Evidence[] = [];
   const conclusions: Conclusion[] = [];
   const restricted = new Set([...definitions, ...statements].filter(value => isRecord(value)
@@ -144,7 +151,7 @@ function documentData(sections: DocumentArtifact["sections"], repository: Docume
   const criteriaSection = sections.findIndex(section => section.title === "验收条件");
   const requirementLines = criteriaSection < 0 ? undefined : sections[criteriaSection]?.text.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
   const acceptanceIds = requirementLines ? requirementLines.map((_line, index) => `AC-${index + 1}`)
-    : [...new Set(sections.flatMap(section => section.text.split(/\r?\n/).flatMap(line => acceptanceLine.exec(line)?.[1] ?? [])))];
+    : savedIds ? [...savedIds] : [...new Set(sections.flatMap(section => documentAcceptanceIds(section.text)))];
   if (requirementLines) {
     const seen = new Set<string>();
     requirementLines.forEach((line, index) => {
@@ -172,7 +179,7 @@ export function readDocumentEvidence(sections: DocumentArtifact["sections"], rep
   const statements: unknown[] = [];
   const diagnostics: Diagnostic[] = [];
   const clean = sections.map((section, sectionIndex) => ({ title: section.title,
-    text: section.text.replace(evidenceMarker, (_marker, json: string | undefined) => {
+    text: trimDocument(section.text.replace(evidenceMarker, (_marker, json: string | undefined) => {
       try {
         const value: unknown = JSON.parse(json?.trim() ?? "");
         if (!isRecord(value) || (value.evidence !== undefined && !Array.isArray(value.evidence))
@@ -183,7 +190,7 @@ export function readDocumentEvidence(sections: DocumentArtifact["sections"], rep
         statements.push(...(Array.isArray(value.conclusions) ? value.conclusions : []));
       } catch { diagnostics.push({ code: "invalid", id: "metadata", sectionIndex }); }
       return "";
-    }).trim(),
+    })),
   }));
   // 修订没有重新提供依据时，仅保留正文仍出现的旧结论，重新按缺失来源处理。
   for (const conclusion of previous) {
@@ -197,13 +204,23 @@ export function readDocumentEvidence(sections: DocumentArtifact["sections"], rep
   return documentData(clean, repository, definitions, statements, diagnostics, codePaths);
 }
 
+// 早期检查点没有编号。只在脱敏正文一致时复用解析结果，文档释放后不留跨会话索引。
+const legacyIds = new WeakMap<DocumentArtifact, { texts: string[]; ids: readonly string[] }>();
+
 export function projectArtifact(artifact: DocumentArtifact): DocumentArtifact {
   const repositorySource = isRepositorySource(artifact.repositorySource) ? {
     repo: artifact.repositorySource.repo, revision: artifact.repositorySource.revision,
   } : undefined;
   // 旧记录中的标记不代表曾获准读取，不从标记或当前项目快照补造历史来源。
   const sections = artifact.sections.map(({ title, text }) => ({ title, text: stripDocumentEvidence(text) }));
-  const data = documentData(sections, repositorySource, artifact.evidence ?? [], artifact.conclusions ?? [], artifact.evidenceDiagnostics ?? []);
+  // 展示已校验的版本编号与同期诊断。轮询不重新解释历史正文，只有未存编号时才补读。
+  const cached = legacyIds.get(artifact);
+  const unchanged = cached && cached.texts.length === sections.length && sections.every((section, i) => section.text === cached.texts[i]);
+  const data = documentData(sections, repositorySource, artifact.evidence ?? [], artifact.conclusions ?? [],
+    artifact.evidenceDiagnostics ?? [], undefined, artifact.acceptanceIds ?? (unchanged ? cached.ids : undefined));
+  if (!artifact.acceptanceIds && !unchanged && data.acceptanceIds && artifact.kind !== "requirements") {
+    legacyIds.set(artifact, { texts: sections.map(section => section.text), ids: [...data.acceptanceIds] });
+  }
   const evaluation = artifact.kind === "research" ? artifact.researchEvaluation : undefined;
   const checked = evaluation && isStoredResearchEvaluation(evaluation, { ...artifact, sections },
     { id: evaluation.flowId, prompt: evaluation.question?.text, source: { id: evaluation.question?.id } }, true)
