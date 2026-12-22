@@ -6,6 +6,7 @@ import { uuidPattern, isListOf, isPositiveInteger, isRecord, isText } from "../.
 import type { CheckpointRow } from "../../audit/contracts.mts";
 import { sha256HexPattern } from "../../integrity/sha256.mts";
 import type { Artifact, Flow, PlanningRound } from "./state.mts";
+import { goalRequirements } from "./goal.mts";
 import { definitions, isPlanningRoute, phaseAt, planningPath } from "./phases.mts";
 import { isStoredResearchEvaluation } from "./research-evaluation.mts";
 
@@ -53,6 +54,7 @@ function isPlanningRound(value: unknown): value is PlanningRound {
   if (value.formalDelivery !== undefined && (value.formalDelivery !== true
     || value.route === "full" || value.route === "research-only")) return false;
   const expected = planningPath(value.route, value.formalDelivery === true);
+  if (value.route === "goal" && !value.formalDelivery) return false;
   const steps = value.steps;
   return steps.length === expected.length && value.completed <= expected.length
     && expected.every((step, ordinal) => step === steps[ordinal]);
@@ -202,6 +204,11 @@ export function storedFlowField(payload: unknown, row: CheckpointRow): string | 
   if (replan !== undefined && (!isRecord(replan) || !isText(replan.batchId) || !isText(replan.findings)
     || !optionalText(replan.previousRevision) || (replan.sourcePaths !== undefined && !isListOf(replan.sourcePaths, isText)))) return "flow.replan";
   if (!optionalText(payload.planText)) return "planText";
+  if (flow.goal !== undefined || planning?.route === "goal") {
+    if (!isRecord(flow.goal) || !isRecord(admission) || admission.promptSha256 !== admissionDigest(flow.prompt)
+      || !isText(payload.planText) || !payload.planText.trim()
+      || !goalRequirements(flow as unknown as Flow, payload.planText)) return "flow.goal";
+  }
   if (flow.direct !== undefined) {
     if (!isRecord(flow.direct) || !isRecord(admission) || admission.promptSha256 !== admissionDigest(flow.prompt)
       || attempt !== undefined || !isText(payload.planText)

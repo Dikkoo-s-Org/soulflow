@@ -10,7 +10,7 @@ import { isDeepStrictEqual } from "node:util";
 import type { Checkpoint } from "../../audit/contracts.mts";
 import type { ConversationDeliveryEvent } from "./events.mts";
 import { IssueDeliverySourcesChanged, type SourceHandoff } from "../../execution/issue/source-handoff.mts";
-import { currentDevelopmentPlan, type Flow } from "../../planning/conversation/flow.mts";
+import { currentGitHubBasis, type Flow } from "../../planning/conversation/flow.mts";
 import type { DeliveryReviewScope } from "../../planning/delivery-review.mts";
 import { acceptanceCriteria, qualityBatchCurrent, qualityCurrent, qualityPacket, reviewTicketSources,
   type BatchAcceptance, type QualityReviewer } from "../../planning/tickets/quality.mts";
@@ -30,8 +30,8 @@ import { createEvidenceControl, type IssueProposal, proposalCheckpoint, storedPr
 
 export type { IssueProposal } from "./proposal.mts";
 
-const proposalSource = (flow: Flow) => flow.direct?.blocked && directPlanCurrent(flow)
-  ? flow.source : currentDevelopmentPlan(flow);
+const proposalSource = (flow: Flow, planText?: string) => flow.direct?.blocked && directPlanCurrent(flow)
+  ? flow.source : currentGitHubBasis(flow, planText);
 const valid = (p: IssueProposal, flow: Flow | undefined) => {
   const plan = flow && proposalSource(flow);
   return plan?.id === p.planId && plan.version === p.version;
@@ -75,6 +75,9 @@ export function createConversationDelivery(github: Pick<ReturnType<typeof create
     if (!flow || !validated(p, flow)) return false;
     // 恢复检查点前或保存失败时，旧卡也不能授权。已批准的发布仍按原凭据核对。
     if (p.approvedAt === undefined && acceptanceBlock(flow)) return false;
+    if (flow.goal && (flow.requestedBy !== p.actor || !github.permits(p.actor)
+      || p.base !== flow.project?.repository?.revision
+      || (tracker?.repo ?? flow.project?.github.repo)?.toLowerCase() !== flow.project?.github.repo?.toLowerCase())) return false;
     if (flow.direct) {
       const direct = flow.direct;
       const repo = tracker?.repo ?? flow.project?.github.repo;
@@ -230,10 +233,11 @@ export function createConversationDelivery(github: Pick<ReturnType<typeof create
   }
 
   function begin(flow: Flow, planText?: string, retry = false) {
-    const plan = proposalSource(flow);
+    const plan = proposalSource(flow, planText);
     const base = flow.project?.repository?.revision;
     const actor = flow.requestedBy;
     if (abort.signal.aborted || !plan || !base || !planText || !actor || !github.permits(actor)) return false;
+    if (flow.goal && !handlesTickets(flow, planText)) return false;
     const prior = [...proposals.values()].reverse().find(p => p.flowId === flow.id && p.planId === plan.id && p.version === plan.version);
     const requested = requestedTarget(flow);
     if (flow.direct) {

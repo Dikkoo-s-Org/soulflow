@@ -1,7 +1,7 @@
 import type { RecordEvents } from "../audit/contracts.mts";
 import type { MemberEvent } from "./events.mts";
 import type { createLocalDispatch } from "../local-dispatch/batch.mts";
-import { currentDevelopmentPlan, type createConversationFlows, type Flow, type readPlanRevision } from "../planning/conversation/flow.mts";
+import { currentGitHubBasis, type createConversationFlows, type Flow, type readPlanRevision } from "../planning/conversation/flow.mts";
 import type { createAcceptance } from "./acceptance.mts";
 import type { createConversationDelivery } from "./conversation/delivery.mts";
 import type { Member } from "./members.mts";
@@ -27,7 +27,7 @@ export function createPlanRevision({ flows, dispatch, acceptance, issuePlanning,
     if (!replanEnabled || flow.status !== "ready" || member?.id === "reviewer"
       || (flow.requestedBy && flow.requestedBy !== actor) || (!flow.requestedBy && member)
       || hasBatchLock(flow.id)) return;
-    const plan = currentDevelopmentPlan(flow);
+    const plan = currentGitHubBasis(flow);
     if (!plan && !flow.direct?.blocked) return;
     const runs = dispatch?.list() ?? [];
     if (hasAcceptanceLock(flow, runs)) return;

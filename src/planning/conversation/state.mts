@@ -180,6 +180,11 @@ export type DirectPreparation = {
 export type Flow = {
   id: string;
   direct?: DirectPreparation;
+  goal?: {
+    planSha256: string;
+    sourceSha256: string;
+    validation: { criterion: string; source: string; procedure: string; expected: string }[];
+  };
   planning?: PlanningRound;
   planningHistory?: readonly PlanningRound[];
   prompt: string;

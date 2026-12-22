@@ -275,7 +275,7 @@ export function checkDocumentAcceptance(artifact: DocumentArtifact, parents: rea
     ...changed.map(id => ({ code: "acceptance-mismatch" as const, id, sectionIndex: 0 }))] };
 }
 
-function readPlanningDecision(input: string | undefined): (Record<string, unknown> & { reason: string }) | undefined {
+export function readPlanningDecision(input: string | undefined): (Record<string, unknown> & { reason: string }) | undefined {
   try {
     const value: unknown = JSON.parse(input ?? "");
     if (isRecord(value) && typeof value.reason === "string" && value.reason.trim() && value.reason.length <= 200) {

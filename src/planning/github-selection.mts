@@ -7,7 +7,7 @@ import { scrubAuditText } from "../audit/redaction.mts";
 import { issueRevision, type IssueDetail } from "../connections/issue-tracker.mts";
 import { deliveryPlanMaxFiles, parseDeliveryPlan } from "../delivery/plan.mts";
 import { codeEditFileBytes } from "../config/runtime.mts";
-import { currentDevelopmentPlan, type Flow } from "./conversation/flow.mts";
+import { currentGitHubBasis, type Flow } from "./conversation/flow.mts";
 import { acceptanceCriteria, prepareVerifiedDraft, readVerification, verificationSchema, type Verification } from "./tickets/quality.mts";
 import { snapshotIssueCandidates } from "./project-context.mts";
 import { directPlanCurrent } from "./conversation/phase-io.mts";
@@ -100,7 +100,7 @@ export function createGitHubSelector(workspace: string, options: { model?: strin
   runSelection: RunSelection) {
   return async (flow: Flow, planText: string, issues: readonly IssueDetail[], signal: AbortSignal) => {
     const revision = flow.project?.repository?.revision;
-    const plan = currentDevelopmentPlan(flow);
+    const plan = currentGitHubBasis(flow, planText);
     if (!revision || !gitSha1Pattern.test(revision) || !plan) throw Error("缺少冻结的仓库和计划版本。");
     const discoveredIssue = flow.discoveredIssue;
     const candidates = discoveredIssue ? issues.filter(issue => issue.number === discoveredIssue.number) : issues;
