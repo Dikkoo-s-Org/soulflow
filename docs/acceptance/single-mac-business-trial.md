@@ -1,6 +1,6 @@
 # 单 Mac 日常开发与团队业务验收
 
-2026-11-29。首版双机技术验收 #67 已通过。日常开发优先使用一台 Mac、同一个 Codex 登录、多个 souflow 对话。双机保留为可用执行方式。真实多 Codex 账号派发另行验证。 [首版技术验收与截图](issue107-auto-delivery/README.md#首版技术验收结果) · [单机同账号实测](codex-account-dispatch.md)
+2026-11-29。首版双机技术验收 #67 已通过。本页描述当时的工作台试用配置，使用一台 Mac、同一个 Codex 登录、多个 souflow 对话。双机保留为可用执行方式。真实多 Codex 账号派发另行验证。当前维护入口见[工程约定](../../AGENTS.md)。 [首版技术验收与截图](issue107-auto-delivery/README.md#首版技术验收结果) · [单机同账号实测](codex-account-dispatch.md)
 
 ## 团队业务验收还差什么
 
