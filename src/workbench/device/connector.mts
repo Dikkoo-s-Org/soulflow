@@ -3,7 +3,7 @@ import type { CodeWorkerConfig } from "../../config/runtime.mts";
 
 export function connector(endpoint: URL, config: { id: string; key: string; certificate: string }, limits: CodeWorkerConfig) {
   return (path: "check" | "wait" | "receipt" | "excerpt", value: object | undefined, signal: AbortSignal) => new Promise<{
-    status: number; offer?: unknown; excerpt?: unknown;
+    status: number; offer?: unknown; excerpt?: unknown; offersExcerpt?: boolean;
   }>((fulfill, reject) => {
     const payload = value === undefined ? undefined : JSON.stringify(value);
     const maxBytes = path === "wait" ? limits.waitBodyBytes : limits.messageBytes;
@@ -25,7 +25,8 @@ export function connector(endpoint: URL, config: { id: string; key: string; cert
         try {
           const status = response.statusCode ?? 503;
           const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString("utf8")) : {};
-          fulfill({ status, offer: body?.offer, ...(path === "excerpt" ? { excerpt: body?.excerpt } : {}) });
+          fulfill({ status, offer: body?.offer, ...(path === "excerpt" ? { excerpt: body?.excerpt } : {}),
+            ...(path === "wait" && response.headers["souflow-excerpt"] === "1" ? { offersExcerpt: true } : {}) });
         } catch (error) { reject(error); }
       });
     });

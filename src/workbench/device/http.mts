@@ -60,6 +60,10 @@ export async function handleCodeWorkerRequest(request: IncomingMessage, response
         response.once("close", () => connection.abort());
         const local = request.socket.remoteAddress === request.socket.localAddress;
         const result = await pool.poll({ id, name: identity.name, ...capacity, local }, connection.signal);
+        // 在消息预算之外声明可选能力，不改变派发摘要和旧设备收到的响应体。
+        if (local && result.status === 200 && result.offer && pool.offersExcerpt(result.offer.id)) {
+          response.setHeader("Souflow-Excerpt", "1");
+        }
         send(result.status, result.status === 200 ? { offer: result.offer } : {});
       } else {
         const receipt = readCodeReceipt(body.receipt, pool.config);

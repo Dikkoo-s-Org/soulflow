@@ -199,7 +199,7 @@ async function main() {
         journal.remove(job.id);
       }
       const active = new Map<string, Promise<void>>();
-      async function run(offer: CodeOffer, job: Pending) {
+      async function run(offer: CodeOffer, job: Pending, offersExcerpt: boolean) {
         let completed: ReceiptContent;
         const state: { failureStage: WorkerFailureStage } = { failureStage: "checkout" };
         const patchState = { diagnostics: [] as PatchDiagnostic[], attempt: 1 as 1 | 2, applying: false };
@@ -209,13 +209,13 @@ async function main() {
           const deadline = AbortSignal.any([stop.signal, AbortSignal.timeout(timeoutMs)]);
           completed = await doWork(offer, root, checkImage, timeoutMs, deadline,
             async (detail, at) => { await publish(offer, detail, at); }, stage => { state.failureStage = stage; }, patchState,
-            stage => journal.recordTokenTurn(job, stage), undefined, starts.beforeStart(offer), async (signal, deliver) => {
+            stage => journal.recordTokenTurn(job, stage), undefined, starts.beforeStart(offer), offersExcerpt ? async (signal, deliver) => {
               const result = await send("excerpt", { instance: journal.instance, id: offer.id, digest: offer.digest,
                 round: patchState.attempt }, AbortSignal.any([deadline, signal]));
               if (!signal.aborted && !deadline.aborted && result.status === 200 && typeof result.excerpt === "string") {
                 deliver(result.excerpt);
               }
-            });
+            } : undefined);
         } catch (error) {
           stop.signal.throwIfAborted();
           if (state.failureStage === "patch") patchState.diagnostics.push(patchFailureDiagnostic(error, patchState.attempt, patchState.applying));
@@ -258,7 +258,7 @@ async function main() {
           if (!offer || offer.work.repo.toLowerCase() !== capacity.repo) throw Error("设备收到无效或仓库不匹配的工单。");
           if (active.has(offer.id)) { await sleep(limits.retryMs, undefined, { signal: stop.signal }); continue; }
           const job = journal.register(offer);
-          const task = run(offer, job).then(() => journal.remove(offer.id)).catch(error => {
+          const task = run(offer, job, !!result.offersExcerpt).then(() => journal.remove(offer.id)).catch(error => {
             if (error instanceof DeviceJobInterrupted) journal.remove(offer.id);
             else if (!stop.signal.aborted) { process.exitCode = 1; halt(); }
           }).finally(() => { active.delete(offer.id); });

@@ -156,6 +156,7 @@ export function createCodeWorkerPool(store: Checkpoint<WorkerAttempt, RemoteCode
   return {
     config,
     modelStartReceipt,
+    offersExcerpt: (id: string) => !!running.get(id)?.excerpt,
     async sendExcerpt(device: { id: string; instance: string }, job: { id: string; digest: string; round: number },
       signal: AbortSignal, connected: () => boolean, send: (text: string) => void) {
       const active = running.get(job.id);
@@ -165,7 +166,8 @@ export function createCodeWorkerPool(store: Checkpoint<WorkerAttempt, RemoteCode
         return !signal.aborted && running.get(job.id) === active && allowed.has(device.id)
           && row?.device === device.id && row.instance === device.instance && row.digest === job.digest
           && ((job.round === 1 && row.state === "accepted") || (job.round === 2 && row.state === "started"))
-          && (!row.startVersion || (row.modelStarts?.length === job.round && !row.modelStarts.at(-1)?.thread))
+          // 普通工单的受理只证明首轮。再次生成必须有本轮尚未确认的启动许可。
+          && (row.startVersion ? row.modelStarts?.length === job.round && !row.modelStarts.at(-1)?.thread : job.round === 1)
           && permitsWork(device.id, row) && connected();
       };
       if (!current()) return;

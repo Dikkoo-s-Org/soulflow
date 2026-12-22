@@ -41,7 +41,8 @@ for await (const line of createInterface({ input: process.stdin })) {
       assert.deepEqual(snapshot, config.snapshot, "提案返回前源码、权限和归档必须仍与冻结版本一致");
       const diagnostic = request.params.input.some(item => item.type === "text"
         && item.text.includes(JSON.stringify({ code: "edit-count", count: 129 })));
-      appendFileSync(config.capture, JSON.stringify({ schema: request.params.outputSchema, snapshot, diagnostic }) + "\n");
+      const excerpt = JSON.stringify(request.params.additionalContext ?? {}).includes("FIXTURE_EXCERPT_633");
+      appendFileSync(config.capture, JSON.stringify({ schema: request.params.outputSchema, snapshot, diagnostic, excerpt }) + "\n");
       const count = prior.length ? config.secondCount : 129;
       const edits = Array.from({ length: count }, (_, index) => ({ path: config.path,
         before: "export const x" + index + " = " + index + ";", after: "export const x" + index + " = 41;" }));
@@ -106,12 +107,13 @@ async function ingressFixture(t: TestContext, secondCount: number) {
   }
   const start: typeof startCodexReadOnlyTask = options => startCodexReadOnlyTask({ ...options,
     command: [process.execPath, join(root, "codex.mjs"), config] });
-  async function verifyRequests(count: number) {
+  async function verifyRequests(count: number, firstExcerpt = false) {
     const records = (await readFile(capture, "utf8")).trim().split("\n").filter(Boolean).map(line => JSON.parse(line));
     assert.equal(records.length, count);
     for (const [index, record] of records.entries()) {
       assert.deepEqual(record.schema, codeResultSchema);
       assert.deepEqual(record.snapshot, snapshot);
+      assert.equal(record.excerpt, firstExcerpt && index === 0);
       assert.equal(record.diagnostic, index === 1, "仅第二次生成携带 edit-count=129 纠正通知");
     }
   }
@@ -180,7 +182,7 @@ test("[AC-2] [Issue #517] 普通本地任务发送共享结构且 129 项只生�
   } finally { await dispatch.close(); }
 });
 
-for (const scenario of ["host-interrupted", "tested", "patch-failed", "rejected-evidence", "rejected-failure-evidence", "rejected-terminal"] as const) test(
+for (const scenario of ["host-interrupted", "tested", "excerpt-withdrawn", "patch-failed", "rejected-evidence", "rejected-failure-evidence", "rejected-terminal"] as const) test(
   `[AC-2] [Issue #517] 设备 CLI 合成协议领单和 129 项纠正回执 · ${scenario}`, { timeout: 25_000 }, async t => {
   const secondCount = scenario === "patch-failed" || scenario === "rejected-failure-evidence" ? 129 : 1;
   const fixture = await ingressFixture(t, secondCount);
@@ -197,6 +199,8 @@ for (const scenario of ["host-interrupted", "tested", "patch-failed", "rejected-
   let offered = false, terminalReceipt: CodeReceipt | undefined;
   let finish!: (receipt: CodeReceipt) => void, fail!: (error: unknown) => void;
   const completion = new Promise<CodeReceipt>((resolve, reject) => { finish = resolve; fail = reject; });
+  const excerpts = scenario === "excerpt-withdrawn";
+  const rounds: number[] = [];
   const server = createServer({ cert: certificate, key: await readFile(join(fixture.root, "key.pem")) }, async (req, res) => {
     try {
       assert.equal(req.headers.authorization, `Bearer ${token}`);
@@ -208,7 +212,13 @@ for (const scenario of ["host-interrupted", "tested", "patch-failed", "rejected-
         const ready = !offered && message.ready;
         if (offered && message.ready && terminalReceipt) finish(terminalReceipt);
         if (ready) offered = true; else await delay(30);
+        if (ready && excerpts) res.setHeader("Souflow-Excerpt", "1");
         res.end(JSON.stringify({ offer: ready ? offer : null }));
+      } else if (excerpts && req.url === `/v1/code-workers/${device}/excerpt`) {
+        assert.equal(message.id, offer.id);
+        assert.equal(message.digest, offer.digest);
+        rounds.push(message.round);
+        res.end(JSON.stringify(message.round === 1 ? { excerpt: "FIXTURE_EXCERPT_633" } : {}));
       } else {
         assert.equal(req.url, `/v1/code-workers/${device}/receipt`);
         const receipt = readCodeReceipt(message.receipt);
@@ -291,7 +301,8 @@ for (const scenario of ["host-interrupted", "tested", "patch-failed", "rejected-
     assert.equal(await readFile(fixture.dockerLog, "utf8"), secondCount === 1 ? "install\ncheck\n" : "");
     assert.equal((await readdir(workerRoot)).some(name => name.startsWith("issue-")), false);
     assert.equal(await readFile(join(fixture.repo, path), "utf8"), fixture.original);
-    await fixture.verifyRequests(2);
+    assert.deepEqual(rounds, excerpts ? [1, 2] : []);
+    await fixture.verifyRequests(2, excerpts);
   } finally {
     child.kill("SIGTERM");
     try { await exited; }

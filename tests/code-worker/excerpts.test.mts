@@ -4,6 +4,27 @@ import { createCodeWorkerPool } from "../../src/execution/code-worker/pool.mts";
 import { modelStartRequest } from "../../src/execution/code-worker/protocol.mts";
 import { database, digest, first, second, revalidate, work } from "./fixtures.mts";
 
+test("[AC-3] [Issue #633] 未启用逐轮许可时受理凭据只覆盖首轮", async t => {
+  const pool = createCodeWorkerPool(database().checkpoint, new Set([first.id]));
+  const stop = new AbortController();
+  t.after(() => { stop.abort(); pool.close(); });
+  const execution = assert.rejects(pool.execute(work, stop.signal, 5000, () => {}, revalidate,
+    undefined, undefined, false, undefined, undefined, async (_, send) => send("example")));
+  const delivery = await pool.poll(first, stop.signal);
+  assert.ok(delivery.status === 200 && delivery.offer);
+  const job = { id: delivery.offer.id, digest: delivery.offer.digest };
+  const seen: number[] = [];
+  const read = (round: number) => pool.sendExcerpt(first, { ...job, round }, stop.signal, () => true, () => seen.push(round));
+  assert.equal(pool.offersExcerpt(job.id), true);
+  assert.equal(pool.receipt(first, { ...job, at: 1, phase: "accepted" }), 200);
+  await read(1);
+  assert.equal(pool.receipt(first, { ...job, at: 2, phase: "started", thread: "started" }), 200);
+  await read(2);
+  assert.deepEqual(seen, [1]);
+  stop.abort();
+  await execution;
+});
+
 test("[AC-3] [Issue #633] 开工后只发给获准设备的当前轮，重试要重查，撤销、重放和恢复均不泄漏", async t => {
   const { checkpoint, audit } = database();
   const devices = new Set([first.id, second.id]);
