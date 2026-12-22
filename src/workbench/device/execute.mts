@@ -24,7 +24,8 @@ export async function doWork(offer: CodeOffer, root: string, image: string, time
   patchState: { diagnostics: PatchDiagnostic[]; attempt: 1 | 2; applying: boolean },
   beginTokenTurn: (stage: WorkerTokenTurn["stage"]) => (usage: NonNullable<WorkerTokenTurn["usage"]>) => void,
   startTask: typeof startCodexReadOnlyTask = startCodexReadOnlyTask,
-  beforeStart?: (round: number) => Promise<(thread: string) => Promise<void>>) {
+  beforeStart?: (round: number) => Promise<(thread: string) => Promise<void>>,
+  excerpt?: Parameters<typeof startCodexReadOnlyTask>[0]["excerpt"]) {
   if (offer.startVersion && !beforeStart) throw Error("设备缺少逐轮启动许可通道。");
   const work = offer.work;
   const target = await mkdtemp(join(root, "issue-"));
@@ -65,7 +66,7 @@ export async function doWork(offer: CodeOffer, root: string, image: string, time
     if (native) await install();
     const { checked, output, codexTiming, codexInterval } = await prepareDeviceProposal({
       offer, target, workspace, sources, image, native, signal, publish, enter, patchState,
-      beginTokenTurn, startTask, beforeStart,
+      beginTokenTurn, startTask, beforeStart, excerpt,
     });
     if (!native) await install();
     enter("patch");

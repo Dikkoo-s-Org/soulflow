@@ -5,7 +5,7 @@ import { publicResearchQuery } from "../../planning/conversation/phases.mts";
 import type { Checkpoint, RecordEvents } from "../../audit/contracts.mts";
 import type { CodexInboxEvent } from "../events.mts";
 import { maxQuestionsPerDecision, readDecisionAnswers } from "../../decisions/questions.mts";
-import { startCodexQuestionAttempt, startCodexReadOnlyTask, type CodexAttemptEvent } from "../../execution/codex/attempt.mts";
+import { startCodexQuestionAttempt, startCodexReadOnlyTask, type CodexAttemptEvent, type ExperienceLookup } from "../../execution/codex/attempt.mts";
 import { finishCodexTask } from "../../execution/codex/admission.mts";
 import { runtimeTimeout } from "../../config/runtime.mts";
 import { researchEvaluationPrompt } from "../../planning/conversation/research-evaluation.mts";
@@ -56,6 +56,7 @@ export function createCodexInbox(workspace: string, options: {
   startResearchEvaluation?: typeof startCodexReadOnlyTask;
   researchModel?: string | undefined;
   researchTimeoutMs?: number;
+  experience?: ExperienceLookup;
   researchContext?: (flow: Flow, base: string | undefined, signal: AbortSignal, send: (extra: string) => void) => Promise<void> | undefined;
   planningContext?: (flow: Flow, scope: PlanningUseScope) => ReturnType<typeof createPlanningExperience> | undefined;
   record?: RecordEvents<CodexInboxEvent>;
@@ -265,7 +266,16 @@ export function createCodexInbox(workspace: string, options: {
       const query = step?.phase.title === "调研" && !step.flow.discoveredIssue && !step.flow.replan
         ? publicResearchQuery(step.flow.prompt) : undefined;
       const researchContext = step?.phase.title === "调研" && options.researchContext;
+      const repo = step?.flow.project?.github.repo;
+      const lookup = repo && step && (step.phase.title === "调研" || scope) && options.experience?.(repo, step.flow.prompt);
       attempt = startAttempt({ workspace, prompt, onEvent, answerMaxLength, admissionGroup: flowId,
+        ...(lookup && step ? { excerpt: async (signal, send) => {
+          const claim = step.current();
+          if (!claim || phaseBinding(step) !== binding) return;
+          await lookup(signal, text => {
+            if (!closed && step.current() === claim && phaseBinding(step) === binding) send(text);
+          });
+        } } : {}),
         ...(step && researchContext ? { lateUntrustedContext: (base, signal, send) => researchContext(step.flow, base, signal, send) } : {}),
         ...(planning && scope ? { lateContextPurpose: "planning" as const,
           onPlanningAdmission: id => { scope.attemptId = id; },

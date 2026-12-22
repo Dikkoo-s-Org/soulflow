@@ -203,6 +203,11 @@ function createSingleWorkbenchServer(receiptDelay?: number, live?: LiveOptions, 
   );
   const localCodex = initialize(() => createLocalCodexRuntime(dispatchConcurrency, issueUsage, repository?.codex));
   let knowledge: Knowledge | undefined;
+  const experience = (repository: string, goal: string) => async (signal: AbortSignal, send: (text: string) => void) => {
+    if (live && knowledge && repository.toLowerCase() === knowledge.repo) {
+      await knowledge.sendExcerpt(live[0], goal, signal, send);
+    }
+  };
   let queueFlows: ReturnType<typeof createConversationFlows> | undefined;
   let ticketDrafts: ReturnType<typeof createTicketDrafts> | undefined;
   const { codex, inbox, flows, dispatch, acceptance, github, issuePlanning, issueAmendments } = initialize(
@@ -216,6 +221,7 @@ function createSingleWorkbenchServer(receiptDelay?: number, live?: LiveOptions, 
       const codex = live ? createCodexInbox(live[0], {
         limit: limits.codex, answerMaxLength,
         ...(knowledgeDatabase && personal && repo ? {
+          experience,
           researchContext: (flow, base, signal, send) => knowledge && researchExperienceInput(live[0], knowledge, flow, base, signal, send),
           planningContext: (flow, scope) => knowledge && createPlanningExperience(live[0], knowledge, flow, scope),
         } : {}),
@@ -279,7 +285,7 @@ function createSingleWorkbenchServer(receiptDelay?: number, live?: LiveOptions, 
         ...(codexAccounts ? { codexAccounts } : {}) }));
       const prepare = monitor && issueDelivery && createIssueDeveloper(monitor, {
         ...issueDelivery, root: `${database}.artifacts/github`, startTask: readOnly,
-        ...(knowledgeDatabase && personal && live && issueTracker ? { precedents: {
+        ...(knowledgeDatabase && personal && live && issueTracker ? { experience, precedents: {
           workspace: live[0], checkoutRepo: issueTracker.remoteRepo ?? issueTracker.repo,
           read: (issue, proof) => github?.developmentPrecedents(issue, proof) ?? [],
         } } : {}),

@@ -11,12 +11,15 @@ import { contentDigest, type CodeOffer, type CodeReceipt, type CodeWork, type Co
 import { describePatchDiagnostics } from "../patch-diagnostics.mts";
 import { validIsolationDiagnostics } from "../isolation-evidence.mts";
 import { projectCodeWorkerSnapshot } from "./snapshot.mts";
+import type { Excerpt } from "../codex/attempt.mts";
 
 type Ready = { device: CodeWorkerDevice; send: (offer?: CodeOffer) => void };
 type WorkTarget = Pick<CodeWork, "repo" | "issue"> & { plan: Pick<CodeWork["plan"], "flowId"> };
 type Running = { offer: CodeOffer; settled: (receipt: CodeReceipt) => void; started: (thread: string) => void; startedReceipt?: string; interrupt: () => void;
   revalidate: () => Promise<void>;
   startGuard?: ModelStartGuard;
+  excerpt?: Excerpt;
+  excerptRound?: number;
   verifyCandidate?: (receipt: Extract<CodeReceipt, { phase: "failed" }>) => boolean };
 const largestFileBytes = (work: CodeWork) => Math.max(0, ...work.files.map(file => file.bytes ?? 0));
 const supportsFileBytes = (device: CodeWorkerDevice, bytes: number) => bytes <= (device.editFileBytes ?? legacyCodeEditFileBytes);
@@ -153,6 +156,25 @@ export function createCodeWorkerPool(store: Checkpoint<WorkerAttempt, RemoteCode
   return {
     config,
     modelStartReceipt,
+    offersExcerpt: (id: string) => !!running.get(id)?.excerpt,
+    async sendExcerpt(device: { id: string; instance: string }, job: { id: string; digest: string; round: number },
+      signal: AbortSignal, connected: () => boolean, send: (text: string) => void) {
+      const active = running.get(job.id);
+      if (!active?.excerpt || (active.excerptRound ?? 0) >= job.round) return;
+      const current = () => {
+        const row = attempts.get(job.id);
+        return !signal.aborted && running.get(job.id) === active && allowed.has(device.id)
+          && row?.device === device.id && row.instance === device.instance && row.digest === job.digest
+          && ((job.round === 1 && row.state === "accepted") || (job.round === 2 && row.state === "started"))
+          // 普通工单的受理只证明首轮。再次生成必须有本轮尚未确认的启动许可。
+          && (row.startVersion ? row.modelStarts?.length === job.round && !row.modelStarts.at(-1)?.thread : job.round === 1)
+          && permitsWork(device.id, row) && connected();
+      };
+      if (!current()) return;
+      // 只在运行闭包里保留轮次。主机恢复、设备重放都不能重新获取正文。
+      active.excerptRound = job.round;
+      await active.excerpt(signal, text => { if (current()) send(text); });
+    },
     permits: (id: string) => allowed.has(id),
     hasAvailableDevice: (repo: string, issue: number, flowId: string, requiredFileBytes = 0) =>
       !closed && availableTargets({ repo, issue, plan: { flowId } }, requiredFileBytes).length > 0,
@@ -340,7 +362,8 @@ export function createCodeWorkerPool(store: Checkpoint<WorkerAttempt, RemoteCode
     async execute(work: CodeWork, signal: AbortSignal, timeoutMs: number, started: (thread: string) => void,
       revalidate: (signal: AbortSignal) => Promise<void>,
       verifyCandidate?: (receipt: Extract<CodeReceipt, { phase: "failed" }>) => boolean,
-      offered?: (attemptId: string) => void, deferIfNoDevice = false, startGuard?: ModelStartGuard, optionalContext?: string) {
+      offered?: (attemptId: string) => void, deferIfNoDevice = false, startGuard?: ModelStartGuard, optionalContext?: string,
+      excerpt?: Excerpt) {
       if (!validCodeWork(work, config)) throw Error("已批准的远端工单上下文无效。");
       if (startGuard && !workerDigest.test(startGuard.version)) throw Error("模型启动证据版本无效。");
       if ([...attempts.values()].some(row => row.repo.toLowerCase() === work.repo.toLowerCase() && row.issue === work.issue
@@ -409,6 +432,7 @@ export function createCodeWorkerPool(store: Checkpoint<WorkerAttempt, RemoteCode
             settle();
           };
           running.set(id, { offer, settled: settle, started, interrupt: interrupted,
+            ...(excerpt ? { excerpt } : {}),
             ...(startGuard ? { startGuard } : {}),
             revalidate: () => revalidate(executionDeadline),
             ...(verifyCandidate ? { verifyCandidate } : {}) });

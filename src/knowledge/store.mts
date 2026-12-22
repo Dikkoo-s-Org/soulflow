@@ -1,5 +1,6 @@
 import postgres from "postgres";
-import { rankResearchPaths } from "./retrieval.mts";
+import { rankResearchPaths, selectExcerpt } from "./retrieval.mts";
+import { excerptGrant } from "./config.mts";
 import { isCurrent, nextEntry, projectDraft, type Draft, type Entry, type Snapshot, type Command,
   type ResearchPath, type ResearchPermission, type PlanningCommand, type PlanningPermission,
   type PlanningUseScope, type PlanningUseEvent } from "./entries.mts";
@@ -131,6 +132,19 @@ export function openKnowledge(database: string, repository: string, candidates: 
   // 锁内只做最终读取、本机仓库核对与同步发送。远端核验和向量计算不阻塞用户撤销。
   async function lockPermissions(sql: postgres.TransactionSql) {
     await sql`SELECT pg_advisory_xact_lock(hashtextextended(${repo}, 0))`;
+  }
+
+  async function sendExcerpt(workspace: string, question: string, signal: AbortSignal, send: (text: string) => void) {
+    if (signal.aborted || !await excerptGrant(workspace, repo)) return;
+    const selected = selectExcerpt(question, await list(true));
+    if (!selected || signal.aborted) return;
+    await db.begin(async sql => {
+      await lockPermissions(sql);
+      const [current] = await sql<Pick<Entry, "version" | "status">[]>`SELECT version, status FROM public.souflow_experience
+        WHERE repo = ${repo} AND id = ${selected.id} ORDER BY version DESC LIMIT 1`;
+      if (current?.version !== selected.version || current.status !== "approved" || !await excerptGrant(workspace, repo)) return;
+      if (!signal.aborted && isCurrent(selected.id, new Set(sources().keys()))) send(selected.text);
+    });
   }
 
   async function researchPathAvailable(sql: typeof db | postgres.TransactionSql = db) {
@@ -303,7 +317,7 @@ export function openKnowledge(database: string, repository: string, candidates: 
   }
 
   return { repo, refresh, change, history, list, canReview, researchPathAvailable, researchPermissions, currentResearchPaths,
-    recommendResearchPaths, sendCurrent, planningAvailable, planningPermissions, planningUsage, recordPlanningUsage,
+    recommendResearchPaths, sendCurrent, sendExcerpt, planningAvailable, planningPermissions, planningUsage, recordPlanningUsage,
     recommendPlanningPaths, sendPlanning, close: () => db.end() };
 }
 

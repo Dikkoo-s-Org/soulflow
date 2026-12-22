@@ -5,7 +5,7 @@ import type { RemoteHandoff } from "../../execution/remote/handoff.mts";
 
 export async function handleCodeWorkerRequest(request: IncomingMessage, response: ServerResponse,
   pool: CodeWorkerPool, handoff: RemoteHandoff) {
-  const route = /^\/v1\/code-workers\/([a-f0-9-]{36})\/(check|wait|receipt)$/.exec(request.url ?? "");
+  const route = /^\/v1\/code-workers\/([a-f0-9-]{36})\/(check|wait|receipt|excerpt)$/.exec(request.url ?? "");
   if (!route?.[1] || !workerId.test(route[1])) return false;
   const id = route[1];
   function send(status: number, body: object = {}) {
@@ -42,7 +42,17 @@ export async function handleCodeWorkerRequest(request: IncomingMessage, response
       if (typeof instance !== "string" || !workerId.test(instance)) { send(422); return true; }
       const identity = handoff.identifyCodeDevice(id, request.headers.authorization, instance);
       if (identity.status !== 200) { send(identity.status); return true; }
-      if (route[2] === "wait") {
+      if (route[2] === "excerpt") {
+        const { id: job, digest, round } = body;
+        // 企业摘录只沿已认证的同机连接交接。设备不能指定问题、仓库或经验编号。
+        if (!request.socket.remoteAddress || request.socket.remoteAddress !== request.socket.localAddress) { send(403); return true; }
+        if (typeof job !== "string" || typeof digest !== "string" || (round !== 1 && round !== 2)) { send(422); return true; }
+        const connection = new AbortController();
+        response.once("close", () => connection.abort());
+        await pool.sendExcerpt({ id, instance }, { id: job, digest, round }, connection.signal,
+          () => handoff.canAuthenticateCodeDevice(id, request.headers.authorization), excerpt => send(200, { excerpt }));
+        if (!response.headersSent) send(200);
+      } else if (route[2] === "wait") {
         const capacity = readWorkerCapacity(body, pool.config.maxSlots);
         if (!capacity) { send(422); return true; }
         if (response.destroyed) return true;
@@ -50,6 +60,10 @@ export async function handleCodeWorkerRequest(request: IncomingMessage, response
         response.once("close", () => connection.abort());
         const local = request.socket.remoteAddress === request.socket.localAddress;
         const result = await pool.poll({ id, name: identity.name, ...capacity, local }, connection.signal);
+        // 在消息预算之外声明可选能力，不改变派发摘要和旧设备收到的响应体。
+        if (local && result.status === 200 && result.offer && pool.offersExcerpt(result.offer.id)) {
+          response.setHeader("Souflow-Excerpt", "1");
+        }
         send(result.status, result.status === 200 ? { offer: result.offer } : {});
       } else {
         const receipt = readCodeReceipt(body.receipt, pool.config);

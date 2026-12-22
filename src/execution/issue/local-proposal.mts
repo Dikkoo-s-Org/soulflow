@@ -29,6 +29,7 @@ export async function runLocalProposal(options: {
   retryInstruction: Readonly<Record<DeliveryFailure["reason"], string>>;
   diagnostic: PatchIssue | undefined;
   untrustedContext: Readonly<Record<string, unknown>>;
+  excerpt?: Parameters<typeof startCodexReadOnlyTask>[0]["excerpt"];
   previousCandidate: IssueInput["previousCandidate"];
   previousFailure: IssueInput["previousFailure"];
   reviewFix: boolean;
@@ -51,6 +52,7 @@ export async function runLocalProposal(options: {
   const safePriorPatch = priorPatch ? scrubAuditText(priorPatch) : undefined;
   const startId = sha256Hex(randomUUID());
   const attempt = startTask({
+    excerpt: options.excerpt,
     ...accountOptions,
     issueUsage: { issue: number, stage: reviewFix ? "review-fix" : diagnostic || previousFailure ? "patch-retry" : "development" },
     workspace, admissionGroup: flowId ?? `issue:${number}`, ...(model ? { model } : {}), localLoginOnly: true, outputSchema: codeResultSchema,
