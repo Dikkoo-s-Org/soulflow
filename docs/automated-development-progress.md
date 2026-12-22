@@ -2,6 +2,10 @@
 
 [路线图与验收条件](automated-development-reliability-plan.md) · [效果报告](acceptance/automated-development-results.md) · [前八批交接记录](automated-development-reliability-plan.md#历史交接记录)
 
+## 2026-12-22 收窄自研范围
+
+[#655](https://github.com/Dikkoo-s-Org/soulflow/issues/655) 按[实际交付缺口](long-term-development-plan.md#旧计划逐项取舍)调整八阶段计划。现有入口、数据和在途恢复路径不变，取消通用调度与研究评分器排期。下一份图文先直接使用 Codex 和专业工具。未增加真实开发原单。
+
 ## 2026-12-22 开始个人内容运营
 
 原生 Codex 直接开发 [#653](https://github.com/Dikkoo-s-Org/soulflow/issues/653)，[口述到文章](acceptance/content/README.md)复用工作台已有的只读会话与共享执行位。开发过程与产品内的成稿调用分别记录。第四阶段继续验收，真实开发原单数不变。

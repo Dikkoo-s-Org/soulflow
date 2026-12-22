@@ -1,6 +1,6 @@
 # 原型的模块与审计设计
 
-本文说明现有实现。[按任务性质设计 souflow](task-driven-architecture.md)记录下一版的设计方向、现状审查、验证和迁移顺序。提案中的按需文档和跨计划换单尚未启用。
+本文说明现有实现。哪些能力继续维护见[长期方案](long-term-development-plan.md)。[按任务性质设计 souflow](task-driven-architecture.md)保留当时的方案、反例和迁移分析，不能据此推断已启用或需要新建某项功能。
 
 ## 模块与所有权
 
