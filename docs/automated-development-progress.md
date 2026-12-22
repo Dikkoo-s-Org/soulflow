@@ -2,6 +2,10 @@
 
 [路线图与验收条件](automated-development-reliability-plan.md) · [效果报告](acceptance/automated-development-results.md) · [前八批交接记录](automated-development-reliability-plan.md#历史交接记录)
 
+## 2026-12-22 开始个人内容运营
+
+原生 Codex 直接开发 [#653](https://github.com/Dikkoo-s-Org/soulflow/issues/653)，[口述到文章](acceptance/content/README.md)复用工作台已有的只读会话与共享执行位。开发过程与产品内的成稿调用分别记录。第四阶段继续验收，真实开发原单数不变。
+
 ## 2026-12-22 归档轮询的偶发失败
 
 原生 Codex 直接维护 [#618](https://github.com/Dikkoo-s-Org/soulflow/issues/618)。[受控回放](acceptance/automated-development-results.md#归档轮询的偶发失败)复现了临时响应副本被回收后原正文不可读。改由页面单次读取，测试从页面核对身份和答案。工作台运行逻辑不变。这次维护没有跨任务依赖，仍需用新业务目标验证协调收益。
