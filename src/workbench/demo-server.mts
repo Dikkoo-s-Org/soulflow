@@ -105,7 +105,7 @@ function createSingleWorkbenchServer(receiptDelay?: number, live?: LiveOptions, 
   dispatchConcurrency = readDispatchConcurrency({}), githubExecutionMode = readGitHubExecutionMode({}),
   dispatchAdapters, project, members, issueTracker, verifyIssue, issueDelivery, candidateDiscovery, autoPlanIssues,
   memberTrackers, hostName = hostname(), codexAccounts, remoteLan, codeDevices, qualityReviewer, ticketSourceReviewer, qualityModel,
-  createWorkers = createCodeWorkerPool, stageBackfill, autoMerge, candidateProjects, githubCreateFiles, knowledgeDatabase,
+  createWorkers = createCodeWorkerPool, stageBackfill, autoMerge, candidateProjects, githubCreateFiles, localNativeRepoId, knowledgeDatabase,
 }: WorkbenchOptions = {}, repository?: RepositoryWorkbenchContext) {
   const createFilesAllowed = (!repository && githubExecutionMode === "local" && issueDelivery?.conversation)
     ? githubCreateFiles : undefined;
@@ -285,6 +285,10 @@ function createSingleWorkbenchServer(receiptDelay?: number, live?: LiveOptions, 
         ...(codexAccounts ? { codexAccounts } : {}) }));
       const prepare = monitor && issueDelivery && createIssueDeveloper(monitor, {
         ...issueDelivery, root: `${database}.artifacts/github`, startTask: readOnly,
+        ...(personal && codex && githubExecutionMode === "local" && localNativeRepoId ? { native: {
+          repoId: localNativeRepoId,
+          start: (title, input, run, waiting) => codex.startWorkspace(localCodex, "personal", title, input, run, waiting),
+        } } : {}),
         ...(knowledgeDatabase && personal && live && issueTracker ? { experience, precedents: {
           workspace: live[0], checkoutRepo: issueTracker.remoteRepo ?? issueTracker.repo,
           read: (issue, proof) => github?.developmentPrecedents(issue, proof) ?? [],

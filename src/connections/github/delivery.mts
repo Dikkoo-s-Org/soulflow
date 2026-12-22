@@ -58,6 +58,11 @@ export function createGitHubDelivery(repo: string, api: (args: string[]) => Prom
   const [owner, name] = remoteRepo.split("/");
   const apiRepo = `repos/${remoteRepo}`;
   const repoKey = remoteRepo.toLowerCase();
+  function publicId(metadata: { visibility?: unknown; private?: unknown; full_name?: unknown; id?: unknown }) {
+    if (metadata.visibility === "public" && metadata.private === false && typeof metadata.full_name === "string"
+      && metadata.full_name.toLowerCase() === repoKey && typeof metadata.id === "number" && Number.isSafeInteger(metadata.id)
+      && metadata.id > 0) return String(metadata.id);
+  }
   const url = `https://github.com/${remoteRepo}.git`;
   async function git(args: string[], signal: AbortSignal, env?: NodeJS.ProcessEnv, rawOutput = false) {
     // 凭据只进入固定 Git 命令。测试与 Codex 不使用此环境，也不读取全局 Git 助手。
@@ -342,13 +347,17 @@ export function createGitHubDelivery(repo: string, api: (args: string[]) => Prom
       return updated;
     },
     async checkout(target, signal) {
-      const { default_branch: base } = JSON.parse(await api([apiRepo]));
+      const metadata = JSON.parse(await api([apiRepo]));
+      const base = metadata.default_branch;
       const { login: author, id } = JSON.parse(await api(["user"]));
       if (typeof base !== "string" || !base || !/^[a-z0-9][a-z0-9-]{0,38}$/i.test(author) || !Number.isSafeInteger(id)) {
         throw Error("无法核对 GitHub 默认分支或作者。");
       }
       await git(["clone", "--template=", "--single-branch", "--branch", base, "--", url, target], signal);
-      return { base, author, email: `${id}+${author}@users.noreply.github.com` };
+      const repoId = publicId(metadata);
+      return { base, author, email: `${id}+${author}@users.noreply.github.com`, ...(repoId ? { publicRepo: {
+        repo, id: repoId, current: async () => publicId(JSON.parse(await api([apiRepo]))) === repoId,
+      } } : {}) };
     },
     async publish({ workspace, issue, branch, base, head, title, body }, signal) {
       if (!Number.isSafeInteger(issue) || !isIssueBranch(branch, issue) || !revision.test(head)) {
