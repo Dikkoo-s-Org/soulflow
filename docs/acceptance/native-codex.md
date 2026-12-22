@@ -2,6 +2,27 @@
 
 2026-12-21 · [工单 #604](https://github.com/Dikkoo-s-Org/soulflow/issues/604) · [设备配置与回退](../architecture.md#设备端原生-codex-开发)
 
+## 单执行位协调两个原生开发会话
+
+2026-12-22 · [#641](https://github.com/Dikkoo-s-Org/soulflow/issues/641) · 基线 `2eabd862` · Node 22.17.1、Codex CLI 0.179.0、gpt-6.1-sol、本机 Docker。外部 Codex 负责实现与编排实验。Souflow 使用一个本机执行位、原调度器与收件箱管理两条临时线程，各有独立工作副本。测试程序只对指定任务的预设选择题提交已知答案，不代答开放问题。
+
+两次先尝试直接用原生用户提问，均在答复前停止并返回待核对。第二次观测到 `item/tool/requestUserInput` 的 `isBlocking=false`。让模型等待的文字无法证明执行位可用。改用 App Server 的同步动态工具。首次建线程时因隔离模式缺少显式基础指令而启动失败。补齐后用本机替身服务核对工具清单，仅见两个工作区工具，替身未执行任务。
+
+| 真实运行 | 两会话总耗时 | A Token | B Token | 结果 |
+| --- | ---: | ---: | ---: | --- |
+| 观察协议事件类型 | 23.96 秒 | 2,387 | 1,432 | 通过 |
+| 直接启动，无诊断代理 | 22.38 秒 | 2,371 | 1,416 | 通过 |
+
+A 将导出值从 2 改为 3 并提问，执行位归零。B 在另一副本改为 11 并结束，此时 A 仍为 3。程序给 A 回答 9，A 在原线程改为 9，B 仍为 11。每次独立核对都在容器执行断言、重建提案并确认原件仍为 2。两次均只有两个不同线程各启动一次。用量按两条成功线程的 App Server 回调统计，不含前期失败探测和外部 Codex。
+
+```sh
+node --experimental-strip-types --test tests/codex/workspace-dialogue.test.mts
+SOULFLOW_TEST_NATIVE_DEVELOPMENT=1 SOULFLOW_TEST_NATIVE_IMAGE=souflow-stage2-check:node22-git-umask \
+  SOULFLOW_CODEX_EXECUTION_MODEL=gpt-6.1-sol node --experimental-strip-types --test tests/worker/native-dialogue.test.mts
+```
+
+第一条使用协议替身，覆盖排队、同名任务、错误主体、取消、失联、错配回执和保存状态重载。第二条需要本机登录和隔离镜像，使用真实模型。结果只证明存活线程内的续做。未验证跨进程恢复、远端设备、自动推断答案或真实业务交付。
+
 ## 决策
 
 **#604 的历史结论。** 保留原生能力，按工单启用。日常开发沿用直接 Codex。本组小而明确的任务中，旧补丁模式按时合格最多、等待最短。原生模式能够在同一会话里看见失败、改文件和复测，尚无换成默认模式的依据。下一次优先验证需要探索和反复调试的真实任务。
