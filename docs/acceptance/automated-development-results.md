@@ -2,6 +2,20 @@
 
 [路线图及试验目标](../automated-development-reliability-plan.md#对照方法) · [功能交付进度](../automated-development-progress.md)
 
+## 源码补查对照
+
+2026-12-22 · [#637](https://github.com/Dikkoo-s-Org/soulflow/issues/637) 在基线 `b9cc282c` 与本次实现分别调用 `freezePlanningSources`。固定代码树 `4d50639b`，问题为“在工作台原对话里查看多个会话的执行进度、需要我决定的事和最终交付结果。”，沿用 8 个文件及默认字节上限。核对 `src/workbench/` 下的 `public/conversation/view.mjs`、`http/delivery.mts` 和 `http/decision.mts`。下表字节为已读正文之和。
+
+| 三条完整路径的输入位置 | 入口命中 | 正文字节 |
+| --- | --- | --- |
+| 均不提供 | 0 → 1 | 73,748 → 86,937 |
+| 仅放在辅助材料 | 0 → 3 | 73,748 → 84,007 |
+| 仅放在优先路径 | 3 → 3 | 84,007 → 84,007 |
+
+前两组先取执行测试与实现，再从平级目录的共同命名找到对话页面。页面调用 `renderDeliverySummary` 和 `renderInterruptedDecisions`，名称帮助第二组挑出两个接口，不能据此断言页面调用这两个接口。第一组仍缺接口。给原问题末尾追加 ` conversation delivery decision` 反而两版都未命中，说明选材仍对措辞敏感。
+
+早期试验逐词补查，把“混合诊断是否允许自动续派？”带到自动合并。将纯名称补查收敛到一个入口后，该题与“项目计划超限为什么影响选单？”的八个文件集合与基线一致。“设备执行位与文件负载有什么关系？”用 `src/workbench/device/execute.mts` 替换 `tests/code-worker/fixtures.mts`。各次选材零模型调用，未验证答案、Token 成本或完整开发成功率。保留 [#500](https://github.com/Dikkoo-s-Org/soulflow/issues/500) 的新题与答案质量对照。
+
 ## 企业经验与个人记忆
 
 2026-12-22 · [#632](https://github.com/Dikkoo-s-Org/soulflow/pull/632) 用临时配置和虚构记忆对照。原命令、规划和普通只读入口可带入个人摘要。统一关闭记忆后，六组请求均无标记。全局 AGENTS.md 仍可能加载，命令模式保留原文件权限。个人记忆开关不能代替宿主隔离。

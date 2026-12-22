@@ -1,0 +1,49 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { freezePlanningSources } from "../../src/workbench/frozen-planning-sources.mts";
+import { frozenNavigationFixture } from "./fixtures/navigation.mts";
+
+const files = {
+  "tests/orders.test.mts": 'import { subtotal } from "../src/orders.mts"; test("orders", () => subtotal());',
+  "src/orders.mts": 'import { orderTotal } from "./order-total.mts"; export function subtotal() { return orderTotal(); }',
+  "src/order-total.mts": 'import { tax } from "./tax.mts"; export function orderTotal() { return tax; }',
+  "src/tax.mts": "export const tax = 1;",
+  "src/refunds.mts": "export const refund = 2;",
+  "src/other.mts": "export const other = 3;",
+};
+
+test("[Issue #637] [AC-1] 保留命中测试和实现后，独立退款入口不被订单导入链挤掉", async t => {
+  const { repo, evidence } = await frozenNavigationFixture(t, files);
+  const { revision } = evidence.repository;
+  const selection = await freezePlanningSources(repo, revision, ["src/other.mts"], 3, { question: "orders 和 refunds" });
+  assert.deepEqual(selection?.files.map(file => file.path), ["tests/orders.test.mts", "src/orders.mts", "src/refunds.mts"]);
+});
+
+test("[Issue #637] [AC-2] 问题点名函数时，真实引用优先于材料中的独立入口", async t => {
+  const { repo, evidence } = await frozenNavigationFixture(t, files);
+  const priority = ["tests/orders.test.mts", "src/orders.mts"];
+  const result = await freezePlanningSources(repo, evidence.repository.revision, ["src/refunds.mts"], 3,
+    { question: "subtotal() 如何计算 refunds", priority });
+  assert.deepEqual(result?.files.map(file => file.path), [...priority, "src/order-total.mts"]);
+});
+
+test("[Issue #637] [AC-1] 只命中目录时参考平级模块的共同入口，不靠路径字序", async t => {
+  const { repo, evidence } = await frozenNavigationFixture(t, {
+    ...files,
+    "src/billing/cache.mts": "export const unrelated = 1;",
+    "src/portal/billing/page.mts": "export function showBilling() { showInvoice(); /* showOther(); */ }",
+    "src/portal/support/page.mts": "export const support = 2;",
+    "src/portal/customers/page.mts": "export const customers = 3;",
+    "src/invoice.mts": "export const invoice = 4;",
+  });
+  const { revision } = evidence.repository;
+  const query = { question: "orders 和 billing" };
+  const result = await freezePlanningSources(repo, revision, [], 3, query);
+  assert.deepEqual(result?.files.map(file => file.path),
+    ["tests/orders.test.mts", "src/orders.mts", "src/portal/billing/page.mts"]);
+  const related = await freezePlanningSources(repo, revision, ["src/other.mts", "src/invoice.mts"], 4, query);
+  assert.equal(related?.files[3]?.path, "src/invoice.mts");
+  assert.match(related?.files[3]?.reason ?? "", /待核对/);
+  const noise = await freezePlanningSources(repo, revision, ["src/other.mts", "src/missing.mts"], 4, query);
+  assert.equal(noise?.files[3]?.path, "src/order-total.mts");
+});
