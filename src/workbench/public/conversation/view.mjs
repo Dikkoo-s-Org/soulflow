@@ -3,6 +3,7 @@ import { currentWork, progressOverview, workDetails } from "./progress.mjs";
 
 function readyMessage(flow) {
   if (flow.planning?.route === "research-only") return "调研已完成。";
+  if (flow.planning?.formalDelivery && !flow.selectionPlanProblem) return "交付依据已就绪，尚未取得选单结果。";
   if (!flow.selectionPlanProblem) return "项目文档已就绪。";
   const reason = flow.selectionPlanProblem === "missing" ? "当前提交缺少项目计划，请核对配置路径并提交文件。"
     : flow.selectionPlanProblem === "too-long" ? "项目计划超过读取上限，请精简到 16,000 个 UTF-16 码元以内并提交。"
@@ -89,8 +90,8 @@ export function createConversationView(node, actionButton, post, github, promptB
     if (conversationMessage.textContent !== flow.prompt) conversationMessage.textContent = flow.prompt;
     const waiting = pending.filter(request => request.flowId === flow.id).length;
     const claimed = flow.status === "running" && flow.planningStarted === false;
-    const deliveryStatus = { selecting: "正在根据开发计划准备工单…",
-      reviewing: "正在复核项目文档和 GitHub 工单…",
+    const deliveryStatus = { selecting: "正在准备 GitHub 工单…",
+      reviewing: "正在复核交付依据和 GitHub 工单…",
       blocked: "GitHub 工单未通过质量校验。",
       pending: proposal?.createsIssues ? "新工单已复核。请在「待决策」核对建单和派发范围。" : "已选好 GitHub 工单。请在「待决策」确认授权范围。",
       authorizing: proposal?.createsIssues ? "授权已记录，正在创建并认领 GitHub Issue…" : "授权已记录，正在认领 GitHub 工单…",
@@ -141,7 +142,8 @@ export function createConversationView(node, actionButton, post, github, promptB
           list.append(node("li", "", `${names[step]} · ${state}`));
         }
         return [node("p", "", `调研 v${round.researchVersion} · ${round.reason}`), list,
-          ...(round.formalDelivery && active ? [node("p", "muted", "开发计划保存后进入正式工单准备。实际结果见下方交付状态。")] : [])];
+          ...(round.formalDelivery && active && round.completed < round.steps.length
+            ? [node("p", "muted", "确认交付依据后直接准备工单。")] : [])];
       };
       const summary = path ? `规划进度 · ${path.completed}/${path.steps.length}` : "规划进度";
       progress.replaceChildren(node("summary", "", summary),

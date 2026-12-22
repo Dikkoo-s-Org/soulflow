@@ -62,7 +62,7 @@ export function createLocalDispatchPlanner({ workspace, split, routing, monitor,
     const editLimit = Math.min(maxEditPaths(github), limits?.reviewFiles ?? Infinity, limits?.deviceFiles ?? Infinity);
     if (criteria.length > maxAcceptanceCriteria) throw new TicketValidationError("工单校验未通过（验收项过多，请缩小本轮范围）。");
     const prompt = [
-      github ? `把开发计划拆成新 GitHub Issue，每张首先交付一个可向用户独立演示和验证的行为。跨界面、接口、存储只做达成该行为的改动。不要把同一行为按技术层拆成几张无法单独验证的工单。${issueWritingGuide}`
+      github ? `按原委托、验收和已有决策起草 GitHub Issue。一个完整可验证的功能用一张工单。仅在存在独立结果、真实前置或执行容量限制时拆分，不能按界面、接口和存储分层拆单。${issueWritingGuide}`
         : run.kind === "code"
         ? "把已生成的开发计划拆成本地代码工单，每单可以单独验证产物。只有确实需要前置补丁时才声明工单依赖。"
         : "把已生成的 souflow 开发计划拆成可独立验收的本地核验工单。工单只根据提供的资料和前置报告产出核验报告。",

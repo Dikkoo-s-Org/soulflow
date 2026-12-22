@@ -4,7 +4,7 @@ import { TicketValidationError } from "../errors.mts";
 import { sha256Hex } from "../../../integrity/sha256.mts";
 import type { Flow } from "../../conversation/state.mts";
 import { directPlanCurrent } from "../../conversation/phase-io.mts";
-import { goalRequirements } from "../../conversation/goal.mts";
+import { briefCurrent, goalRequirements, usesBrief } from "../../conversation/goal.mts";
 import { ticketDeliveryLines, type TicketDelivery } from "../delivery.mts";
 import { type TicketDraft, validateTicketPlan } from "../validate.mts";
 import { acceptanceCriteria, readBatchAcceptance, readVerification, type BatchAcceptance, type Verification } from "./acceptance.mts";
@@ -44,7 +44,11 @@ function planningDocuments(flow: Flow) {
   }
   const byKind = new Map<string, { id: string; version: number }>([["request", flow.source]]);
   const ids = new Set([flow.source.id]);
-  const documents = kinds.map(kind => {
+  const brief = usesBrief(flow.planning);
+  if ((brief || flow.brief) && !briefCurrent(flow)) throw new TicketValidationError("工单校验未通过：交付依据已变化。");
+  const required = brief ? kinds.filter(kind => kind === "research" || kind === "requirements"
+    || kind === "technology" && flow.planning?.route === "delivery-design") : kinds;
+  const documents = required.map(kind => {
     const found = artifacts.filter(item => item.kind === kind);
     const artifact = found[0];
     const upstream = requiredUpstream[kind].map(input => byKind.get(input));

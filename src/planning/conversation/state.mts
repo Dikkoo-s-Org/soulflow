@@ -179,6 +179,7 @@ export type DirectPreparation = {
 };
 export type Flow = {
   id: string;
+  brief?: { planSha256: string; sourceSha256: string };
   direct?: DirectPreparation;
   goal?: {
     planSha256: string;

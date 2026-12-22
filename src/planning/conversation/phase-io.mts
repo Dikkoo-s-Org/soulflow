@@ -242,7 +242,7 @@ export function makePhasePrompt(flow: Flow, phase: Phase, targets: readonly Phas
     ] : []),
     "真实权限、外部访问限制和必须先合入的依赖继续核查。实现后才能取得的验证、复核、合并或人工确认记录按实际交付阶段取证，不作为本单开工条件，也不能提前记为已验证。",
     ...(phase.title === "调研" && phase.fields.includes("规划判断") ? [
-      "首次调研同时判断范围、权限、依赖、信息缺口和技术选择。本阶段先查证现有资料，产品问题留给后续阶段。只有原始请求明确只要调研、无需文档和工单时，才使用 research-only。用户明确要求深入规划时使用 deep。",
+      "首次调研同时判断范围、权限、依赖、信息缺口和技术选择。只要调研用 research-only，明确要求规划、PRD、开发计划或调研报告用 deep，交付功能用 implementation。风险决定需要核对的取舍，不决定是否撰写文档。",
       ...(flow.requestedBy && planText && !flow.discoveredIssue && !flow.replan ? [
         "自足、无编号、无需额外设计的开发委托，在规划判断中附 checks 数组。每项仅含 source（连续原文，按顺序合起来覆盖整个委托，保留标点）、procedure（验证操作）、expected（可观察结果）。编号由系统分配，字段内不写编号。无法逐项核实时省略 checks。",
       ] : []),

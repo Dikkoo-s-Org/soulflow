@@ -7,7 +7,7 @@ import type { ConversationEvent, PhaseFailureReason } from "./events.mts";
 import { scrubAuditText } from "../../audit/redaction.mts";
 import type { ProjectContext } from "../project-context.mts";
 import { admissionDigest, storedFlowField } from "./checkpoint.mts";
-import { goalRequirements, prepareGoal } from "./goal.mts";
+import { bindBrief, briefCurrent, deliveryRound, goalRequirements, prepareGoal, usesBrief } from "./goal.mts";
 import { buildPhaseOutput, checkDocumentAcceptance, nextTargets, readDocumentEvidence, selectPlanningRound, stripDocumentEvidence, trimDocument } from "./phase-output.mts";
 import { evaluateResearchReport, isStoredResearchEvaluation, researchReport } from "./research-evaluation.mts";
 import type { ResearchEvaluator, TaskConclusionReference, TaskEvidenceBinding, TaskEvidenceObservation,
@@ -31,7 +31,7 @@ export type PhaseContinuation = {
 type RunPhase = (flow: Flow, phase: Phase, targets: readonly PhaseTarget[], planText?: string,
   continuation?: PhaseContinuation) => Promise<PhaseRunResult>;
 
-function documentVersion(flow: Flow, kind: "prd" | "development-plan") {
+function documentVersion(flow: Flow, kind: "requirements" | "prd" | "development-plan") {
   return flow.outputs.flatMap(output => output.artifacts).find(artifact => artifact.kind === kind);
 }
 
@@ -40,7 +40,7 @@ function usesPrd(plan: Artifact, prd: Artifact) {
 }
 
 export function currentDevelopmentPlan(flow: Flow) {
-  if (flow.goal || flow.planning?.route === "goal") return;
+  if (flow.goal || flow.brief || usesBrief(flow.planning) || flow.planning?.route === "goal") return;
   if (flow.direct && (flow.direct.blocked || !directPlanCurrent(flow))) return;
   const plan = documentVersion(flow, "development-plan");
   const prd = documentVersion(flow, "prd");
@@ -48,6 +48,9 @@ export function currentDevelopmentPlan(flow: Flow) {
 }
 
 export function currentGitHubBasis(flow: Flow, planText?: string) {
+  if (flow.brief || usesBrief(flow.planning)) {
+    return flow.status === "ready" && briefCurrent(flow, planText) ? documentVersion(flow, "requirements") : undefined;
+  }
   if (flow.goal || flow.planning?.route === "goal") {
     return flow.status === "ready" ? goalRequirements(flow, planText) : undefined;
   }
@@ -379,17 +382,23 @@ export function createConversationFlows(runPhase: RunPhase, limit: number, recor
         const confirmed = readClarifications?.(flow.id) ?? flow.clarifications ?? [];
         if (confirmed.length) flow.clarifications = confirmed;
         const { output, clarificationInputs } = buildPhaseOutput(flow, phase, targets, values, confirmed, !!store);
-        const researchArtifact: Artifact | undefined = output.artifacts.find(artifact => artifact.kind === "research");
-        if (researchArtifact && researchEvaluator) {
+        const next: Flow = { ...flow, outputs: [...flow.outputs, output], ...(planning ? { planning } : {}) };
+        if (research && planning && planning.route !== "research-only" && entry && planText?.trim()
+          && entry.admission.promptSha256 === admissionDigest(flow.prompt)
+          && (planning.formalDelivery || offerDelivery?.handlesTickets?.(flow, planText))) {
+          const target = offerDelivery?.directTarget?.(flow, planText);
+          if (target && target.issue === undefined) {
+            const goal = prepareGoal(next, result.at(-1), planText);
+            if (goal) Object.assign(next, goal);
+            else next.planning = deliveryRound(flow, planning, result.at(-1));
+          }
+        }
+        const researchArtifact = output.artifacts.find(artifact => artifact.kind === "research");
+        if (usesBrief(next.planning) && planText) next.brief = bindBrief(next, sha256Hex(planText));
+        // 中间调查仅作未核实材料，真正交付的调研报告仍绑定独立评价。
+        if (researchArtifact && researchEvaluator && !next.goal && !next.brief) {
           researchArtifact.researchEvaluation = await evaluateResearchReport(flow, researchArtifact, researchEvaluator);
           if (!flows.includes(flow)) return;
-        }
-        // 报告与对应版本的评价通过同一次检查点保存，不先发布未绑定的通过状态。
-        const next: Flow = { ...flow, outputs: [...flow.outputs, output], ...(planning ? { planning } : {}) };
-        if (research && planning?.formalDelivery && entry && planText?.trim()
-          && entry.admission.promptSha256 === admissionDigest(flow.prompt)) {
-          const target = offerDelivery?.directTarget?.(flow, planText);
-          if (target && target.issue === undefined) Object.assign(next, prepareGoal(next, result.at(-1), planText));
         }
         if (entry) next.status = "queued";
         if (!saveSettledPhase(next, {
@@ -509,8 +518,8 @@ export function createConversationFlows(runPhase: RunPhase, limit: number, recor
       if (!flows.includes(flow) || flow.status !== "ready" || !loadProject || atLimit()
         || (!currentGitHubBasis(flow) && !(flow.direct?.blocked && directPlanCurrent(flow)))
         || (flow.requestedBy && flow.requestedBy !== actor) || !feedback.findings.trim()) return 409;
-      const { project, planning, direct, goal, ...current } = flow;
-      const readmit = !!(direct || goal) && admissions.has(flow.id);
+      const { project, planning, direct, goal, brief, ...current } = flow;
+      const readmit = !!(direct || goal || brief) && admissions.has(flow.id);
       const previousRevision = project?.repository?.revision;
       // 换版时才归档旧需求，确保后续正文接续版本并能追溯原验收。
       const history = flow.outputs.flatMap(output => output.artifacts);
@@ -535,6 +544,7 @@ export function createConversationFlows(runPhase: RunPhase, limit: number, recor
       delete flow.planning;
       delete flow.direct;
       delete flow.goal;
+      delete flow.brief;
       if (readmit) wakeQueued();
       else launch(flow);
       return 200;

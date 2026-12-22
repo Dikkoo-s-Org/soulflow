@@ -6,7 +6,7 @@ import { uuidPattern, isListOf, isPositiveInteger, isRecord, isText } from "../.
 import type { CheckpointRow } from "../../audit/contracts.mts";
 import { sha256HexPattern } from "../../integrity/sha256.mts";
 import type { Artifact, Flow, PlanningRound } from "./state.mts";
-import { goalRequirements } from "./goal.mts";
+import { briefCurrent, goalRequirements, usesBrief } from "./goal.mts";
 import { definitions, isPlanningRoute, phaseAt, planningPath } from "./phases.mts";
 import { isStoredResearchEvaluation } from "./research-evaluation.mts";
 
@@ -51,10 +51,9 @@ function isPlanningRound(value: unknown): value is PlanningRound {
   if (!isRecord(value) || !isPlanningRoute(value.route) || !isPositiveInteger(value.researchVersion)
     || !isText(value.reason) || !value.reason.trim() || !isPositiveInteger(value.completed)
     || !Array.isArray(value.steps)) return false;
-  if (value.formalDelivery !== undefined && (value.formalDelivery !== true
-    || value.route === "full" || value.route === "research-only")) return false;
+  if (value.formalDelivery !== undefined && (value.formalDelivery !== true || value.route === "research-only")) return false;
   const expected = planningPath(value.route, value.formalDelivery === true);
-  if (value.route === "goal" && !value.formalDelivery) return false;
+  if ((value.route === "goal" || value.route === "delivery" || value.route === "delivery-design") && !value.formalDelivery) return false;
   const steps = value.steps;
   return steps.length === expected.length && value.completed <= expected.length
     && expected.every((step, ordinal) => step === steps[ordinal]);
@@ -204,6 +203,11 @@ export function storedFlowField(payload: unknown, row: CheckpointRow): string | 
   if (replan !== undefined && (!isRecord(replan) || !isText(replan.batchId) || !isText(replan.findings)
     || !optionalText(replan.previousRevision) || (replan.sourcePaths !== undefined && !isListOf(replan.sourcePaths, isText)))) return "flow.replan";
   if (!optionalText(payload.planText)) return "planText";
+  if (flow.brief !== undefined || usesBrief(planning)) {
+    if (!isRecord(flow.brief) || !isRecord(admission) || admission.promptSha256 !== admissionDigest(flow.prompt)
+      || !isText(payload.planText) || !payload.planText.trim()
+      || !briefCurrent(flow as unknown as Flow, payload.planText)) return "flow.brief";
+  }
   if (flow.goal !== undefined || planning?.route === "goal") {
     if (!isRecord(flow.goal) || !isRecord(admission) || admission.promptSha256 !== admissionDigest(flow.prompt)
       || !isText(payload.planText) || !payload.planText.trim()

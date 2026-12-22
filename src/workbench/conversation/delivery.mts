@@ -75,7 +75,7 @@ export function createConversationDelivery(github: Pick<ReturnType<typeof create
     if (!flow || !validated(p, flow)) return false;
     // 恢复检查点前或保存失败时，旧卡也不能授权。已批准的发布仍按原凭据核对。
     if (p.approvedAt === undefined && acceptanceBlock(flow)) return false;
-    if (flow.goal && (flow.requestedBy !== p.actor || !github.permits(p.actor)
+    if ((flow.goal || flow.brief) && (flow.requestedBy !== p.actor || !github.permits(p.actor)
       || p.base !== flow.project?.repository?.revision
       || (tracker?.repo ?? flow.project?.github.repo)?.toLowerCase() !== flow.project?.github.repo?.toLowerCase())) return false;
     if (flow.direct) {
@@ -239,7 +239,7 @@ export function createConversationDelivery(github: Pick<ReturnType<typeof create
     const base = flow.project?.repository?.revision;
     const actor = flow.requestedBy;
     if (abort.signal.aborted || !plan || !base || !planText || !actor || !github.permits(actor)) return false;
-    if (flow.goal && !handlesTickets(flow, planText)) return false;
+    if ((flow.goal || flow.brief) && !handlesTickets(flow, planText)) return false;
     const prior = [...proposals.values()].reverse().find(p => p.flowId === flow.id && p.planId === plan.id && p.version === plan.version);
     const requested = requestedTarget(flow);
     if (flow.direct) {
@@ -272,7 +272,7 @@ export function createConversationDelivery(github: Pick<ReturnType<typeof create
     const reuse = !requested && !flow.direct && retry && planned?.sourceReview && prior?.actor === actor && prior.base === base
       && prior.status === "uncertain" && (prior.failureReason === "missing-batch-sources" || prior.sourceReviewRequired)
       && prior.drafts?.length && creationProofCurrent(prior) ? prior : undefined;
-    if (prior?.pendingCorrection && (!reuse || !reuse.quality || reuse.quality.flowDigest !== planningDigest(snapshot)
+    if (prior?.pendingCorrection && (!reuse?.quality || reuse.quality.flowDigest !== planningDigest(snapshot)
       || !qualityBatchCurrent(reuse.quality, reviewedSelection(reuse))
       || correctionBinding(reuse, planText) !== prior.pendingCorrection)) return false;
     const p: IssueProposal = { id: reuse?.id ?? randomUUID(), flowId: flow.id, planId: plan.id, version: plan.version,
