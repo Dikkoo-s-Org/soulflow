@@ -83,7 +83,7 @@ export function createWorkbenchSnapshot({ flows, dispatch, inbox, acceptance, gi
         }
         // 只接受本次按成员投影的摘要，历史对话对象不能自行携带读取权限。
         const source: typeof flow & { preparationUsage?: unknown; planningStarted?: boolean } = flow;
-        const { clarifications, preparationUsage: _previousUsage, planningStarted: _previousStart, goal: _goal, ...shared } = source;
+        const { clarifications, preparationUsage: _previousUsage, planningStarted: _previousStart, goal: _goal, brief: _brief, ...shared } = source;
         const started = actor === flow.requestedBy ? flows.planningStarted?.(flow.id) : undefined;
         const project = (artifact: Parameters<typeof projectArtifact>[0]) => {
           const { clarificationInputs, ...published } = projectArtifact(artifact);

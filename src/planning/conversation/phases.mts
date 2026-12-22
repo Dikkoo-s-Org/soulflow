@@ -74,7 +74,9 @@ export type PlanningStep = keyof typeof phaseOrdinals | keyof typeof groupedPhas
 
 const planningPaths = {
   goal: ["research"],
-  full: ["research", "requirements", "technology", "documents", "drafts"],
+  delivery: ["research", "requirements"],
+  "delivery-design": ["research", "requirements-technology"],
+  full: ["research", "requirements", "technology", "documents"],
   simple: ["research", "integrated-documents"],
   standard: ["research", "integrated-documents"],
   "standard-clarify": ["research", "requirements", "technology-documents"],
@@ -91,7 +93,7 @@ export function isPlanningRoute(value: unknown): value is PlanningRoute {
 export function planningPath(route: PlanningRoute, formalDelivery: boolean): readonly PlanningStep[] {
   if (!formalDelivery && route === "simple") return ["research", "integrated-drafts"];
   const path = planningPaths[route];
-  return route === "full" || route === "research-only" || formalDelivery ? path : [...path, "drafts"];
+  return route === "research-only" || formalDelivery ? path : [...path, "drafts"];
 }
 
 export function phaseAt(ordinal: number, planning?: { steps: readonly PlanningStep[] }) {

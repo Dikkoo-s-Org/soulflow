@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import test, { type TestContext } from "node:test";
 import { setImmediate } from "node:timers/promises";
 import { openActivityStore } from "../../src/audit/store.mts";
-import { createConversationFlows, currentDevelopmentPlan } from "../../src/planning/conversation/flow.mts";
+import { createConversationFlows, currentDevelopmentPlan, currentGitHubBasis } from "../../src/planning/conversation/flow.mts";
 import type { StoredFlow } from "../../src/planning/conversation/state.mts";
 import { acceptanceCriteria } from "../../src/planning/tickets/quality/acceptance.mts";
 import { planningDigest } from "../../src/planning/tickets/quality/packet.mts";
@@ -29,16 +29,21 @@ async function prepare(t: TestContext, change: Record<string, unknown> = {}, req
   t.after(() => audit.close());
   const calls: string[] = [];
   let offered = 0;
+  let evaluations = 0;
   const offer = Object.assign(() => { offered++; return true; }, { directTarget: () => ({}), handlesTickets: () => formal });
   const workflow: ReturnType<typeof createConversationFlows> = createConversationFlows(async (flow, phase) => {
     const attempt = workflow.claimAdmission(flow.id);
     assert.ok(attempt && workflow.confirmAdmissionStart(flow.id, attempt));
     calls.push(phase.title);
-    const values = phase.fields.map(field => `已有资料 ${field}`);
+    const values = phase.fields.map(field => field === "目标与范围" ? request : field === "验收条件"
+      ? "AC-1 打开空列表，显示暂无订单\nAC-2 打开非空列表，显示订单号" : `已有资料 ${field}`);
     return phase.title === "调研" ? [...values, JSON.stringify({ ...decision, ...change })] : values;
   }, 1, audit.record, async () => ({ planText: "项目计划", evidence: {
     repository: { revision, commits: [] }, plan: { status: "read" }, github: { status: "read", repo: "a/b" },
-  } }), store, offer);
+  } }), store, offer, undefined, {
+    readSources: async () => { evaluations++; return {}; },
+    evaluate: async () => { throw Error("独立评价不可用"); },
+  });
   workflow.openQueue(() => true);
   t.after(() => workflow.closeQueue());
   assert.equal(workflow.admit(request, "member", randomUUID()).status, 202);
@@ -47,8 +52,49 @@ async function prepare(t: TestContext, change: Record<string, unknown> = {}, req
   const [flow] = workflow.list();
   assert.ok(flow);
   assert.equal(flow.status, "ready");
-  return { flow, calls, offered, store, workflow };
+  return { flow, calls, offered, store, workflow, evaluations };
 }
+
+test("[#648 AC-1 AC-3] 正式开发只补目标和必要取舍，主动索要文档、调研及独立规划仍可用", async t => {
+  const risk = { risk: "high", permission: "sensitive", checks: undefined };
+  for (const [change, expected] of [[risk, ["research", "requirements", "technology"]],
+    [{ checks: undefined }, ["research", "requirements"]]] as const) {
+    const { flow, store, calls, evaluations } = await prepare(t, change);
+    assert.equal(calls.length, 2);
+    assert.equal(evaluations, 0);
+    assert.deepEqual(flow.outputs.flatMap(o => o.artifacts.map(a => a.kind)), expected);
+    assert.equal(currentDevelopmentPlan(flow), undefined);
+    assert.equal(currentGitHubBasis(flow, "项目计划")?.kind, "requirements");
+    assert.equal(currentGitHubBasis(flow, "其他计划"), undefined);
+    assert.ok(planningDigest(flow));
+    const [saved] = store.load(storedFlowField);
+    assert.ok(saved);
+    const row = { area: "flows", id: flow.id, version: 1 };
+    for (const mutate of [
+      (s: StoredFlow) => { s.planText = "变化"; },
+      (s: StoredFlow) => { assert.ok(s.admission); s.admission.requestId = randomUUID(); },
+      (s: StoredFlow) => { s.flow.discoveredIssue = { repo: "a/b", number: 42 }; },
+      (s: StoredFlow) => { const section = s.flow.outputs[1]?.artifacts[0]?.sections[0]; assert.ok(section); section.text = "变化"; },
+      (s: StoredFlow) => { assert.ok(s.flow.project); s.flow.project.github.repo = "a/c"; },
+    ]) {
+      const copy: StoredFlow = structuredClone(saved);
+      mutate(copy);
+      assert.ok(storedFlowField(copy, row));
+      if (copy.flow.discoveredIssue) {
+        assert.equal(currentGitHubBasis(copy.flow), undefined);
+        assert.equal(planningDigest(copy.flow), undefined);
+      }
+    }
+  }
+  const deep = await prepare(t, risk, "请深入规划。"+prompt);
+  assert.ok(currentDevelopmentPlan(deep.flow));
+  assert.equal(deep.calls.includes("拆单"), false);
+  assert.equal(deep.evaluations, 1);
+  const research = await prepare(t, risk, "只调研。");
+  assert.equal(research.evaluations, 1);
+  assert.equal(research.offered, 0);
+  assert.ok((await prepare(t, risk, prompt, false)).calls.includes("拆单"));
+});
 
 test("[Issue #625] [AC-1] 自足委托在首次调研形成验收，保留正式建单复核边界", async t => {
   const { flow, calls, offered } = await prepare(t);
@@ -126,7 +172,8 @@ test("[Issue #625] [AC-3] 同一受理记录重启不重复调研，变更任一
   await setImmediate();
   await workflow.settled();
   assert.equal(flow.goal, undefined);
-  assert.ok(currentDevelopmentPlan(flow));
+  assert.equal(currentGitHubBasis(flow)?.kind, "requirements");
+  assert.equal(currentDevelopmentPlan(flow), undefined);
   const previous = flow.planHistory?.find(item => item.kind === "requirements");
   const current = flow.outputs.flatMap(output => output.artifacts).find(item => item.kind === "requirements");
   assert.deepEqual(previous?.acceptanceIds, ["AC-1", "AC-2"]);
@@ -135,9 +182,9 @@ test("[Issue #625] [AC-3] 同一受理记录重启不重复调研，变更任一
   assert.equal(store.load(storedFlowField).length, 1);
 });
 
-test("[Issue #625] [AC-1] [AC-3] 选单、源码与整批复核后仅待授权，重启不重复起草或转用旧卡", async t => {
-  const { flow } = await prepare(t, { risk: "standard" });
-  const validation = flow.goal?.validation;
+for (const risk of ["standard", "high"]) test(`[Issue #625] [Issue #648] [AC-1] [AC-2] [AC-3] ${risk} 选单、源码与整批复核后仅待授权，重启不重复起草或转用旧卡`, async t => {
+  const { flow } = await prepare(t, { risk });
+  const validation = flow.goal?.validation ?? checks.map((row, i) => ({ ...row, criterion: `AC-${i+1}` }));
   assert.ok(validation?.[0]);
   const audit = openActivityStore();
   t.after(() => audit.close());
@@ -155,7 +202,8 @@ test("[Issue #625] [AC-1] [AC-3] 选单、源码与整批复核后仅待授权�
   const open = () => createConversationDelivery({ permits: actor => actor === "member", suggest: async () => [], progressClaim: () => undefined,
     claimApproved: forbidden }, store, select, async packet => {
     calls.push("整批");
-    assert.deepEqual(packet.planning.documents.map(doc => doc.kind), ["research", "requirements"]);
+    assert.deepEqual(packet.planning.documents.map(doc => doc.kind), risk === "standard"
+      ? ["research", "requirements"] : ["research", "requirements", "technology"]);
     const output = qualityReviewOutput(packet);
     output.evidence.evidence = [{ ref: "requirements", quote: prompt }];
     return JSON.stringify(output);
@@ -184,14 +232,15 @@ test("[Issue #625] [AC-1] [AC-3] 选单、源码与整批复核后仅待授权�
   const restored = open();
   assert.equal(restored.begin(flow, "项目计划"), false);
   assert.equal(restored.cards([flow], "member").length, 1);
-  const original = validation[0].expected;
-  validation[0].expected = "换掉验收";
+  const original = structuredClone(flow);
+  if (flow.goal) validation[0].expected = "换掉验收";
+  else flow.prompt = "换掉委托";
   assert.deepEqual(restored.cards([flow], "member"), []);
   assert.equal(await restored.answer(proposal.id, "member", {}, [flow]), 409);
   await restored.close();
   assert.equal(forbidden.mock.callCount(), 0);
   assert.deepEqual(writes, []);
-  validation[0].expected = original;
+  Object.assign(flow, original);
   // 模拟已授权、已发布批次的重启。只恢复版本，不能据此宣称整体验收已通过。
   assert.ok(store.save(proposal.id, { ...proposal, status: "submitted", approvedAt: Date.now(), published: [42] }));
   const submitted = open();

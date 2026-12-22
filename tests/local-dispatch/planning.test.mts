@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { setImmediate, setTimeout as delay } from "node:timers/promises";
 import test, { type TestContext } from "node:test";
 import { createLocalDispatchPlanner } from "../../src/local-dispatch/plan.mts";
+import { DispatchTimeoutError } from "../../src/local-dispatch/attempts.mts";
 import { currentDevelopmentPlan } from "../../src/planning/conversation/flow.mts";
 import type { Run } from "../../src/local-dispatch/state.mts";
 import { codeEditFileBytes, dispatchTicketOutputBytes, qualitySourceFileBytes, qualitySourceInputBytes } from "../../src/config/runtime.mts";
@@ -77,6 +78,13 @@ test("GitHub 拆单按固定提交校验来源与编辑范围，草稿错误只�
     execute: () => assert.fail("拆单阶段不能执行代码工单"),
   });
   const planned = await dispatch.planGitHub(flow, "trial");
+  const stalled = createLocalDispatchPlanner({
+    workspace: repo, signal: new AbortController().signal, qualityReviewer: passingQualityReview,
+    monitor: undefined, routing: undefined, sourceInputMaxBytes, ticketOutputMaxBytes,
+    split: () => assert.fail(), result: async () => { throw new DispatchTimeoutError("内部诊断信息"); },
+  });
+  await assert.rejects(stalled.planGitHub(flow, "trial", { ...planned, findings: "补充验证" }),
+    { message: "工单修订超时，尚未取得新稿。可继续本轮修订。" });
   assert.deepEqual(planned.tickets[0]?.sources, [guide, large]);
   assert.deepEqual(planned.tickets[0]?.paths, [editable]);
   const snapshot = JSON.parse(prompts[0]?.split("\n\n").at(-1) ?? "{}");
@@ -475,7 +483,7 @@ test("固定提交上的工单编辑范围", async t => {
       assert.equal(prompts.length, 1);
       assert.match(prompts[0] ?? "", /上一版草稿被独立复核拦截/);
       assert.ok(prompts[0]?.includes(JSON.stringify(correction)));
-      await assert.rejects(planner.planGitHub({ ...flow, outputs: [] }, "invalid-plan"), /有效的开发计划/);
+      await assert.rejects(planner.planGitHub({ ...flow, outputs: [] }, "invalid-plan"), /有效的交付依据/);
       assert.equal(prompts.length, 1);
       const controller = new AbortController();
       controller.abort();

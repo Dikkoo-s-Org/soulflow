@@ -4,11 +4,44 @@ import { sha256Hex } from "../../integrity/sha256.mts";
 import { readVerification } from "../tickets/quality/acceptance.mts";
 import { maxAcceptanceCriteria } from "../tickets/quality/policy.mts";
 import { containsQuotedMaterial, directAcceptanceCriteria, directSource } from "./phase-io.mts";
-import { conflictsWithShortcut, excludesDelivery, planningInstruction, readPlanningDecision } from "./phase-output.mts";
-import { maxArtifactTextLength, planningPath } from "./phases.mts";
+import { conflictsWithShortcut, excludesDelivery, planningInstruction, readPlanningDecision, requestedDepth } from "./phase-output.mts";
+import { maxArtifactTextLength, planningPath, publicResearchHeader } from "./phases.mts";
 import type { Artifact, Flow, PlanningRound } from "./state.mts";
 
 type Goal = NonNullable<Flow["goal"]>;
+
+export function usesBrief(round?: PlanningRound) {
+  return round?.route === "delivery" || round?.route === "delivery-design";
+}
+
+// 正式起草器直接读取需求与技术取舍。明确索要的文档仍可生成，预演拆单仅供独立规划。
+export function deliveryRound(flow: Flow, round: PlanningRound, raw: string | undefined, issue?: number): PlanningRound {
+  if (round.route === "research-only" || excludesDelivery(planningInstruction(flow.prompt))) return round;
+  const decision = readPlanningDecision(raw);
+  const depth = requestedDepth(flow.prompt);
+  if (issue !== undefined || decision?.intent !== "implementation" || decision.issue !== null || depth === "deep" || depth === "research-only"
+    || publicResearchHeader.test(flow.prompt.split("\n")[0]?.trim() ?? "")) {
+    return { ...round, steps: planningPath(round.route, true), formalDelivery: true };
+  }
+  const route = (round.route === "simple" || round.route === "standard" || round.route === "standard-clarify")
+    && decision.technology === "settled" ? "delivery" : "delivery-design";
+  return { ...round, formalDelivery: true, route, steps: planningPath(route, true), reason: decision.reason };
+}
+
+export function bindBrief(flow: Flow, planSha256: string, requestSha256: string) {
+  const sourceSha256 = sha256Hex(JSON.stringify([flow.id, requestSha256, flow.requestedBy, flow.prompt, flow.source,
+    flow.project, planSha256, flow.planning, flow.outputs, flow.replan,
+    // 澄清过程中允许新答复进入同一阶段，产物保存后才固定本轮答复。
+    flow.planning?.completed === flow.planning?.steps.length ? flow.clarifications : undefined]));
+  return { planSha256, requestSha256, sourceSha256 };
+}
+
+export function briefCurrent(flow: Flow, planText?: string) {
+  const { brief, planning } = flow;
+  return !!brief && !flow.direct && !flow.goal && !flow.discoveredIssue && !!planning?.formalDelivery && usesBrief(planning)
+    && (planText === undefined || sha256Hex(planText) === brief.planSha256)
+    && brief.sourceSha256 === bindBrief(flow, brief.planSha256, brief.requestSha256).sourceSha256;
+}
 
 // 原话按顺序完整分配。引用只能证明出处，操作和预期是否正确仍由整批复核判断。
 function validationFor(prompt: string, checks: unknown) {

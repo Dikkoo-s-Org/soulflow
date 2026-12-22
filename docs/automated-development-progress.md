@@ -2,6 +2,10 @@
 
 [路线图与验收条件](automated-development-reliability-plan.md) · [效果报告](acceptance/automated-development-results.md) · [前八批交接记录](automated-development-reliability-plan.md#历史交接记录)
 
+## 2026-12-22 按验收起草与修订恢复
+
+外部 Codex 完成 [#648](https://github.com/Dikkoo-s-Org/soulflow/issues/648) 和 [#647](https://github.com/Dikkoo-s-Org/soulflow/issues/647)。正式开发按缺口补齐需求和技术取舍，只在准备可执行批次时拆单。修订中断可复用仍有效的阻断意见。[隔离对照](acceptance/automated-development-results.md#从验收直接起草)未增加真实原单。下一张新目标观察准备耗时、实际用量、批次规模和首次通过率。
+
 ## 2026-12-22 原对话查看进展与接手
 
 [#645](https://github.com/Dikkoo-s-Org/soulflow/issues/645) 复用当前授权快照，区分领取、开工、合并和整体验收，按工单显示实施及接手记录。工作台在建单前停止，外部 Codex 接手开发。[实测记录](acceptance/automated-development-results.md#原对话进度与接手)区分准备成本和实施结果。下一步优先避免同一目标重复拆单，并让未完成的修订可恢复。
