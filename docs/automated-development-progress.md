@@ -2,6 +2,10 @@
 
 [路线图与验收条件](automated-development-reliability-plan.md) · [效果报告](acceptance/automated-development-results.md) · [前八批交接记录](automated-development-reliability-plan.md#历史交接记录)
 
+## 2026-12-22 原对话查看进展与接手
+
+[#645](https://github.com/Dikkoo-s-Org/soulflow/issues/645) 复用当前授权快照，区分领取、开工、合并和整体验收，按工单显示实施及接手记录。工作台在建单前停止，外部 Codex 接手开发。[实测记录](acceptance/automated-development-results.md#原对话进度与接手)区分准备成本和实施结果。下一步优先避免同一目标重复拆单，并让未完成的修订可恢复。
+
 ## 2026-12-22 单机直接调度原生 Codex
 
 外部 Codex 实现 [#643](https://github.com/Dikkoo-s-Org/soulflow/issues/643)。[两组 Astra 对照](acceptance/native-codex.md#单机与设备的同任务对照)验证 GitHub 开发入口可复用本机队列、隔离工具和收件箱，主机独立验收后生成与设备路径相同的文件树。GitHub API 为替身，未重派 #620。真实原单仍为 12/30。下一项用新需求核对实际认领、开发反馈、复核与交付，区分工作台自主完成与外部接手。
