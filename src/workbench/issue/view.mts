@@ -9,6 +9,7 @@ import { describeIsolationEvidence } from "../../execution/isolation-evidence.mt
 import { describeLegacyFileSize, describePatchDiagnostics } from "../../execution/patch-diagnostics.mts";
 import type { IssueUsage } from "./usage.mts";
 import type { IssueDeliveryOptions } from "./contracts.mts";
+import { validationCounts } from "./validation-evidence.mts";
 
 const stageNames = { preflight: "工单状态核对", checkout: "工作区准备", codex: "Codex 运行", dependencies: "依赖安装",
   patch: "补丁校验与应用", tests: "隔离检查", commit: "生成本地提交", publish: "远端发布", legacy: "旧版执行", device: "设备执行" };
@@ -103,20 +104,29 @@ export function goalParticipation(claim: Readonly<Claim>, records: readonly Take
   // 同头也可能串用其他尝试的凭据。只复用交付复核已核实的运行，不把旧名单当成通过证据。
   const checked = verifiedRun && pull && claim.checked?.head === pull.head ? claim.checked : undefined;
   const validation = checked?.validation;
-  const tests = validation?.repositoryJest?.passed ?? validation?.passed?.length;
-  const skipped = validation?.skippedTotal ?? validation?.skipped?.length;
+  const approved = new Set([...(claim.delivery?.files ?? []), ...(claim.delivery?.createFiles ?? []),
+    ...(claim.reviewFix?.testFiles ?? [])]);
+  // 专项通过名单只含部分带编号的用例，不能用名单长度推断任一范围的总数。
+  const tests = [];
+  if (validation) {
+    const { full, focused } = validationCounts(validation, path => approved.has(path));
+    if (full) tests.push({ scope: "全量", passed: full.pass, skipped: full.skipped, todo: full.todo });
+    if (focused) tests.push({ scope: "专项", passed: focused.passed, skipped: focused.skipped, todo: focused.todo });
+    if (validation.repositoryJest && validation.commands.some(command => command.step === "jest" && command.exitCode === 0)) {
+      tests.push({ scope: "Jest 专项", passed: validation.repositoryJest.passed, skipped: validation.skippedTotal });
+    }
+  }
   const target = repairAcceptanceTarget(claim, review);
   const accepted = pull && target && claim.repairAcceptance && target.packetId === claim.repairAcceptance.packetId
     && sameAcceptedPull(claim.repairAcceptance, pull.pull);
   return {
     ...(checked ? { executor: verifiedRun } : {}),
-    ...(tests !== undefined ? { tests } : {}),
-    ...(skipped ? { skipped } : {}),
+    ...(tests.length ? { tests } : {}),
     ...(accepted ? { repairAccepted: true } : {}),
     ...(claim.retryCount ? { retries: claim.retryCount } : {}),
     takeovers: records.map(({ kind, ended }) => {
       const verified = !!ended?.head && ended.verification.head === "verified" && ended.verification.scope === "verified";
-      const paths = ended?.files?.filter(path => claim.delivery?.files.includes(path) || claim.delivery?.createFiles?.includes(path));
+      const paths = ended?.files?.filter(path => approved.has(path));
       return { kind, outcome: ended?.outcome ?? "open", verified,
         ...(verified ? { head: ended.head, paths } : {}) };
     }),
@@ -149,7 +159,7 @@ export function goalIssueProgress(claim: Readonly<Claim>, full = false) {
       && !["claiming", "waiting", "waitingDevice", "deviceOffered", "checkingSources"].includes(phase)
       ? { session: claim.sessionId } : {}),
     ...(phase === "waiting" && !retry ? { waiting: claim.delivery?.dependsOn } : {}),
-    ...((failed || reviewFix?.state === "failed" && reviewFix.failureKnown !== false) && failure
+    ...((reviewFix?.state === "failed" ? reviewFix.failureKnown === true : failed) && failure
       ? { reason: failureMessage(failure) } : {}),
     ...(pull && evidence ? { pull: { number: pull.number, head: evidence.head, state: pull.state, ci: pull.ci,
       merge: pull.mergeCommit } } : {}),

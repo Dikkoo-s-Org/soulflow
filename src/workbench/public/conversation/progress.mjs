@@ -55,6 +55,7 @@ function participationText(row) {
   else if (info?.executor === "review-fix") notes.push("Souflow 调度 Codex 续修");
   else if (row.session) notes.push("有执行会话记录");
   if (info?.retries) notes.push("重试 " + info.retries + " 次");
+  if (info?.failures?.length) notes.push("历史失败 " + info.failures.length + " 次 · " + [...new Set(info.failures)].join("、"));
   for (const item of info?.takeovers ?? []) {
     const who = item.kind === "manual" ? "人工" : "外部 Codex";
     const outcome = { open: "结束待核对", failed: "失败", completed: "已结束", interrupted: "中断" }[item.outcome];
@@ -76,8 +77,10 @@ export function workDetails(row, review) {
   const pr = pull ? ["PR #" + pull.number, pull.head.slice(0, 8), "CI " + (pull.ci ?? "未知")] : [];
   const verdict = status => status === "pass" ? "通过" : status === "block" ? "未通过" : "未核实";
   const verification = !pull ? ["未取得当前版本的验证结果"] : [
-    participation?.tests !== undefined ? "同版测试通过 " + participation.tests + " 项" : "同版测试未核实",
-    participation?.skipped && "跳过 " + participation.skipped + " 项",
+    participation?.tests?.length ? participation.tests.map(run => [
+      "同版" + run.scope + "测试通过 " + run.passed + " 项",
+      run.skipped !== undefined && "跳过 " + run.skipped + " 项", run.todo && "待办 " + run.todo + " 项",
+    ].filter(Boolean).join(" · ")).join("；") : "同版测试未核实",
     { complete: "独立隔离补验完成", interrupted: "独立隔离补验中断", failed: "独立隔离补验失败" }[review.recheck],
     review.implementation || review.requirements ? "工程" + verdict(review.implementation) + " · 需求" + verdict(review.requirements) : review.status,
     participation?.repairAccepted && "续修已签收",

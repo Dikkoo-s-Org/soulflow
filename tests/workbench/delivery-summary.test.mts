@@ -160,13 +160,16 @@ test("[Issue #645] [AC-1] [AC-2] [AC-3] [AC-4] [AC-5] [AC-6] [AC-7] [AC-8] 原�
   const stable = goal.children;
   show(plan);
   assert.equal(goal.children, stable);
-  const recovered = { ...done, participation: { ...done.participation, retries: 1, tests: 3, skipped: 1,
+  const recovered = { ...done, participation: { ...done.participation, retries: 1, failures: ["隔离检查失败"],
+    tests: [{ scope: "专项", passed: 3, skipped: 1 }],
     takeovers: [...done.participation.takeovers, { kind: "manual", outcome: "completed", head: done.pull.head,
       verified: true, paths: ["src/article.mts"] }] } };
   const key = { repo: "a/b", issue: 2, pull: 9, head: done.pull.head };
   const checked = show({ ...plan, progress: [recovered, waiting] }, [],
     [{ number: 2, pull: 9, head: key.head, reviews: [{ key, current: true, recheck: "complete" }] }]);
-  assert.match(checked, /同版测试通过 3 项.*跳过 1 项.*独立隔离补验完成/s);
+  assert.match(checked, /同版专项测试通过 3 项.*跳过 1 项.*独立隔离补验完成/s);
+  assert.match(checked, /已完成 1.*历史失败 1 次 · 隔离检查失败/s);
+  assert.doesNotMatch(checked, /受阻/);
   assert.match(checked, /本机执行.*重试 1 次.*外部 Codex.*历史提交.*人工.*当前提交.*src\/article.mts/s);
   const next = show({ ...plan, progress: [{ ...done, participation: undefined }, { ...waiting, waiting: [], stage: "正在开发", phase: "developing" }] },
     [{ id: "mine", flowId: "one", title: "批准范围", status: "pending" }]);

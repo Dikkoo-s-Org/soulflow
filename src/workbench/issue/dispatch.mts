@@ -20,7 +20,7 @@ import { IssueActionError, readTakeoverRequest, type IssueDeliveryOptions } from
 import { storedClaimField } from "./checkpoint.mts";
 import { createIssueDeliveryPoll } from "./poll.mts";
 import { createIssueReadyQueue } from "./ready-queue.mts";
-import { goalParticipation, issueDispatchSnapshot, resolutionEvidence } from "./view.mts";
+import { failureMessage, goalParticipation, issueDispatchSnapshot, resolutionEvidence } from "./view.mts";
 import type { IssueUsage } from "./usage.mts";
 import { createIssueReviewRepairs } from "./repair/dispatch.mts";
 import type { AutomaticRepair } from "./repair/proposal.mts";
@@ -204,6 +204,18 @@ export function createIssueDispatch(tracker: IssueTracker, store: Checkpoint<Sto
   function boundTakeovers(claim: Claim, binding: string | undefined) {
     return binding ? (claim.takeovers ?? []).filter(row => row.binding === binding && row.actor === claim.claimedBy
       && row.account.toLowerCase() === claim.account.toLowerCase()) : [];
+  }
+
+  // 每次状态保存都会替换认领对象。轮询同一份快照无需重复扫描审计，旧版无认领标识的事件不归入本批。
+  const failureHistory = new WeakMap<Claim, string[]>();
+  function recordedFailures(claim: Claim) {
+    if (!delivery?.issueRecoveryEvents) return;
+    const cached = failureHistory.get(claim);
+    if (cached) return cached;
+    const { events } = delivery.issueRecoveryEvents(subject(claim.number), claim);
+    const messages = events.flatMap(event => !event.legacy && event.failure ? [failureMessage(event.failure)] : []);
+    failureHistory.set(claim, messages);
+    return messages;
   }
 
   function recoveryHistory(number: number) {
@@ -486,9 +498,11 @@ export function createIssueDispatch(tracker: IssueTracker, store: Checkpoint<Sto
       if (!claim) return;
       const evidence = reviews.progressEvidence(claim);
       const review = evidence?.review;
-      const binding = claim.takeovers?.length ? takeoverBinding(claim) : undefined;
+      const binding = takeoverBinding(claim);
+      const failures = binding && recordedFailures(claim);
       return { claim, full: jobs.size >= maxActive, review,
-        participation: goalParticipation(claim, boundTakeovers(claim, binding), review, evidence?.executor) };
+        participation: { ...goalParticipation(claim, boundTakeovers(claim, binding), review, evidence?.executor),
+          ...(failures?.length ? { failures } : {}) } };
     },
     amendmentCandidate: amendments.candidate, authorizeAmendment: amendments.authorize,
     repairCards: (actor: string) => [...reviews.repairCards(actor), ...confirmations.cards(actor)],
