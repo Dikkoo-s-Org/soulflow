@@ -4,7 +4,7 @@ import { execFile } from "node:child_process";
 import { constants } from "node:fs";
 import { lstat, mkdir, mkdtemp, open, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { dirname, join, relative } from "node:path";
-import { promisify } from "node:util";
+import { promisify, toUSVString } from "node:util";
 import { codeEditFileBytes, codeEditFileHardLimit } from "../config/runtime.mts";
 import { assertNewFileAvailable, newFileMode, writeNewFile } from "./create-file-path.mts";
 
@@ -45,11 +45,15 @@ export const codeResultSchema = {
   },
 };
 
-function codeEdits(output: string | undefined, sources: EditableSources, creation?: ReadonlySet<string>) {
-  if (!output?.trim()) throw new PatchRejection("format", { code: "output-missing" }, "未收到结构化补丁。");
+function checkOutputSize(output: string) {
   if (Buffer.byteLength(output) > maxCodeProposalBytes) {
     throw new PatchRejection("size", { code: "output-too-large" }, "补丁回复超过接收容量。");
   }
+}
+
+function codeEdits(output: string | undefined, sources: EditableSources, creation?: ReadonlySet<string>) {
+  if (!output?.trim()) throw new PatchRejection("format", { code: "output-missing" }, "未收到结构化补丁。");
+  checkOutputSize(output);
   // 仅解开完整的单个 JSON 代码块，禁止从任意说明文字提取局部补丁。
   const fenced = /^\s*```(?:json)?[ \t]*\r?\n([\s\S]+)\r?\n```[ \t]*\s*$/i.exec(output);
   let parsed: unknown;
@@ -106,6 +110,13 @@ function checkEditScope(sources: EditableSources, edits: unknown, creation?: Rea
   }
 }
 
+function locateReplacement(content: string, before: string) {
+  const start = content.indexOf(before);
+  if (start < 0) return "anchor-missing";
+  if (content.indexOf(before, start + 1) >= 0) return "anchor-ambiguous";
+  return start;
+}
+
 function checkEdits(sources: EditableSources, edits: unknown, strict = false, creation?: ReadonlySet<string>) {
   if (!Array.isArray(edits) || !edits.length || edits.length > maxEdits) {
     throw new PatchRejection("format", { code: "edit-count", ...(Array.isArray(edits) ? { count: edits.length } : {}) }, "未收到有效的代码改动。");
@@ -133,9 +144,8 @@ function checkEdits(sources: EditableSources, edits: unknown, strict = false, cr
     if (!before) throw new PatchRejection("format", { code: "edit-fields", edit: ordinal }, "改动包含无效替换。");
     if (!source) throw new PatchRejection("scope", { code: "unauthorized-file", edit: ordinal }, "改动包含未获批准的文件。");
     const previous = proposed.get(path) ?? source.content;
-    const start = previous.indexOf(before);
-    const mismatch = start < 0 ? "anchor-missing" : previous.indexOf(before, start + 1) >= 0 ? "anchor-ambiguous" : undefined;
-    if (mismatch) throw new PatchRejection("match", { code: mismatch, edit: ordinal }, "改动的原文无法唯一匹配，未应用替换。");
+    const start = locateReplacement(previous, before);
+    if (typeof start !== "number") throw new PatchRejection("match", { code: start, edit: ordinal }, "改动的原文无法唯一匹配，未应用替换。");
     // 无效果的替换须先经过相同范围和锚点检查，丢弃后不会改变源码。
     if (before === after) continue;
     const next = previous.slice(0, start) + after + previous.slice(start + before.length);
@@ -162,23 +172,58 @@ function checkEdits(sources: EditableSources, edits: unknown, strict = false, cr
   return proposed;
 }
 
+// 每个文件只产生一次替换。先去掉相同两端，遇到插入、重叠锚点或截断的码点时成倍扩展上下文。
+function replacement(path: string, original: string, revised: string) {
+  const limit = Math.min(original.length, revised.length);
+  let prefix = 0;
+  let suffix = 0;
+  while (prefix < limit && original[prefix] === revised[prefix]) prefix++;
+  while (suffix < limit - prefix && original.at(-1 - suffix) === revised.at(-1 - suffix)) suffix++;
+  for (let padding = 0; padding < original.length; padding = padding ? padding * 2 : 1) {
+    const start = Math.max(0, prefix - padding);
+    const tail = Math.max(0, suffix - padding);
+    if (!start && !tail) break;
+    const before = original.slice(start, original.length - tail);
+    if (!before || locateReplacement(original, before) !== start) continue;
+    const after = revised.slice(start, revised.length - tail);
+    if (before === toUSVString(before) && after === toUSVString(after)) return { path, before, after };
+  }
+  return { path, before: original, after: revised };
+}
+
+export async function prepareWorkspaceChanges(target: string, sources: EditableSources, changes: ReadonlyMap<string, string>) {
+  const files = [...changes].map(([path, after]) => ({ path, before: sources.get(path)?.content ?? "", after }));
+  // 脱敏标记可能在未变的部分。先核对整份副本，再为已有的主机协议压缩。
+  checkEditScope(sources, files);
+  const edits = files.map(({ path, before, after }) => replacement(path, before, after));
+  const output = JSON.stringify({ report: "原生 Codex 隔离工作区变更，测试结果以独立检查为准。", edits });
+  checkOutputSize(output);
+  const proposed = checkEdits(sources, edits, true);
+  for (const [path, content] of changes) {
+    if (proposed.get(path) !== content) throw Error("传输改动与工作区副本不一致。");
+  }
+  return { output, checked: await buildCodePatch(target, sources, proposed) };
+}
+
+export async function verifyCodeProposal(target: string, sources: EditableSources, output: string | undefined,
+  creation?: ReadonlySet<string>, baseline?: EditableSources) {
+  const proposed = checkEdits(sources, codeEdits(output, sources, creation), true, creation);
+  if (!baseline) return buildCodePatch(target, sources, proposed);
+  // 续修只在候选上匹配锚点，归档及落盘始终相对原始检出，保留本轮未触及的改动。
+  const combined = new Map<string, string>();
+  for (const [path, source] of sources) {
+    const content = proposed.get(path) ?? source.content;
+    if (content !== baseline.get(path)?.content) combined.set(path, content);
+  }
+  if (!combined.size) throw new PatchRejection("empty", { code: "no-change" }, "续修没有留下实际差异。");
+  if (combined.size > deliveryPlanMaxFiles) throw new PatchRejection("size", { code: "edit-count", count: combined.size }, "续修合并后的文件过多。");
+  return buildCodePatch(target, baseline, combined);
+}
+
 export async function prepareCodeProposal(target: string, sources: EditableSources,
   generate: (issue?: PatchIssue) => Promise<string | undefined>, repairing?: (issue: PatchIssue) => void,
   creation?: ReadonlySet<string>, baseline?: EditableSources) {
-  const check = async (issue?: PatchIssue) => {
-    const edits = codeEdits(await generate(issue), sources, creation);
-    const proposed = checkEdits(sources, edits, true, creation);
-    if (!baseline) return buildCodePatch(target, sources, proposed);
-    // 续修只在候选上匹配锚点，归档及落盘始终相对原始检出，保留本轮未触及的改动。
-    const combined = new Map<string, string>();
-    for (const [path, source] of sources) {
-      const content = proposed.get(path) ?? source.content;
-      if (content !== baseline.get(path)?.content) combined.set(path, content);
-    }
-    if (!combined.size) throw new PatchRejection("empty", { code: "no-change" }, "续修没有留下实际差异。");
-    if (combined.size > deliveryPlanMaxFiles) throw new PatchRejection("size", { code: "edit-count", count: combined.size }, "续修合并后的文件过多。");
-    return buildCodePatch(target, baseline, combined);
-  };
+  const check = async (issue?: PatchIssue) => verifyCodeProposal(target, sources, await generate(issue), creation, baseline);
   try { return await check(); }
   catch (error) {
     if (!(error instanceof PatchRejection) || error.reason === "scope" || error.reason === "redacted") throw error;

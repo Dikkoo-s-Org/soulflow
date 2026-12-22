@@ -26,7 +26,7 @@ import type { DispatchMonitor } from "../dispatch-monitor.mts";
 import type { CodeWorkerPool } from "../code-worker/pool.mts";
 import { qualitySourceInputBytes } from "../../config/runtime.mts";
 import { contentDigest } from "../code-worker/protocol.mts";
-import { applyCheckedCodeChanges, PatchRejection, prepareCodeProposal, readEditableFiles } from "../local-code-changes.mts";
+import { applyCheckedCodeChanges, PatchRejection, prepareCodeProposal, readEditableFiles, verifyCodeProposal } from "../local-code-changes.mts";
 import type { PatchDiagnostic } from "../patch-diagnostics.mts";
 import { validateCreateFiles } from "../../delivery/plan.mts";
 import { assertCreationTree, checkCreationWorkspace, stageCreationTree } from "./creation.mts";
@@ -327,7 +327,7 @@ export function createIssueDeveloper(monitor: DispatchMonitor, options: {
         });
         stage = "patch";
         if (!deviceScope) throw new IssueDeliverySourcesChanged();
-        const proposal = await prepareCodeProposal(target, editable, async () => result.output);
+        const proposal = await verifyCodeProposal(target, editable, result.output);
         if (contentDigest(JSON.stringify(proposal.changes)) !== result.patch) {
           throw new IssueVerificationUncertain("needs-reconciliation");
         }

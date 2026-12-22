@@ -6,10 +6,77 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { startCodexWorkspaceTask } from "../../src/execution/codex/attempt.mts";
-import { readEditableFiles, prepareCodeProposal } from "../../src/execution/local-code-changes.mts";
+import { maxCodeProposalBytes, PatchRejection, prepareWorkspaceChanges, readEditableFiles, verifyCodeProposal } from "../../src/execution/local-code-changes.mts";
 import { nativeEnabled, openNativeWorkspace } from "../../src/execution/code-worker/workspace.mts";
 import { isolatedIssueCheck } from "../../src/execution/issue/isolation.mts";
 import { deviceModelContext } from "../../src/workbench/device/proposal.mts";
+
+test("[Issue #627] [AC-1] 大文件局部改动在原协议内逐字重建，不写原件", async t => {
+  const target = await mkdtemp(join(tmpdir(), "souflow-native-diff-"));
+  t.after(() => rm(target, { recursive: true, force: true }));
+  const root = join(target, "source");
+  await mkdir(join(root, "src"), { recursive: true });
+  const text = Array.from({ length: 2000 }, (_, index) => `// item ${String(index).padStart(4, "0")} 2026-12-22\n`).join("");
+  const paths = ["src/a.mts", "src/b.mts", "src/c.mts", "src/d.mts"];
+  const after = text.replace("0999", "migrated");
+  const previous = paths.map(path => ({ path, before: text, after }));
+  assert.ok(Buffer.byteLength(JSON.stringify(previous)) > maxCodeProposalBytes);
+  for (const path of paths) await writeFile(join(root, path), text);
+  const sources = await readEditableFiles(root, paths);
+  const workspace = await openNativeWorkspace(target, root, "fixture", sources);
+  const scratch = (await readdir(target)).find(name => name.startsWith("native-"));
+  assert.ok(scratch);
+  for (const path of paths) await writeFile(join(target, scratch, path), after);
+  const { output, checked } = await workspace.proposal();
+  const host = await verifyCodeProposal(target, sources, output);
+  assert.deepEqual(checked, host);
+  assert.ok(Buffer.byteLength(output) < Buffer.byteLength(text));
+  for (const path of paths) {
+    assert.equal(host.proposed.get(path), after);
+    assert.equal(await readFile(join(root, path), "utf8"), text);
+  }
+});
+
+test("[Issue #627] [AC-1] 有重叠、增删、非 BMP 字符和换行变化时主机复算结果相同", async t => {
+  const target = await mkdtemp(join(tmpdir(), "souflow-native-replay-"));
+  t.after(() => rm(target, { recursive: true, force: true }));
+  const path = "src/a.mts";
+  for (const [before, after] of [
+    ["aaaaa", "aaXaa"], ["abcdef", "Xabcdef"], ["abcdef", "abcdefX"], ["abcdef", "abcXdef"],
+    ["abcXdef", "abcdef"], ["🚗\r\n🚗", "🚗\r\n🚙"], ["头\r\n尾\r\n", "头\n尾\n"],
+    ["变化一\n保留\n变化二", "甲\n保留\n乙"], ["x", "y"],
+  ] as const) {
+    const sources = new Map([[path, { content: before, mode: 0o755 }]]);
+    const { output, checked } = await prepareWorkspaceChanges(target, sources, new Map([[path, after]]));
+    const host = await verifyCodeProposal(target, sources, output);
+    assert.deepEqual(host, checked);
+    assert.equal(host.proposed.get(path), after);
+    assert.equal(output, Buffer.from(output).toString());
+    assert.deepEqual(host.changes.map(change => change.mode), [0o100755]);
+  }
+});
+
+test("[Issue #627] [AC-2] 缩小传输范围前检查完整副本，保留范围、容量和脱敏拒绝", async t => {
+  const target = await mkdtemp(join(tmpdir(), "souflow-native-invalid-"));
+  t.after(() => rm(target, { recursive: true, force: true }));
+  const path = "src/a.mts";
+  const reject = (code: string) => (error: unknown) => error instanceof PatchRejection && error.issue.code === code;
+  for (const [before, after, code] of [
+    ["[已隐藏凭据] 旧", "[已隐藏凭据] 新", "redaction-marker"],
+    ["旧", "[已隐藏私钥]", "redaction-marker"], ["旧", " ", "file-size"],
+    ["", "新", "edit-fields"], ["旧", "新\0", "edit-fields"],
+  ] as const) {
+    const sources = new Map([[path, { content: before, mode: 0o644 }]]);
+    await assert.rejects(prepareWorkspaceChanges(target, sources, new Map([[path, after]])), reject(code));
+  }
+  await assert.rejects(prepareWorkspaceChanges(target, new Map(), new Map([[path, "x"]])), reject("unauthorized-file"));
+  const paths = ["a", "b", "c", "d"];
+  const large = new Map(paths.map(key => [key, { content: "a".repeat(45_000), mode: 0o644 }]));
+  const changes = new Map(paths.map(key => [key, "b".repeat(45_000)]));
+  await assert.rejects(prepareWorkspaceChanges(target, large, changes), reject("output-too-large"));
+  await assert.rejects(verifyCodeProposal(target, large, "{"), reject("json"));
+  assert.deepEqual(await readdir(target), []);
+});
 
 test("[AC-2] [Issue #604] 设备按仓库、工单和固定提交选择原生模式", () => {
   const work = { repo: "org/name", issue: 9, revision: "a".repeat(40) };
@@ -100,7 +167,7 @@ test("[AC-1][AC-2] [Issue #604] 仅授权文件副本跨命令保留，失败后
     await writeFile(join(root, path), "process.exit(1);");
     const sources = await readEditableFiles(root, [path]);
     const workspace = await openNativeWorkspace(target, root, image, sources);
-    await assert.rejects(prepareCodeProposal(target, sources, async () => workspace.proposal()), /有效的代码改动/);
+    await assert.rejects(workspace.proposal(), /有效的代码改动/);
     assert.match(await workspace.run("node src/sample.js", t.signal), /exit=1/);
     assert.match(await workspace.run("echo bad > package.json", t.signal), /exit=[1-9]/);
     const isolated = "test ! -r .git/config && test ! -S /var/run/docker.sock && "
@@ -109,7 +176,8 @@ test("[AC-1][AC-2] [Issue #604] 仅授权文件副本跨命令保留，失败后
     assert.match(await workspace.run(isolated, t.signal), /exit=0/);
     assert.match(await workspace.run("echo 'process.exit(0);' > src/sample.js", t.signal), /exit=0/);
     assert.match(await workspace.run("node src/sample.js", t.signal), /exit=0/);
-    const checked = await prepareCodeProposal(target, sources, async () => workspace.proposal());
+    const { checked, output } = await workspace.proposal();
+    assert.deepEqual(await verifyCodeProposal(target, sources, output), checked);
     assert.deepEqual(checked.changes.map(c => c.path), [path]);
     assert.equal(await readFile(join(root, path), "utf8"), "process.exit(1);");
     const controller = new AbortController();

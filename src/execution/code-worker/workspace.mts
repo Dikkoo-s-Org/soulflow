@@ -5,7 +5,7 @@ import { dirname, join } from "node:path";
 import { promisify } from "node:util";
 import { scrubAuditText } from "../../audit/redaction.mts";
 import { codeEditFileHardLimit, runtimeTimeout } from "../../config/runtime.mts";
-import { deliveryPath, readEditableFile, type readEditableFiles } from "../local-code-changes.mts";
+import { deliveryPath, prepareWorkspaceChanges, readEditableFile, type readEditableFiles } from "../local-code-changes.mts";
 import type { CodeWork } from "./protocol.mts";
 import { offlineContainerArgs } from "../offline-container.mts";
 
@@ -68,12 +68,12 @@ export async function openNativeWorkspace(target: string, workspace: string, ima
   }
   async function proposal() {
     // 只有进程结束后读取的真实副本可以进入原补丁验证链，不接受模型自报的文件或测试结果。
-    const edits = [];
+    const changes = new Map<string, string>();
     for (const [path, source] of sources) {
       const { content } = await readEditableFile(scratch, path);
-      if (source.content !== content) edits.push({ path, before: source.content, after: content });
+      if (source.content !== content) changes.set(path, content);
     }
-    return JSON.stringify({ report: "原生 Codex 隔离工作区变更，测试结果以独立检查为准。", edits });
+    return prepareWorkspaceChanges(target, sources, changes);
   }
   return { run, proposal };
 }
