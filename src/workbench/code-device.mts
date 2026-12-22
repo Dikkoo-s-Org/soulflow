@@ -209,7 +209,13 @@ async function main() {
           const deadline = AbortSignal.any([stop.signal, AbortSignal.timeout(timeoutMs)]);
           completed = await doWork(offer, root, checkImage, timeoutMs, deadline,
             async (detail, at) => { await publish(offer, detail, at); }, stage => { state.failureStage = stage; }, patchState,
-            stage => journal.recordTokenTurn(job, stage), undefined, starts.beforeStart(offer));
+            stage => journal.recordTokenTurn(job, stage), undefined, starts.beforeStart(offer), async (signal, deliver) => {
+              const result = await send("excerpt", { instance: journal.instance, id: offer.id, digest: offer.digest,
+                round: patchState.attempt }, AbortSignal.any([deadline, signal]));
+              if (!signal.aborted && !deadline.aborted && result.status === 200 && typeof result.excerpt === "string") {
+                deliver(result.excerpt);
+              }
+            });
         } catch (error) {
           stop.signal.throwIfAborted();
           if (state.failureStage === "patch") patchState.diagnostics.push(patchFailureDiagnostic(error, patchState.attempt, patchState.applying));

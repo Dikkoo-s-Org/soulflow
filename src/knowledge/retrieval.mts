@@ -1,4 +1,5 @@
 import { isAbsolute } from "node:path";
+import { scrubAuditText } from "../audit/redaction.mts";
 import type { ResearchPermission } from "./entries.mts";
 
 type Encoder = {
@@ -20,6 +21,45 @@ export function sharesResearchTerm(question: string, body: string) {
   const query = new Set(terms(question));
   const shared = new Set(terms(body).filter(term => query.has(term)));
   return shared.size >= 2;
+}
+
+// 自然语言按词而非重叠字符计分。只保留与问题相交的词，用逆文档频率降低项目常用词的权重。
+export function selectExcerpt(question: string, entries: { id: string; version: number; title: string; body: string }[]) {
+  const words = new Intl.Segmenter("zh", { granularity: "word" });
+  const sentences = new Intl.Segmenter("zh", { granularity: "sentence" });
+  const terms = (text: string) => [...words.segment(text.toLowerCase())]
+    .filter(word => word.isWordLike && word.segment.length > 1).map(word => word.segment);
+  const query = new Set(terms(question));
+  if (query.size < 2) return;
+  const matches = (text: string) => new Set(terms(text).filter(term => query.has(term)));
+  const frequency = new Map<string, number>();
+  const candidates = [];
+  for (const { id, version, title, body } of entries) {
+    if (scrubAuditText(body) !== body) continue;
+    const heading = matches(title);
+    const seen = new Set<string>();
+    for (const { segment } of sentences.segment(body)) {
+      const text = segment.trim();
+      if (Buffer.byteLength(text) > 512) continue;
+      const hits = [...matches(text)];
+      for (const term of hits) seen.add(term);
+      // 仅两词时要求标题也印证主题，避免孤立的通用词组合带出无关正文。
+      if (hits.length >= 3 || (hits.length === 2 && hits.every(term => heading.has(term)))) {
+        candidates.push({ id, version, text, heading, hits });
+      }
+    }
+    for (const term of seen) frequency.set(term, (frequency.get(term) ?? 0) + 1);
+  }
+  let best: { id: string; version: number; text: string } | undefined;
+  let highest = 0;
+  for (const { id, version, text, hits, heading } of candidates) {
+    const score = hits.reduce((sum, term) => sum + (heading.has(term) ? 2 : 1)
+      * Math.log1p(entries.length / (1 + (frequency.get(term) ?? 0))), 0);
+    if (score <= highest) continue;
+    highest = score;
+    best = { id, version, text };
+  }
+  return best;
 }
 
 type RankingFailure = "lookup-failed" | "encoder-unavailable" | "encoding-failed" | "ranking-failed";

@@ -40,6 +40,7 @@ export async function prepareDeviceProposal(input: {
   patchState: { diagnostics: PatchDiagnostic[]; attempt: 1 | 2; applying: boolean };
   beginTokenTurn: (stage: WorkerTokenTurn["stage"]) => (usage: NonNullable<WorkerTokenTurn["usage"]>) => void;
   startTask?: typeof startCodexReadOnlyTask;
+  excerpt?: Parameters<typeof startCodexReadOnlyTask>[0]["excerpt"];
   beforeStart: ((round: number) => Promise<(thread: string) => Promise<void>>) | undefined;
 }) {
   const { offer, target, workspace, sources, signal, publish, enter, patchState, beginTokenTurn,
@@ -67,6 +68,7 @@ export async function prepareDeviceProposal(input: {
       onOutputOverflow: outputGuard.observe,
       onTokenUsage: beginTokenTurn(issue ? "patch-retry" : "development"),
       untrustedContext: deviceModelContext(work, native ? sources : undefined),
+      excerpt: input.excerpt,
       onEvent() {},
       onThread(thread) {
         confirmed = confirm?.(thread);

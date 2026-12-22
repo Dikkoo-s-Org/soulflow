@@ -141,6 +141,35 @@ function conflictStage(flow: Flow, mode: "requirements" | "technology" | "merged
   }
 }
 
+test("[AC-4] [Issue #633] 只在调研和实际产出开发计划时读经验，交接期间换仓失效", async t => {
+  const repo = "fixture/knowledge";
+  for (const mode of ["requirements", "technology", "merged", "research"] as const) {
+    const flow = conflictFlow();
+    flow.project = { plan: { status: "unconfigured" }, github: { status: "read", repo } };
+    const { phase, targets } = conflictStage(flow, mode);
+    const seen: string[] = [];
+    const inbox = createCodexInbox(process.cwd(), { limit: 1, answerMaxLength: 100,
+      experience: (name, goal) => async (_, send) => {
+        assert.equal(name, repo);
+        assert.equal(goal, flow.prompt);
+        send("本轮");
+        if (flow.project) flow.project.github.repo = "fixture/other";
+        send("过期");
+      },
+      startAttempt({ excerpt }) {
+        const finished = (async () => {
+          await excerpt?.(new AbortController().signal, text => seen.push(text));
+          return "failed" as const;
+        })();
+        return { ...completed(), finished };
+      },
+    });
+    t.after(() => inbox.close());
+    await inbox.runPhase(flow, phase, targets);
+    assert.deepEqual(seen, mode === "research" || mode === "merged" ? ["本轮"] : [], mode);
+  }
+});
+
 for (const mode of ["requirements", "technology", "merged"] as const) {
   for (const scenario of ["含蓄未决", "明确冲突", "仅正文自述已询问"] as const) {
     test(`[AC-1] [Issue #489] ${mode} ${scenario}在真实阶段入口保存补卡并暂缓旧稿`, async t => {

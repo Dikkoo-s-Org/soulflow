@@ -117,7 +117,8 @@ test("[AC-2][AC-3] [Issue #631] 本地模型端只收到本轮交接的企业资
     ? Response.json({ private: false, visibility: "public", id: 17, full_name: repo, default_branch: "trunk" })
     : Response.json({ object: { type: "commit", sha: revision } }));
   const options = { workspace, model: "gpt-6.1-sol", command, prompt: `检查 ${path}`, onEvent() {} };
-  const research = (active: boolean) => startCodexQuestionAttempt({ ...options,
+  const excerpt = async (_signal: AbortSignal, send: (text: string) => void) => send("APPROVED_EXCERPT_633");
+  const research = (active: boolean) => startCodexQuestionAttempt({ ...options, excerpt,
     lateUntrustedContext: (base, signal, send) => researchExperienceInput(workspace, {
       repo, recommendResearchPaths: async () => [permission],
       async sendCurrent(_, handoff) { await handoff(() => active ? [permission] : []); },
@@ -127,12 +128,16 @@ test("[AC-2][AC-3] [Issue #631] 本地模型端只收到本轮交接的企业资
     }, base, signal, send),
   });
   const modes = {
-    command: () => startCodexCommandAttempt(options),
+    command: () => startCodexCommandAttempt({ ...options, excerpt }),
+    planning: () => startCodexQuestionAttempt({ ...options, excerpt, lateContextPurpose: "planning",
+      lateUntrustedContext: async () => {}, outputSchema: { type: "object", properties: {}, additionalProperties: false } }),
+    lookup: () => startPublicLookup("公开取证", () => {}, command),
+    local: () => startCodexReadOnlyTask({ ...options, excerpt }),
     research: () => research(true),
     revoked: () => research(false),
     unavailable: () => startCodexQuestionAttempt({ ...options, lateUntrustedContext: async () => { throw Error("offline"); } }),
     review: () => startCodexReadOnlyTask(options),
-    device: () => startCodexWorkspaceTask({ ...options, untrustedContext: JSON.stringify({
+    device: () => startCodexWorkspaceTask({ ...options, excerpt, untrustedContext: JSON.stringify({
       regressionCheck: { previouslyChangedFiles: ["src/paired.mts"] },
     }) }, async () => "ok"),
   };
@@ -143,7 +148,9 @@ test("[AC-2][AC-3] [Issue #631] 本地模型端只收到本轮交接的企业资
     assert.equal(requests.length, 1, mode);
     const request = requests.pop();
     assert.ok(request);
-    assert.ok(request.includes(options.prompt), mode);
+    assert.ok(request.includes(mode === "lookup" ? "公开取证" : options.prompt), mode);
+    assert.equal(request.includes("APPROVED_EXCERPT_633"), ["planning", "revoked", "device", "local"].includes(mode), mode);
+    assert.equal(request.includes("planningSourceUse"), false, mode);
     assert.equal(request.includes(personal), false, mode);
     assert.equal(request.includes("memories/MEMORY.md"), false, mode);
     assert.equal(request.includes(experience), mode === "research", mode);

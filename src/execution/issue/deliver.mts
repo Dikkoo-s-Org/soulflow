@@ -6,7 +6,8 @@ import { join } from "node:path";
 import { promisify } from "node:util";
 import { setTimeout as sleep } from "node:timers/promises";
 import { scrubAuditText } from "../../audit/redaction.mts";
-import { startCodexReadOnlyTask } from "../codex/attempt.mts";
+import { startCodexReadOnlyTask, type ExperienceLookup } from "../codex/attempt.mts";
+import { matchesGitHubOrigin } from "../../connections/github/tracker.mts";
 import { runLocalProposal } from "./local-proposal.mts";
 import { type PrecedentSource, regressionHint } from "./precedents.mts";
 import { recoverCheckedWorkspace } from "./checked-recovery.mts";
@@ -72,6 +73,7 @@ export function createIssueDeveloper(monitor: DispatchMonitor, options: {
   repositoryJest?: RepositoryJestCheck;
   startTask?: typeof startCodexReadOnlyTask;
   precedents?: PrecedentSource;
+  experience?: ExperienceLookup;
   createFilesAllowed?: readonly string[];
   removeDeferredWorkspace?: (path: string) => Promise<void>;
 }): PrepareIssue {
@@ -300,6 +302,11 @@ export function createIssueDeveloper(monitor: DispatchMonitor, options: {
         : undefined;
       signal.throwIfAborted();
       const context = hint ? { ...untrustedContext, regressionCheck: hint } : untrustedContext;
+      const fetch = !reviewTarget && workerProof && options.experience?.(workerProof.repo, spec.instructions);
+      const checkoutRepo = options.precedents?.checkoutRepo;
+      const excerpt = fetch && checkoutRepo ? async (cancel: AbortSignal, send: (text: string) => void) => {
+        if (await matchesGitHubOrigin(workspace, checkoutRepo, cancel)) await fetch(cancel, send);
+      } : undefined;
       async function prepareRemoteProposal() {
         if (!workers || !workerProof || !revalidateWorker) throw Error("缺少代码设备或已核对的工单授权。");
         stage = "codex";
@@ -318,7 +325,7 @@ export function createIssueDeveloper(monitor: DispatchMonitor, options: {
               ? { previousFailureDiagnostics: previousFailure.isolation.diagnostics } : {}) }),
         };
         const result = await remoteProposal({
-          workers, input, previousCandidatePatch: safeCandidatePatch, signal, timeoutMs, connected, ensureCurrent,
+          workers, input, excerpt, previousCandidatePatch: safeCandidatePatch, signal, timeoutMs, connected, ensureCurrent,
           ...(hint ? { optionalContext: JSON.stringify(context) } : {}),
           verifyReceipt: receipt =>
             !!receipt.candidatePatch && !!receipt.candidateFiles
@@ -341,7 +348,7 @@ export function createIssueDeveloper(monitor: DispatchMonitor, options: {
         assigned?.(account);
         session?.assignAccount(account);
       }, accountOptions => prepareCodeProposal(target, editable, diagnostic => runLocalProposal({
-        startTask, accountOptions, number, flowId, workspace, model, timeoutMs, signal, session, connected,
+        startTask, excerpt, accountOptions, number, flowId, workspace, model, timeoutMs, signal, session, connected,
         instructions: spec.instructions, acceptanceTestInstruction, retryInstruction, diagnostic, untrustedContext: context,
         previousCandidate, previousFailure, reviewFix: !!reviewTarget, hasFailedReviewDraft: !!failedReviewDraft,
         createFiles, resumedCandidate: !!resume,

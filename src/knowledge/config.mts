@@ -9,11 +9,15 @@ import { exactKeys } from "../integrity/fields.mts";
 const exec = promisify(execFile);
 
 // 委托只取本机 Git 配置中的唯一仓库名，不随仓库内容、全局配置或历史回执传播。
-export async function delegatedReview(workspace: string, repo: string) {
+export const delegatedReview = (workspace: string, repo: string) => localGrant(workspace, repo, "souflow.knowledgeReviewRepo");
+export const excerptGrant = (workspace: string, repo: string) => localGrant(workspace, repo, "souflow.knowledgeExcerptRepo");
+
+async function localGrant(workspace: string, repo: string, key: string) {
   try {
+    if (!await matchesGitHubOrigin(workspace, repo)) return false;
     const { stdout } = await exec("git", ["-C", workspace, "config", "--local", "--no-includes", "--null",
-      "--get-all", "souflow.knowledgeReviewRepo"], { timeout: localGitTimeoutMs() });
-    return stdout.toLowerCase() === repo.toLowerCase() + "\0" && await matchesGitHubOrigin(workspace, repo);
+      "--get-all", key], { timeout: localGitTimeoutMs() });
+    return stdout.toLowerCase() === `${repo.toLowerCase()}\0`;
   } catch { return false; }
 }
 
