@@ -21,7 +21,7 @@ export async function frozenNavigationFixture(t: TestContext, files: Record<stri
     await writeFile(join(repo, path), text);
   }
   const commit = async (message: string) => {
-    await git("add", "src", "tests");
+    await git("add", ".");
     await git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "--no-gpg-sign", "-qm", message);
   };
   await commit("Freeze navigation fixture");

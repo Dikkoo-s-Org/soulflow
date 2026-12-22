@@ -31,10 +31,10 @@ test("[Issue #637] [AC-1] 只命中目录时参考平级模块的共同入口，
   const { repo, evidence } = await frozenNavigationFixture(t, {
     ...files,
     "src/billing/cache.mts": "export const unrelated = 1;",
-    "src/portal/billing/page.mts": "export function showBilling() { showInvoice(); /* showOther(); */ }",
+    "src/portal/billing/page.mts": "export function showBilling() { invoice(); showOther(); /* missing(); */ }",
     "src/portal/support/page.mts": "export const support = 2;",
     "src/portal/customers/page.mts": "export const customers = 3;",
-    "src/invoice.mts": "export const invoice = 4;",
+    "src/invoice.mts": "export function invoice() { return 4; }",
   });
   const { revision } = evidence.repository;
   const query = { question: "orders 和 billing" };
@@ -46,4 +46,25 @@ test("[Issue #637] [AC-1] 只命中目录时参考平级模块的共同入口，
   assert.match(related?.files[3]?.reason ?? "", /待核对/);
   const noise = await freezePlanningSources(repo, revision, ["src/other.mts", "src/missing.mts"], 4, query);
   assert.equal(noise?.files[3]?.path, "src/order-total.mts");
+});
+
+test("[Issue #637] [AC-2] 必读文档不替代实现，混入同词路径仍保留真实依赖", async t => {
+  const { repo, evidence } = await frozenNavigationFixture(t, {
+    ...files,
+    "tests/support.mts": "export const fixture = 1;",
+    "src/portal/billing.mts": "export function billing() { showSummary(); showInvoice(); showDetails(); }",
+    "src/portal/invoice.mts": "export const invoice = 1;",
+    "src/archive/summary.mts": "export const summary = 2;",
+    "src/archive/details.mts": "export const details = 3;",
+    "AGENTS.md": "订单示例",
+  });
+  const hints = ["src/archive/summary.mts", "src/archive/details.mts", "src/portal/invoice.mts"];
+  for (const priority of [[], ["AGENTS.md"], ["tests/support.mts"]]) {
+    for (const material of [hints, [...hints].reverse()]) {
+      const result = await freezePlanningSources(repo, evidence.repository.revision, material, priority.length + 5,
+        { question: "orders 和 billing", priority });
+      assert.deepEqual(result?.files.map(item => item.path), [...priority, "tests/orders.test.mts", "src/orders.mts",
+        "src/portal/billing.mts", "src/portal/invoice.mts", "src/order-total.mts"]);
+    }
+  }
 });

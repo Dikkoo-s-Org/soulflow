@@ -14,6 +14,10 @@
 
 前两组先取执行测试与实现，再从平级目录的共同命名找到对话页面。页面调用 `renderDeliverySummary` 和 `renderInterruptedDecisions`，名称帮助第二组挑出两个接口，不能据此断言页面调用这两个接口。第一组仍缺接口。给原问题末尾追加 ` conversation delivery decision` 反而两版都未命中，说明选材仍对措辞敏感。
 
+工程复核在首版 `bfb27822` 加入五条干扰路径，前置时只命中一个，后置时命中三个。单独指定必读 `AGENTS.md` 或 `docs/requirements-workflow.md` 再提供三条辅助路径，均为零。修正后只把实际源码计作实现。辅助路径命中完整调用名或局部词得到同目录线索佐证时，按目录距离和调用顺序与原队列交替取材。四组都命中三个入口。混合组仍误取 `src/workbench/http/workflow.mts`，保留两条原依赖。只给五条干扰路径时，与无提示组文件顺序一致。
+
+干扰路径取 `src/` 下的 `execution/candidate/issue.mts`、`local-dispatch/review.mts`、`planning/tickets/quality.mts`、`workbench/http/workflow.mts` 与 `connections/git/sources.mts`。另有[独立场景回归](../../tests/conversation/source-coverage.test.mts)覆盖必读文档、测试夹具、点名函数、干扰顺序及未获其他佐证的同词文件。
+
 早期试验逐词补查，把“混合诊断是否允许自动续派？”带到自动合并。将纯名称补查收敛到一个入口后，该题与“项目计划超限为什么影响选单？”的八个文件集合与基线一致。“设备执行位与文件负载有什么关系？”用 `src/workbench/device/execute.mts` 替换 `tests/code-worker/fixtures.mts`。各次选材零模型调用，未验证答案、Token 成本或完整开发成功率。保留 [#500](https://github.com/Dikkoo-s-Org/soulflow/issues/500) 的新题与答案质量对照。
 
 ## 企业经验与个人记忆

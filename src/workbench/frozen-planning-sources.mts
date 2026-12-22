@@ -184,6 +184,7 @@ export async function freezePlanningSources(workspace: string, revision: string,
   const question = query?.question ?? "";
   const targets = new Set(question.replace(sourceName, " ").match(/[$a-zA-Z_][$\w]*/gu) ?? []);
   const candidates = [...catalog.keys()].filter(path => /^(?:src|tests)\/.*\.[cm]?[jt]s$/u.test(path));
+  const implementations = new Set(candidates.filter(path => path.startsWith("src/") && !planningTestPath.test(path)));
   const hints = new Set(paths(material));
   const ranking = sourceRanking(question, candidates, hints);
   const { score, rank } = ranking;
@@ -223,7 +224,8 @@ export async function freezePlanningSources(workspace: string, revision: string,
   let remaining = maxBytes;
   let packageBytes = Buffer.byteLength(JSON.stringify({ kind: "frozen-planning-sources", revision, files: {} }));
   let reads = 0;
-  let explored = false;
+  let related: string[] | undefined;
+  let lastWasHint = false;
   while (queue.size && files.length < maxFiles) {
     check();
     // 优先保留明确指定的入口。其余名额先覆盖匹配的测试和实现，避免沿单条依赖链耗尽预算。
@@ -232,25 +234,29 @@ export async function freezePlanningSources(workspace: string, revision: string,
       !item.linked && seenFolders.has(posix.dirname(path)) ? item.weight / 2 : item.weight;
     const tier = (item: { weight: number; direct: boolean }) => item.weight === Infinity ? 2 : item.direct ? 1 : 0;
     const ranked = [...queue].sort((a, b) => tier(b[1]) - tier(a[1]) || priority(b) - priority(a));
-    const has = (test: boolean) => files.some(file => file.status === "read" && planningTestPath.test(file.path) === test);
-    const needTest = !has(true);
+    const needTest = !files.some(file => file.status === "read" && planningTestPath.test(file.path));
     const first = ranked[0];
     if (!first) break;
     const fits = (path: string) => (catalog.get(path) ?? Infinity) <= Math.min(remaining, fileLimit);
-    const paired = !needTest && has(false);
+    const paired = !needTest && files.some(file => file.status === "read" && implementations.has(file.path));
     let next = first;
     let explore = false;
+    let hint: string | undefined;
     if (query && first[1].weight !== Infinity && !paired) {
-      next = ranked.find(([path, item]) => item.weight > 0 && planningTestPath.test(path) === needTest) ?? first;
+      next = ranked.find(([path, item]) => item.weight > 0 &&
+        (needTest ? planningTestPath.test(path) : implementations.has(path))) ?? first;
     } else if (query && !tier(first[1])) {
       // 只给一次纯名称推测机会，避免同义词反过来挤掉有依据的依赖链。
-      const extra = explored ? undefined : ranking.independent(ranked, fits);
+      const extra = related ? undefined : ranking.independent(ranked, fits);
       explore = !!extra;
-      next = ranked.find(([path]) => extra ? path === extra : ranking.supported.has(path) && fits(path)) ?? first;
+      // 辅助资料和导入链轮流取材，不能让同名线索连续挤掉实际依赖。
+      if (!lastWasHint) hint = related?.find(path => queue.has(path) && fits(path));
+      next = ranked.find(([path]) => path === (extra ?? hint)) ?? first;
     }
     const [path, item] = next;
+    lastWasHint = !!hint;
     const reason = explore ? "补查尚未覆盖的问题词，实际关联待核对"
-      : !tier(item) && ranking.supported.has(path) ? "辅助资料与已读入口中的调用名称相符，实际关联待核对" : item.reason;
+      : hint ? "辅助资料与已读入口中的调用名称相符，实际关联待核对" : item.reason;
     queue.delete(path);
     const size = catalog.get(path);
     const readable = size !== undefined && fits(path);
@@ -265,12 +271,13 @@ export async function freezePlanningSources(workspace: string, revision: string,
     }
     packageBytes += cost;
     reads++;
-    ranking.cover(path);
-    if (explore) explored = true;
+    if (implementations.has(path) || planningTestPath.test(path)) ranking.cover(path);
+    if (explore) related = [];
     files.push({ path, status: "read", bytes, sha256: sha256Hex(selected), ...(query ? { reason } : {}) });
     if (!compiler || !/\.[cm]?[jt]s$/u.test(path)) continue;
     const noteCall = explore && hints.size ? ranking.noteCall : undefined;
     const links = relatedSources(compiler, path, selected, score, targets, noteCall);
+    if (noteCall) related = ranking.nearby(path);
     for (const [target, { relevance, direct }] of links) {
       if (catalog.has(target)) suggest(target, 1 + rank(target) + relevance, direct
         ? "点名函数内引用的相对导入，实际定义待核对" : "已读文件的相对导入或转导出，调用关系待核对", true, direct);
@@ -286,7 +293,7 @@ export async function freezePlanningSources(workspace: string, revision: string,
   }
   if (!compiler) gaps.push({ reason: "编译器不可用，未沿导入补查" });
   if (!files.some(file => file.status === "read" && planningTestPath.test(file.path))) gaps.push({ reason: "未取得测试依据" });
-  if (!files.some(file => file.status === "read" && file.path.startsWith("src/"))) gaps.push({ reason: "未取得实现依据" });
+  if (!files.some(file => file.status === "read" && implementations.has(file.path))) gaps.push({ reason: "未取得实现依据" });
   return { files, omitted: queue.size, ...(gaps.length ? { gaps } : {}) };
 }
 

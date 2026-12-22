@@ -79,14 +79,28 @@ export function sourceRanking(question: string, paths: readonly string[], hints:
     return weight + direct / Math.max(1, terms(stem).length) + 1 / path.split("/").length;
   };
   const covered = new Set<string>();
-  const supported = new Set<string>();
+  const supported = new Map<string, boolean>();
   // 已选入口调用名与资料各自都只是线索。只提升在资料里唯一对应的候选，不生成新路径。
   function noteCall(name: string) {
     const words = terms(name);
-    for (const word of [...words, words.join(" ")]) {
+    const full = words.join(" ");
+    for (const word of [...words, full]) {
       const path = byName.get(word);
-      if (word && path) supported.add(path);
+      if (word && path) supported.set(path, word === full || !!supported.get(path));
     }
+  }
+  // 同名线索先看目录距离，再沿用源码调用顺序，不让辅助资料的排列决定名额。
+  function nearby(entry: string) {
+    const directory = posix.dirname(entry);
+    const distance = (path: string) => posix.relative(directory, path).split("/").length;
+    // 一个局部词可能只是巧合。除非命中完整调用名，否则还需同目录的另一个线索。
+    const counts = new Map([[directory, 1]]);
+    for (const path of supported.keys()) {
+      const folder = posix.dirname(path);
+      counts.set(folder, (counts.get(folder) ?? 0) + 1);
+    }
+    return [...supported.keys()].filter(path => supported.get(path) || (counts.get(posix.dirname(path)) ?? 0) > 1)
+      .sort((a, b) => distance(a) - distance(b));
   }
   const cover = (path: string) => {
     for (const word of terms(path)) covered.add(word);
@@ -104,5 +118,5 @@ export function sourceRanking(question: string, paths: readonly string[], hints:
     }
     return best?.path;
   }
-  return { score, rank, cover, independent, noteCall, supported };
+  return { score, rank, cover, independent, noteCall, nearby };
 }
