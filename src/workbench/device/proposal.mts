@@ -117,13 +117,15 @@ export async function prepareDeviceProposal(input: {
       await started;
       enter("patch");
       signal.throwIfAborted();
-      output = native ? await native.proposal() : attempt.output();
-      return outputGuard.read(output);
+      output = outputGuard.read(native ? undefined : attempt.output());
+      return output;
     } finally { signal.removeEventListener("abort", stop); }
   }
-  // 工作区的结果是终态。只有旧的结构化提案允许因格式错误重新请求一次。
-  const fixed = native ? await generate() : undefined;
-  const checked = await prepareCodeProposal(target, sources, native ? async () => fixed : generate,
-    native ? undefined : issue => { patchState.diagnostics.push({ ...issue, attempt: 1 }); });
+  if (native) {
+    await generate();
+    return { ...await native.proposal(), codexTiming, codexInterval };
+  }
+  const checked = await prepareCodeProposal(target, sources, generate,
+    issue => { patchState.diagnostics.push({ ...issue, attempt: 1 }); });
   return { checked, output, codexTiming, codexInterval };
 }
