@@ -364,7 +364,13 @@ node --experimental-strip-types src/workbench/code-device.mts
 
 临时线程通过 App Server 的 `isolatedDynamicTools` 只提供 `workspace_shell` 和同步的 `ask_coordinator`。等待工具答复时让出执行位，重新取得执行位后才发送，收到本轮对应工具的成功完成事件后才能继续执行。无回执需核对。重启只恢复已保存的卡片状态，不重发答复。最终说明用于辅助阅读，变更以副本和独立检查为准。
 
-这是[本机实验入口](acceptance/native-codex.md#单执行位协调两个原生开发会话)，没有开放网络接口或改动设备派发。停止调用即可回退。
+### 单机直接开发 GitHub 工单
+
+个人单仓工作台可直接使用上述会话。设置 `SOULFLOW_GITHUB_EXECUTION_MODE=local`，按 `gh api repos/owner/repo --jq .id` 核实 GitHub 数字仓库 ID 后写入 `SOULFLOW_LOCAL_NATIVE_REPO_ID`。这授权已批准工单在无网络容器内读取固定提交的**整份公开源码**，仅能修改批准文件的副本。工作台使用自己的执行模型、账号和共享并发队列，无需登记或启动本机设备。无需另开监听端口。
+
+检出时核对 GitHub 返回的规范全名、公开状态、仓库 ID 和当前工作台的仓库绑定。首次本机开发沿用整单复核、获批范围与固定提交检查。排队后和提问恢复后的首次命令前再核实工单归属与公开状态。回答使用原决策收件箱，仍受本轮超时约束。模型在容器里自行探索、修改、复测，完成后从副本重建变更，沿用主机独立检查、候选留存和 PR 流程。详见[同任务对照](acceptance/native-codex.md#单机与设备的同任务对照)。
+
+未授权仓库、新建文件、特殊恢复、二次修订及多仓或成员模式沿用原执行路径。已有设备请求或回执仍绑定原尝试。原生执行出错不在本轮另发补丁任务。空闲时去掉仓库 ID 并重启可回退到本机补丁。需要远端设备时恢复 `auto` 并启动已登记设备，设备的 `SOULFLOW_NATIVE_CODEX_TARGET` 仍须逐单匹配。
 
 ### 复验本机候选
 

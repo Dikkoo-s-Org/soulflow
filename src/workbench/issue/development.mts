@@ -99,6 +99,10 @@ export function createIssueDevelopment({ delivery, claims, abortSignal, connecti
       if (spec.createFiles?.length && (delivery.executionMode !== "local" || !c.approval?.quality
         || !delivery.reviewScopeCurrent?.(current()))) throw new IssueDeliverySourcesChanged();
       if (!c.prepared) {
+        // 设备离线后仍保留接单历史。只允许核对已有结果，不能自动改由本机再做一遍。
+        if (delivery.executionMode === "local" && delivery.hasAnyWorkerAttempt?.(connection.repo, c.number)) {
+          throw new IssueVerificationUncertain("needs-reconciliation");
+        }
         if ((await connection.account()).toLowerCase() !== c.account.toLowerCase()) throw new IssueDeliverySourcesChanged();
         const issue = await connection.read(c.number);
         if (!stillAssignee(c, issue) || issue.pulls.length) throw new IssueDeliverySourcesChanged();

@@ -416,6 +416,7 @@ export async function runWorkbenchCli(start: StartWorkbench, address: string) {
   const server = start(undefined, live ? [process.cwd()] : undefined, auditPath, {
     ...(knowledgeDatabase ? { knowledgeDatabase } : {}),
     limits, inputLimits, auditThresholds, dispatchConcurrency, githubExecutionMode,
+    ...(process.env.SOULFLOW_LOCAL_NATIVE_REPO_ID ? { localNativeRepoId: process.env.SOULFLOW_LOCAL_NATIVE_REPO_ID.trim() } : {}),
     ...(githubCreateFiles.length ? { githubCreateFiles } : {}),
     ...(issueDelivery ? { issueDelivery } : {}),
     candidateDiscovery: !!issueDelivery && process.env.SOULFLOW_GITHUB_CANDIDATE_DISCOVERY === "1",

@@ -37,6 +37,7 @@ export type WorkbenchOptions = {
   dispatchConcurrency?: number;
   githubExecutionMode?: ReturnType<typeof readGitHubExecutionMode>;
   githubCreateFiles?: readonly string[];
+  localNativeRepoId?: string;
   dispatchAdapters?: Omit<NonNullable<Parameters<typeof createLocalDispatch>[2]>, "record" | "store" | "artifactRoot">;
   project?: ProjectSettings;
   members?: MemberKeys;

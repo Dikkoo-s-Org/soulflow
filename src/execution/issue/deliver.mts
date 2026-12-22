@@ -8,7 +8,8 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { scrubAuditText } from "../../audit/redaction.mts";
 import { startCodexReadOnlyTask, type ExperienceLookup } from "../codex/attempt.mts";
 import { matchesGitHubOrigin } from "../../connections/github/tracker.mts";
-import { runLocalProposal } from "./local-proposal.mts";
+import { runLocalProposal, type LocalNative } from "./local-proposal.mts";
+import { openNativeWorkspace } from "../code-worker/workspace.mts";
 import { type PrecedentSource, regressionHint } from "./precedents.mts";
 import { recoverCheckedWorkspace } from "./checked-recovery.mts";
 import { remoteProposal } from "./remote-proposal.mts";
@@ -29,6 +30,7 @@ import { qualitySourceInputBytes } from "../../config/runtime.mts";
 import { contentDigest } from "../code-worker/protocol.mts";
 import { applyCheckedCodeChanges, PatchRejection, prepareCodeProposal, readEditableFiles, verifyCodeProposal } from "../local-code-changes.mts";
 import type { PatchDiagnostic } from "../patch-diagnostics.mts";
+import type { PatchIssue } from "../../delivery/candidate-evidence.mts";
 import { validateCreateFiles } from "../../delivery/plan.mts";
 import { assertCreationTree, checkCreationWorkspace, stageCreationTree } from "./creation.mts";
 
@@ -72,6 +74,7 @@ export function createIssueDeveloper(monitor: DispatchMonitor, options: {
   root: string; image: string; model?: string; timeoutMs: number; codexAccounts?: CodexAccountDispatch; workers?: CodeWorkerPool;
   repositoryJest?: RepositoryJestCheck;
   startTask?: typeof startCodexReadOnlyTask;
+  native?: LocalNative;
   precedents?: PrecedentSource;
   experience?: ExperienceLookup;
   createFilesAllowed?: readonly string[];
@@ -113,7 +116,7 @@ export function createIssueDeveloper(monitor: DispatchMonitor, options: {
       await mkdir(root, { recursive: true, mode: 0o700 });
       let target = await mkdtemp(join(root, `issue-${number}-`));
       let workspace = join(target, "source");
-      const { base, author, email } = await publisher.checkout(workspace, signal).catch(async error => {
+      const { base, author, email, publicRepo } = await publisher.checkout(workspace, signal).catch(async error => {
         if (!reviewTarget?.integrationRevision) throw error;
         await sleep(1500, undefined, { signal });
         target = await mkdtemp(join(root, `issue-${number}-`));
@@ -341,34 +344,56 @@ export function createIssueDeveloper(monitor: DispatchMonitor, options: {
         deviceAttempt = { id: result.id, patch: result.patch, revision };
         return proposal;
       }
+      // 只对个人工作台明确选中的首次本机执行开放整仓。恢复、续修和已有设备绑定仍走原路径。
+      const native = options.native && !workers && !repositoryJest && !reviewTarget && !creation.size
+        && !previousFailure && !previousCandidate && !resume && !failedReviewDraft && candidateCheckpoint?.round === 1
+        && candidateCheckpoint.authorization && workerProof && revalidateWorker && spec.baseRevision && publicRepo
+        && workerProof.repo === publicRepo.repo && publicRepo.id === options.native.repoId
+        ? options.native : undefined;
+      if (native) {
+        await ensureCurrent(signal);
+        stage = "dependencies";
+        await isolatedIssueCheck(workspace, image, timeoutMs, signal, true);
+      }
+      const sandbox = native && await openNativeWorkspace(target, workspace, image, editable);
+      const cwd = sandbox ? await mkdtemp(join(target, "session-")) : workspace;
       let modelStarting = beforeIntegratedModel;
-      const checked = runOnDevice
-        ? await prepareRemoteProposal()
-        : await withCodexAccount(codexAccounts, signal, account => {
+      const prepareLocal = () => withCodexAccount(codexAccounts, signal, account => {
         assigned?.(account);
         session?.assignAccount(account);
-      }, accountOptions => prepareCodeProposal(target, editable, diagnostic => runLocalProposal({
-        startTask, excerpt, accountOptions, number, flowId, workspace, model, timeoutMs, signal, session, connected,
-        instructions: spec.instructions, acceptanceTestInstruction, retryInstruction, diagnostic, untrustedContext: context,
-        previousCandidate, previousFailure, reviewFix: !!reviewTarget, hasFailedReviewDraft: !!failedReviewDraft,
-        createFiles, resumedCandidate: !!resume,
-        startGuard,
-        ensureCurrent: async currentSignal => {
-          await ensureCurrent(currentSignal);
-          await verifyCreation();
-        },
-        onStarting() {
-          modelStarting?.();
-          modelStarting = undefined;
-        },
-        setStage(next) { stage = next; },
-      }), issue => {
-        patchDiagnostics.push({ ...issue, attempt: 1 });
-        repairing?.(issue);
-      }, resume ? undefined : creation, resume ? baseline : undefined));
+      }, async accountOptions => {
+        const generate = (diagnostic?: PatchIssue) => runLocalProposal({
+          startTask, excerpt, accountOptions, number, flowId, workspace: cwd, model, timeoutMs, signal, session, connected,
+          ...(sandbox && native ? { native: { start: native.start, run: sandbox.run, sources: editable } } : {}),
+          instructions: spec.instructions, acceptanceTestInstruction, retryInstruction, diagnostic, untrustedContext: context,
+          previousCandidate, previousFailure, reviewFix: !!reviewTarget, hasFailedReviewDraft: !!failedReviewDraft,
+          createFiles, resumedCandidate: !!resume, startGuard,
+          ensureCurrent: async currentSignal => {
+            await ensureCurrent(currentSignal);
+            if (native && !await publicRepo?.current()) throw new IssueDeliverySourcesChanged();
+            await verifyCreation();
+          },
+          onStarting() {
+            modelStarting?.();
+            modelStarting = undefined;
+          },
+          setStage(next) { stage = next; },
+        });
+        if (sandbox) {
+          await generate();
+          signal.throwIfAborted();
+          await ensureCurrent(signal);
+          return (await sandbox.proposal()).checked;
+        }
+        return prepareCodeProposal(target, editable, generate, issue => {
+          patchDiagnostics.push({ ...issue, attempt: 1 });
+          repairing?.(issue);
+        }, resume ? undefined : creation, resume ? baseline : undefined);
+      });
+      const checked = runOnDevice ? await prepareRemoteProposal() : await prepareLocal();
       signal.throwIfAborted();
       stage = "dependencies";
-      if (!repositoryJest) await isolatedIssueCheck(workspace, image, timeoutMs, signal, true);
+      if (!repositoryJest && !sandbox) await isolatedIssueCheck(workspace, image, timeoutMs, signal, true);
       stage = "patch";
       if (resume) {
         await ensureCurrent(signal);

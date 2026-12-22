@@ -64,6 +64,7 @@ export function createCodexInbox(workspace: string, options: {
   monitor?: DispatchMonitor;
   store?: Checkpoint<DecisionCard, CodexInboxEvent>;
   onParkingChange?: (flowId: string | undefined, parked: boolean) => void;
+  onCapacityAvailable?: () => void;
 }) {
   const { limit, answerMaxLength, startAttempt = startCodexQuestionAttempt, record, monitor, store, onParkingChange } = options;
   const requests = store?.load() ?? [];
@@ -136,14 +137,20 @@ export function createCodexInbox(workspace: string, options: {
     transition(request, update.status, `工作台重启 · ${update.label}`);
   }
 
-  function begin(prompt: string, step?: PhaseStep, development?: { owner: string; attemptId: string; start: Start }): 200 | 409 | 503 {
+  function begin(prompt: string, step?: PhaseStep, development?: {
+    owner: string; attemptId: string; start: Start; waiting: ((value: boolean) => void) | undefined;
+  }): 200 | 409 | 503 {
     if (!canBegin()) return 409;
     const attemptId = development?.attemptId ?? randomUUID();
     const flowId = step?.flow.id;
     const trace = { attemptId, flowId };
     const session = `Codex · 会话 ${++sequence}`;
     const title = [...prompt.split("\n")[0] ?? prompt].slice(0, 40).join("");
-    const monitored = monitor?.begin({ title: step?.flow.title ?? title, task: step?.phase.title ?? (development ? "原生开发" : "直接澄清"), flowId });
+    // GitHub 交付已跟踪从检出到验收的整个会话，提问沿用该记录。
+    const monitored = development?.waiting ? undefined : monitor?.begin({
+      title: step?.flow.title ?? title, task: step?.phase.title ?? (development ? "原生开发" : "直接澄清"), flowId,
+    });
+    const reportWaiting = development?.waiting ?? monitored?.waiting;
     let asked = false;
     const binding = step && phaseBinding(step);
     const nativeCards: DecisionCard[] = [];
@@ -182,7 +189,7 @@ export function createCodexInbox(workspace: string, options: {
       queuedAnswers.delete(request.id);
       if (parked && !queuedAnswers.size) attempt.slot?.cancelResume();
       if (!transition(request, status, label)) unanswered = true;
-      monitored?.waiting(waiting.size > 0);
+      reportWaiting?.(waiting.size > 0);
     }
 
     function failAnswer(request: DecisionCard) {
@@ -236,7 +243,7 @@ export function createCodexInbox(workspace: string, options: {
           attempt.close();
           return;
         }
-        monitored?.waiting(true);
+        reportWaiting?.(true);
         asked = true;
         nativeCards.push(request);
         waiting.set(request.id, request);
@@ -322,6 +329,7 @@ export function createCodexInbox(workspace: string, options: {
       monitored?.finish(outcome);
       record?.({ kind: "attempt.finished", ...trace, details: { outcome } });
       drainRetries();
+      if (canBegin()) options.onCapacityAvailable?.();
       if (step) {
         const interrupted = unanswered || outcome === "needs-reconciliation" || outcome === "interrupted" || closed;
         if (interrupted || outcome !== "completed" || outputTooLong) {
@@ -505,7 +513,7 @@ export function createCodexInbox(workspace: string, options: {
       mode: "codex" as const, active: active.size, lastMessage };
     },
     begin: (prompt: string) => begin(prompt),
-    startWorkspace: workspaceStarter((title, binding) => begin(title, undefined, binding)),
+    startWorkspace: workspaceStarter((title, binding) => begin(title, undefined, binding), retries, () => closed),
     canBegin,
     async runPhase(flow: Flow, phase: Phase, targets: readonly PhaseTarget[], planText?: string,
       continuation?: PhaseContinuation): Promise<PhaseRunResult> {

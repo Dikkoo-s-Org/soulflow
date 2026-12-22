@@ -2,6 +2,10 @@
 
 [路线图与验收条件](automated-development-reliability-plan.md) · [效果报告](acceptance/automated-development-results.md) · [前八批交接记录](automated-development-reliability-plan.md#历史交接记录)
 
+## 2026-12-22 单机直接调度原生 Codex
+
+外部 Codex 实现 [#643](https://github.com/Dikkoo-s-Org/soulflow/issues/643)。[两组 Astra 对照](acceptance/native-codex.md#单机与设备的同任务对照)验证 GitHub 开发入口可复用本机队列、隔离工具和收件箱，主机独立验收后生成与设备路径相同的文件树。GitHub API 为替身，未重派 #620。真实原单仍为 12/30。下一项用新需求核对实际认领、开发反馈、复核与交付，区分工作台自主完成与外部接手。
+
 ## 2026-12-22 原生开发会话让位与续做
 
 外部 Codex 开发 [#641](https://github.com/Dikkoo-s-Org/soulflow/issues/641)。[两次真机隔离实验](acceptance/native-codex.md#单执行位协调两个原生开发会话)中，Souflow 用一个执行位启动两条独立原生线程，等待时补位，取得已知答案后原线程完成修改。普通设备入口保持原样。下一步用需要真实依赖结果的任务验证协调收益和中断恢复。未重派 #620，真实原单仍为 12/30。

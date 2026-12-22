@@ -2,6 +2,26 @@
 
 2026-12-21 · [工单 #604](https://github.com/Dikkoo-s-Org/soulflow/issues/604) · [设备配置与回退](../architecture.md#设备端原生-codex-开发)
 
+## 单机与设备的同任务对照
+
+复核首版发现，空闲时的对照遗漏了满载与模式切换。容量为一时，第二条开发曾直接报错，开发结束也未唤醒规划。现复用收件箱等待队列，取消或关闭不会开工，释放容量后统一通知规划。另用无在线设备、仅保留历史接单记录的工单回放等待、检查源码和测试失败三种状态，确认本机均未启动开发。见 `tests/codex/workspace-dialogue.test.mts` 和 `tests/worker/offline-history.test.mts`。
+
+2026-12-22 · [#643](https://github.com/Dikkoo-s-Org/soulflow/issues/643) · 基线 `d5cd3564` · Codex CLI 0.179.0、gpt-6.3-astra、Node 22.17.1、同一台 Mac。外部 Codex 开发和组织实验，Souflow 执行两条路径。每对使用相同的临时 Git 提交、任务文本、可写文件、镜像与模型。记录开发入口到主机受检提交的耗时和 App Server 回报的开发用量，缓存输入已包含在总量中。
+
+| 开发中对照顺序 | 本机耗时 | 设备耗时 | 本机 Token（缓存输入） | 设备 Token（缓存输入） |
+| --- | ---: | ---: | ---: | ---: |
+| 本机先 | 14.19 秒 | 20.25 秒 | 4,022（1,057） | 56,252（41,555） |
+| 设备先 | 15.14 秒 | 23.85 秒 | 4,101（1,059） | 70,771（55,883） |
+
+本机同一线程先观察到导出值 2 的断言失败，再在隔离副本改为 7 并复验。主机另跑检查，留存可重建候选、绑定受检提交。两条路径的 Git 文件树逐对相同。两轮使用逐单选择的开发版，最终本机入口改为[按已授权的公开仓库 ID 核验](../architecture.md#单机直接开发-github-工单)。本机仅向模型提供两项隔离动态工具，设备沿用原工具配置，缓存命中和模型工具轮数也会变化。小样本无法将差异只归因于派发方式或推算普遍节省比例。
+
+```sh
+SOULFLOW_TEST_NATIVE_DEVELOPMENT=1 SOULFLOW_TEST_NATIVE_IMAGE=souflow-stage2-check:node22-git-umask \
+  SOULFLOW_CODEX_EXECUTION_MODEL=gpt-6.3-astra node --experimental-strip-types --test tests/github/delivery/local-native.test.mts
+```
+
+复跑按设备先的次序。使用真实 App Server、模型、Docker、设备执行器、主机验收和 Git。设备通道使用内存派发池，Git 远端映射到隔离仓库，GitHub API 为替身。首次对照时设备只允许 HTTPS，拒绝了本地测试路径。调整测试替身仅连接本地 Git 后重跑，生产传输约束不变。发布测试两次提交同一结果，只创建一份模拟草稿。未通过真实工作台认领或发布业务工单，未测跨机网络、正式双审合并耗时或无人交付率。
+
 ## 单执行位协调两个原生开发会话
 
 2026-12-22 · [#641](https://github.com/Dikkoo-s-Org/soulflow/issues/641) · 基线 `2eabd862` · Node 22.17.1、Codex CLI 0.179.0、gpt-6.1-sol、本机 Docker。外部 Codex 负责实现与编排实验。Souflow 使用一个本机执行位、原调度器与收件箱管理两条临时线程，各有独立工作副本。测试程序只对指定任务的预设选择题提交已知答案，不代答开放问题。

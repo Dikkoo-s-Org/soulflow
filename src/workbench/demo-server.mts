@@ -105,7 +105,7 @@ function createSingleWorkbenchServer(receiptDelay?: number, live?: LiveOptions, 
   dispatchConcurrency = readDispatchConcurrency({}), githubExecutionMode = readGitHubExecutionMode({}),
   dispatchAdapters, project, members, issueTracker, verifyIssue, issueDelivery, candidateDiscovery, autoPlanIssues,
   memberTrackers, hostName = hostname(), codexAccounts, remoteLan, codeDevices, qualityReviewer, ticketSourceReviewer, qualityModel,
-  createWorkers = createCodeWorkerPool, stageBackfill, autoMerge, candidateProjects, githubCreateFiles, knowledgeDatabase,
+  createWorkers = createCodeWorkerPool, stageBackfill, autoMerge, candidateProjects, githubCreateFiles, localNativeRepoId, knowledgeDatabase,
 }: WorkbenchOptions = {}, repository?: RepositoryWorkbenchContext) {
   const createFilesAllowed = (!repository && githubExecutionMode === "local" && issueDelivery?.conversation)
     ? githubCreateFiles : undefined;
@@ -240,16 +240,14 @@ function createSingleWorkbenchServer(receiptDelay?: number, live?: LiveOptions, 
           if (attemptId) options.onPlanningAdmission?.(attemptId);
           // 共享执行位分配后才领取，Codex 确认实际启动后再记录开工。
           let confirmed = false;
-          const attempt = startQuestion(flowId && queued && attemptId ? { ...options, onThread: thread => {
+          return startQuestion(flowId && queued && attemptId ? { ...options, onThread: thread => {
             if (confirmed) return;
             if (!queued.confirmAdmissionStart(flowId, attemptId)) throw Error("无法持久化规划启动回执。");
             confirmed = true;
             options.onThread?.(thread);
           } } : options);
-          const wake = () => { setImmediate(() => queueFlows?.wakeQueued()); };
-          void attempt.finished.then(wake, wake);
-          return attempt;
         }),
+        onCapacityAvailable: () => queueFlows?.wakeQueued(),
         onParkingChange: (flowId, parked) => queueFlows?.setParked(flowId, parked),
         ...(monitor ? { monitor } : {}),
         ...(recovery ? { store: audit.checkpoint<DecisionCard>("decisions") } : {}),
@@ -285,6 +283,10 @@ function createSingleWorkbenchServer(receiptDelay?: number, live?: LiveOptions, 
         ...(codexAccounts ? { codexAccounts } : {}) }));
       const prepare = monitor && issueDelivery && createIssueDeveloper(monitor, {
         ...issueDelivery, root: `${database}.artifacts/github`, startTask: readOnly,
+        ...(personal && codex && githubExecutionMode === "local" && localNativeRepoId ? { native: {
+          repoId: localNativeRepoId,
+          start: (title, input, run, waiting) => codex.startWorkspace(localCodex, "personal", title, input, run, waiting),
+        } } : {}),
         ...(knowledgeDatabase && personal && live && issueTracker ? { experience, precedents: {
           workspace: live[0], checkoutRepo: issueTracker.remoteRepo ?? issueTracker.repo,
           read: (issue, proof) => github?.developmentPrecedents(issue, proof) ?? [],
