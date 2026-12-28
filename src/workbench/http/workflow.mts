@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { isWorkflowRequestId, maxArtifactTextLength, readPlanRevision } from "../../planning/conversation/flow.mts";
+import { isRequestMode, isWorkflowRequestId, maxArtifactTextLength, readPlanRevision } from "../../planning/conversation/flow.mts";
 import type { WorkbenchHttpOptions } from "./options.mts";
 import { isRevision, isTicketId } from "../ticket-drafts/service.mts";
 import { jsonMetadataBudget, readJson, type WorkbenchRequest } from "./request.mts";
@@ -43,12 +43,14 @@ export async function routeWorkflowPost(context: WorkbenchRequest, options: Work
     if (!allowed("implementer", "request.start")) return true;
     const body = await readJson(request, promptBodyBytes);
     if ("status" in body) return send(body.status, { error: body.error });
-    const input = body.value as { prompt?: unknown; requestId?: unknown } | null;
+    const input = body.value as { prompt?: unknown; requestId?: unknown; mode?: unknown } | null;
     const prompt = input?.prompt;
     if (typeof prompt !== "string" || !prompt.trim() || prompt.length > promptMaxLength) {
       return send(422, { error: `请填写不超过 ${promptMaxLength} 字的需求。` });
     }
     if (path === "/api/workflows") {
+      const mode = input?.mode === undefined ? "normal" : input.mode;
+      if (!isRequestMode(mode)) return send(422, { error: "请选择普通委托或只讨论。" });
       // 在保存或计算摘要前拒绝孤立代理项，防止后续编码把它替换成另一个合法字符。
       if (/[\uD800-\uDFFF]/u.test(prompt)) return send(422, { error: "需求中含有无效字符，请检查后重试。" });
       const explicit = input && Object.hasOwn(input, "requestId");
@@ -58,15 +60,15 @@ export async function routeWorkflowPost(context: WorkbenchRequest, options: Work
         const requestId = explicit ? input?.requestId : randomUUID();
         if (!isWorkflowRequestId(requestId)) return send(422, { error: "请提交有效的请求标识。" });
         if (!admitting && !member) return send(403, { error: "请以工作台成员身份登录。" });
-        const result = flows.admit(prompt, githubActor, requestId);
+        const result = flows.admit(prompt, githubActor, requestId, undefined, mode);
         if (result.status === 202) return explicit ? send(202, result.receipt)
           : send(200, { ...state(), flowId: result.receipt.flowId });
         return send(result.status, {
-          error: result.status === 409 ? "该请求标识已用于不同的需求内容。" : "暂时无法保存需求。",
+          error: result.status === 409 ? "该请求标识已用于不同的需求内容或模式。" : "暂时无法保存需求。",
         });
       }
       // 演示、非持久化及未开放队列的工作台沿用即时启动入口，并保留原文缩进。
-      const flow = !codex || codex.canBegin() ? flows.begin(prompt, codex ? githubActor : undefined) : undefined;
+      const flow = !codex || codex.canBegin() ? flows.begin(prompt, codex ? githubActor : undefined, mode) : undefined;
       if (flow === null) return send(503, { error: "暂时无法保存需求。" });
       return flow ? send(200, { ...state(), flowId: flow.id }) : send(409, {
         ...state(), error: "进行中的需求已达上限，请先处理待决策事项。",

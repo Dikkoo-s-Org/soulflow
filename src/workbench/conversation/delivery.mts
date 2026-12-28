@@ -219,6 +219,7 @@ export function createConversationDelivery(github: Pick<ReturnType<typeof create
   }
   // 仅核对正式拆单能力，不能用候选工单或一次试选替代真实可用的交付连接。
   function handlesTickets(flow: Flow, planText?: string) {
+    if (flow.mode === "discussion") return false;
     const actor = flow.requestedBy;
     const project = flow.project;
     if (abort.signal.aborted || !actor || !planText?.trim() || !project?.repository?.revision
@@ -228,6 +229,7 @@ export function createConversationDelivery(github: Pick<ReturnType<typeof create
   }
 
   function directTarget(flow: Flow, planText: string): { issue?: number } | undefined {
+    if (flow.mode === "discussion") return;
     const actor = flow.requestedBy;
     const project = flow.project;
     if (abort.signal.aborted || !actor || !github.permits(actor) || !planText.trim()
@@ -240,6 +242,7 @@ export function createConversationDelivery(github: Pick<ReturnType<typeof create
   }
 
   function begin(flow: Flow, planText?: string, retry = false) {
+    if (flow.mode === "discussion") return false;
     const plan = proposalSource(flow, planText);
     const base = flow.project?.repository?.revision;
     const actor = flow.requestedBy;

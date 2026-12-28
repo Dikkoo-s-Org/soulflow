@@ -11,6 +11,7 @@ export function createWorkflowComposer(node, actionButton, start, promptBox, {
   post, refresh, rejectAuthentication, rejectWrite, nextRequest, currentMember, canSubmit, visibleFlow, workflowAdmission = () => false,
 }) {
   const submissions = document.querySelector("#workflow-submissions");
+  const discussion = document.querySelector("#discussion-only");
   const conversationActivity = document.querySelector("#conversation-activity");
   let composer = newComposerState();
   // 渲染缓存仅保存在内存中，避免把活动原文写入页面属性。
@@ -22,6 +23,17 @@ export function createWorkflowComposer(node, actionButton, start, promptBox, {
       start.requestSubmit();
     }
   });
+  function draftInput() {
+    return { prompt: promptBox.value, ...(discussion.checked ? { mode: "discussion" } : {}) };
+  }
+
+  function clearSent(scope, version) {
+    if (scope !== composer || scope.version !== version) return;
+    promptBox.value = "";
+    discussion.checked = false;
+    scope.version += 1;
+  }
+
   function createSubmission(scope, member) {
     const row = node("li");
     const status = node("p");
@@ -32,11 +44,13 @@ export function createWorkflowComposer(node, actionButton, start, promptBox, {
     history.append(node("summary", "", "活动与等待时间"), node("div"));
     history.addEventListener("toggle", updateWorkflowHistories);
     const draft = {
-      prompt: promptBox.value, version: scope.version, requestId: crypto.randomUUID(), status, history,
+      ...draftInput(), version: scope.version, requestId: crypto.randomUUID(), status, history,
       actor: member ? { id: member.id, login: member.login } : undefined,
     };
     const retry = actionButton("重试", "", () => void sendSubmission(scope, draft));
-    retry.setAttribute("aria-label", `重试发送：${draft.prompt.slice(0, 48)}`);
+    draft.prefix = draft.mode === "discussion" ? "只讨论 · " : "";
+    draft.label = `${draft.prefix}「${draft.prompt.slice(0, 48)}」`;
+    retry.setAttribute("aria-label", `重试发送：${draft.label}`);
     retry.hidden = true;
     draft.retry = retry;
     row.append(status, retry, history);
@@ -51,18 +65,18 @@ export function createWorkflowComposer(node, actionButton, start, promptBox, {
     const current = () => scope === composer && sameMember(actor, currentMember());
     if (!current() || actor?.id === "reviewer" || draft.sending || draft.flowId) return;
     if (!actor && (!canSubmit() || !workflowAdmission())) {
-      draft.status.textContent = `「${draft.prompt.slice(0, 48)}」暂时无法重试。受理服务恢复后可重试原请求。`;
+      draft.status.textContent = `${draft.label}暂时无法重试。受理服务恢复后可重试原请求。`;
       return;
     }
     const requestId = nextRequest();
     draft.sending = true;
     draft.retry.setAttribute("aria-disabled", "true");
-    draft.status.textContent = `正在发送「${draft.prompt.slice(0, 48)}」…`;
+    draft.status.textContent = `正在发送${draft.label}…`;
     try {
       const response = await fetch("/api/workflows", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ prompt: draft.prompt, requestId: draft.requestId }),
+        body: JSON.stringify({ prompt: draft.prompt, requestId: draft.requestId, mode: draft.mode }),
         signal: AbortSignal.timeout(10_000),
       });
       if (!current()) return;
@@ -80,20 +94,17 @@ export function createWorkflowComposer(node, actionButton, start, promptBox, {
 
       // 旧版成功响应可能带整页快照。只取回执 ID，轮询负责更新工作台数据。
       draft.flowId = receipt.flowId;
-      draft.status.textContent = `已受理 · ${draft.flowId}`;
+      draft.status.textContent = `${draft.prefix}已受理 · ${draft.flowId}`;
       if (document.activeElement === draft.retry) draft.status.focus({ preventScroll: true });
       draft.retry.hidden = true;
-      if (actor) showWorkflowHistory(draft.history, draft.flowId, draft.status);
-      if (scope.version === draft.version && promptBox.value === draft.prompt) {
-        promptBox.value = "";
-        scope.version += 1;
-      }
+      if (actor) showWorkflowHistory(draft.history, draft.flowId, draft);
+      if (promptBox.value === draft.prompt) clearSent(scope, draft.version);
       void refresh();
     } catch (error) {
       if (!current()) return;
       const reason = error instanceof Error && error.message && !["TimeoutError", "AbortError", "TypeError", "SyntaxError"].includes(error.name)
         ? error.message : "未能确认受理回执。";
-      draft.status.textContent = `「${draft.prompt.slice(0, 48)}」${reason}可重试原请求。`;
+      draft.status.textContent = `${draft.label}${reason}可重试原请求。`;
       draft.retry.hidden = false;
     } finally {
       draft.sending = false;
@@ -106,11 +117,11 @@ export function createWorkflowComposer(node, actionButton, start, promptBox, {
     showWorkflowHistory(conversationActivity, member ? visibleFlow() : undefined);
     if (!member) return;
     for (const draft of composer.drafts.values()) {
-      if (draft.flowId && sameMember(draft.actor, member)) showWorkflowHistory(draft.history, draft.flowId, draft.status);
+      if (draft.flowId && sameMember(draft.actor, member)) showWorkflowHistory(draft.history, draft.flowId, draft);
     }
   }
 
-  function showWorkflowHistory(panel, flowId, status) {
+  function showWorkflowHistory(panel, flowId, draft) {
     const body = panel.lastElementChild;
     if (!body) return;
     panel.hidden = !flowId;
@@ -146,7 +157,7 @@ export function createWorkflowComposer(node, actionButton, start, promptBox, {
         return;
       }
       body.querySelector(".workflow-history-error")?.remove();
-      renderWorkflowHistory(body, flowId, result, status);
+      renderWorkflowHistory(body, flowId, result, draft);
     });
   }
 
@@ -195,7 +206,7 @@ export function createWorkflowComposer(node, actionButton, start, promptBox, {
     completed: "执行结束", planned: "规划完成", failed: "失败", uncertain: "待核对",
   };
 
-  function renderWorkflowHistory(body, flowId, { events, serverTime }, status) {
+  function renderWorkflowHistory(body, flowId, { events, serverTime }, draft) {
     const ordered = events.filter(event => event && Number.isFinite(event.at))
       .map(event => ({ event, time: event.at, stage: readWorkflowActivity(event) }));
     const queued = ordered.find(item => item.stage === "queued");
@@ -211,7 +222,10 @@ export function createWorkflowComposer(node, actionButton, start, promptBox, {
     }
     const stage = ordered.findLast(item => item.stage)?.stage;
     const label = activityLabels[stage];
-    if (status && label && status.textContent !== `${label} · ${flowId}`) status.textContent = `${label} · ${flowId}`;
+    if (draft && label) {
+      const text = `${draft.prefix}${label} · ${flowId}`;
+      if (draft.status.textContent !== text) draft.status.textContent = text;
+    }
 
     const waiting = [];
     if (queued) waiting.push(`首次入队至实际开始：${duration(queued.time, started?.time)}`);
@@ -227,7 +241,9 @@ export function createWorkflowComposer(node, actionButton, start, promptBox, {
         const values = [value].flat().filter(item => ["string", "number", "boolean"].includes(typeof item));
         return values.length ? [`${field}=${values.join("、")}`] : [];
       });
-      const text = [activityLabels[eventStage], event.kind, finished ? undefined : event.subject,
+      const mode = event.kind === "request.submitted" && event.details?.mode;
+      const text = [activityLabels[eventStage], event.kind, mode === "discussion" ? "只讨论" : mode === "normal" ? "普通委托" : "",
+        finished ? undefined : event.subject,
         event.attemptId, ...details, describeWorkflowFinish(event)].filter(Boolean).join(" · ");
       return { time, text };
     });
@@ -254,6 +270,7 @@ export function createWorkflowComposer(node, actionButton, start, promptBox, {
   }
 
   promptBox.addEventListener("input", () => { composer.version += 1; });
+  discussion.addEventListener("change", () => { composer.version += 1; });
   conversationActivity.addEventListener("toggle", updateWorkflowHistories);
   start.addEventListener("submit", async event => {
     event.preventDefault();
@@ -266,7 +283,8 @@ export function createWorkflowComposer(node, actionButton, start, promptBox, {
       return;
     }
     if ((!member && !workflowAdmission()) || !globalThis.crypto?.randomUUID) {
-      if (await post("/api/workflows", { prompt: promptBox.value })) start.reset();
+      const version = scope.version;
+      if (await post("/api/workflows", draftInput())) clearSent(scope, version);
       return;
     }
     if (!promptBox.value.trim()) return;
@@ -281,6 +299,7 @@ export function createWorkflowComposer(node, actionButton, start, promptBox, {
       submissions.hidden = true;
       showWorkflowHistory(conversationActivity);
       promptBox.value = "";
+      discussion.checked = false;
     },
   };
 }

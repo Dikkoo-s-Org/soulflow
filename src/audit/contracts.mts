@@ -15,7 +15,8 @@ export type EventOf<Details> = EventMetadata & {
 export type CheckpointRow = Readonly<{ area: string; id: string; version: number }>;
 export type Checkpoint<T extends object, Event extends AuditEvent = never> = {
   // 校验通过返回 undefined，失败只返回预定义字段名，避免把载荷写进诊断。
-  load(validate?: (payload: unknown, row: CheckpointRow) => string | undefined): T[];
+  load(validate?: (payload: unknown, row: CheckpointRow) => string | undefined,
+    audit?: { kind: string; verify(items: readonly T[], events: Iterable<FlowHistoryRow>): void }): T[];
   save(id: string, item: T, event?: Event): boolean;
 };
 export type RecordEvents<Event extends AuditEvent> = (event: Event) => void;

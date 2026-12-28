@@ -84,8 +84,9 @@ function archiveResearchNotice(artifact: Artifact): Artifact {
 }
 
 // 普通请求只改变本轮候选查询，不写入自动发现的受理键或绑定记录。
-export async function loadPlanningCandidates(flow: Pick<Flow, "prompt" | "discoveredIssue">,
+export async function loadPlanningCandidates(flow: Pick<Flow, "prompt" | "discoveredIssue" | "mode">,
   tracker: Pick<IssueTracker, "repo" | "remoteRepo">, suggest: ReturnType<typeof createIssueDispatch>["suggest"]) {
+  if (flow.mode === "discussion") return;
   const repositories = planningRepositories(tracker.repo, tracker.remoteRepo);
   const number = flow.discoveredIssue?.number ?? requestedIssueNumber(flow.prompt, repositories);
   if (number === undefined) return suggest().catch(() => undefined);

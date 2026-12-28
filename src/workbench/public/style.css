@@ -137,7 +137,9 @@ h1 { font-size: clamp(32px, 4.1vw, 54px); font-weight: 750; letter-spacing: -.04
 .composer:focus-within { border-color: #b7a6ed; }
 .composer textarea { display: block; width: 100%; min-height: 84px; resize: vertical; border: 0; background: transparent; outline: none; font-size: 17px; line-height: 1.55; padding: 0 3px; }
 .composer textarea::placeholder { color: #706984; }
-.composer-actions { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-top: 9px; }
+.composer-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; margin-top: 9px; }
+.discussion-option { display: inline-flex; align-items: center; gap: 5px; margin-right: auto; font-size: 14px; cursor: pointer; min-height: 32px; }
+.discussion-option input { margin: 0; accent-color: var(--accent); }
 .mode-label { background: #f0ebf8; color: #514967; font-size: 13px; padding: 5px 10px; }
 .send-button {
   border: 0;

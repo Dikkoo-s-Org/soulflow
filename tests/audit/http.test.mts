@@ -135,7 +135,7 @@ test("audits a complete planning path, rejects forged activity, and retains reco
     assert.equal(report.totals["decision.answered"], 1);
     const timeline = report.recent.filter(row => row.flowId === flowId).reverse();
     assert.equal(timeline[0]?.kind, "request.submitted");
-    assert.deepEqual(timeline[0]?.details, { text: [
+    assert.deepEqual(timeline[0]?.details, { mode: "normal", requestVersion: 1, text: [
       "给列表添加导出",
       "API_KEY=[已隐藏凭据]",
       "passphrase=[已隐藏凭据]",

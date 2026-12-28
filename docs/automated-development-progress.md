@@ -2,6 +2,10 @@
 
 [路线图与验收条件](automated-development-reliability-plan.md) · [效果报告](acceptance/automated-development-results.md) · [前八批交接记录](automated-development-reliability-plan.md#历史交接记录)
 
+## 2026-12-28 单次请求只讨论
+
+#658 在原输入框增加可选的[只讨论](requirements-workflow.md#从自然语言目标到工单)。开发指令也可能是讨论素材，因此由服务端按提交时的选择限制本次流程。普通委托仍可直接发送。两种模式恢复时均核对原提交。第二轮复核后补齐标记、需求来源和脱敏审计文本校验。[专项验证](acceptance/automated-development-results.md#只讨论与普通委托)通过，待本次修复后的全检和独立复审，尚未发布。
+
 ## 2026-12-22 收窄自研范围
 
 [#655](https://github.com/Dikkoo-s-Org/soulflow/issues/655) 按[实际交付缺口](long-term-development-plan.md#旧计划逐项取舍)调整八阶段计划。现有入口、数据和在途恢复路径不变，取消通用调度与研究评分器排期。下一份图文先直接使用 Codex 和专业工具。未增加真实开发原单。

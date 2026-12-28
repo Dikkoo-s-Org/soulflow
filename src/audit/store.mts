@@ -79,8 +79,8 @@ export function openActivityStore<Event extends AuditEvent = AuditEvent>(path = 
   return {
     checkpoint<T extends object>(area: string): Checkpoint<T, Event> {
       return {
-        load(validate) {
-          return load.all(area).map(({ id, version, payload }) => {
+        load(validate, audit) {
+          const items = load.all(area).map(({ id, version, payload }) => {
             const location = `area=${JSON.stringify(area)} id=${JSON.stringify(id)} version=${version}`;
             if (typeof id !== "string") throw Error(`无法读取工作台状态。${location} field=id`);
             if (version !== 1n) throw Error(`工作台状态版本不兼容。${location} field=version`);
@@ -103,6 +103,8 @@ export function openActivityStore<Event extends AuditEvent = AuditEvent>(path = 
             if (field !== undefined) throw Error(`无法读取工作台状态。${location} field=${field}`);
             return item as T;
           });
+          audit?.verify(items, queries.businessEvents(audit.kind));
+          return items;
         },
         save(id, item, event) {
           if (closed) return false;

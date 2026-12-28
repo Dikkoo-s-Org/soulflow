@@ -177,8 +177,14 @@ export type DirectPreparation = {
     validation: { criterion: string; procedure: string; expected: string }[];
   };
 };
+export type RequestMode = "normal" | "discussion";
+export function isRequestMode(value: unknown): value is RequestMode {
+  return value === "normal" || value === "discussion";
+}
+
 export type Flow = {
   id: string;
+  readonly mode?: RequestMode;
   brief?: { planSha256: string; requestSha256: string; sourceSha256: string };
   direct?: DirectPreparation;
   goal?: {
@@ -208,5 +214,7 @@ type AdmissionAttempt = {
   targetVersion: number;
   started: boolean;
 };
-export type WorkflowAdmission = { memberId: string; requestId: string; promptSha256: string; attempt?: AdmissionAttempt };
-export type StoredFlow = { flow: Flow; planText?: string; admission?: WorkflowAdmission };
+export type WorkflowAdmission = {
+  memberId: string; requestId: string; promptSha256: string; mode?: RequestMode; attempt?: AdmissionAttempt;
+};
+export type StoredFlow = { flow: Flow; planText?: string; admission?: WorkflowAdmission; scopeSha256?: string };

@@ -145,6 +145,7 @@ export function createLocalDispatch(workspace: string, concurrency: number, {
     reviews: reviews.pendingReviews,
     review: reviews.review,
     prepare(flow: Flow, kind: DispatchKind = "report") {
+      if (flow.mode === "discussion") return 409;
       const context = planFor(flow);
       if (shutdown.signal.aborted || !context) return 409;
       const { id, version } = context.plan;

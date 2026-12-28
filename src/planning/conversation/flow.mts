@@ -1,4 +1,4 @@
-import type { Artifact, Flow, Phase, PhaseTarget, StoredFlow, ReplanFeedback, WorkflowAdmission, DiscoveredIssue } from "./state.mts";
+import type { Artifact, Flow, Phase, PhaseTarget, StoredFlow, ReplanFeedback, WorkflowAdmission, DiscoveredIssue, RequestMode } from "./state.mts";
 export type { Artifact, ArtifactVersion, ClarificationOrigin, DiscoveredIssue, Flow, Phase, PhaseTarget, StoredFlow } from "./state.mts";
 import { sha256Hex, sha256HexPattern } from "../../integrity/sha256.mts";
 import { randomUUID } from "node:crypto";
@@ -6,7 +6,7 @@ import type { Checkpoint, RecordEvents } from "../../audit/contracts.mts";
 import type { ConversationEvent, PhaseFailureReason } from "./events.mts";
 import { scrubAuditText } from "../../audit/redaction.mts";
 import type { ProjectContext } from "../project-context.mts";
-import { admissionDigest, storedFlowField } from "./checkpoint.mts";
+import { admissionDigest, scopeDigest, storedFlowField, verifySubmissions } from "./checkpoint.mts";
 import { bindBrief, briefCurrent, deliveryRound, goalRequirements, prepareGoal, usesBrief } from "./goal.mts";
 import { buildPhaseOutput, checkDocumentAcceptance, discussionRestricted, nextTargets, readDocumentEvidence, selectPlanningRound, stripDocumentEvidence, trimDocument } from "./phase-output.mts";
 import { evaluateResearchReport, isStoredResearchEvaluation, researchReport } from "./research-evaluation.mts";
@@ -18,6 +18,7 @@ import { directPlanCurrent, prepareDirectPlan, validatePhaseValues } from "./pha
 
 export { clarificationOrigin } from "./phase-output.mts";
 export { isWorkflowRequestId } from "./checkpoint.mts";
+export { isRequestMode } from "./state.mts";
 export { maxArtifactTextLength, phases } from "./phases.mts";
 export { makePhasePrompt, readPhaseOutput } from "./phase-io.mts";
 
@@ -201,21 +202,25 @@ export function createConversationFlows(runPhase: RunPhase, limit: number, recor
   const flows: Flow[] = [];
   const planTexts = new Map<string, string>();
   const admissions = new Map<string, { flow: Flow; admission: WorkflowAdmission }>();
+  const mayOffer = (flow: Flow) => flow.mode !== "discussion" && flow.planning?.route !== "research-only"
+    && (!!flow.discoveredIssue || !discussionRestricted(flow.prompt));
   const onReady = offerDelivery && ((flow: Flow, planText?: string, retry?: boolean) =>
-    flow.planning?.route !== "research-only" && (flow.discoveredIssue || !discussionRestricted(flow.prompt))
-      && offerDelivery(flow, planText, retry));
+    mayOffer(flow) && offerDelivery(flow, planText, retry));
 
   function save(flow: Flow, event: ConversationEvent, admission = admissions.get(flow.id)?.admission) {
     if (store) {
       const planText = planTexts.get(flow.id);
-      return store.save(flow.id, { flow, ...(planText ? { planText } : {}), ...(admission ? { admission } : {}) }, event);
+      const scope = flow.mode ? { scopeSha256: scopeDigest(flow, admission) } : {};
+      const item = { flow, ...(planText ? { planText } : {}), ...(admission ? { admission } : {}), ...scope };
+      return store.save(flow.id, item, event.kind === "request.submitted"
+        ? { ...event, details: { ...event.details, ...scope } } : event);
     }
     record?.(event);
     return true;
   }
 
   // 先读完并校验整区，避免后面的坏行导致前面的运行中对话被部分改写。
-  const storedFlows = store?.load(storedFlowField) ?? [];
+  const storedFlows = store?.load(storedFlowField, { kind: "request.submitted", verify: verifySubmissions }) ?? [];
   // 不同对话可能占用同一受理键，逐行结构校验无法发现这种损坏。
   const restoredKeys = new Set<string>();
   for (const { flow, admission } of storedFlows) {
@@ -278,8 +283,7 @@ export function createConversationFlows(runPhase: RunPhase, limit: number, recor
   // 阶段结束与释放领取记录必须同时落库。保存失败或启动未确认时仍由原尝试占有。
   function saveSettledPhase(flow: Flow, event: ConversationEvent, entry?: { admission: WorkflowAdmission }) {
     if (!entry) return save(flow, event);
-    const { memberId, requestId, promptSha256 } = entry.admission;
-    const admission = { memberId, requestId, promptSha256 };
+    const { attempt: _settled, ...admission } = entry.admission;
     if (!save(flow, event, admission)) return false;
     entry.admission = admission;
     return true;
@@ -299,7 +303,7 @@ export function createConversationFlows(runPhase: RunPhase, limit: number, recor
       // 只有正式受理队列可以直接整理材料。尚未调用模型，不创建模型领取、启动或完成回执。
       const planText = planTexts.get(flow.id);
       const entry = admitted ? admissions.get(flow.id) : undefined;
-      if (entry && (flow.discoveredIssue || !discussionRestricted(flow.prompt))
+      if (entry && mayOffer(flow)
         && !entry.admission.attempt && flow.status === "queued" && !flow.outputs.length
         && !flow.planning && !flow.direct && planText?.trim() && entry.admission.promptSha256 === admissionDigest(flow.prompt)) {
         const target = offerDelivery?.directTarget?.(flow, planText);
@@ -376,8 +380,9 @@ export function createConversationFlows(runPhase: RunPhase, limit: number, recor
           return;
         }
         // 路径和调研产物一起保存，恢复时沿用原判断及其产物版本。
-        const research = adaptiveResearch && targets.find(target => target.kind === "research");
-        const planning = research ? selectPlanningRound(flow, research.version, result.at(-1), () =>
+        const research = (adaptiveResearch || flow.mode === "discussion") && targets.find(target => target.kind === "research");
+        const decision = adaptiveResearch ? result.at(-1) : undefined;
+        const planning = research ? selectPlanningRound(flow, research.version, decision, () =>
           offerDelivery?.handlesTickets?.(flow, planTexts.get(flow.id)) === true)
           : flow.planning && { ...flow.planning, completed: ordinal + 1 };
         // 产物记录发给这一阶段的旧答案，以及本阶段在原会话内确认的新答复。
@@ -390,9 +395,9 @@ export function createConversationFlows(runPhase: RunPhase, limit: number, recor
           && (planning.formalDelivery || offerDelivery?.handlesTickets?.(flow, planText))) {
           const target = offerDelivery?.directTarget?.(flow, planText);
           if (target) {
-            const goal = target.issue === undefined && prepareGoal(next, result.at(-1), planText);
+            const goal = target.issue === undefined && prepareGoal(next, decision, planText);
             if (goal) Object.assign(next, goal);
-            else next.planning = deliveryRound(flow, planning, result.at(-1), target.issue);
+            else next.planning = deliveryRound(flow, planning, decision, target.issue);
           }
         }
         const researchArtifact = output.artifacts.find(artifact => artifact.kind === "research");
@@ -440,13 +445,13 @@ export function createConversationFlows(runPhase: RunPhase, limit: number, recor
   });
   const { atLimit, launch, wakeQueued } = queue;
 
-  function newFlow(input: string, status: "queued" | "running", requestedBy?: string): Flow {
+  function newFlow(input: string, status: "queued" | "running", mode: RequestMode, requestedBy?: string): Flow {
     const prompt = store ? scrubAuditText(input) : input;
     const id = randomUUID();
     return {
       id, prompt, title: [...(prompt.split("\n")[0] ?? prompt)].slice(0, 32).join(""),
       source: { id: `${id}/request`, version: 1, kind: "request", upstream: [] },
-      status, outputs: [], ...(requestedBy ? { requestedBy } : {}),
+      status, outputs: [], ...(requestedBy ? { requestedBy } : {}), ...(store || mode === "discussion" ? { mode } : {}),
     };
   }
 
@@ -472,32 +477,35 @@ export function createConversationFlows(runPhase: RunPhase, limit: number, recor
     reopenReady() {
       for (const flow of flows) if (flow.status === "ready") onReady?.(flow, planTexts.get(flow.id));
     },
-    begin(input: string, requestedBy?: string) {
+    begin(input: string, requestedBy?: string, mode: RequestMode = "normal") {
       if (atLimit()) return;
-      const flow = newFlow(input, "running", requestedBy);
-      if (!save(flow, { kind: "request.submitted", flowId: flow.id, subject: flow.source.id, details: { text: flow.prompt } })) return null;
+      const flow = newFlow(input, "running", mode, requestedBy);
+      if (!save(flow, { kind: "request.submitted", flowId: flow.id, subject: flow.source.id,
+        details: { text: flow.prompt, mode, requestVersion: flow.source.version } })) return null;
       flows.push(flow);
       launch(flow);
       return flow;
     },
-    admit(input: string, memberId: string, requestId: string, discoveredIssue?: DiscoveredIssue):
+    admit(input: string, memberId: string, requestId: string, discoveredIssue?: DiscoveredIssue, mode: RequestMode = "normal"):
       { status: 202; receipt: { flowId: string; status: Flow["status"] } } | { status: 409 | 503 } {
       if (!store) return { status: 503 };
+      if (discoveredIssue && mode === "discussion") return { status: 409 };
       const promptSha256 = admissionDigest(input);
       for (const { flow, admission } of admissions.values()) {
         if (admission.memberId !== memberId || admission.requestId !== requestId) continue;
-        if (admission.promptSha256 !== promptSha256 || flow.discoveredIssue?.repo !== discoveredIssue?.repo
+        if ((admission.mode ?? "normal") !== mode || admission.promptSha256 !== promptSha256 || flow.discoveredIssue?.repo !== discoveredIssue?.repo
           || flow.discoveredIssue?.number !== discoveredIssue?.number) return { status: 409 };
         wakeQueued();
         return { status: 202, receipt: { flowId: flow.id, status: flow.status } };
       }
 
-      const flow = newFlow(input, "queued", memberId);
+      const flow = newFlow(input, "queued", mode, memberId);
       if (discoveredIssue) flow.discoveredIssue = discoveredIssue;
-      const admission = { memberId, requestId, promptSha256 };
+      const admission = { memberId, requestId, promptSha256, mode };
       try {
         if (!save(flow, { kind: "request.submitted", flowId: flow.id, subject: flow.source.id,
-          details: { text: flow.prompt, status: flow.status, ...(discoveredIssue ? { discoveredIssue } : {}) } }, admission)) return { status: 503 };
+          details: { text: flow.prompt, status: flow.status, mode, requestVersion: flow.source.version,
+            ...(discoveredIssue ? { discoveredIssue } : {}) } }, admission)) return { status: 503 };
       } catch {
         return { status: 503 };
       }
@@ -519,9 +527,11 @@ export function createConversationFlows(runPhase: RunPhase, limit: number, recor
       return 200;
     },
     replan(flow: Flow, feedback: ReplanFeedback, actor?: string): 200 | 409 | 503 {
+      // 未署名的旧流程可以接管，新提交的发起人已随原事件固定。
+      const bound = flow.requestedBy || (store && flow.mode);
       if (!flows.includes(flow) || flow.status !== "ready" || !loadProject || atLimit()
         || (!currentGitHubBasis(flow) && !(flow.direct?.blocked && directPlanCurrent(flow)))
-        || (flow.requestedBy && flow.requestedBy !== actor) || !feedback.findings.trim()) return 409;
+        || (bound && flow.requestedBy !== actor) || !feedback.findings.trim()) return 409;
       const { project, planning, direct, goal, brief, ...current } = flow;
       const readmit = !!(direct || goal || brief) && admissions.has(flow.id);
       const previousRevision = project?.repository?.revision;
