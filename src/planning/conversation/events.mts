@@ -10,7 +10,7 @@ type DocumentRevision = {
 type AdmissionPhase = { phaseOrdinal: number; requestVersion: number; targetVersion: number };
 
 export type ConversationDetails = {
-  "request.submitted": { text: string; status?: Flow["status"] };
+  "request.submitted": { text: string; status?: Flow["status"]; mode?: Flow["mode"]; requestVersion?: number; scopeSha256?: string };
   "phase.started": AdmissionPhase | undefined;
   "phase.completed": { planning?: NonNullable<Flow["planning"]>; artifacts: readonly PhaseTarget[]; clarificationInputs?: { cardId: string; questionId: string }[] };
   "flow.finished": {

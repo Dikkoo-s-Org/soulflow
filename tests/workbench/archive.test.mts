@@ -196,6 +196,7 @@ async function historyWorkbench(t: TestContext, loseFirstReceipt = false,
   const activity = node("details");
   activity.append(node("summary"), node("div"));
   const prompt = node("textarea");
+  const discussion = Object.assign(node("input"), { checked: false });
   const form = Object.assign(node("form"), { reset() { prompt.value = ""; } });
   const legacyPosts: { path: string; input: { prompt: string } }[] = [];
   const receipts: Promise<Response>[] = [];
@@ -225,6 +226,7 @@ async function historyWorkbench(t: TestContext, loseFirstReceipt = false,
     createTextNode: (text: string) => node("#text", "", text),
     querySelector(selector: string) {
       if (selector === "#workflow-submissions") return submissions;
+      if (selector === "#discussion-only") return discussion;
       if (selector === "#conversation-activity") return activity;
       return assert.fail(`未预期的 DOM 查询 ${selector}`);
     },
@@ -288,8 +290,19 @@ async function historyWorkbench(t: TestContext, loseFirstReceipt = false,
   }
   function select(id: string) { selected = id; composer.updateHistory(); }
   return { original, sent, histories, requests, posts, historyPath, activity, submissions, prompt, send, expand, select,
-    refresh: composer.updateHistory, clear: composer.clear, session, legacyPosts, holdReceipt, edit, submit };
+    refresh: composer.updateHistory, clear: composer.clear, session, legacyPosts, holdReceipt, edit, submit, discussion };
 }
+
+test("#658 展开活动后保留原回执模式", async t => {
+  const view = await historyWorkbench(t);
+  view.discussion.checked = true;
+  view.histories.set(view.sent, [{ kind: "request.submitted", at: 1000, details: { mode: "discussion", status: "queued" } }]);
+  const { status, panel } = await view.send();
+  assert.equal(view.discussion.checked, false);
+  await view.expand(panel);
+  assert.match(status.textContent, /只讨论.*排队中/);
+  assert.match(panel.textContent, /只讨论/);
+});
 
 test("[AC-1] [Issue #595] 个人丢失回执后重试原请求，保留发送中编辑的输入且不读取历史", async t => {
   const view = await historyWorkbench(t, true, { workflowAdmission: true });

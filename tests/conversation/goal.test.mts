@@ -118,7 +118,7 @@ test("[Issue #657] 旧版目标检查点仍可恢复，但只讨论请求不能�
   assert.ok(first && second);
   const legacyChecks = [first, { ...second, source: second.source + "本轮只聊需求。" }];
   const legacyPrompt = legacyChecks.map(row => row.source).join("");
-  const { goal: _previousGoal, ...previous } = flow;
+  const { goal: _previousGoal, mode: _mode, ...previous } = flow;
   const legacy = { ...previous, prompt: legacyPrompt,
     planning: { ...flow.planning, route: "simple" as const, steps: planningPath("simple", true) } };
   const prepared = prepareGoal(legacy, JSON.stringify({ ...decision, checks: legacyChecks }), "项目计划");

@@ -56,6 +56,10 @@ export function prepareActivityReport(db: DatabaseSync, now: () => number, thres
     SELECT seq AS id, schema_version AS version, recorded_at AS at, kind, flow_id AS flowId, attempt_id AS attemptId, subject, details
     FROM activity_events WHERE flow_id = ? AND browser_session IS NULL ORDER BY seq ASC
   `);
+  const businessEvents = db.prepare(`
+    SELECT seq AS id, schema_version AS version, recorded_at AS at, kind, flow_id AS flowId, attempt_id AS attemptId, subject, details
+    FROM activity_events WHERE kind = ? AND browser_session IS NULL
+  `);
   const recentInteractions = db.prepare(`
     SELECT seq AS id, recorded_at AS at, kind, view, destination, control, subject
     FROM activity_events WHERE recorded_at >= ? AND browser_session IS NOT NULL ORDER BY seq DESC LIMIT 60
@@ -69,6 +73,9 @@ export function prepareActivityReport(db: DatabaseSync, now: () => number, thres
     for (const row of query.iterate(kind, subject)) yield decodeDetails(row.details);
   };
   return {
+    *businessEvents(kind: string) {
+      for (const row of businessEvents.iterate(kind)) yield decodeBusinessRow(row);
+    },
     readFlowHistory,
     readBusinessDetails,
     report(days: number, missed: number) {

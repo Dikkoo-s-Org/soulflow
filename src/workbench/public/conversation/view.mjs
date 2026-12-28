@@ -109,7 +109,8 @@ export function createConversationView(node, actionButton, post, github, promptB
           : flow.status === "queued" ? "委托已受理，等待执行位。"
           : waiting ? "有问题需要你决定。" : claimed ? "规划任务已领取，等待确认开工。" : "正在推进你的需求…";
     const overview = progressOverview(flow, proposal, rows, waiting);
-    const status = denied ? "授权待核对，等待重新读取。" : [note, overview].filter(Boolean).join("\n");
+    const scope = flow.mode === "discussion" ? "只讨论 · " : "";
+    const status = denied ? "授权待核对，等待重新读取。" : scope + [note, overview].filter(Boolean).join("\n");
     conversationStatus.dataset.summary = String(!!overview && !denied);
     if (conversationStatus.textContent !== status) conversationStatus.textContent = status;
 

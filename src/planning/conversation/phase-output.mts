@@ -436,6 +436,10 @@ export function expectsIssueSelection(flow: Flow) {
 
 export function selectPlanningRound(flow: Flow, researchVersion: number, text: string | undefined,
   canOfferDelivery: () => boolean): PlanningRound {
+  if (flow.mode === "discussion") return {
+    route: "research-only", steps: planningPath("research-only", false), researchVersion, completed: 1,
+    reason: "发起人选择了只讨论，本次不创建或派发工单。",
+  };
   const decision = readPlanningDecision(text);
   let route: PlanningRoute = "full";
   let reason = "首次调研缺少一致、可核对的规划判断，采用完整流程。";

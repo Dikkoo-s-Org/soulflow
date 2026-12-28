@@ -3,15 +3,51 @@ import { directPlanCurrent } from "./phase-io.mts";
 import { isRepositorySource } from "./phase-output.mts";
 export { isRepositorySource } from "./phase-output.mts";
 import { uuidPattern, isListOf, isPositiveInteger, isRecord, isText } from "../../audit/checkpoint-validation.mts";
-import type { CheckpointRow } from "../../audit/contracts.mts";
+import type { CheckpointRow, FlowHistoryRow } from "../../audit/contracts.mts";
+import { scrubAuditText } from "../../audit/redaction.mts";
 import { sha256HexPattern } from "../../integrity/sha256.mts";
-import type { Artifact, Flow, PlanningRound } from "./state.mts";
+import { isRequestMode, type Artifact, type Flow, type PlanningRound, type StoredFlow, type WorkflowAdmission } from "./state.mts";
 import { briefCurrent, goalRequirements, usesBrief } from "./goal.mts";
 import { definitions, isPlanningRoute, phaseAt, planningPath } from "./phases.mts";
 import { isStoredResearchEvaluation } from "./research-evaluation.mts";
 
 // 同键重提和直接复用都核对受理时的原始码元，脱敏后的副本不能代替原文。
 export const admissionDigest = (input: string) => createHash("sha256").update(input, "utf16le").digest("hex");
+
+// 提交事件和检查点各存一份，原文和脱敏后实际使用的文本分别绑定。
+export function scopeDigest(flow: Flow, admission?: WorkflowAdmission) {
+  const { id, version, kind, upstream } = flow.source;
+  return admissionDigest(JSON.stringify([flow.id, id, version, kind, upstream, flow.mode, flow.prompt,
+    flow.requestedBy, admission?.memberId, admission?.requestId, admission?.promptSha256,
+    flow.discoveredIssue?.repo, flow.discoveredIssue?.number]));
+}
+
+// 只要一侧留有新版标记，就必须能核对两侧的完整绑定。无标记的旧提交仍按原规则恢复。
+export function verifySubmissions(items: readonly StoredFlow[], events: Iterable<FlowHistoryRow>) {
+  const pending = new Map(items.map(item => [item.flow.id, item]));
+  function invalid(id: string | null): never {
+    throw Error(`无法核对原提交。area="flows" id=${JSON.stringify(id)} field=scopeSha256`);
+  }
+  for (const { flowId, subject, details } of events) {
+    const item = flowId && pending.get(flowId);
+    if (!isRecord(details)) {
+      if (item) invalid(flowId);
+      continue;
+    }
+    const marked = details.mode !== undefined || details.requestVersion !== undefined || details.scopeSha256 !== undefined;
+    if (!item) {
+      if (marked || details.status === "queued") invalid(flowId);
+      continue;
+    }
+    const { flow, admission, scopeSha256 } = item;
+    if ((details.status === "queued") !== !!admission || subject !== flow.source.id
+      || marked !== (flow.mode !== undefined)
+      || (marked && (details.mode !== flow.mode || details.scopeSha256 !== scopeSha256
+        || details.requestVersion !== flow.source.version || details.text !== scrubAuditText(flow.prompt)))) invalid(flowId);
+    pending.delete(flow.id);
+  }
+  for (const { flow } of pending.values()) if (flow.mode !== undefined) invalid(flow.id);
+}
 
 // 独立状态缺失代表旧批次；已有记录必须完整，不能把残缺的等待或占位当作未设置。
 export function storedBatchEvidence(value: unknown) {
@@ -181,6 +217,15 @@ export function storedFlowField(payload: unknown, row: CheckpointRow): string | 
     || !sha256HexPattern.test(admission.promptSha256))) return "admission";
   const source = flow.source;
   if (!isRecord(source) || source.kind !== "request" || !isVersionRef(source) || !isListOf(source.upstream, isVersionRef)) return "flow.source";
+  if (flow.mode !== undefined && !isRequestMode(flow.mode)) return "flow.mode";
+  if (isRecord(admission) && admission.mode !== flow.mode) return "admission.mode";
+  if (flow.mode !== undefined || payload.scopeSha256 !== undefined) {
+    if (!flow.mode || source.id !== `${row.id}/request` || source.version !== 1
+      || !Array.isArray(source.upstream) || source.upstream.length !== 0 || Object.keys(source).length !== 4
+      || payload.scopeSha256 !== scopeDigest(flow as unknown as Flow, admission as WorkflowAdmission | undefined)) {
+      return "scopeSha256";
+    }
+  }
   if (flow.project !== undefined) {
     const field = storedProjectField(flow.project);
     if (field) return field;
@@ -190,6 +235,8 @@ export function storedFlowField(payload: unknown, row: CheckpointRow): string | 
     && isListOf(output.artifacts, artifact => isStoredArtifact(artifact, flow as unknown as Flow)))) return "flow.outputs";
   const planning = flow.planning;
   if (planning !== undefined && !isPlanningRound(planning)) return "flow.planning";
+  if (flow.mode === "discussion" && (flow.direct || flow.goal || flow.brief || flow.discoveredIssue || flow.replan
+    || (planning ? planning.route !== "research-only" : outputs.length || flow.status === "ready"))) return "flow.mode";
   if (planning && !matchesPlanning(planning, outputs, flow.status === "ready", flow.planHistory)) return "flow.planning";
   if (flow.planningHistory !== undefined && !isListOf(flow.planningHistory, isPlanningRound)) return "flow.planningHistory";
   const attempt = isRecord(admission) ? admission.attempt : undefined;

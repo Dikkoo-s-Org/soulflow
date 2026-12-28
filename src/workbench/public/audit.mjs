@@ -166,6 +166,7 @@ export function createAuditView(node) {
       const title = interaction ? entry.kind === "ui.click" ? controls[entry.control] : `${names[entry.view]} → ${names[entry.destination]}`
         : [
           events[entry.kind] ?? entry.kind,
+          entry.kind === "request.submitted" && (entry.details?.mode === "discussion" ? "只讨论" : entry.details?.mode === "normal" ? "普通委托" : ""),
           shortFlow && `流程 ${shortFlow}`,
           shortAttempt && `尝试 ${shortAttempt}`,
           jobCounts && `待验收 ${formatNumber.format(jobCounts.ready)}`,

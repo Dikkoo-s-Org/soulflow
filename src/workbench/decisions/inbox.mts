@@ -39,7 +39,7 @@ type PhaseStep = {
 const at = (label: string) => ({ label, at: new Date().toISOString() });
 
 function phaseBinding({ flow, phase, targets }: PhaseStep) {
-  return JSON.stringify([flow.id, flow.requestedBy, flow.prompt, flow.source, flow.replan, flow.discoveredIssue,
+  return JSON.stringify([flow.id, flow.requestedBy, flow.prompt, flow.source, flow.mode, flow.replan, flow.discoveredIssue,
     flow.planning, flow.project?.github.repo, flow.project?.repository?.revision,
     flow.outputs.map(output => output.artifacts.map(({ id, version }) => [id, version])),
     phase, targets, clarificationOrigin(flow, phase, targets)]);
