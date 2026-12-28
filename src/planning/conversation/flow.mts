@@ -8,7 +8,7 @@ import { scrubAuditText } from "../../audit/redaction.mts";
 import type { ProjectContext } from "../project-context.mts";
 import { admissionDigest, storedFlowField } from "./checkpoint.mts";
 import { bindBrief, briefCurrent, deliveryRound, goalRequirements, prepareGoal, usesBrief } from "./goal.mts";
-import { buildPhaseOutput, checkDocumentAcceptance, nextTargets, readDocumentEvidence, selectPlanningRound, stripDocumentEvidence, trimDocument } from "./phase-output.mts";
+import { buildPhaseOutput, checkDocumentAcceptance, discussionRestricted, nextTargets, readDocumentEvidence, selectPlanningRound, stripDocumentEvidence, trimDocument } from "./phase-output.mts";
 import { evaluateResearchReport, isStoredResearchEvaluation, researchReport } from "./research-evaluation.mts";
 import type { ResearchEvaluator, TaskConclusionReference, TaskEvidenceBinding, TaskEvidenceObservation,
   TaskEvidenceScope, TaskEvidenceState, TaskEvidenceWait } from "./state.mts";
@@ -202,7 +202,8 @@ export function createConversationFlows(runPhase: RunPhase, limit: number, recor
   const planTexts = new Map<string, string>();
   const admissions = new Map<string, { flow: Flow; admission: WorkflowAdmission }>();
   const onReady = offerDelivery && ((flow: Flow, planText?: string, retry?: boolean) =>
-    flow.planning?.route !== "research-only" && offerDelivery(flow, planText, retry));
+    flow.planning?.route !== "research-only" && (flow.discoveredIssue || !discussionRestricted(flow.prompt))
+      && offerDelivery(flow, planText, retry));
 
   function save(flow: Flow, event: ConversationEvent, admission = admissions.get(flow.id)?.admission) {
     if (store) {
@@ -298,7 +299,8 @@ export function createConversationFlows(runPhase: RunPhase, limit: number, recor
       // 只有正式受理队列可以直接整理材料。尚未调用模型，不创建模型领取、启动或完成回执。
       const planText = planTexts.get(flow.id);
       const entry = admitted ? admissions.get(flow.id) : undefined;
-      if (entry && !entry.admission.attempt && flow.status === "queued" && !flow.outputs.length
+      if (entry && (flow.discoveredIssue || !discussionRestricted(flow.prompt))
+        && !entry.admission.attempt && flow.status === "queued" && !flow.outputs.length
         && !flow.planning && !flow.direct && planText?.trim() && entry.admission.promptSha256 === admissionDigest(flow.prompt)) {
         const target = offerDelivery?.directTarget?.(flow, planText);
         const prepared = target && prepareDirectPlan(flow, sha256Hex(planText), target.issue);
