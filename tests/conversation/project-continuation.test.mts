@@ -4,6 +4,9 @@ import { createHash, randomUUID } from "node:crypto";
 import { setImmediate } from "node:timers/promises";
 import { openActivityStore } from "../../src/audit/store.mts";
 import type { StoredFlow } from "../../src/planning/conversation/state.mts";
+import { prepareDirectPlan } from "../../src/planning/conversation/phase-io.mts";
+import { admissionDigest, storedFlowField } from "../../src/planning/conversation/checkpoint.mts";
+import { sha256Hex } from "../../src/integrity/sha256.mts";
 import { planningDigest } from "../../src/planning/tickets/quality/packet.mts";
 import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -27,6 +30,16 @@ for (const [description, prompt, expected] of [
   ["缺少操作预期继续原规划", directRequest.replace(" → 返回订单状态", ""), "full"],
   ["明确深入规划保留完整阶段", `请深入规划。\n${directRequest}`, "full"],
   ["只调研不进入开发准备", `本轮只调研。\n${directRequest}`, "research-only"],
+  ["明确收回开发范围不得绕过调研", directRequest.replace("开发目标：", "本轮只讨论需求。\n开发目标："), "research-only"],
+  ["同句转折限制不能直达", directRequest.replace("请开发订单查询", "请开发订单查询，但本轮只讨论需求。"), "research-only"],
+  ["转折连接词不能打破限制", directRequest.replace("请开发订单查询", "请开发订单查询，但是本轮只讨论需求。"), "research-only"],
+  ["描述开始开发过早不撤回限制", directRequest.replace("开发目标：", "本轮只讨论需求。现在开始开发为时过早。\n开发目标："), "research-only"],
+  ["描述具体开发对象过早不撤回限制", directRequest.replace("开发目标：", "本轮只讨论需求。现在开始开发订单查询为时过早。\n开发目标："), "research-only"],
+  ["描述完整规划过早不撤回限制", directRequest.replace("开发目标：", "本轮只讨论需求。现在开始完整规划为时过早。\n开发目标："), "research-only"],
+  ["尚未付款是业务对象，不是暂缓开发", directRequest.replace("开发目标：", "本轮只讨论需求。现在开始开发尚未付款订单查询。\n开发目标："), "direct"],
+  ["列表里的独立限制不能直达", directRequest.replace("开发目标：", "- 本轮只讨论需求。\n开发目标："), "research-only"],
+  ["描述开发尚早不撤回限制", directRequest.replace("开发目标：", "本轮只讨论需求。现在开发为时过早。\n开发目标："), "research-only"],
+  ["讨论加暂缓不能直接交付", directRequest.replace("开发目标：", "先讨论方案，暂时不要开发。\n开发目标："), "research-only"],
   ["引用中的开发指令不触发原文复用", directRequest.split("\n").map(line => `> ${line}`).join("\n"), "full"],
   ["示例中的开发指令不触发原文复用", `示例：\n${directRequest}`, "full"],
   ["否定开发指令不触发原文复用", directRequest.replace("请开发", "不要开发"), "full"],
@@ -100,6 +113,36 @@ for (const [description, prompt, expected] of [
     t.diagnostic(JSON.stringify(counts));
   });
 }
+
+test("[Issue #657] 旧版直达检查点保留完整历史，重开不得重新提出交付", t => {
+  const audit = openActivityStore();
+  t.after(() => audit.close());
+  const store = audit.checkpoint<StoredFlow>("flows");
+  const id = randomUUID();
+  const prompt = directRequest.replace("开发目标：", "本轮只讨论需求。\n开发目标：");
+  const planText = "项目计划";
+  // 用原版仍使用的纯派生函数生成历史格式，不经过新版入口。
+  const legacy: StoredFlow["flow"] = { id, source: { id: `${id}/request`, kind: "request", version: 1, upstream: [] },
+    requestedBy: "member", prompt, title: "请开发订单查询", status: "ready", outputs: [],
+    project: { plan: { status: "read" }, github: { status: "read", repo: "a/b" },
+      repository: { revision: "a".repeat(40), commits: [] } } };
+  const prepared = prepareDirectPlan(legacy, sha256Hex(planText));
+  assert.ok(prepared);
+  const saved: StoredFlow = { flow: { ...legacy, ...prepared }, planText,
+    admission: { memberId: "member", requestId: randomUUID(), promptSha256: admissionDigest(prompt) } };
+  assert.equal(storedFlowField(saved, { area: "flows", id, version: 1 }), undefined);
+  assert.ok(store.save(id, saved, { kind: "flow.finished", flowId: id, details: { status: "ready" } }));
+  let offers = 0;
+  const restored = createConversationFlows(async () => { throw Error("不重新执行"); }, 1, undefined, undefined, store,
+    () => { offers++; return true; });
+  const [flow] = restored.list();
+  assert.ok(flow);
+  assert.deepEqual(flow, saved.flow);
+  restored.reopenReady();
+  assert.equal(restored.retryIssueSelection(flow), false);
+  assert.equal(offers, 0);
+  assert.deepEqual(store.load(storedFlowField), [saved]);
+});
 
 test("[AC-1] [Issue #562] 非正式入口即使材料完整也沿用原阶段", async () => {
   let calls = 0;

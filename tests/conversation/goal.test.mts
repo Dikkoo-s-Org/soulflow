@@ -7,7 +7,9 @@ import { createConversationFlows, currentDevelopmentPlan, currentGitHubBasis } f
 import type { StoredFlow } from "../../src/planning/conversation/state.mts";
 import { acceptanceCriteria } from "../../src/planning/tickets/quality/acceptance.mts";
 import { planningDigest } from "../../src/planning/tickets/quality/packet.mts";
-import { storedFlowField } from "../../src/planning/conversation/checkpoint.mts";
+import { prepareGoal } from "../../src/planning/conversation/goal.mts";
+import { planningPath } from "../../src/planning/conversation/phases.mts";
+import { admissionDigest, storedFlowField } from "../../src/planning/conversation/checkpoint.mts";
 import { createGitHubSelector } from "../../src/planning/github-selection.mts";
 import { createConversationDelivery, type IssueProposal } from "../../src/workbench/conversation/delivery.mts";
 import { storedProposalField } from "../../src/workbench/conversation/proposal.mts";
@@ -107,6 +109,37 @@ test("[Issue #625] [AC-1] 自足委托在首次调研形成验收，保留正式
     id: `AC-${index + 1}`, text: `AC-${index + 1}：${procedure} → ${expected}`,
   })));
   assert.ok(planningDigest(flow));
+});
+
+test("[Issue #657] 旧版目标检查点仍可恢复，但只讨论请求不能重新选单", async t => {
+  const { flow } = await prepare(t);
+  assert.ok(flow.planning);
+  const [first, second] = checks;
+  assert.ok(first && second);
+  const legacyChecks = [first, { ...second, source: second.source + "本轮只聊需求。" }];
+  const legacyPrompt = legacyChecks.map(row => row.source).join("");
+  const { goal: _previousGoal, ...previous } = flow;
+  const legacy = { ...previous, prompt: legacyPrompt,
+    planning: { ...flow.planning, route: "simple" as const, steps: planningPath("simple", true) } };
+  const prepared = prepareGoal(legacy, JSON.stringify({ ...decision, checks: legacyChecks }), "项目计划");
+  assert.ok(prepared);
+  const saved: StoredFlow = { flow: { ...legacy, ...prepared }, planText: "项目计划",
+    admission: { memberId: "member", requestId: randomUUID(), promptSha256: admissionDigest(legacyPrompt) } };
+  const audit = openActivityStore();
+  t.after(() => audit.close());
+  const store = audit.checkpoint<StoredFlow>("flows");
+  assert.equal(storedFlowField(saved, { area: "flows", id: flow.id, version: 1 }), undefined);
+  assert.ok(store.save(flow.id, saved, { kind: "flow.finished", flowId: flow.id, details: { status: "ready" } }));
+  let offers = 0;
+  const restored = createConversationFlows(async () => { throw Error("不重新执行"); }, 1, undefined, undefined, store,
+    () => { offers++; return true; });
+  const [restoredFlow] = restored.list();
+  assert.ok(restoredFlow);
+  assert.deepEqual(restoredFlow, saved.flow);
+  restored.reopenReady();
+  assert.equal(restored.retryIssueSelection(restoredFlow), false);
+  assert.equal(offers, 0);
+  assert.deepEqual(store.load(storedFlowField), [saved]);
 });
 
 test("[Issue #625] [AC-1] 语义和来源相同的委托不要求固定开头", async t => {

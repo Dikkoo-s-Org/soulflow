@@ -1,3 +1,4 @@
+import { explicitDiscussionOnly, isDescriptiveList, planningDirective } from "./discussion-intent.mts";
 import { issueReferences, requestedIssueTarget } from "../issue-references.mts";
 import { issueRevision } from "../../connections/issue-tracker.mts";
 import { gitSha1Pattern } from "../../connections/git/object-id.mts";
@@ -325,27 +326,6 @@ function planningEvidenceMatches(flow: Flow, basis: unknown, issue: unknown) {
     && project.planningSources.files.length > 0 && project.planningSources.files.every(file => file.status === "read");
 }
 
-function isDescriptiveList(before: string) {
-  const lines = before.split("\n");
-  const listItem = /^[ \t]*(?:[-*+]|\d+[.)、])[ \t]+/u;
-  if (!listItem.test(lines.pop() ?? "")) return false;
-  // 示例标题约束整个连续列表；空行和前面的列表项都不代表示例已结束。
-  while (lines.length) {
-    const line = lines.pop() ?? "";
-    if (/(?:示例|例子|例如|比如|验收|用例|输入|引文|引用|样例|文案|名称)[^\n。！？；，,]*[：:][^\n]*$/u.test(line)) return true;
-    if (line.trim() && !listItem.test(line)) return false;
-  }
-  return false;
-}
-
-// 切换要求需要完整的指令分句。描述系统或其他用户的操作不能改变本轮范围。
-function planningDirective(subject: string) {
-  const request = subject.replace(/(?:把|将)(?:本轮|本次|这次)(?:任务|规划|需求)?(?=改为|转为|改成|切换到)/u, "");
-  const match = /^(?:本次|本轮|这次|现在|接下来|我|我们|希望|想要|需要|先|请|你|帮我|给我|务必|直接|立即|重新|继续|暂时|只需|仅需|帮忙|\s)*(改为|转为|改成|切换到|开始|进行)?$/u.exec(request);
-  if (!request || !match) return undefined;
-  return match[1] ? "switch" : "direct";
-}
-
 export function planningInstruction(prompt: string) {
   // 引文和代码是任务材料。留一个占位符，避免删除后将两侧文字拼成新指令。
   return prompt.replace(/\x60{3}[\s\S]*?\x60{3}|\x60[^\x60\n]*\x60|「[^」]*」|『[^』]*』|“[^”]*”|‘[^’]*’|"[^"\n]*"|'[^'\n]*'/gu, "…");
@@ -436,6 +416,11 @@ export function excludesDelivery(instruction: string) {
   return /(?:只|仅)(?:做)?(?:规划|讨论|分析)|(?:不|别|无需)(?:进行)?(?:选单|派发|交付)/u.test(instruction);
 }
 
+// 当前委托的只讨论限制在新规划与派发入口生效，不改变旧快照的完整性校验。
+export function discussionRestricted(prompt: string) {
+  return explicitDiscussionOnly(planningInstruction(prompt));
+}
+
 // 仅供解释选单未开始的原因，不用于派发或授予权限。
 export function expectsIssueSelection(flow: Flow) {
   if (flow.status !== "ready" || flow.planning?.route === "research-only") return false;
@@ -445,7 +430,7 @@ export function expectsIssueSelection(flow: Flow) {
   // “推进工单”仅用于展示意图，不能改变正式选单器对指定目标的解释。
   const target = requestedIssueTarget(instruction.trim().replace(/^((?:请)?(?:继续)?\s*)推进/u, "$1执行"));
   return requestedDepth(instruction) !== "research-only"
-    && !excludesDelivery(instruction)
+    && !discussionRestricted(instruction) && !excludesDelivery(instruction)
     && (!!target || hasDevelopmentAction(instruction, true));
 }
 
@@ -461,7 +446,10 @@ export function selectPlanningRound(flow: Flow, researchVersion: number, text: s
   const explicit = requestedDepth(instruction);
   // 否定调研限定只排除提前结束，仍保留已核实的精简开发路径。
   const intent = explicit === "full" && decision?.intent === "implementation" ? decision.intent : explicit ?? decision?.intent;
-  if (intent === "research-only" && !flow.discoveredIssue
+  if (!flow.discoveredIssue && discussionRestricted(instruction)) {
+    route = "research-only";
+    reason = "本轮明确只讨论，不创建或派发工单。";
+  } else if (intent === "research-only" && !flow.discoveredIssue
     && (explicit === "research-only" || !hasDevelopmentAction(instruction))) {
     route = "research-only";
     reason = "本轮只调研，不创建或派发工单。";
